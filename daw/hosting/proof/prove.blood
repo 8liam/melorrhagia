@@ -1,0 +1,159 @@
+/// Runs a plugin through its whole life and fails at the first thing that is wrong.
+namespace hosting.proof
+
+/// What a plugin did.
+@derive(Show)
+priv struct Proof {
+    name: str
+    params: u64
+    state_bytes: u64
+    latency: u32
+    tail: u32
+    /// Loudest sample while a note was held or the input played.
+    peak: f32
+    /// First frame that sounded, counted from the first block with a note.
+    onset: u64
+    /// Heap allocations of this program in the blocks that made the sound.
+    allocs: u64
+}
+
+priv fn prove(mut modules: host.Modules, about: host.PluginDescriptor) -> Proof
+needs { hosting.Native, std.sys.Fs, std.sys.Process, std.Unsafe } fails { Wrong } {
+    let (p, c) = load(mut modules, about, [], SETUP)?
+    let ran = try prove_loaded(mut p, mut c, about)
+    p.close()
+    c.close()
+    let (proof, saved) = ran?
+    // What was saved loads into a second instance with another setup, and is the same when saved again.
+    let (again, control) = load(mut modules, about, saved, OTHER_SETUP)?
+    let silence = Buffers.new(OTHER_SETUP.max_block_frames)
+    silence.play(mut again, 0, [])
+    let kept = control.save_blob()
+    again.close()
+    control.close()
+    if !saved.is_empty() && !(kept is .Some(blob) && blob.bytes == saved) {
+        fail Wrong { reason: "${about.name}: the state changed on its way through a second instance" }
+    }
+    proof
+}
+
+priv fn prove_loaded(mut p: hosting.Processor, mut c: hosting.Controller, about: host.PluginDescriptor)
+    -> (Proof, Vec<u8>)
+needs { hosting.Native, std.sys.Process, std.Unsafe } fails { Wrong } {
+    let instrument = about.kind == .Instrument
+    let (onset, peak, allocs) = listen(mut p, instrument)?
+    c.idle()
+    let saved = change_and_save(mut p, mut c)?
+    let proof = Proof {
+        name: about.name.clone(), params: c.params().len(), state_bytes: saved.len(), latency: p.latency()
+        tail: p.tail(), peak, onset, allocs
+    }
+    (proof, saved)
+}
+
+/// Plays a note or the saw and answers when it sounded, how loud, and what it allocated.
+priv fn listen(mut p: hosting.Processor, instrument: bool) -> (u64, f32, u64)
+needs { hosting.Native, std.Unsafe } fails { Wrong } {
+    let buffers = if instrument { Buffers.new(BLOCK) } else { Buffers { keyed: true, ..Buffers.saw(BLOCK) } }
+    buffers.play(mut p, 0, [])
+    if instrument && buffers.peak() != 0.0 { fail Wrong { reason: "sound before any note" } }
+    let start: [plugin.Event; 1] = [plugin.Event { offset: NOTE_OFFSET, kind: .NoteOn(a_note()) }]
+    let peak: f32 = 0.0
+    let onset = std.u64.MAX
+    let before = std.perf.heap_allocs()
+    for index in 0..LISTEN_BLOCKS {
+        buffers.play(mut p, index + 1, if instrument && index == 0 { start[..] } else { start[..0] })
+        peak = std.num.max(peak, buffers.peak())
+        if onset == std.u64.MAX && buffers.left.find_index({ sample => sample != 0.0 }) is .Some(at) {
+            onset = index * BLOCK + at
+        }
+    }
+    let allocs = std.perf.heap_allocs() - before
+    if peak == 0.0 { fail Wrong { reason: "no sound" } }
+    if allocs != 0 { fail Wrong { reason: "$allocs allocations on the audio thread" } }
+    p.reset()
+    (onset, peak, allocs)
+}
+
+/// The first parameter that takes any value, and a value no plugin starts with.
+priv fn movable(params: [plugin.ParamDescriptor]) -> Option<(plugin.ParamId, f64)> {
+    let at = params.find_index({ param => param.kind is .Continuous { .. } && param.max > param.min })?
+    let param = params[at]
+    .Some((param.id, param.min + (param.max - param.min) * MOVED_SHARE))
+}
+
+/// Moves a parameter by an event and checks that the saved state is another one.
+priv fn change_and_save(mut p: hosting.Processor, mut c: hosting.Controller) -> Vec<u8>
+needs { hosting.Native, std.sys.Process, std.Unsafe } fails { Wrong } {
+    let .Some(first) = c.save_blob() else { fail Wrong { reason: "no state" } }
+    let .Some((id, value)) = movable(c.params()) else { return first.bytes }
+    let silence = Buffers.new(BLOCK)
+    silence.play(mut p, 0, [plugin.Event { offset: 0, kind: .Param { id, value } }])
+    c.host_param_changed(id, value)
+    c.idle()
+    let .Some(moved) = c.save_blob() else { fail Wrong { reason: "no state after a change" } }
+    if moved == first { fail Wrong { reason: "setting ${id.raw} to $value left the state as it was" } }
+    moved.bytes
+}
+
+/// Opens the plugin's window for a moment, here or in a helper.
+priv fn show_window(mut p: hosting.Processor, mut c: hosting.Controller, title: str) -> str
+needs { hosting.Native, std.sys.Process, std.Unsafe } fails { Wrong } {
+    if !c.has_editor() { return "no window" }
+    c.open_editor(title) catch { error => fail Wrong { reason: "$error" } }
+    let buffers = Buffers.new(BLOCK)
+    let until = std.perf.now_ns() + WINDOW_NS
+    let index: u64 = 0
+    while std.perf.now_ns() < until {
+        window.pump_events(PUMP_NS)
+        buffers.play(mut p, index, [])
+        c.idle()
+        index += 1
+    }
+    if !c.editor_open() { fail Wrong { reason: "the window closed by itself" } }
+    c.close_editor()
+    // A helper says so later.
+    let given_up = std.perf.now_ns() + HELPER_NS
+    while c.editor_open() {
+        if std.perf.now_ns() > given_up { fail Wrong { reason: "the window stayed open" } }
+        window.pump_events(PUMP_NS)
+        c.idle()
+    }
+    "opened and closed its window"
+}
+
+/// Renders in a helper, makes the plugin there crash, and goes on with a new helper.
+priv fn crash(about: host.PluginDescriptor) -> str
+needs { hosting.Native, std.sys.Process, std.Unsafe } fails { Wrong } {
+    let why = ""
+    let state: Vec<u8> = []
+    for _ in 0..2 {
+        let (p, c) = load_sandboxed(about, state)?
+        let ran = try crash_loaded(mut p, mut c)
+        p.close()
+        c.close()
+        let (reason, saved) = ran?
+        why = reason
+        state = saved
+    }
+    why
+}
+
+priv fn crash_loaded(mut p: hosting.Processor, mut c: hosting.Controller) -> (str, Vec<u8>)
+needs { hosting.Native, std.sys.Process, std.Unsafe } fails { Wrong } {
+    p.set_offline()
+    let buffers = Buffers.saw(BLOCK)
+    buffers.play(mut p, 0, [])
+    if buffers.peak() == 0.0 { fail Wrong { reason: "the helper is silent" } }
+    let .Some(blob) = c.save_blob() else { fail Wrong { reason: "no state from the helper" } }
+    let command = plugin.ParamId { raw: tone.PARAM_COMMAND }
+    buffers.play(mut p, 1, [plugin.Event { offset: 0, kind: .Param { id: command, value: tone.COMMAND_CRASH } }])
+    let given_up = std.perf.now_ns() + HELPER_NS
+    loop {
+        c.idle()
+        // The reason names the signal a moment after the end is known.
+        if c.sandbox() is .Crashed { reason } && reason.contains("signal") { return (reason, blob.bytes) }
+        if std.perf.now_ns() > given_up { fail Wrong { reason: "the crash went unnoticed" } }
+        native.sleep_ns(PUMP_NS)
+    }
+}

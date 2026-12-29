@@ -1,0 +1,174 @@
+/// The parts of `native` on their own. None needs a plugin or a second process.
+///
+/// `a full ring refuses and goes on in order` stands for `changes_arrive_in_order` of the Rust queue.
+namespace native
+
+const FOREIGN_ITEMS: u32 = 1000
+const QUIET_NS: u64 = 2_000_000
+
+extern service TestCallbacks {
+    @c_symbol("native_test_writer") fn writer() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("native_test_raiser") fn raiser() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+@c_fn("native_test_writer")
+priv fn on_writer(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { System } {
+            let ring = Ring.at<f64>(at)
+            let sent: u32 = 0
+            while sent < FOREIGN_ITEMS {
+                // Allocates, so the heap works on this thread as well.
+                let text = "a text too long for the inline form, number $sent"
+                if ring.push(text.len().to_f64()) { sent += 1 }
+            }
+        }
+    }
+    0
+}
+
+test "a thread of the system calls into Blood while another one reads" {
+    provide { std.Unsafe } {
+        provide { System, TestCallbacks } {
+            let pool = Pool.new()
+            defer { let _ = pool.free() }
+            let ring = Ring.new<f64>(pool, 16)
+            let thread = Thread.start(TestCallbacks.writer(), ring.address())?
+            let got: u32 = 0
+            while got < FOREIGN_ITEMS { if ring.pop() is .Some(length) { assert length >= 45.0; got += 1 } }
+            thread.join()
+            assert ring.pop() is .None
+        }
+    }
+}
+
+test "a full ring refuses and goes on in order" {
+    provide { std.Unsafe } {
+        provide { System } {
+            let pool = Pool.new()
+            defer { let _ = pool.free() }
+            let ring = Ring.new<u32>(pool, 3)
+            for round in 0u32..20 {
+                for i in 0u32..3 { assert ring.push(round * 3 + i) }
+                assert !ring.push(99) && ring.len() == 3
+                for i in 0u32..3 { assert ring.pop() == .Some(round * 3 + i) }
+            }
+        }
+    }
+}
+
+test "the last owner of a pool frees it" {
+    provide { std.Unsafe } {
+        provide { System } {
+            let first = Pool.new()
+            let second = first.share()
+            let at = first.place<u64>(7)
+            assert !first.is_last()
+            assert !first.free()
+            assert second.is_last() && read<u64>(at) == 7
+            assert second.free()
+        }
+    }
+}
+
+@c_fn("native_test_raiser")
+priv fn on_raiser(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { System } {
+            sleep_ns(QUIET_NS)
+            let signal = Signal.open(at, "/native-raiser") catch { HostError { .. } => return 1 }
+            signal.raise()
+            signal.close()
+        }
+    }
+    0
+}
+
+test "a raised signal ends the wait and a quiet one times out" {
+    provide { std.Unsafe } {
+        provide { System, TestCallbacks } {
+            let pool = Pool.new()
+            defer { let _ = pool.free() }
+            let signal = Signal.open(pool.zeroed(SIGNAL_BYTES), "/native-raiser")?
+            defer signal.close()
+            assert !signal.wait(0, 0, QUIET_NS)
+            let thread = Thread.start(TestCallbacks.raiser(), signal.at)?
+            assert signal.wait(0, 0, NANOS)
+            thread.join()
+            assert signal.count() == 1 && load(signal.at + SLEEPING) == 0
+        }
+    }
+}
+
+test "two mappings of one name share memory" {
+    provide { std.Unsafe } {
+        provide { System } {
+            let name = "/native-${std.perf.now_ns() % NANOS}"
+            let one = Shared.create(name, 4096)?
+            defer one.close()
+            defer unlink(name)
+            let two = Shared.open(name, 4096)?
+            defer two.close()
+            store(one.at(), 7)
+            assert load(two.at()) == 7
+        }
+    }
+}
+
+test "a stream refuses sizes no plugin can mean" {
+    provide { std.Unsafe } {
+        provide { System } {
+            let pool = Pool.new()
+            defer { let _ = pool.free() }
+            let bytes: [u8; 4] = [1, 2, 3, 4]
+            let stream = stream_of(pool, bytes)
+            defer stream_free(stream)
+            let from = pool.place<u32>(0x08070605)
+            assert stream_write(stream, from, std.u64.MAX) is .None
+            assert stream_write(stream, 0, 4) is .None
+            assert stream_seek(stream, 4, 0) == 4
+            assert stream_write(stream, from, 4) == .Some(4)
+            assert stream_bytes(stream) == [1, 2, 3, 4, 5, 6, 7, 8]
+            assert stream_read(stream, from, 4) == 0
+            assert stream_seek(stream, 0, std.i64.MIN) == 0
+            assert stream_seek(stream, 8, std.i64.MAX) == 8
+            assert stream_seek(stream, 8, -2) == 6
+            assert stream_read(stream, from, std.u64.MAX) == 2
+        }
+    }
+}
+
+test "C text compares without a copy" {
+    provide { std.Unsafe } {
+        provide { System } {
+            let pool = Pool.new()
+            defer { let _ = pool.free() }
+            let at = pool.text("clap.gui")
+            assert text_is(at, "clap.gui") && !text_is(at, "clap.gu") && !text_is(at, "clap.gui2") && !text_is(0, "")
+            assert text_at(at, 4) == "clap"
+        }
+    }
+}
+
+test "a missing library is an error with a reason, and this process has a file" {
+    provide { std.Unsafe } {
+        provide { System } {
+            match (try Library.open("nothing-here.clap")) {
+                .Ok(library) => {
+                    library.close()
+                    assert false
+                }
+                .Err(error) => assert !error.reason.is_empty()
+            }
+            assert !executable_path().is_empty()
+        }
+    }
+}
+
+test "a process can refuse to leave its memory behind" {
+    provide { System } {
+        assert leave_no_core()
+        // Again, now that the limit is as low as it gets.
+        assert leave_no_core()
+    }
+}

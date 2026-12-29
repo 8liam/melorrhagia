@@ -1,0 +1,167 @@
+/// Turns note events of the app into CLAP input events, in the CLAP note dialect or as raw MIDI. Apart
+/// from the processor, so it can be tested without a plugin.
+namespace host.clap
+
+/// How notes reach the plugin.
+@derive(Copy, Eq, Show)
+enum NoteDialect {
+    /// The plugin has no note input.
+    None,
+    Clap,
+    /// Raw MIDI 1.0 bytes.
+    Midi,
+}
+
+/// Note state between blocks: the pitch bend, and the fine pitch and own bend of every held note,
+/// which CLAP needs to keep notes detuned when the bend moves.
+struct NoteSender {
+    dialect: NoteDialect
+    /// Current pitch bend in semitones, applied to new notes in the CLAP dialect.
+    bend: f64
+    /// Fine pitch in semitones of each held note, by channel and key.
+    fine: Vec<f64>
+    /// Bend of each held note alone in semitones, by channel and key.
+    note_bend: Vec<f64>
+}
+
+fn NoteSender.new(dialect: NoteDialect) -> NoteSender {
+    NoteSender {
+        dialect, bend: 0.0, fine: Vec.filled(MIDI_CHANNELS * MIDI_KEYS, 0.0), note_bend: Vec.filled(
+            MIDI_CHANNELS * MIDI_KEYS, 0.0
+        )
+    }
+}
+
+/// Where the state of a note is kept.
+priv fn place(channel: u8, key: u8) -> u64 { channel.to_u64() % MIDI_CHANNELS * MIDI_KEYS + key.to_u64() % MIDI_KEYS }
+
+/// Which notes an event is for.
+@derive(Copy)
+struct Target { channel: i16, key: i16, note_id: i32 }
+
+priv fn target(channel: u8, key: u8, note_id: Option<u32>) -> Target {
+    Target { channel: channel.to_i16(), key: key.to_i16(), note_id: note_id_or_any(note_id) }
+}
+
+/// CLAP ids are signed and below zero means any.
+priv fn note_id_or_any(id: Option<u32>) -> i32 {
+    if id is .Some(raw) && raw <= 0x7FFF_FFFF { raw.to_i32() } else { -1 }
+}
+
+priv fn note_event(time: u32, kind: u16, to: Target, velocity: f64) -> plugabi.clap.NoteEvent {
+    plugabi.clap.NoteEvent {
+        header: header<plugabi.clap.NoteEvent>(time, kind), note_id: to.note_id, port: NOTE_PORT, channel: to.channel,
+        key: to.key, velocity
+    }
+}
+
+priv fn expression_event(time: u32, expression: i32, to: Target, value: f64) -> plugabi.clap.ExpressionEvent {
+    plugabi.clap.ExpressionEvent {
+        header: header<plugabi.clap.ExpressionEvent>(time, plugabi.clap.EVENT_EXPRESSION)
+        expression, note_id: to.note_id, port: NOTE_PORT, channel: to.channel, key: to.key, value
+    }
+}
+
+priv fn midi_event(time: u32, status: u8, first: u8, second: u8) -> plugabi.clap.MidiEvent {
+    plugabi.clap.MidiEvent {
+        header: header<plugabi.clap.MidiEvent>(time, plugabi.clap.EVENT_MIDI), port: NOTE_PORT.to_u16(), data: [
+            status, first, second
+        ]
+    }
+}
+
+/// A note on or off. In the CLAP dialect a note on with a bend or a fine pitch is followed by a tuning
+/// expression in semitones, and a note with neither sends the note event alone. MIDI gets the plain
+/// key.
+fn NoteSender.note(mut s: NoteSender, events: EventQueue, time: u32, note: plugin.NoteEvent, on: bool)
+needs { std.Unsafe } {
+    match s.dialect {
+        .None => {}
+        .Clap => {
+            let to = target(note.channel, note.key, note.note_id)
+            let fine = if on { note.fine_pitch.to_f64() / plugin.CENTS_PER_SEMITONE } else { 0.0 }
+            let at = place(note.channel, note.key)
+            s.fine[at] = fine
+            s.note_bend[at] = 0.0
+            events.push(
+                note_event(
+                    time, if on { plugabi.clap.EVENT_NOTE_ON } else { plugabi.clap.EVENT_NOTE_OFF }, to,
+                    note.velocity.to_f64()
+                )
+            )
+            let tuning = s.bend + fine
+            if on && tuning != 0.0 { events.push(expression_event(time, plugabi.clap.EXPRESSION_TUNING, to, tuning)) }
+        }
+        .Midi => {
+            let status = if on { MIDI_NOTE_ON } else { MIDI_NOTE_OFF }
+            events.push(
+                midi_event(
+                    time, status | (note.channel & 0x0F), note.key & 0x7F,
+                    (note.velocity.clamp(0.0, 1.0) * MIDI_DATA_MAX).round().to_u8()
+                )
+            )
+        }
+    }
+}
+
+/// MIDI pitch bend, or in the CLAP dialect a tuning expression on every sounding note of the channel
+/// and on notes started later. Held notes with a fine pitch or a bend of their own then get their own
+/// tuning, so the wheel does not undo it.
+fn NoteSender.pitch_bend(mut s: NoteSender, events: EventQueue, time: u32, channel: u8, value: f32)
+needs { std.Unsafe } {
+    s.bend = value.to_f64() * plugin.PITCH_BEND_RANGE_SEMITONES
+    match s.dialect {
+        .None => {}
+        .Clap => {
+            let every = Target { channel: channel.to_i16(), key: plugabi.clap.ANY, note_id: -1 }
+            events.push(expression_event(time, plugabi.clap.EXPRESSION_TUNING, every, s.bend))
+            let first = place(channel, 0)
+            for key in 0..MIDI_KEYS {
+                let own = s.fine[first + key] + s.note_bend[first + key]
+                if own != 0.0 {
+                    events.push(
+                        expression_event(
+                            time, plugabi.clap.EXPRESSION_TUNING, Target { key: key.to_i16(), ..every }, s.bend + own
+                        )
+                    )
+                }
+            }
+        }
+        .Midi => {
+            let bytes = plugin.pitch_bend_to_midi(value)
+            events.push(midi_event(time, plugin.MIDI_PITCH_BEND | (channel & 0x0F), bytes[0], bytes[1]))
+        }
+    }
+}
+
+/// Expression of one note: its tuning on top of the bend and its fine pitch, its pressure or its
+/// brightness. Raw MIDI cannot single out a note of a channel, so it gets nothing.
+fn NoteSender.expression(mut s: NoteSender, events: EventQueue, time: u32, event: plugin.NoteExpressionEvent)
+needs { std.Unsafe } {
+    if !(s.dialect is .Clap) { return }
+    let given = event.value.to_f64()
+    let (expression, value): (i32, f64) = match event.kind {
+        .Bend => {
+            let at = place(event.channel, event.key)
+            s.note_bend[at] = given
+            (plugabi.clap.EXPRESSION_TUNING, s.bend + s.fine[at] + given)
+        }
+        .Pressure => (plugabi.clap.EXPRESSION_PRESSURE, given)
+        .Timbre => (plugabi.clap.EXPRESSION_BRIGHTNESS, given)
+    }
+    events.push(expression_event(time, expression, target(event.channel, event.key, event.note_id), value))
+}
+
+fn NoteSender.all_notes_off(mut s: NoteSender, events: EventQueue, time: u32) needs { std.Unsafe } {
+    for i in 0..s.fine.len() { s.fine[i] = 0.0 }
+    for i in 0..s.note_bend.len() { s.note_bend[i] = 0.0 }
+    let any = plugabi.clap.ANY
+    match s.dialect {
+        .None => {}
+        .Clap => {
+            let e = note_event(time, plugabi.clap.EVENT_NOTE_OFF, Target { channel: any, key: any, note_id: -1 }, 0.0)
+            events.push(e)
+        }
+        .Midi => events.push(midi_event(time, MIDI_CONTROL_CHANGE, MIDI_ALL_NOTES_OFF, 0))
+    }
+}

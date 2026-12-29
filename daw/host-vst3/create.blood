@@ -1,0 +1,144 @@
+/// Making a running plugin from a file and saved state.
+namespace host.vst3
+
+/// Loads the plugin, restores `state`, activates it for `setup` and splits it into a processor and a
+/// controller. Call it on the main thread.
+pub fn create(
+    mut modules: host.Modules, about: host.PluginDescriptor, state: plugin.ProcessorState, setup: plugin.ProcessSetup
+)
+    -> (Processor, Controller) needs { Native, std.sys.Fs, std.Unsafe } fails { plugin.PluginError } {
+    let id = about.processor_id()
+    let module = load(mut modules, about.path) catch {
+        native.HostError { reason } => fail .CreateFailed { id, reason }
+    }
+    let pool = native.Pool.new()
+    let changes = host.change_queue(pool)
+    let edits = native.Ring.new<host.Edit>(pool, EDIT_QUEUE)
+    let reports = native.Ring.new<host.Edit>(pool, EDIT_QUEUE)
+    let queues = Queues { changes: changes.address(), edits: edits.address(), reports: reports.address() }
+    let it = Instance.new(module, about.format_id, HostObjects.new(pool, changes, edits)) catch {
+        native.HostError { reason } => {
+            module.release()
+            let _ = pool.free()
+            fail .CreateFailed { id, reason }
+        }
+    }
+    match (try prepare(pool, it, id, state, setup)) {
+        .Ok(ready) => {
+            let Ready { params, initial, layout } = move ready
+            let processor = Processor.new(pool.share(), it, move layout, initial, queues)
+            (processor, Controller.new(move pool, it, move params, queues))
+        }
+        .Err(error) => {
+            it.leave(move pool, false)
+            fail error
+        }
+    }
+}
+
+struct Ready { params: Vec<plugin.ParamDescriptor>, initial: Vec<host.Edit>, layout: Layout }
+
+priv fn prepare(
+    pool: native.Pool, it: Instance, id: plugin.ProcessorId, state: plugin.ProcessorState, setup: plugin.ProcessSetup
+) -> Ready
+needs { Native, std.Unsafe }
+fails { plugin.PluginError } {
+    it.arrange()
+    it.restore(state.blob.bytes) catch {
+        native.HostError { reason } => fail .InvalidState { id: id.clone(), reason }
+    }
+    let all = it.parameters()
+    let table = [ParamSteps { id: param.id, count: param.steps } for param in all]
+    table.sort_by({ a, b => a.id.cmp(b.id) })
+    let steps = it.objects.know(pool, table)
+    let params = [param.descriptor(it.labels(param)) for param in all if param.visible()]
+    // Saved values: the controller now, the processor with the first block.
+    let initial: Vec<host.Edit> = []
+    for saved in state.params {
+        if !shows(params, saved.id) { continue }
+        let value = to_normalized(find_steps(steps, saved.id.raw) ?? 0, saved.value)
+        initial.push(host.Edit { id: saved.id.raw, value })
+        it.set_normalized(saved.id.raw, value)
+    }
+    let max_frames = std.num.min(setup.max_block_frames, std.i32.MAX.to_u64())
+    let layout = it.activate(max_frames, setup.sample_rate, steps) catch {
+        native.HostError { reason } => fail .CreateFailed { id: id.clone(), reason }
+    }
+    Ready { params, initial, layout }
+}
+
+priv fn shows(params: [plugin.ParamDescriptor], id: plugin.ParamId) -> bool { params.any { param => param.id == id } }
+
+priv fn Instance.bus_count(it: Instance, media: i32, direction: i32) -> i32 needs { Native, std.Unsafe } {
+    let count = Calls.bus_count(
+        method(it.component, plugabi.vst3.COMPONENT_BUS_COUNT), it.component, media, direction
+    )
+    std.num.clamp(count, 0, MAX_BUSES)
+}
+
+/// Asks for stereo on every bus. A plugin may refuse and keep its own arrangement: `bus_channels` reads
+/// what it ended up with.
+priv fn Instance.arrange(it: Instance) needs { Native, std.Unsafe } {
+    let inputs = it.bus_count(plugabi.vst3.MEDIA_AUDIO, plugabi.vst3.BUS_IN)
+    let outputs = it.bus_count(plugabi.vst3.MEDIA_AUDIO, plugabi.vst3.BUS_OUT)
+    // One entry at least, so the pointer is never NULL.
+    let wanted_in: Vec<u64> = Vec.filled(std.num.max(inputs, 1).to_u64(), plugabi.vst3.STEREO)
+    let wanted_out: Vec<u64> = Vec.filled(std.num.max(outputs, 1).to_u64(), plugabi.vst3.STEREO)
+    let _ = Calls.arrange(
+        method(it.processor, plugabi.vst3.PROCESSOR_ARRANGE), it.processor, mut wanted_in, inputs, mut wanted_out,
+        outputs
+    )
+}
+
+/// Sets the plugin up and switches it on.
+priv fn Instance.activate(it: Instance, max_frames: u64, sample_rate: u32, steps: StepTable) -> Layout
+needs { Native, std.Unsafe } fails { native.HostError } {
+    let wanted = plugabi.vst3.ProcessSetup {
+        mode: 0, sample_size: plugabi.vst3.SAMPLE_32, max_frames: max_frames.to_i32(), rate: sample_rate.to_f64()
+    }
+    if Calls.setup(method(it.processor, plugabi.vst3.PROCESSOR_SETUP), it.processor, mut wanted) != plugabi.vst3.OK {
+        fail native.HostError { reason: "the plugin rejected the sample rate or block size" }
+    }
+    let inputs = it.bus_channels(plugabi.vst3.BUS_IN)?
+    let outputs = it.bus_channels(plugabi.vst3.BUS_OUT)?
+    let listens = it.bus_count(plugabi.vst3.MEDIA_EVENT, plugabi.vst3.BUS_IN) > 0
+        && it.activate_bus(plugabi.vst3.MEDIA_EVENT, plugabi.vst3.BUS_IN, 0)
+    if act_flag(it.component, plugabi.vst3.COMPONENT_SET_ACTIVE, true) != plugabi.vst3.OK {
+        fail native.HostError { reason: "the plugin failed to activate" }
+    }
+    let latency = Calls.number(method(it.processor, plugabi.vst3.PROCESSOR_LATENCY), it.processor)
+    Layout { inputs, outputs, listens, latency, bends: it.bend_params(), steps, max_frames, sample_rate }
+}
+
+priv fn Instance.activate_bus(it: Instance, media: i32, direction: i32, index: i32) -> bool
+needs { Native, std.Unsafe } {
+    let at = method(it.component, plugabi.vst3.COMPONENT_ACTIVATE_BUS)
+    Calls.activate_bus(at, it.component, media, direction, index, 1) == plugabi.vst3.OK
+}
+
+/// Activates every audio bus of a direction and answers how many channels each has. The main output must
+/// activate. Another bus that does not gets no channels.
+priv fn Instance.bus_channels(it: Instance, direction: i32) -> Vec<u32>
+needs { Native, std.Unsafe } fails { native.HostError } {
+    let info = plugabi.vst3.BusInfo {
+        media: 0, direction: 0, channels: 0, name: plugabi.vst3.String128 { units: [0; 128] }, kind: 0, flags: 0
+    }
+    let channels: Vec<u32> = []
+    for index in 0..it.bus_count(plugabi.vst3.MEDIA_AUDIO, direction) {
+        if !it.activate_bus(plugabi.vst3.MEDIA_AUDIO, direction, index) {
+            if direction == plugabi.vst3.BUS_OUT && index == 0 {
+                fail native.HostError { reason: "the plugin failed to activate its main output" }
+            }
+            channels.push(0)
+            continue
+        }
+        let known = Calls.bus_info(
+            method(it.component, plugabi.vst3.COMPONENT_BUS_INFO), it.component, plugabi.vst3.MEDIA_AUDIO, direction,
+            index, mut info
+        )
+        channels.push(
+            if known == plugabi.vst3.OK { std.num.clamp(info.channels, 0, MAX_CHANNELS).to_u32() } else { 0 }
+        )
+    }
+    channels
+}

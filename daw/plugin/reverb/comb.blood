@@ -1,0 +1,194 @@
+/// The damped combs and the all-passes of the classic engine.
+namespace plugin.reverb
+
+/// What `dsp.flush_denormal` takes for zero.
+const FLUSH_FLOOR: f32 = 1.0e-20
+
+/// What the loops of one frame share, in both engines.
+@derive(Copy)
+struct Loop {
+    /// Damping coefficient, zero when frozen.
+    damping: f32
+    /// Share of the low band removed per pass, zero when off.
+    low_damping: f32
+    low_coef: f32
+}
+
+/// Combs of a channel, one per vector lane.
+const COMBS: u64 = COMB_LENGTHS.len()
+
+/// The parallel combs of one channel. The lanes do not mix until the sum, so the filters of all
+/// eight run at once.
+struct Combs {
+    buffers: Vec<Vec<f32>>
+    positions: [u64; 8]
+    lengths: [u64; 8]
+    /// Frames at size 0.5 and at the rate.
+    bases: [u64; 8]
+    filtered: [f32; 8]
+    low: [f32; 8]
+    feedback: [f32; 8]
+    gain: [f32; 8]
+    /// Where each swing sits on the shared LFO cycle.
+    phases: [dsp.PhaseOffset; 8]
+}
+
+/// The combs of channel `side`, 0 or 1. Their swings sit at offsets spread evenly over one cycle
+/// with those of the other channel.
+fn Combs.new(side: u64) -> Combs {
+    let phases = [dsp.phase_offset(0.0); 8]
+    for i in 0..COMBS { phases[i] = dsp.phase_offset((i * 2 + side).to_f32() / (COMBS.to_f32() * 2.0)) }
+    Combs {
+        buffers: [Vec.new() for _ in 0..COMBS],
+        positions: [0; 8],
+        lengths: [0; 8],
+        bases: [0; 8],
+        filtered: [0.0; 8],
+        low: [0.0; 8],
+        feedback: [0.0; 8],
+        gain: [0.0; 8],
+        phases,
+    }
+}
+
+/// Room for the largest size of comb `at`. Allocates.
+fn Combs.allocate(mut combs: Combs, at: u64, base: u64) {
+    let capacity = (base.to_f64() * SIZE_SCALE_MAX).ceil().to_u64()
+    combs.buffers[at] = Vec.filled(std.num.max(capacity, 2), 0.0)
+    combs.bases[at] = base
+    combs.positions[at] = 0
+}
+
+fn Combs.clear(mut combs: Combs) {
+    for i in 0..COMBS { dsp.zero(mut combs.buffers[i]) }
+    combs.filtered = [0.0; 8]
+    combs.low = [0.0; 8]
+}
+
+fn Combs.set(mut combs: Combs, size_scale: f64, decay_seconds: f64, rate: f64, freeze: bool) {
+    for i in 0..COMBS {
+        let wanted = (combs.bases[i].to_f64() * size_scale).round().to_u64()
+        let length = std.num.clamp(wanted, 1, std.num.max(combs.buffers[i].len(), 1))
+        let (feedback, gain) = if freeze { (1.0f32, 0.0f32) } else {
+            loop_gains(length.to_f64() / rate, decay_seconds)
+        }
+        combs.lengths[i] = length
+        if combs.positions[i] >= length { combs.positions[i] = 0 }
+        combs.feedback[i] = feedback
+        combs.gain[i] = gain
+    }
+}
+
+/// The feedback of a loop of `loop_seconds` that falls 60 dB in `decay_seconds`, and the input
+/// gain that keeps the level of the tail at any decay.
+fn loop_gains(loop_seconds: f64, decay_seconds: f64) -> (f32, f32) {
+    let feedback = std.f64.pow(10.0, -3.0 * loop_seconds / decay_seconds)
+    (feedback.to_f32(), (1.0 - feedback * feedback).max(0.0).sqrt().to_f32())
+}
+
+/// The oldest sample of comb `at`, a whole loop ago.
+@inline(always)
+priv fn Combs.oldest(combs: Combs, at: u64) -> f32 { combs.buffers[at][combs.positions[at]] }
+
+/// The sample of comb `at` written `delay` frames ago, `delay` from 1 to the length, with linear
+/// interpolation.
+@inline
+@overflow(wrap)
+priv fn Combs.read(combs: Combs, at: u64, delay: f32) -> f32 {
+    let length = combs.lengths[at]
+    let position = combs.positions[at]
+    let whole = std.num.clamp(delay.to_u64(), 1, length)
+    // `position < length` and both offsets are from 1 to the length, so one addition wraps them.
+    let near = combs.buffers[at][wrapped(position, whole, length)]
+    let far = combs.buffers[at][wrapped(position, std.num.min(whole + 1, length), length)]
+    near + (far - near) * (delay - whole.to_f32())
+}
+
+/// `position - offset` in a ring of `length`.
+@inline
+@overflow(wrap)
+priv fn wrapped(position: u64, offset: u64, length: u64) -> u64 {
+    let index = position - offset
+    if offset > position { index + length } else { index }
+}
+
+/// `dsp.flush_denormal` in every lane.
+@inline(always)
+priv fn flushed(values: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let small = std.simd.f32x8.select(values > std.simd.f32x8.splat(-FLUSH_FLOOR), zero, values)
+    std.simd.f32x8.select(values < std.simd.f32x8.splat(FLUSH_FLOOR), small, values)
+}
+
+/// One frame, the sum of the combs. `swing` shortens each loop by up to that many frames; 0 for
+/// none. `lfo` is the sine and cosine of the frame.
+@inline(always)
+@overflow(wrap)
+fn Combs.process(mut combs: Combs, input: f32, shared: Loop, swing: f32, lfo: (f32, f32)) -> f32 {
+    let heard = if swing > 0.0 {
+        let samples: [f32; 8] = [0.0; 8]
+        for i in 0..COMBS {
+            let moved = swing * 0.5 * (1.0 + combs.phases[i].sine(lfo))
+            let length = combs.lengths[i]
+            // At the very top of the swing the plain read is exact.
+            samples[i] = if moved > 0.0 { combs.read(i, length.to_f32() - moved) } else { combs.oldest(i) }
+        }
+        samples
+    } else {
+        // Written out so the samples go into the vector without a trip through memory.
+        [
+            combs.oldest(0),
+            combs.oldest(1),
+            combs.oldest(2),
+            combs.oldest(3),
+            combs.oldest(4),
+            combs.oldest(5),
+            combs.oldest(6),
+            combs.oldest(7),
+        ]
+    }
+    let sum = heard[0] + heard[1] + heard[2] + heard[3] + heard[4] + heard[5] + heard[6] + heard[7]
+    let damping = std.simd.f32x8.splat(shared.damping)
+    let through = std.simd.f32x8.splat(1.0 - shared.damping)
+    let kept = flushed(std.simd.f32x8.from_array(heard) * through + std.simd.f32x8.from_array(combs.filtered) * damping)
+    combs.filtered = std.simd.f32x8.to_array(kept)
+    if shared.low_damping > 0.0 {
+        let held = std.simd.f32x8.from_array(combs.low) * std.simd.f32x8.splat(shared.low_coef)
+        let low = flushed(held + kept * std.simd.f32x8.splat(1.0 - shared.low_coef))
+        combs.low = std.simd.f32x8.to_array(low)
+        kept = kept - low * std.simd.f32x8.splat(shared.low_damping)
+    }
+    let entering = std.simd.f32x8.splat(input) * std.simd.f32x8.from_array(combs.gain)
+    let stored = std.simd.f32x8.to_array(entering + kept * std.simd.f32x8.from_array(combs.feedback))
+    let buffers = combs.buffers.view_of_mut()
+    for i in 0..COMBS {
+        let at = combs.positions[i]
+        buffers[i][at] = stored[i]
+        let next = at + 1
+        combs.positions[i] = if next >= combs.lengths[i] { 0 } else { next }
+    }
+    sum
+}
+
+struct Allpass {
+    buffer: Vec<f32> = []
+    position: u64 = 0
+}
+
+fn Allpass.allocate(mut allpass: Allpass, length: u64) {
+    allpass.buffer = Vec.filled(std.num.max(length, 2), 0.0)
+    allpass.position = 0
+}
+
+/// Schroeder all-pass, flat in magnitude.
+@inline(always)
+@overflow(wrap)
+fn Allpass.process(mut allpass: Allpass, input: f32, feedback: f32) -> f32 {
+    let at = allpass.position
+    let delayed = allpass.buffer[at]
+    let stored = dsp.flush_denormal(input + delayed * feedback)
+    allpass.buffer[at] = stored
+    let next = at + 1
+    allpass.position = if next >= allpass.buffer.len() { 0 } else { next }
+    delayed - stored * feedback
+}

@@ -1,0 +1,180 @@
+/// The shimmer processor. Each side's input runs through four all-pass diffusers into an eight-line
+/// feedback delay network, mixed by a Hadamard matrix: left feeds the even lines, right the odd
+/// ones. Every line swings slowly, at its own phase, and loses level by its length so the tail
+/// falls 60 dB over the decay time. The input of every line is scaled so the wet level does not
+/// move with the decay.
+///
+/// The wet signal of each side is pitch-shifted by a two-tap delay-line shifter, band limited, soft
+/// clipped and fed back into the hall's input. Each trip through the hall shifts it again, so the
+/// tail climbs (or falls) in steps. The band limit lets the shifted energy leave the loop instead
+/// of circling forever.
+///
+/// Freeze makes the lines lossless, shuts the input and the shifted return, turns damping off and
+/// stops the swing on whole frames, so no interpolation dulls it: the hall holds what it has.
+namespace plugin.shimmer
+
+/// One side's shifted return: the wet history, the band limits and the sample waiting to enter the
+/// hall.
+struct Return {
+    line: dsp.DelayLine
+    /// Low-passes before and after the shifter: before, an octave up never folds back below
+    /// Nyquist; after, no fold-back image gets in.
+    guard: dsp.Biquad
+    tone: dsp.Biquad
+    high: f32 = 0.0
+    back: f32 = 0.0
+}
+
+priv fn Return.new() -> Return { Return { line: .new(), guard: .new(), tone: .new() } }
+
+priv fn Return.clear(mut back: Return) {
+    back.line.clear()
+    back.guard.reset()
+    back.tone.reset()
+    back.high = 0.0
+    back.back = 0.0
+}
+
+/// Shifts what the line holds and leaves it in `back` for the next frame.
+@inline
+priv fn Return.shift(mut back: Return, taps: dsp.Taps, high_coef: f32, gain: f32) {
+    let shifted = back.tone.process(taps.read(back.line))
+    back.high = dsp.flush_denormal(back.high * high_coef + shifted * (1.0 - high_coef))
+    back.back = dsp.flush_denormal((shifted - back.high).tanh() * gain)
+}
+
+pub struct Shimmer {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv size: f64 = SIZE_DEFAULT
+    priv decay_ms: f64 = DECAY_DEFAULT
+    priv pitch: u64 = PITCH_DEFAULT
+    priv amount: f32
+    priv freeze: bool = false
+    priv modulation: f32
+    priv damping: f32
+    priv mix: dsp.SmoothedParam
+    /// Line swing in frames at full modulation.
+    priv swing: f32 = 0.0
+    priv lfo: dsp.Lfo
+    priv hall: Hall
+    priv left: Return
+    priv right: Return
+    priv taps: dsp.TapShifter
+    priv speed: f64 = 0.0
+    priv high_coef: f32 = 0.0
+}
+
+/// The shimmer as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Shimmer> { kit.EffectProcessor.metered(Shimmer.new()) }
+
+priv fn Shimmer.new() -> Shimmer {
+    Shimmer {
+        amount: AMOUNT_DEFAULT.to_f32(),
+        modulation: MODULATION_DEFAULT.to_f32(),
+        damping: DAMPING_DEFAULT.to_f32() * DAMPING_MAX_COEF,
+        mix: .new(MIX_DEFAULT.to_f32()),
+        lfo: dsp.Lfo.default(),
+        hall: .new(),
+        left: .new(),
+        right: .new(),
+        taps: .new(),
+    }
+}
+
+priv fn Shimmer.update(mut e: Shimmer) {
+    e.hall.set(e.size, e.decay_ms / dsp.MS_PER_SECOND, e.rate, e.freeze)
+    e.speed = e.taps.speed(std.f64.pow(2.0, PITCH_SEMITONES[e.pitch] / dsp.SEMITONES_PER_OCTAVE))
+}
+
+priv fn Shimmer.clear_returns(mut e: Shimmer) {
+    e.left.clear()
+    e.right.clear()
+    e.taps.reset()
+}
+
+impl kit.Effect for Shimmer {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.swing = (SWING_MS / dsp.MS_PER_SECOND * sample_rate).to_f32()
+        e.hall.allocate(sample_rate)
+        let window = dsp.ms_to_frames(WINDOW_MS, sample_rate)
+        e.taps.set_half(window / 2)
+        let guard = dsp.Coeffs.low_pass(RETURN_LOW_PASS_HZ, RETURN_Q, sample_rate)
+        e.left.line.allocate(window + WINDOW_ROOM)
+        e.left.guard.set(guard)
+        e.left.tone.set(guard)
+        e.right.line.allocate(window + WINDOW_ROOM)
+        e.right.guard.set(guard)
+        e.right.tone.set(guard)
+        e.high_coef = dsp.one_pole_coef(RETURN_HIGH_PASS_HZ, sample_rate)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.lfo.reset()
+        e.hall.clear()
+        e.clear_returns()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            SIZE => e.size = kit.within(value, SIZE_RANGE),
+            DECAY => e.decay_ms = kit.within(value, DECAY_RANGE),
+            PITCH => e.pitch = kit.choice_of(value, PITCH_SEMITONES.len()),
+            AMOUNT => {
+                let amount = kit.within(value, AMOUNT_RANGE).to_f32()
+                if amount > 0.0 && e.amount <= 0.0 { e.clear_returns() }
+                e.amount = amount
+            }
+            FREEZE => e.freeze = kit.is_on(value),
+            MODULATION => e.modulation = kit.within(value, MODULATION_RANGE).to_f32(),
+            DAMPING => e.damping = kit.within(value, DAMPING_RANGE).to_f32() * DAMPING_MAX_COEF,
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let step = (SWING_HZ / e.rate).to_f32()
+        let shifting = e.amount > 0.0 && !e.freeze
+        let return_gain = e.amount * RETURN_GAIN
+        // What moves with every frame lives in locals until the end.
+        let (lfo, shifter, mix, high_coef) = (e.lfo, e.taps, e.mix, e.high_coef)
+        let hall_frame = HallFrame {
+            swing: e.swing * e.modulation,
+            damping: if e.freeze { 0.0 } else { e.damping },
+            freeze: e.freeze,
+            lfo: (0.0, 1.0),
+        }
+        for frame in 0..block.frames {
+            let in_left = block.input.left[frame]
+            let in_right = block.input.right[frame]
+            let fed = if shifting { (in_left + e.left.back, in_right + e.right.back) } else { (in_left, in_right) }
+            hall_frame.lfo = lfo.sin_cos()
+            let wet = e.hall.process(fed, hall_frame)
+            if shifting {
+                e.left.line.push(e.left.guard.process(wet.0))
+                e.right.line.push(e.right.guard.process(wet.1))
+                let taps = shifter.taps()
+                e.left.shift(taps, high_coef, return_gain)
+                e.right.shift(taps, high_coef, return_gain)
+                shifter.advance(e.speed)
+            }
+            if !e.freeze { lfo.advance(step) }
+            let share = mix.peek(frame)
+            left[frame] = in_left * (1.0 - share) + wet.0 * share
+            right[frame] = in_right * (1.0 - share) + wet.1 * share
+        }
+        e.lfo = lfo
+        e.taps = shifter
+        e.left.guard.flush(FILTER_FLOOR.to_f64())
+        e.left.tone.flush(FILTER_FLOOR.to_f64())
+        e.right.guard.flush(FILTER_FLOOR.to_f64())
+        e.right.tone.flush(FILTER_FLOOR.to_f64())
+        e.mix.advance(block.frames)
+    }
+}

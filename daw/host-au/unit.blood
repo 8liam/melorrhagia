@@ -1,0 +1,176 @@
+/// An open Audio Unit and its properties.
+namespace host.au
+
+@derive(Copy)
+struct Unit {
+    raw: u64
+    /// The clock its host callbacks read.
+    clock: u64
+}
+
+/// Opens a component. Runs plugin code.
+fn Unit.open(pool: native.Pool, component: u64, sample_rate: u32) -> Unit
+needs { Native, std.Unsafe } fails { native.HostError } {
+    let raw: u64 = 0
+    let status = Toolbox.new(component, mut raw)
+    if status != 0 || raw == 0 { fail native.HostError { reason: "open failed ($status)" } }
+    let it = Unit { raw, clock: pool.place(Clock.new(sample_rate)) }
+    // A unit that takes no tempo refuses this, which is fine.
+    let _ = it.set(HOST_CALLBACKS, SCOPE_GLOBAL, 0, callbacks_for(it.clock))
+    it
+}
+
+/// Ends one half's use of the unit. The last half closes it. Both halves end on the main thread.
+fn Unit.leave(it: Unit, move pool: native.Pool, active: bool) needs { Native, std.Unsafe } {
+    if std.os.target() is .MacOs {
+        if pool.is_last() {
+            if active { let _ = Toolbox.uninitialize(it.raw) }
+            let _ = Toolbox.dispose(it.raw)
+        }
+    }
+    let _ = pool.free()
+}
+
+fn Unit.set<T: std.Copy>(it: Unit, id: u32, scope: u32, element: u32, move value: T) -> i32
+needs { Native, std.Unsafe } {
+    let bytes = std.mem.size_of<T>()
+    let at = native.allocate(bytes)
+    native.write(at, move value)
+    let status = Toolbox.set(it.raw, id, scope, element, at, bytes.to_u32())
+    native.release(at)
+    status
+}
+
+/// A property as long as `T`.
+fn Unit.get<T: std.Copy>(it: Unit, id: u32, scope: u32, element: u32) -> Option<T> needs { Native, std.Unsafe } {
+    let bytes = std.mem.size_of<T>().to_u32()
+    let at = native.allocate(bytes.to_u64())
+    let status = Toolbox.get(it.raw, id, scope, element, at, mut bytes)
+    let value = native.read<T>(at)
+    native.release(at)
+    if status == 0 { .Some(value) } else { .None }
+}
+
+/// Bytes a property has now, 0 for one the unit does not know.
+fn Unit.size_of(it: Unit, id: u32) -> u64 needs { Native } {
+    let bytes: u32 = 0
+    if Toolbox.property_size(it.raw, id, SCOPE_GLOBAL, 0, mut bytes, 0) == 0 { bytes.to_u64() } else { 0 }
+}
+
+/// Stereo float on the main output and, for `input`, on the main input.
+fn Unit.set_format(it: Unit, sample_rate: u32, input: bool) -> i32 needs { Native, std.Unsafe } {
+    let format = StreamFormat {
+        rate: sample_rate.to_f64(), format: LINEAR_PCM, flags: FLOAT_PLANAR, bytes_per_packet: 4, frames_per_packet: 1
+        bytes_per_frame: 4, channels: 2, bits: 32, reserved: 0
+    }
+    let status = it.set(STREAM_FORMAT, SCOPE_OUTPUT, 0, format)
+    if status != 0 || !input { return status }
+    it.set(STREAM_FORMAT, SCOPE_INPUT, 0, format)
+}
+
+/// Where the main input comes from. 0 for `input` ends it.
+fn Unit.set_input(it: Unit, input: u64) -> i32 needs { Native, std.Unsafe } {
+    let run = if input == 0 { 0 } else { Toolbox.on_input().raw() }
+    it.set(RENDER_CALLBACK, SCOPE_INPUT, 0, RenderCallback { run, context: input })
+}
+
+fn Unit.set_parameter(it: Unit, id: u32, value: f64, offset: u32) needs { Toolbox } {
+    let _ = Toolbox.set_parameter(it.raw, id, SCOPE_GLOBAL, 0, value.to_f32(), offset)
+}
+
+/// A time in seconds as frames. 0 for what the unit does not say.
+fn Unit.frames_of(it: Unit, property: u32, sample_rate: u32) -> u32 needs { Native, std.Unsafe } {
+    let seconds = it.get<f64>(property, SCOPE_GLOBAL, 0) ?? 0.0
+    (seconds * sample_rate.to_f64()).round().to_u32()
+}
+
+/// Saved state, as a binary property list.
+fn Unit.save(it: Unit) -> Option<Vec<u8>> needs { Native, std.Unsafe } {
+    let plist = it.get<u64>(CLASS_INFO, SCOPE_GLOBAL, 0)?
+    if plist == 0 { return .None }
+    let data = Toolbox.plist_data(0, plist, BINARY_PLIST, 0, 0)
+    Toolbox.release(plist)
+    if data == 0 { return .None }
+    let bytes = native.bytes_at(Toolbox.data_at(data), Toolbox.data_length(data).to_u64())
+    Toolbox.release(data)
+    .Some(bytes)
+}
+
+/// Restores what `save` wrote. Answers the status, -1 for bytes that are no property list.
+fn Unit.load(it: Unit, state: [u8]) -> i32 needs { Native, std.Unsafe } {
+    let data = Toolbox.data_new(0, state, state.len().to_i64())
+    if data == 0 { return -1 }
+    let plist = Toolbox.plist_read(0, data, 0, 0, 0)
+    Toolbox.release(data)
+    if plist == 0 { return -1 }
+    let status = it.set(CLASS_INFO, SCOPE_GLOBAL, 0, plist)
+    Toolbox.release(plist)
+    status
+}
+
+/// Every writable global parameter.
+fn Unit.descriptors(it: Unit) -> Vec<plugin.ParamDescriptor> needs { Native, std.Unsafe } {
+    let found: Vec<plugin.ParamDescriptor> = []
+    let bytes = std.num.min(it.size_of(PARAMETER_LIST), host.MAX_ITEMS.to_u64() * 4).to_u32()
+    if bytes == 0 { return found }
+    let ids = native.allocate(bytes.to_u64())
+    let status = Toolbox.get(it.raw, PARAMETER_LIST, SCOPE_GLOBAL, 0, ids, mut bytes)
+    let count = if status == 0 { bytes.to_u64() / 4 } else { 0 }
+    for i in 0..count {
+        let id = native.read_at<u32>(ids, i)
+        let .Some(info) = it.get<ParameterInfo>(PARAMETER_INFO, SCOPE_GLOBAL, id) else { continue }
+        let name = name_of(info)
+        if info.flags & FLAG_READABLE != 0 && info.flags & FLAG_WRITABLE == 0 { continue }
+        // A range that is no range would trap in every clamp later.
+        if !info.min.is_finite() || !info.max.is_finite() { continue }
+        let labels = if info.unit == UNIT_INDEXED { it.value_names(id) } else { [] }
+        found.push(descriptor_of(id, name, info, move labels))
+    }
+    native.release(ids)
+    found
+}
+
+priv fn name_of(info: ParameterInfo) -> str needs { Toolbox } {
+    if info.flags & FLAG_HAS_CF_NAME == 0 || info.cf_name == 0 { return native.text_in(info.name) }
+    if info.flags & FLAG_RELEASE_NAME != 0 { take_text(info.cf_name) } else { text_of(info.cf_name) }
+}
+
+/// Names of the values of an indexed parameter.
+priv fn Unit.value_names(it: Unit, id: u32) -> Vec<str> needs { Native, std.Unsafe } {
+    let array = it.get<u64>(VALUE_STRINGS, SCOPE_GLOBAL, id) ?? 0
+    if array == 0 { return [] }
+    let count = std.num.clamp(Toolbox.array_length(array), 0, host.MAX_ITEMS.to_i64())
+    let names = [text_of(Toolbox.array_item(array, index)) for index in 0..count]
+    Toolbox.release(array)
+    names
+}
+
+priv fn descriptor_of(id: u32, name: str, info: ParameterInfo, move labels: Vec<str>) -> plugin.ParamDescriptor {
+    let min = info.min.to_f64()
+    let max = if info.max > info.min { info.max.to_f64() } else { min + 1.0 }
+    if !labels.is_empty() { max = min + (labels.len() - 1).to_f64() }
+    let logarithmic = info.flags & FLAG_LOGARITHMIC != 0 && min > 0.0
+    let kind: plugin.ParamKind = match info.unit {
+        UNIT_BOOLEAN => .Toggle
+        UNIT_INDEXED => if labels.is_empty() { .Stepped { unit: .None } } else { .Choice { labels } }
+        _ => .Continuous { unit: unit_of(info.unit), curve: if logarithmic { .Logarithmic } else { .Linear } }
+    }
+    plugin.ParamDescriptor {
+        id: plugin.ParamId { raw: id }
+        name: name.clone()
+        min
+        max
+        default: if info.default.is_finite() { info.default.to_f64().clamp(min, max) } else { min }
+        kind
+    }
+}
+
+priv fn unit_of(unit: u32) -> plugin.ParamUnit {
+    match unit {
+        UNIT_HERTZ => .Hertz
+        UNIT_DECIBELS => .Decibels
+        UNIT_MILLISECONDS => .Milliseconds
+        UNIT_SEMITONES => .Semitones
+        _ => .None
+    }
+}

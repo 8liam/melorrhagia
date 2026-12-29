@@ -1,0 +1,323 @@
+/// The host side of CLAP: the tables a plugin calls back into. A callback only raises a flag or writes
+/// a ring, so all of them are safe on the audio thread.
+namespace host.clap
+
+/// A repeating call the plugin asked for.
+@repr(C) @derive(Copy)
+struct Timer { used: u32, id: u32, period_ns: u64, next: u64 }
+
+/// A file descriptor the plugin wants to hear about, on Linux.
+@repr(C) @derive(Copy)
+struct WatchedFd { used: u32, fd: i32, flags: u32 }
+
+/// What `clap_host.host_data` points to.
+@repr(C) @derive(Copy)
+struct HostData {
+    /// One `u32` for each `FLAG_` below.
+    flags: u64
+    main_thread: u64
+    /// Places for the lists of `Timer` and `WatchedFd`, which only the main thread uses.
+    timers: u64
+    fds: u64
+    /// Addresses of the tables for `EXTENSIONS`, in that order.
+    tables: [u64; 10]
+}
+
+const EXTENSIONS: [str; 10] = [
+    plugabi.clap.EXT_LOG, plugabi.clap.EXT_PARAMS, plugabi.clap.EXT_STATE, plugabi.clap.EXT_LATENCY,
+    plugabi.clap.EXT_TIMER
+    plugabi.clap.EXT_GUI, plugabi.clap.EXT_AUDIO_PORTS, plugabi.clap.EXT_NOTE_PORTS, plugabi.clap.EXT_THREAD_CHECK
+    // Last, so that systems without it can leave it out.
+    plugabi.clap.EXT_POSIX_FD
+]
+
+const FLAG_CALLBACK: u64 = 0
+const FLAG_RESTART: u64 = 1
+/// Size of the last resize request, packed.
+const FLAG_RESIZE: u64 = 2
+const FLAG_CLOSED: u64 = 3
+/// Messages from the audio thread, which are counted and never written.
+const FLAG_DROPPED_LOGS: u64 = 4
+/// Set while a call that belongs to the audio thread runs.
+const FLAG_IN_AUDIO: u64 = 5
+/// Low half of the number of the thread that makes those calls.
+const FLAG_AUDIO_THREAD: u64 = 6
+const FLAG_NEXT_TIMER: u64 = 7
+const FLAG_LOGS: u64 = 8
+const FLAGS: u64 = 9
+
+priv shareable extern service Callbacks {
+    @c_symbol("host_clap_stop") fn stop() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("host_clap_get_extension") fn get_extension() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("host_clap_restart") fn restart() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("host_clap_ignore") fn ignore() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("host_clap_callback") fn callback() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("host_clap_log") fn log() -> std.ffi.CFn<fn(u64, i32, u64)>
+    @c_symbol("host_clap_rescan") fn rescan() -> std.ffi.CFn<fn(u64, u32)>
+    @c_symbol("host_clap_clear") fn clear() -> std.ffi.CFn<fn(u64, u32, u32)>
+    @c_symbol("host_clap_no_rescan") fn no_rescan() -> std.ffi.CFn<fn(u64, u32) -> u32>
+    @c_symbol("host_clap_dialects") fn dialects() -> std.ffi.CFn<fn(u64, u32) -> u32>
+    @c_symbol("host_clap_timer") fn timer() -> std.ffi.CFn<fn(u64, u32, u64) -> bool>
+    @c_symbol("host_clap_untimer") fn untimer() -> std.ffi.CFn<fn(u64, u32) -> bool>
+    @c_symbol("host_clap_resize") fn resize() -> std.ffi.CFn<fn(u64, u32, u32) -> bool>
+    @c_symbol("host_clap_yes") fn yes() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("host_clap_closed") fn closed() -> std.ffi.CFn<fn(u64, bool)>
+    @c_symbol("host_clap_is_main") fn is_main() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("host_clap_is_audio") fn is_audio() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("host_clap_fd") fn watch_fd() -> std.ffi.CFn<fn(u64, i32, u32) -> bool>
+    @c_symbol("host_clap_unfd") fn unwatch_fd() -> std.ffi.CFn<fn(u64, i32) -> bool>
+    @c_symbol("host_clap_events_size") fn events_size() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("host_clap_events_get") fn events_get() -> std.ffi.CFn<fn(u64, u32) -> u64>
+    @c_symbol("host_clap_events_push") fn events_push() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("host_clap_stream_read") fn stream_read() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>
+    @c_symbol("host_clap_stream_write") fn stream_write() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>
+}
+
+/// A plugin's view of this host.
+@derive(Copy)
+struct HostTables { host: u64, data: HostData }
+
+/// Call it on the main thread, which the plugin then takes for the main thread.
+fn HostTables.new(pool: native.Pool) -> HostTables needs { Native, std.Unsafe } {
+    let tables: [u64; 10] = [
+        pool.place(plugabi.clap.HostLog { log: Callbacks.log() })
+        pool.place(
+            plugabi.clap.HostParams {
+                rescan: Callbacks.rescan(), clear: Callbacks.clear(), request_flush: Callbacks.ignore()
+            }
+        )
+        pool.place(plugabi.clap.HostState { mark_dirty: Callbacks.ignore() })
+        pool.place(plugabi.clap.HostLatency { changed: Callbacks.ignore() })
+        pool.place(plugabi.clap.HostTimer { register: Callbacks.timer(), unregister: Callbacks.untimer() })
+        pool.place(plugabi.clap.HostGui {
+            hints_changed: Callbacks.ignore(), request_resize: Callbacks.resize(), request_show: Callbacks.yes(),
+            request_hide: Callbacks.yes()
+            closed: Callbacks.closed()
+        })
+        pool.place(plugabi.clap.HostPorts { ask: Callbacks.no_rescan(), rescan: Callbacks.rescan() })
+        pool.place(plugabi.clap.HostPorts { ask: Callbacks.dialects(), rescan: Callbacks.rescan() })
+        pool.place(plugabi.clap.HostThreadCheck { is_main: Callbacks.is_main(), is_audio: Callbacks.is_audio() })
+        pool.place(
+            plugabi.clap.HostPosixFd {
+                register: Callbacks.watch_fd(), modify: Callbacks.watch_fd(), unregister: Callbacks.unwatch_fd()
+            }
+        )
+    ]
+    let data = HostData {
+        flags: pool.array<u32>(FLAGS), main_thread: native.thread_id()
+        timers: pool.array<Timer>(MAX_TIMERS), fds: pool.array<WatchedFd>(MAX_FDS), tables
+    }
+    let table = pool.place(plugabi.clap.Host {
+        version: plugabi.clap.VERSION
+        data: pool.place(data)
+        name: pool.text(host.HOST_NAME)
+        vendor: pool.text(host.HOST_VENDOR)
+        url: pool.text(host.HOST_URL)
+        release: pool.text(host.HOST_VERSION)
+        get_extension: Callbacks.get_extension()
+        request_restart: Callbacks.restart()
+        request_process: Callbacks.ignore()
+        request_callback: Callbacks.callback()
+    })
+    HostTables { host: table, data }
+}
+
+/// Reads one flag and clears it.
+fn HostTables.take(t: HostTables, flag: u64) -> u32 needs { Native, std.Unsafe } {
+    let at = t.data.flags + flag * 4
+    if native.load(at) == 0 { 0 } else { native.swap(at, 0) }
+}
+
+/// Marks this thread as the audio thread until `leave_audio`.
+fn HostTables.enter_audio(t: HostTables) needs { Native, std.Unsafe } {
+    native.store(t.data.flags + FLAG_AUDIO_THREAD * 4, (native.thread_id() & 0xFFFF_FFFF).to_u32())
+    native.store(t.data.flags + FLAG_IN_AUDIO * 4, 1)
+}
+
+fn HostTables.leave_audio(t: HostTables) needs { Native, std.Unsafe } {
+    native.store(t.data.flags + FLAG_IN_AUDIO * 4, 0)
+}
+
+/// The id of the next timer that is due at `now`, set for its next turn. `after` starts at 0 and moves on.
+fn HostTables.due_timer(t: HostTables, now: u64, mut after: u64) -> Option<u32> needs { std.Unsafe } {
+    while after < MAX_TIMERS {
+        let at = t.data.timers + after * std.mem.size_of<Timer>()
+        after += 1
+        let timer = native.read<Timer>(at)
+        if timer.used == 0 || timer.next > now { continue }
+        native.write(at, Timer { next: now + timer.period_ns, ..timer })
+        return .Some(timer.id)
+    }
+    .None
+}
+
+fn HostTables.watched(t: HostTables, index: u64) -> WatchedFd needs { std.Unsafe } {
+    native.read_at<WatchedFd>(t.data.fds, index)
+}
+
+/// The data of the host a plugin called, or `.None` when it passed nothing.
+priv fn data_of(host: u64) -> Option<HostData> needs { std.Unsafe } {
+    if host == 0 { return .None }
+    let data = native.read<plugabi.clap.Host>(host).data
+    if data == 0 { .None } else { .Some(native.read<HostData>(data)) }
+}
+
+/// What every plain callback does.
+priv fn set_flag(caller: u64, flag: u64, value: u32) needs { native.Memory, std.Unsafe } {
+    if data_of(caller) is .Some(data) { native.store(data.flags + flag * 4, value) }
+}
+
+priv fn runs_in_audio(data: HostData) -> bool needs { native.Memory, native.Threads, std.Unsafe } {
+    native.load(data.flags + FLAG_IN_AUDIO * 4) != 0
+        && native.load(data.flags + FLAG_AUDIO_THREAD * 4) == (native.thread_id() & 0xFFFF_FFFF).to_u32()
+}
+
+@c_fn("host_clap_get_extension")
+priv fn on_get_extension(host: u64, id: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { native.System } {
+            let .Some(data) = data_of(host) else { return 0 }
+            let known = if std.os.target() is .Linux { EXTENSIONS.len() } else { EXTENSIONS.len() - 1 }
+            for i in 0..known { if native.text_is(id, EXTENSIONS[i]) { return data.tables[i] } }
+        }
+    }
+    0
+}
+
+@c_fn("host_clap_restart")
+priv fn on_restart(host: u64) {
+    provide { std.Unsafe } { provide { native.System } { set_flag(host, FLAG_RESTART, 1) } }
+}
+
+@c_fn("host_clap_ignore")
+priv fn on_ignore(_host: u64) {}
+
+@c_fn("host_clap_callback")
+priv fn on_callback(host: u64) {
+    provide { std.Unsafe } { provide { native.System } { set_flag(host, FLAG_CALLBACK, 1) } }
+}
+
+/// The log writer may lock or allocate, and the audio thread must not, so messages are only counted.
+@c_fn("host_clap_log")
+priv fn on_log(host: u64, _severity: i32, _message: u64) {
+    provide { std.Unsafe } {
+        provide { native.System } {
+            let .Some(data) = data_of(host) else { return }
+            let _ = native.add(data.flags + (if runs_in_audio(data) { FLAG_DROPPED_LOGS } else { FLAG_LOGS }) * 4, 1)
+        }
+    }
+}
+
+@c_fn("host_clap_rescan")
+priv fn on_rescan(_host: u64, _flags: u32) {}
+
+@c_fn("host_clap_clear")
+priv fn on_clear(_host: u64, _id: u32, _flags: u32) {}
+
+@c_fn("host_clap_no_rescan")
+priv fn on_no_rescan(_host: u64, _flag: u32) -> u32 { 0 }
+
+@c_fn("host_clap_dialects")
+priv fn on_dialects(_host: u64, _unused: u32) -> u32 { plugabi.clap.DIALECT_CLAP | plugabi.clap.DIALECT_MIDI }
+
+@c_fn("host_clap_timer")
+priv fn on_timer(host: u64, period_ms: u32, id: u64) -> bool {
+    provide { std.Unsafe } {
+        provide { native.System } {
+            let .Some(data) = data_of(host) else { return false }
+            if id == 0 || data.main_thread != native.thread_id() { return false }
+            for i in 0..MAX_TIMERS {
+                if native.read_at<Timer>(data.timers, i).used != 0 { continue }
+                let number = native.add(data.flags + FLAG_NEXT_TIMER * 4, 1)
+                let period_ns = std.num.max(period_ms, 1).to_u64() * 1_000_000
+                native.write(
+                    data.timers + i * std.mem.size_of<Timer>(), Timer {
+                        used: 1, id: number, period_ns, next: std.perf.now_ns() + period_ns
+                    }
+                )
+                native.write(id, number)
+                return true
+            }
+        }
+    }
+    false
+}
+
+@c_fn("host_clap_untimer")
+priv fn on_untimer(host: u64, id: u32) -> bool {
+    provide { std.Unsafe } {
+        let .Some(data) = data_of(host) else { return false }
+        for i in 0..MAX_TIMERS {
+            let timer = native.read_at<Timer>(data.timers, i)
+            if timer.used != 0 && timer.id == id {
+                native.write(data.timers + i * std.mem.size_of<Timer>(), Timer { used: 0, ..timer })
+                return true
+            }
+        }
+    }
+    false
+}
+
+@c_fn("host_clap_resize")
+priv fn on_resize(caller: u64, width: u32, height: u32) -> bool {
+    provide { std.Unsafe } {
+        provide { native.System } { set_flag(caller, FLAG_RESIZE, host.pack_size(width, height)) }
+    }
+    true
+}
+
+@c_fn("host_clap_yes")
+priv fn on_yes(_host: u64) -> bool { true }
+
+@c_fn("host_clap_closed")
+priv fn on_closed(host: u64, _destroyed: bool) {
+    provide { std.Unsafe } { provide { native.System } { set_flag(host, FLAG_CLOSED, 1) } }
+}
+
+@c_fn("host_clap_is_main")
+priv fn on_is_main(host: u64) -> bool {
+    provide { std.Unsafe } {
+        provide { native.System } {
+            if data_of(host) is .Some(data) { data.main_thread == native.thread_id() } else { false }
+        }
+    }
+}
+
+@c_fn("host_clap_is_audio")
+priv fn on_is_audio(host: u64) -> bool {
+    provide { std.Unsafe } {
+        provide { native.System } { if data_of(host) is .Some(data) { runs_in_audio(data) } else { false } }
+    }
+}
+
+/// Registers a descriptor or changes what it is watched for.
+@c_fn("host_clap_fd")
+priv fn on_watch_fd(host: u64, fd: i32, flags: u32) -> bool {
+    provide { std.Unsafe } {
+        let .Some(data) = data_of(host) else { return false }
+        let free: Option<u64> = .None
+        for i in 0..MAX_FDS {
+            let known = native.read_at<WatchedFd>(data.fds, i)
+            if known.used == 0 && free is .None { free = .Some(i) }
+            if known.used != 0 && known.fd == fd { free = .Some(i); break }
+        }
+        let .Some(index) = free else { return false }
+        native.write(data.fds + index * std.mem.size_of<WatchedFd>(), WatchedFd { used: 1, fd, flags })
+    }
+    true
+}
+
+@c_fn("host_clap_unfd")
+priv fn on_unwatch_fd(host: u64, fd: i32) -> bool {
+    provide { std.Unsafe } {
+        let .Some(data) = data_of(host) else { return false }
+        for i in 0..MAX_FDS {
+            let known = native.read_at<WatchedFd>(data.fds, i)
+            if known.used != 0 && known.fd == fd {
+                native.write(data.fds + i * std.mem.size_of<WatchedFd>(), WatchedFd { used: 0, ..known })
+                return true
+            }
+        }
+    }
+    false
+}
