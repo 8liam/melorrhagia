@@ -1,0 +1,127 @@
+/// The FM Synth processor.
+namespace plugin.fm
+
+@derive(Copy, Default)
+struct Voice {
+    carrier: f64 = 0.0
+    modulator: f64 = 0.0
+    modulation: kit.Envelope = kit.Envelope.new()
+}
+
+/// The synth, with its sines from `M`.
+pub struct Fm<M> {
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    priv voices: kit.Voices<Voice>
+    /// Pitch bend in semitones.
+    priv bend: f64 = 0.0
+}
+
+pub fn info() -> plugin.ProcessorInfo { kit.instrument_info(plugin.FM_ID, NAME) }
+pub fn params() -> Vec<plugin.ParamDescriptor> { kit.descriptors(SPECS) }
+pub fn new() -> Fm<kit.Fast> { made() }
+
+/// The synth with the sines that its type names.
+fn made<M>() -> Fm<M> { Fm { params: kit.defaults(SPECS), voices: kit.Voices.new() } }
+
+/// What one voice sounds like for a stretch of frames.
+@derive(Copy)
+struct Sound {
+    carrier_step: f64
+    modulator_step: f64
+    /// Phase modulation at the top of the modulator's envelope, in radians.
+    index: f64
+    amp: kit.Adsr
+    modulation: kit.Adsr
+    velocity: f64
+    level: f64
+}
+
+/// The envelope whose four times start at parameter `first`.
+priv fn Fm.adsr<M>(p: Fm<M>, first: u64) -> kit.Adsr {
+    kit.Adsr.new(p.params[first], p.params[first + 1], p.params[first + 2], p.params[first + 3], p.rate)
+}
+
+/// The sound of a voice that plays `note`.
+priv fn Fm.sound_of<M>(p: Fm<M>, note: plugin.NoteEvent, expression: kit.VoiceExpression) -> Sound {
+    let velocity = note.velocity.clamp(0.0, 1.0).to_f64()
+    let base = kit.hz(note.pitch() + p.bend + expression.bend()) / p.rate
+    let carrier_step = (base * p.params[CARRIER_RATIO]).min(MAX_STEP)
+    let modulator_step = (base * p.params[MODULATOR_RATIO]).min(MAX_STEP)
+    // Fade the modulation at high pitches as its sidebands approach Nyquist.
+    let bandwidth = ((MAX_STEP - carrier_step) / modulator_step - 1.0).max(0.0)
+    // Timbre opens the modulation as it would a filter.
+    let depth = p.params[DEPTH] * kit.ratio(expression.brightness())
+    Sound {
+        carrier_step,
+        modulator_step,
+        index: depth.min(bandwidth) * (1.0 - p.params[SENSITIVITY] * (1.0 - velocity)),
+        amp: p.adsr(AMP),
+        modulation: p.adsr(MODULATION),
+        velocity,
+        level: p.params[LEVEL],
+    }
+}
+
+impl<M: kit.Maths> kit.Segmented for Fm<M> {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => {
+                let at = p.voices.start(note, kit.POLYPHONY)
+                p.voices.slots[at].data.modulation.trigger()
+            }
+            .NoteOff(note) => p.voices.release(note),
+            .AllNotesOff => p.voices.release_all(),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(event) => p.voices.express(event),
+            .PitchBend { value, .. } => p.bend = kit.bend_semitones(value),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        for i in 0..p.voices.slots.len() {
+            if !p.voices.slots[i].amp.active() { continue }
+            let .Some(note) = p.voices.slots[i].note else { continue }
+            let sound = p.sound_of(note, p.voices.slots[i].expression)
+            if p.voices.slots[i].amp.released() { p.voices.slots[i].data.modulation.release() }
+            add_voice<M>(mut p.voices.slots[i], sound, mut left)
+        }
+        for n in 0..left.len() {
+            left[n] = kit.output(left[n].to_f64())
+            right[n] = left[n]
+        }
+    }
+}
+
+priv fn add_voice<M: kit.Maths>(mut slot: kit.Slot<Voice>, sound: Sound, mut left: [f32]) {
+    let (voice, amp, expression) = (slot.data, slot.amp, slot.expression)
+    for n in 0..left.len() {
+        if !amp.active() { break }
+        let swing = M.sine(voice.modulator) * voice.modulation.next(sound.modulation)
+        let offset = swing * sound.index / std.f64.TAU
+        let level = amp.next(sound.amp) * sound.velocity * sound.level * expression.next_gain()
+        left[n] += (M.sine(voice.carrier + offset) * level).to_f32()
+        voice.carrier = (voice.carrier + sound.carrier_step).fract()
+        voice.modulator = (voice.modulator + sound.modulator_step).fract()
+    }
+    slot.data = voice
+    slot.amp = amp
+    slot.expression = expression
+}
+
+impl<M: kit.Maths> plugin.Processor for Fm<M> {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) { p.rate = std.num.max(setup.sample_rate, 1).to_f64() }
+
+    fn reset(mut p: Self) {
+        p.voices.reset()
+        p.bend = 0.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) { kit.set(SPECS, mut p.params[..], id, value) }
+}
