@@ -28,7 +28,7 @@ Start in the root of the repository.
 
 ```sh
 blood test daw/blood-kit                        # also the tests of the desk
-blood run daw/blood-kit/gallery FOLDER          # marks-*.png and widgets-*.png in four themes
+blood run daw/blood-kit/gallery -- FOLDER       # marks-*.png and widgets-*.png in four themes
 blood run daw/blood-kit/desk                    # the window
 blood run daw/blood-kit/desk -- capture FOLDER  # pictures of the desk
 blood run daw/blood-kit/desk --release -- bench # the cost of frames
