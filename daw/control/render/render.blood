@@ -1,0 +1,193 @@
+/// Renders a project to an audio file, or to one file per mixer track.
+namespace control.render
+
+/// `model` as `options.pattern` asks: the project itself, or for pattern mode a copy whose playlist holds
+/// only that pattern from tick 0 on an unmuted track, without song automation.
+pub fn source_project(model: core.Project, options: RenderOptions, files: control.apply.Files) -> core.Project
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let copy = model.clone()
+    let .Some(pattern) = options.pattern else { return copy }
+    copy.playlist.clips.clear()
+    copy.playlist.loop_region = .None
+    if copy.playlist.tracks.is_empty() { fail .Invalid(.NoClips) }
+    let clip = control.PatternClipSpec { track: copy.playlist.tracks[0].id, pattern, start: core.Tick { raw: 0 } }
+    let _ = control.apply.apply(mut copy, .PlacePatternClips { clips: [clip] }, files)?
+    copy.playlist.tracks[0].muted = false
+    copy
+}
+
+/// Decodes every sample of `model` at `sample_rate`, several at once. Samples that cannot be decoded play
+/// silent, and their paths come back. Release the pool when the render is ready.
+pub fn decode_samples(model: core.Project, sample_rate: u32) -> (core.SamplePool, Vec<str>)
+    needs { std.Log, std.sys.Fs, std.tasks.Tasks } {
+    let pool = core.SamplePool.new()
+    let skipped: Vec<str> = []
+    let decoded = media.decode_files([sample.path.clone() for sample in model.samples], sample_rate)
+    let at: u64 = 0
+    for one in move decoded {
+        let sample = model.samples[at]
+        at += 1
+        match move one {
+            .Ok(buffer) => pool.insert(sample.id, buffer),
+            .Err(error) => {
+                std.Log.warn("${sample.path} plays silent in the render: $error")
+                skipped.push(sample.path.clone())
+            }
+        }
+    }
+    (pool, skipped)
+}
+
+/// Fails when a sandboxed plugin of a finished render crashed, since it was silent from then on.
+pub fn check_plugins(host: project.processors.ProcessorHost) needs { project.processors.Plugins }
+    fails { control.ControlError } {
+    let crashes = host.crashes()
+    if crashes.is_empty() { return }
+    let (key, reason) = crashes[0].clone()
+    let owner = match key {
+        .Channel(id) => "channel ${id.raw}",
+        .Effect(id) => "effect slot ${id.raw}",
+        .ChannelNode { channel, node } => "node ${node.raw} of channel ${channel.raw}",
+        .EffectNode { slot, node } => "node ${node.raw} of effect slot ${slot.raw}",
+    }
+    fail .PluginCrashed { owner, reason }
+}
+
+/// Decodes every sample, compiles the song and writes the file in the format that `settings` name.
+/// Samples that cannot be decoded play silent and are listed in the report. Returns when it is done.
+pub fn render_wav(model: core.Project, settings: RenderSettings, files: control.apply.Files) -> control.RenderReport
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError } {
+    let options = settings.options
+    check_options(options)?
+    check_path(settings.path, options.format)?
+    let source = source_project(model, options, files)?
+    let range = resolve_range(source, options.range)?
+    let (pool, skipped_samples) = decode_samples(source, options.sample_rate)
+    let (song, setup, host) =
+        project.processors.prepare_export(source, pool, files.packs, options.sample_rate)
+    pool.release()
+    let outcome = try engine.export.export_song(
+        song,
+        setup,
+        export_options(options, range),
+        settings.path,
+        { _ => true },
+    )
+    let plugins = try check_plugins(host)
+    // Hosted plugins end after their processors, on this thread.
+    host.close()
+    let report = match outcome {
+        // The progress never stops this render, so a report always comes back.
+        .Ok(written) => written ?? engine.export.ExportReport {},
+        .Err(error) => fail export_error(error),
+    }
+    if plugins is .Err(error) {
+        remove_quietly(settings.path)
+        fail error.clone()
+    }
+    control.RenderReport {
+        path: settings.path.clone(),
+        sample_rate: options.sample_rate,
+        frames: report.frames,
+        seconds: seconds(report.frames, options.sample_rate),
+        peak: report.peak,
+        loudness: loudness_report(report),
+        skipped_samples,
+    }
+}
+
+/// Removes a file of a render that failed. There is nothing better to do with one that stays than to
+/// leave it.
+pub fn remove_quietly(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// The files of a stem render: the master mix first, then every mixer track that carries sound, each
+/// with the project copy to render.
+pub fn plan_stems(model: core.Project, settings: StemSettings) -> Vec<engine.export.StemPlan> {
+    engine.export.plan_stems(model, settings.dir, settings.name, file_format(settings.options))
+}
+
+/// The report line of one stem once it rendered.
+pub fn stem_report(plan: engine.export.StemPlan, report: engine.export.ExportReport, sample_rate: u32)
+    -> control.StemReport {
+    control.StemReport {
+        track: plan.track,
+        name: plan.name.clone(),
+        path: plan.path.clone(),
+        frames: report.frames,
+        seconds: seconds(report.frames, sample_rate),
+        peak: report.peak,
+        loudness: loudness_report(report),
+    }
+}
+
+/// Checks stem settings before anything renders, and returns the stretch to render. `source` is what
+/// `source_project` gives.
+pub fn check_stems(source: core.Project, settings: StemSettings) -> Option<engine.export.RenderRange>
+    needs { std.sys.Fs } fails { control.ControlError } {
+    check_options(settings.options)?
+    if !utils.is_absolute(settings.dir) || !control.outside.is_folder(settings.dir) {
+        fail .Invalid(.Folder(settings.dir.clone()))
+    }
+    resolve_range(source, settings.options.range)?
+}
+
+/// Renders the master mix and one file per mixer track, FL's "split mixer tracks". Each track file is the
+/// track alone through the master, so on a song with flat routing and no master effects the track files
+/// sum to the master file. Master effects that are not linear, such as a limiter, break the sum. A level
+/// setting is worked out on the master and its gain given to every track file. Samples are decoded once
+/// and several files render at once. Returns when all are done.
+pub fn render_stems(model: core.Project, settings: StemSettings, files: control.apply.Files) -> control.StemsReport
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError } {
+    let options = settings.options
+    let source = source_project(model, options, files)?
+    let range = check_stems(source, settings)?
+    let (pool, skipped_samples) = decode_samples(source, options.sample_rate)
+    let plans = plan_stems(source, settings)
+    let songs: Vec<engine.export.RenderFile> = Vec.new_linear()
+    let hosts: Vec<project.processors.ProcessorHost> = Vec.new_linear()
+    for plan in plans {
+        let (song, setup, host) =
+            project.processors.prepare_export(plan.project, pool, files.packs, options.sample_rate)
+        songs.push_linear(engine.export.RenderFile.new(plan.path.clone(), song, setup))
+        hosts.push_linear(move host)
+    }
+    pool.release()
+    let batch = engine.export.Batch.new(plans.len())
+    let outcome = try engine.export.render_files(songs, export_options(options, range), batch)
+    let crashed: Option<control.ControlError> = .None
+    let at: u64 = 0
+    for host in move hosts {
+        let checked = try check_plugins(host)
+        if checked is .Err(error) && crashed.is_none() && outcome is .Ok(_) {
+            remove_quietly(plans[at].path)
+            crashed = .Some(error.clone())
+        }
+        at += 1
+        host.close()
+    }
+    // The batch is never stopped, so every report comes back.
+    let reports = match outcome {
+        .Ok(written) => if written is .Some(all) { all.clone() } else { [] },
+        .Err(error) => fail export_error(error),
+    }
+    if crashed is .Some(error) { fail error.clone() }
+    control.StemsReport {
+        sample_rate: options.sample_rate,
+        stems: [stem_report(plans[i], reports[i], options.sample_rate) for i in 0..reports.len()],
+        skipped_samples,
+    }
+}

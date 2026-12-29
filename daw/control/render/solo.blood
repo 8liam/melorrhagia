@@ -1,0 +1,131 @@
+/// Renders of several copies of one project into memory.
+namespace control.render
+
+/// The decoded samples of a project and what to render of it. Release it when the renders are done.
+pub linear struct SongRenderer {
+    priv pool: core.SamplePool
+    priv packs: Option<str>
+    priv options: engine.export.ExportOptions
+    /// Samples that could not be decoded and play silent.
+    pub skipped_samples: Vec<str>
+}
+
+/// What [[SongRenderer.render_each]] keeps of a render. It is a trait and not a callback, because a
+/// callback cannot be called from the threads that render.
+pub trait SongListener<R> {
+    /// Runs on the thread that rendered. Audio it does not return is freed before the next render.
+    fn listen(listener: Self, move audio: engine.export.RenderedAudio) -> R
+}
+
+/// Keeps the whole render.
+pub struct WholeSong {}
+
+impl SongListener<engine.export.RenderedAudio> for WholeSong {
+    fn listen(listener: Self, move audio: engine.export.RenderedAudio) -> engine.export.RenderedAudio { audio }
+}
+
+/// A song that waits for a thread.
+priv linear struct Waiting { song: std.sync.Mutex<Option<Compiled>> }
+
+priv linear struct Compiled {
+    song: core.RenderSong
+    setup: engine.export.Setup
+}
+
+/// Decodes the samples of `model` for renders of `range`.
+pub fn SongRenderer.new(
+    model: core.Project,
+    packs: Option<str>,
+    sample_rate: u32,
+    range: control.RangeSpec,
+    tail: control.TailSpec,
+) -> SongRenderer needs { std.Log, std.sys.Fs, std.tasks.Tasks } fails { control.ControlError } {
+    check_sample_rate(sample_rate)?
+    let stretch = resolve_range(model, range)?
+    let (pool, skipped_samples) = decode_samples(model, sample_rate)
+    let options = export_options(RenderOptions { sample_rate, bit_depth: .Float32, tail }, stretch)
+    SongRenderer { pool, packs: packs.clone(), options, skipped_samples }
+}
+
+pub fn SongRenderer.release(move renderer: SongRenderer) {
+    let SongRenderer { pool, .. } = move renderer
+    pool.release()
+}
+
+/// Renders the project that this was made for, or a copy that uses the same samples. Returns when it is
+/// done.
+pub fn SongRenderer.render(renderer: SongRenderer, model: core.Project) -> engine.export.RenderedAudio
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks }
+    fails { control.ControlError } {
+    let heard = renderer.render_each([model.clone()], WholeSong {})?
+    heard[0].clone()
+}
+
+/// `render` for several projects at once: what `listener` keeps of each, in the order of `models`.
+pub fn SongRenderer.render_each<R: std.Portable, L: SongListener<R> + std.Shareable>(
+    renderer: SongRenderer,
+    models: [core.Project],
+    listener: L,
+) -> Vec<R> needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks }
+    fails { control.ControlError } {
+    let songs: Vec<Waiting> = Vec.new_linear()
+    let hosts: Vec<project.processors.ProcessorHost> = Vec.new_linear()
+    for model in models {
+        let (song, setup, host) =
+            project.processors.prepare_export(model, renderer.pool, renderer.packs, renderer.options.sample_rate)
+        songs.push_linear(Waiting { song: std.sync.Mutex.new(.Some(Compiled { song, setup })) })
+        hosts.push_linear(move host)
+    }
+    let workers = std.num.min(utils.parallel.all_cores(), control.RENDER_FILES_AT_ONCE)
+    let options = renderer.options
+    let outcomes = utils.parallel.map(
+        [index for index in 0..models.len()],
+        workers,
+        { index => try render_waiting(songs, index, options, listener) },
+    )
+    for one in move songs {
+        let Waiting { song } = move one
+        if song.into_inner() is .Some(left) { left.close() }
+    }
+    // The hosts stay on this thread, so hosted plugins end where they were created.
+    let crashed: Option<control.ControlError> = .None
+    for host in move hosts {
+        let checked = try check_plugins(host)
+        if checked is .Err(error) && crashed.is_none() { crashed = .Some(error.clone()) }
+        host.close()
+    }
+    let heard: Vec<R> = Vec.with_capacity(models.len())
+    for outcome in move outcomes {
+        match move outcome {
+            .Ok(result) => heard.push(result),
+            .Err(error) => fail export_error(error),
+        }
+    }
+    if crashed is .Some(error) { fail error.clone() }
+    heard
+}
+
+priv fn Compiled.close(move compiled: Compiled) needs { engine.Guests } {
+    let Compiled { setup, .. } = move compiled
+    setup.close()
+}
+
+/// Renders the song in slot `index`. Each thread takes the song out, so it is freed right after.
+priv fn render_waiting<R: std.Portable, L: SongListener<R> + std.Shareable>(
+    songs: [Waiting],
+    index: u64,
+    options: engine.export.ExportOptions,
+    listener: L,
+) -> R needs { engine.Guests } fails { engine.export.ExportError } {
+    let silence = engine.export.RenderedAudio {
+        samples: [],
+        sample_rate: options.sample_rate,
+        report: engine.export.ExportReport {},
+    }
+    let taken = songs[index].song.with { mut song => std.mem.replace(mut song, .None) }
+    let .Some(compiled) = move taken else { return listener.listen(move silence) }
+    let Compiled { song, setup } = move compiled
+    // The progress never stops this render, so audio always comes back.
+    let audio = engine.export.render_song(song, setup, options, { _ => true })?
+    listener.listen(move audio ?? silence)
+}
