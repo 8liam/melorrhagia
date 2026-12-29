@@ -1,0 +1,218 @@
+/// Measures frames without a window. The graphics card draws into a picture, and its time does not
+/// count: only the time this thread spends on a core does.
+namespace editors.bench
+
+const FRAMES: u64 = 400
+const WARM: u64 = 40
+const FRAME_NS: u64 = 16_666_667
+/// Points of the wheel in one frame, and the frames before the wheel turns back.
+const SCROLL: f32 = 24.0
+const TURN: u64 = 60
+/// Part of a step of the zoom keys in one frame.
+const ZOOM: f64 = 0.06
+/// Steps out from the view of the whole song, as in the bench of the Rust app.
+const FAR_STEPS: f64 = -3.0
+/// Items in the selection that is dragged, and how far the pointer goes in a frame.
+const DRAGGED: u64 = 1_000
+const DRAG_STEP: f32 = 3.0
+const DRAG_TURN: u64 = 40
+/// Ticks of the song in a frame.
+const PLAY_STEP: u64 = 21
+/// `CLOCK_THREAD_CPUTIME_ID` of macOS: the time this thread has spent on a core.
+const THREAD_CLOCK: u32 = 16
+
+extern service Core {
+    fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+/// Only macOS (1) has this clock. Elsewhere the wall counts, and other programs with it.
+fn spent_ns() -> u64 needs { Core } {
+    if std.os.target_os() == 1u8 { Core.clock_ns(THREAD_CLOCK) } else { std.perf.now_ns() }
+}
+
+enum Phase { Play, Scroll, Zoom, Drag, Edit, FarPlay, FarScroll, FarZoom, FarDrag, FarRedraw, Rest }
+
+const PHASES: [Phase; 11] = [
+    .Play, .Scroll, .Zoom, .Drag, .Edit, .FarPlay, .FarScroll, .FarZoom, .FarDrag, .FarRedraw, .Rest
+]
+
+fn Phase.name(phase: Phase) -> str {
+    match phase {
+        .Play => "play"
+        .Scroll => "scroll"
+        .Zoom => "zoom"
+        .Drag => "drag $DRAGGED"
+        .Edit => "move $DRAGGED with a key"
+        .FarPlay => "play, whole song"
+        .FarScroll => "scroll, whole song"
+        .FarZoom => "zoom, whole song"
+        .FarDrag => "drag $DRAGGED, whole song"
+        .FarRedraw => "paint all, whole song"
+        .Rest => "rest"
+    }
+}
+
+fn Phase.is_far(phase: Phase) -> bool {
+    match phase {
+        .FarPlay | .FarScroll | .FarZoom | .FarDrag | .FarRedraw => true
+        _ => false
+    }
+}
+
+/// Where the pointer is and what it does.
+priv fn point(mut host: bloodkit.Host<editors.Msg, Bench>, kind: u32, at: [f32; 2]) needs { ui.WindowHost } {
+    let _ = host.route(ui.engine.HostEvent {
+        kind, mods: 0, a: (at[0] * 16.0).to_i32(), b: (at[1] * 16.0).to_i32(), t_ns: host.scene.now_ns
+    })
+}
+
+priv fn grid_of(host: bloodkit.Host<editors.Msg, Bench>) -> ui.CanvasId {
+    ui.CanvasId {
+        family: if host.app.e.kind is .Playlist { editors.PLAYLIST_FAMILIES } else { editors.PIANO_FAMILIES }, index: 0
+    }
+}
+
+/// Goes to the view of a phase, and for a drag selects its items and presses one that shows. Returns
+/// where the pointer is.
+priv fn begin(mut host: bloodkit.Host<editors.Msg, Bench>, phase: Phase) -> [f32; 2] needs { ui.WindowHost, std.Log } {
+    let fresh = editors.Editor.new(host.app.e.kind)
+    host.app.e.viewport = fresh.viewport
+    host.app.e.run(.Deselect, mut host.app.s)
+    if phase.is_far() {
+        host.app.e.run(.ShowAll, mut host.app.s)
+        host.app.e.run(.Zoom(FAR_STEPS), mut host.app.s)
+    }
+    turn(mut host)
+    let place = host.place_of(grid_of(host)) ?? return [0.0, 0.0]
+    let layout = host.app.e.layout()
+    let grid = layout.grid()
+    let middle = [place.x + grid.x + grid.w / 2.0, place.y + grid.y + grid.h / 2.0]
+    if !(phase is .Drag || phase is .FarDrag || phase is .Edit) { return middle }
+    let held: Option<[f32; 2]> = .None
+    let chosen: Set<u64> = Set.new()
+    for item in host.app.e.model.items {
+        let bounds = host.app.e.model.item_bounds(item, layout, host.app.e.viewport)
+        let shows = bounds.x > grid.x && bounds.x + bounds.w < grid.x + grid.w && bounds.y > grid.y
+            && bounds.y + bounds.h < grid.y + grid.h
+        if held is .None && !shows { continue }
+        if held is .None { held = .Some([place.x + bounds.x + bounds.w / 2.0, place.y + bounds.y + bounds.h / 2.0]) }
+        if chosen.len() < DRAGGED { let _ = chosen.insert(item.id()) }
+    }
+    host.app.e.selection = chosen
+    if phase is .Edit { return middle }
+    let at = held ?? return middle
+    point(mut host, ui.engine.EV_MOVE, at)
+    point(mut host, ui.engine.EV_DOWN, at)
+    at
+}
+
+/// What the app does in each turn. True when a frame was drawn.
+priv fn turn(mut host: bloodkit.Host<editors.Msg, Bench>) -> bool needs { ui.WindowHost, std.Log } {
+    if host.app.settle() { host.scene.invalidate() }
+    host.frame()
+}
+
+/// One move of a phase before frame `i`.
+priv fn act(mut host: bloodkit.Host<editors.Msg, Bench>, phase: Phase, i: u64, at: [f32; 2]) needs { ui.WindowHost } {
+    let forth: f32 = if i / TURN % 2 == 0 { 1.0 } else { -1.0 }
+    match phase {
+        .Play | .FarPlay => {
+            let next = host.app.s.engine.state.clone()
+            next.playing = true
+            next.mode = .Song
+            next.playhead = core.Tick { raw: i * PLAY_STEP }
+            next.callbacks = i
+            host.app.s.follow(next, host.scene.now_ns)
+        }
+        .Scroll | .FarScroll => host.input(
+            .Wheel { x: at[0], y: at[1], dy: -SCROLL * 0.25 * forth, dx: -SCROLL * forth, precise: true }
+        )
+        .Zoom | .FarZoom => {
+            host.app.e.run(.Zoom(ZOOM * forth.to_f64()), mut host.app.s)
+            host.scene.invalidate()
+        }
+        .Drag | .FarDrag => point(mut host, ui.engine.EV_MOVE, [at[0] + (i % DRAG_TURN).to_f32() * DRAG_STEP, at[1]])
+        // An edit of the project in each frame, so the model is read again too.
+        .Edit => host.app.e.run(.Nudge { cells: if i % 2 == 0 { 1 } else { -1 }, rows: 0 }, mut host.app.s)
+        // A command that finds nothing to do, and paints all the same.
+        .FarRedraw => {
+            host.app.e.run(.Tick(0), mut host.app.s)
+            host.scene.invalidate()
+        }
+        .Rest => {}
+    }
+}
+
+/// What the frames of a phase cost, in nanoseconds of this thread.
+struct Run {
+    times: Vec<u64> = []
+    layouts: Vec<u64> = []
+    paints: Vec<u64> = []
+    allocs: Vec<u64> = []
+    /// Sprites in the last frame.
+    sprites: u64 = 0
+}
+
+priv fn run(mut host: bloodkit.Host<editors.Msg, Bench>, phase: Phase) -> Run needs { ui.WindowHost, Core, std.Log } {
+    let at = begin(mut host, phase)
+    let done = Run {}
+    for i in 0..WARM + FRAMES {
+        host.input(.Tick { now_ns: host.scene.now_ns + FRAME_NS })
+        let allocs = std.perf.heap_allocs()
+        let began = spent_ns()
+        act(mut host, phase, i, at)
+        let drew = turn(mut host)
+        let spent = spent_ns() - began
+        if i < WARM || !drew { continue }
+        done.times.push(spent)
+        done.allocs.push(std.perf.heap_allocs() - allocs)
+        done.layouts.push(host.cost.layout)
+        done.paints.push(host.cost.paint)
+    }
+    done.sprites = host.stage.brush.out.images.len()
+    if phase is .Drag || phase is .FarDrag {
+        // Back to where it began, so that the song stays the same.
+        point(mut host, ui.engine.EV_MOVE, at)
+        point(mut host, ui.engine.EV_UP, at)
+    }
+    move done
+}
+
+/// A share of the way through the sorted counts, so 0.5 for the middle.
+priv fn percentile(counts: Vec<u64>, share: f32) -> u64 {
+    if counts.is_empty() { return 0 }
+    let sorted = counts.clone()
+    sorted.sort()
+    sorted[((sorted.len() - 1).to_f32() * share + 0.5).to_u64()]
+}
+
+/// Nanoseconds as milliseconds with three places.
+priv fn ms(ns: u64) -> str {
+    let micros = (ns + 500) / 1000
+    let rest = micros % 1000
+    "${micros / 1000}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+
+fn print_head() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "| Editor | Phase | Frames | p50 | p95 | p99 | max | Layout p50 | Paint p50 | Allocations p50 | Sprites |"
+    )
+    std.sys.Stdio.eprintln("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+}
+
+/// Runs every phase and prints its line, in milliseconds.
+fn measure(move app: Bench, song: str) needs { ui.WindowHost, Core, std.Log, std.sys.Stdio } fails { bloodkit.KitError } {
+    let name = "$song, ${app.e.model.items.len()}"
+    let host = bloodkit.Host.open<editors.Msg, Bench>(
+        TITLE, WINDOW_W, WINDOW_H, .Headless { scale: .Retina2x }, move app
+    )?
+    defer host.window.close()
+    let _ = turn(mut host)
+    for phase in PHASES {
+        let done = run(mut host, phase)
+        let line = "| $name | ${phase.name()} | ${done.times.len()} |"
+        for share in [0.5f32, 0.95, 0.99, 1.0] { line = "$line ${ms(percentile(done.times, share))} |" }
+        line = "$line ${ms(percentile(done.layouts, 0.5))} | ${ms(percentile(done.paints, 0.5))} |"
+        std.sys.Stdio.eprintln("$line ${percentile(done.allocs, 0.5)} | ${done.sprites} |")
+    }
+}
