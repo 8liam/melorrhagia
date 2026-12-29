@@ -360,7 +360,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Multiband | 47.0 | 41.8 | 0.89 | 1.08, mixed |
 | Phaser | 23.2 | 21.2 | 0.91 | 1.10, low |
 | Plate | 31.6 | 26.1 | 0.83 | 0.86, high |
-| Prism, four notes | 115.9 | 62.5 | 0.54 | 0.83, the whole effect rack |
+| Prism, four notes | 117.8 | 62.9 | 0.53 | 0.92, high |
 | Reelcut | 14.9 | 10.4 | 0.70 | 0.74, high |
 | Reverb | 25.7 | 20.6 | 0.80 | 1.11, mixed |
 | Rotary | 28.6 | 19.6 | 0.68 | 0.79, low |
@@ -505,7 +505,7 @@ test "output never passes the threshold" {
 
 | Part | What it compares | Accepted |
 |---|---|---|
-| `audio` | 72 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. A processor with a sidechain input is also played with a key, and the settings of old projects from Rust's `legacy_tests.rs` are cases too. `keyed-wired` plays a chain with several nodes on the two Weave processors. 24,000 frames | null test at or below -120 dBFS |
+| `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. A processor with a sidechain input is also played with a key, and the settings of old projects from Rust's `legacy_tests.rs` are cases too. `keyed-wired` plays a chain with several nodes on the two Weave processors. 24,000 frames | null test at or below -120 dBFS |
 | `kit` | 18 pieces that families share, such as the oscillators, the crossover or the pitch detector, called without a processor around them | the same |
 | `maths` | the functions in the table above | reports only |
 | `engine` | 15 whole songs with everything the engine reports: 12 made up for one feature each, and the demos of `assets/demo`, one of them with swing. Callbacks of 700 frames | null test at or below -120 dBFS, and no heap allocation while it plays |
@@ -849,7 +849,7 @@ The tests that touch files or devices run every time, which is most of the last 
 - `blood test` prints `refused .. superseded before execution` when a source changes while it runs. Those tests did not run: start it again.
 - An index into a `Vec` in a loop checks the length and the sharing at every frame. Copy small state structs into locals before the loop, and write a ring in runs with `slice_mut`: the visualizer went from 7.4 to 2.7 ns, Reelcut from 18 to 14.
 - Biquads in series that run one after the other over a block wait for their own last sample. Run two of them in one loop: the equaliser with everything high went from 65.7 to 47.5 ns.
-- When one oscillator hears another, only a true loop has to run frame by frame. Sort the rest so that each hears a finished block, and inside the loop read all unison voices of a frame at once: Prism with three coupled oscillators went from 129 to 66 ns.
+- When one oscillator hears another, only a true loop has to run frame by frame. Sort the rest so that each hears a finished block, and inside the loop read all unison voices of a frame at once: Prism with three coupled oscillators went from 129 to 64 ns.
 - A line that starts with `.new(..)` goes on with the `let` above it. Write the type: `Voice.new(..)`.
 - Work out a resting point with the function the loop uses. The Drawbar took `tanh(bias)` from the library and the curve from `kit.fast_tanh`, and silence came out as 2.8e-18 in place of 0.
 - Read which signal a loop over filter states takes. `for state in split { state += (x - state) * c }` in Rust runs two filters beside each other on the same `x`. Two poles in a row write `x = state` as well. The rotary speaker of the Drawbar was off by -24 dBFS over this.
