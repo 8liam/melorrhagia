@@ -32,20 +32,30 @@ pub fn Spectra.forward(mut s: Spectra, frames: [f32], mut re: [f32], mut im: [f3
         && im.len() == re.len() {
     let size = s.size
     let bins = size / 2 + 1
-    for n in 0..size {
-        s.re[n] = gather(frames, n, size)
-        s.im[n] = gather(frames, n + LANES * size, size)
-    }
+    gather_all(frames[..LANES * size], mut s.re)
+    gather_all(frames[LANES * size..], mut s.im)
     s.fourier.run(mut s.re, mut s.im)
-    let half = std.simd.f32x4.splat(0.5)
-    for k in 0..bins {
-        let far = if k == 0 { 0 } else { size - k }
-        let (ar, ai) = (s.re[k], s.im[k])
-        let (br, bi) = (s.re[far], s.im[far])
-        scatter((ar + br) * half, mut re, k, bins)
-        scatter((ai - bi) * half, mut im, k, bins)
-        scatter((ai + bi) * half, mut re, k + LANES * bins, bins)
-        scatter((br - ar) * half, mut im, k + LANES * bins, bins)
+    let (all_re, all_im) = (s.re[0..size], s.im[0..size])
+    // Four bins at a time, and the one at half the sample rate alone.
+    let k = 0u64
+    while k + LANES < bins {
+        let (r0, i0, u0, v0) = split(all_re, all_im, k)
+        let (r1, i1, u1, v1) = split(all_re, all_im, k + 1)
+        let (r2, i2, u2, v2) = split(all_re, all_im, k + 2)
+        let (r3, i3, u3, v3) = split(all_re, all_im, k + 3)
+        scatter_four(r0, r1, r2, r3, mut re, k, bins)
+        scatter_four(i0, i1, i2, i3, mut im, k, bins)
+        scatter_four(u0, u1, u2, u3, mut re, k + LANES * bins, bins)
+        scatter_four(v0, v1, v2, v3, mut im, k + LANES * bins, bins)
+        k += LANES
+    }
+    while k < bins {
+        let (r, i, u, v) = split(all_re, all_im, k)
+        scatter(r, mut re, k, bins)
+        scatter(i, mut im, k, bins)
+        scatter(u, mut re, k + LANES * bins, bins)
+        scatter(v, mut im, k + LANES * bins, bins)
+        k += 1
     }
 }
 
@@ -58,23 +68,136 @@ pub fn Spectra.inverse(mut s: Spectra, re: [f32], im: [f32], mut frames: [f32])
     let size = s.size
     let bins = size / 2 + 1
     let zero = std.simd.f32x4.splat(0.0)
-    for k in 0..bins {
-        let far = if k == 0 { 0 } else { size - k }
-        let real = far == k || k == 0
-        let (ar, br) = (gather(re, k, bins), gather(re, k + LANES * bins, bins))
-        let ai = if real { zero } else { gather(im, k, bins) }
-        let bi = if real { zero } else { gather(im, k + LANES * bins, bins) }
-        s.re[k] = ar - bi
-        s.im[k] = ai + br
-        s.re[far] = ar + bi
-        s.im[far] = br - ai
+    let (low, high) = (LANES * bins, 2 * LANES * bins)
+    s.join(0, gather(re, 0, bins), zero, gather(re, low, bins), zero)
+    let k = 1u64
+    while k + LANES < bins {
+        let (r0, r1, r2, r3) = gather_four(re[..low], k, bins)
+        let (i0, i1, i2, i3) = gather_four(im[..low], k, bins)
+        let (u0, u1, u2, u3) = gather_four(re[low..high], k, bins)
+        let (v0, v1, v2, v3) = gather_four(im[low..high], k, bins)
+        s.join(k, r0, i0, u0, v0)
+        s.join(k + 1, r1, i1, u1, v1)
+        s.join(k + 2, r2, i2, u2, v2)
+        s.join(k + 3, r3, i3, u3, v3)
+        k += LANES
+    }
+    while k < bins {
+        let real = 2 * k == size
+        let (ai, bi) = if real { (zero, zero) } else { (gather(im, k, bins), gather(im, k + low, bins)) }
+        s.join(k, gather(re, k, bins), ai, gather(re, k + low, bins), bi)
+        k += 1
     }
     // Exchanged, so this is the way back.
     s.fourier.run(mut s.im, mut s.re)
-    for n in 0..size {
-        scatter(s.re[n], mut frames, n, size)
-        scatter(s.im[n], mut frames, n + LANES * size, size)
+    scatter_all(s.re, mut frames[..LANES * size])
+    scatter_all(s.im, mut frames[LANES * size..])
+}
+
+/// The way back from `split`, which also sets the bin as far below the sample rate.
+@inline priv fn Spectra.join(
+    mut s: Spectra,
+    k: u64,
+    ar: simd<f32, 4>,
+    ai: simd<f32, 4>,
+    br: simd<f32, 4>,
+    bi: simd<f32, 4>,
+) {
+    let far = if k == 0 { 0 } else { s.size - k }
+    s.re[k] = ar - bi
+    s.im[k] = ai + br
+    s.re[far] = ar + bi
+    s.im[far] = br - ai
+}
+
+/// Bin `k` of the frames in the real parts and of the ones in the imaginary parts.
+@inline priv fn split(
+    re: [simd<f32, 4>],
+    im: [simd<f32, 4>],
+    k: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let half = std.simd.f32x4.splat(0.5)
+    let far = if k == 0 { 0 } else { re.len() - k }
+    let (ar, ai, br, bi) = (re[k], im[k], re[far], im[far])
+    ((ar + br) * half, (ai - bi) * half, (ai + bi) * half, (br - ar) * half)
+}
+
+/// Turns four frames that follow each other into one vector for each sample.
+priv fn gather_all(frames: [f32], mut to: [simd<f32, 4>]) requires frames.len() == LANES * to.len() {
+    let size = to.len()
+    let n = 0u64
+    while n + LANES <= size {
+        let (a, b, c, d) = gather_four(frames, n, size)
+        to[n] = a
+        to[n + 1] = b
+        to[n + 2] = c
+        to[n + 3] = d
+        n += LANES
     }
+    while n < size {
+        to[n] = gather(frames, n, size)
+        n += 1
+    }
+}
+
+/// The way back from `gather_all`.
+priv fn scatter_all(from: [simd<f32, 4>], mut frames: [f32]) requires frames.len() == LANES * from.len() {
+    let size = from.len()
+    let n = 0u64
+    while n + LANES <= size {
+        scatter_four(from[n], from[n + 1], from[n + 2], from[n + 3], mut frames, n, size)
+        n += LANES
+    }
+    while n < size {
+        scatter(from[n], mut frames, n, size)
+        n += 1
+    }
+}
+
+/// Four vectors from four rows that lie `stride` apart.
+@inline priv fn gather_four(
+    from: [f32],
+    at: u64,
+    stride: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    turn_four(
+        std.simd.f32x4.load_slice(from, at),
+        std.simd.f32x4.load_slice(from, at + stride),
+        std.simd.f32x4.load_slice(from, at + 2 * stride),
+        std.simd.f32x4.load_slice(from, at + 3 * stride),
+    )
+}
+
+/// Writes four values to each of four rows that lie `stride` apart.
+@inline priv fn scatter_four(
+    a: simd<f32, 4>,
+    b: simd<f32, 4>,
+    c: simd<f32, 4>,
+    d: simd<f32, 4>,
+    mut to: [f32],
+    at: u64,
+    stride: u64,
+) {
+    let (first, second, third, fourth) = turn_four(a, b, c, d)
+    first.store_slice(mut to, at)
+    second.store_slice(mut to, at + stride)
+    third.store_slice(mut to, at + 2 * stride)
+    fourth.store_slice(mut to, at + 3 * stride)
+}
+
+/// Rows become columns.
+@inline priv fn turn_four(
+    a: simd<f32, 4>,
+    b: simd<f32, 4>,
+    c: simd<f32, 4>,
+    d: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    (
+        std.simd.f32x4.from_array([a.lane(0), b.lane(0), c.lane(0), d.lane(0)]),
+        std.simd.f32x4.from_array([a.lane(1), b.lane(1), c.lane(1), d.lane(1)]),
+        std.simd.f32x4.from_array([a.lane(2), b.lane(2), c.lane(2), d.lane(2)]),
+        std.simd.f32x4.from_array([a.lane(3), b.lane(3), c.lane(3), d.lane(3)]),
+    )
 }
 
 @inline priv fn gather(from: [f32], at: u64, stride: u64) -> simd<f32, 4> {
