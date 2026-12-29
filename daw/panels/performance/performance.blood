@@ -1,0 +1,194 @@
+/// The launch grid: what it keeps between messages, and what a press does.
+namespace performance
+
+@derive(Eq)
+pub enum Msg {
+    Touch(bloodkit.Event)
+    /// Put this in a cell.
+    Fill { track: core.PlaylistTrackId, scene: u8, content: core.LaunchContent }
+    /// Change a filled slot.
+    Change(core.LaunchSlot)
+    Learn { track: core.PlaylistTrackId, scene: u8 }
+    Clear { track: core.PlaylistTrackId, scene: u8 }
+    Quantize(core.LaunchQuantize)
+}
+
+pub struct Performance {
+    /// The room the panel has, which the app keeps up to date.
+    pub size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// What the pointer holds down, until it lets go.
+    held: Option<core.LaunchTarget> = .None
+    /// How far the tracks and the whole grid are scrolled.
+    across: f32 = 0.0
+    down: f32 = 0.0
+    /// What the engine said about the launches when the view was built last.
+    seen: u64 = 0
+    /// The playhead that the loops were drawn at.
+    playhead: core.Tick = core.Tick.ZERO
+}
+
+pub fn Performance.new() -> Performance { Performance {} }
+
+fn id(family: u32, index: u64 = 0) -> ui.CanvasId { ui.CanvasId { family, index: index.to_u32() } }
+fn cell_id(family: u32, column: u64, scene: u8) -> ui.CanvasId { id(family, column * ROWS.to_u64() + scene.to_u64()) }
+fn sent(e: bloodkit.Event) -> Msg { .Touch(e) }
+fn pt(size: f32) -> ui.Sizing { .Fixed { pt: size } }
+
+/// The track and the scene of a canvas of `SLOT`. None when the track has gone.
+fn cell_of(s: state.Studio, index: u32) -> Option<(core.PlaylistTrackId, u8)> {
+    let at = (index / ROWS).to_u64()
+    let tracks = s.project().playlist.tracks.view_of()
+    if at < tracks.len() { .Some((tracks[at].id, (index % ROWS).to_u8())) } else { .None }
+}
+
+/// Applies an edit and says why when the project refuses it.
+fn apply(mut s: state.Studio, move edit: core.Edit) {
+    s.apply(move edit) catch { refused => {
+        s.set_hint("$refused")
+        return
+    } }
+}
+
+/// Content that loops all of a pattern.
+fn whole_pattern(pattern: core.PatternId) -> core.LaunchContent { .Clip { source: .Pattern { pattern, offset: core.Tick.ZERO } } }
+
+/// Fills a cell. A filled one keeps its mode and MIDI key.
+fn fill(mut s: state.Studio, track: core.PlaylistTrackId, scene: u8, content: core.LaunchContent) {
+    let slot = core.LaunchSlot { track, scene, content }
+    if s.project().performance.slot(track, scene) is .Some(now) { slot = core.LaunchSlot { content, ..now.to_owned() } }
+    apply(mut s, .SetLaunchSlot { track, scene, slot: .Some(slot) })
+}
+
+fn toggle_power(mut s: state.Studio) {
+    let now = s.project().performance
+    let edit = core.Edit.SetPerformance { enabled: !now.enabled, quantize: now.quantize }
+    apply(mut s, move edit)
+}
+
+/// A press on a slot or a scene.
+priv fn Performance.launch(mut p: Performance, target: core.LaunchTarget, mut s: state.Studio) {
+    if !s.project().performance.enabled { s.set_hint(OFF_HINT) }
+    else if s.launch(target, .None) { p.held = .Some(target) }
+    else { s.set_hint(NO_ENGINE_HINT) }
+}
+
+/// The button came up, which ends gate slots.
+priv fn Performance.release(mut p: Performance, mut s: state.Studio) {
+    if std.mem.replace(mut p.held, .None) is .Some(target) { s.release_launch(target) }
+}
+
+pub fn Performance.on(
+    mut p: Performance, msg: Msg, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) {
+    match msg {
+        .Touch(e) => p.heard(e, mut s, mut touch, mut cmds)
+        .Fill { track, scene, content } => fill(mut s, track, scene, content)
+        .Change(slot) => apply(mut s, .SetLaunchSlot { track: slot.track, scene: slot.scene, slot: .Some(slot) })
+        .Learn { track, scene } => s.start_launch_learn(track, scene)
+        .Clear { track, scene } => apply(mut s, .SetLaunchSlot { track, scene, slot: .None })
+        .Quantize(quantize) => {
+            let enabled = s.project().performance.enabled
+            apply(mut s, .SetPerformance { enabled, quantize })
+        }
+    }
+}
+
+priv fn Performance.heard(
+    mut p: Performance, e: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) {
+    touch.hear(e, mut cmds, sent)
+    let pressed = touch.press(e)
+    if e.act is .Up | .Cancel { p.release(mut s) }
+    let down = e.act is .Down { .. }
+    match e.id.family {
+        FACE => if e.act is .Scroll { dx, dy } { p.scroll(e.x, dx, dy, s) }
+        SCENE_BUTTON => if down { p.launch(.Scene(e.id.index.to_u8()), mut s) }
+        SLOT => if down && cell_of(s, e.id.index) is .Some((track, scene)) {
+            if s.project().performance.slot(track, scene) is .Some(_) { p.launch(.Slot { track, scene }, mut s) }
+            else {
+                let pattern = s.workspace.current_pattern
+                fill(mut s, track, scene, whole_pattern(pattern))
+            }
+        }
+        STOP_ALL_BUTTON => if pressed { s.stop_launches(.None, .None) }
+        STOP_TRACK => if pressed && cell_of(s, e.id.index * ROWS) is .Some((track, _)) { s.stop_launches(.Some(track), .None) }
+        POWER_BUTTON => if pressed { toggle_power(mut s) }
+        QUANTIZE_BUTTON => if pressed { touch.drop_down(e) }
+        RECORD_BUTTON => if pressed {
+            let on = !s.recording_launches()
+            let _ = s.record_launches(on)
+        }
+        _ => {}
+    }
+}
+
+/// The wheel over the tracks goes sideways, and everywhere else up and down.
+priv fn Performance.scroll(mut p: Performance, x: f32, dx: f32, dy: f32, s: state.Studio) {
+    let left = PADDING + SCENE_WIDTH + GAP
+    let before = p.across
+    if x >= left { p.across += if dx != 0.0 { dx } else { dy } }
+    p.settle(s)
+    if x < left || (p.across == before && dx == 0.0) { p.down += dy }
+    p.settle(s)
+}
+
+/// Keeps the scrolling within the grid.
+priv fn Performance.settle(mut p: Performance, s: state.Studio) {
+    let wide = s.project().playlist.tracks.len().to_f32() * (COLUMN_WIDTH + GAP)
+    p.across = std.f32.clamp(p.across, 0.0, std.f32.max(wide - p.tracks_room(), 0.0))
+    p.down = std.f32.clamp(p.down, 0.0, std.f32.max(GRID_HEIGHT - p.size.h, 0.0))
+}
+
+fn Performance.tracks_room(p: Performance) -> f32 { std.f32.max(p.size.w - 2.0 * PADDING - SCENE_WIDTH - GAP, 0.0) }
+
+/// The columns in view, from the first to the one after the last.
+fn Performance.columns(p: Performance, count: u64) -> (u64, u64) {
+    let step = COLUMN_WIDTH + GAP
+    let first = std.num.min((p.across / step).to_u64(), count)
+    let last = std.num.min(((p.across + p.tracks_room()) / step).ceil().to_u64(), count)
+    (first, std.num.max(first, last))
+}
+
+pub fn Performance.told(mut p: Performance, news: state.News) { if news is .Loaded { p.held = .None } }
+
+/// Whether other slots play or wait than when the view was built.
+pub fn Performance.follow(mut p: Performance, s: state.Studio) -> bool {
+    p.settle(s)
+    if !s.workspace.panels.performance { return false }
+    let rev = bloodkit.Rev {}.flag(s.recording_launches())
+    for each in s.engine.state.launch.lanes {
+        let .Some(lane) = each else { continue }
+        rev = rev.int(lane.track.raw.to_u64())
+        if lane.playing is .Some(playing) { rev = rev.int(playing.scene.to_u64() + 1) } else { rev = rev.int(0) }
+        if lane.queued is .Some(queued) { rev = rev.int((queued.scene ?? core.MAX_LAUNCH_SCENES).to_u64() + 1) } else { rev = rev.int(0) }
+    }
+    let now = rev.count()
+    let changed = now != p.seen
+    p.seen = now
+    changed
+}
+
+/// Moves the bars of the loops on. True while one does.
+pub fn Performance.advance(mut p: Performance, s: state.Studio, _now_ns: u64) -> bool {
+    let now = s.engine.state.playhead
+    if !s.workspace.panels.performance || now == p.playhead { return false }
+    p.playhead = now
+    for each in s.engine.state.launch.lanes { if each is .Some(lane) && lane.playing is .Some(_) { return true } }
+    false
+}
+
+pub fn Performance.tip(_p: Performance, at: ui.CanvasId, s: state.Studio) -> bloodkit.Tip {
+    let name: str = match at.family {
+        SCENE_BUTTON => SCENE_HINT
+        SLOT => {
+            let filled = if cell_of(s, at.index) is .Some((track, scene)) { s.project().performance.slot(track, scene).is_some() } else { false }
+            if filled { SLOT_HINT } else { EMPTY_HINT }
+        }
+        STOP_TRACK => STOP_TRACK_HINT
+        POWER_BUTTON => POWER_HINT
+        QUANTIZE_BUTTON => QUANTIZE_HINT
+        RECORD_BUTTON => RECORD_HINT
+        _ => ""
+    }
+    bloodkit.Tip { name: name.clone() }
+}
