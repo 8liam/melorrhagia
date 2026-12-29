@@ -1,0 +1,189 @@
+/// The convolver processor.
+///
+/// Signal path per channel: pre-delay, partitioned convolution with the chosen impulse, then dry
+/// (delayed to line up) plus wet. `prepare` readies the kernels of every impulse at the host rate,
+/// so the impulse choice only switches an index on the audio thread.
+///
+/// Rust shares the kernels of the generated spaces between convolvers through a static list. Blood
+/// has no statics, so every convolver has its own, 8.5 MB at 48 kHz.
+namespace plugin.convolver
+
+/// One kernel per channel.
+struct StereoKernel {
+    left: Kernel = Kernel {}
+    right: Kernel = Kernel {}
+}
+
+priv fn StereoKernel.new(impulse: Impulse, mut transform: Transform) -> StereoKernel {
+    StereoKernel {
+        left: .new(impulse.left, mut transform),
+        right: .new(impulse.right, mut transform),
+    }
+}
+
+priv fn StereoKernel.partitions(kernel: StereoKernel) -> u64 {
+    std.num.max(kernel.left.partitions, kernel.right.partitions)
+}
+
+struct Channel {
+    convolution: Convolution
+    predelay: dsp.DelayLine
+    /// The input of the last `PARTITION` frames, at the place it has in its block.
+    dry: Vec<f32>
+}
+
+priv fn Channel.new(partitions: u64, predelay_frames: u64) -> Channel {
+    let channel = Channel { convolution: .new(partitions), predelay: .new(), dry: Vec.filled(PARTITION, 0.0) }
+    channel.predelay.allocate(predelay_frames)
+    channel
+}
+
+priv fn Channel.clear(mut channel: Channel) {
+    channel.convolution.reset()
+    channel.predelay.clear()
+    dsp.zero(mut channel.dry)
+}
+
+/// How one block is mixed.
+struct Blend {
+    /// Frames the wet signal is read behind the input.
+    predelay: u64
+    dry: dsp.SmoothedParam
+    wet: dsp.SmoothedParam
+}
+
+priv fn Channel.render(
+    mut channel: Channel,
+    input: [f32],
+    mut output: [f32],
+    kernel: Kernel,
+    mut transform: Transform,
+    blend: Blend,
+) {
+    let done = 0
+    while done < input.len() {
+        let run = std.num.min(channel.convolution.room(), input.len() - done)
+        for i in 0..run {
+            channel.predelay.push(input[done + i])
+            channel.convolution.put(i, channel.predelay.read(blend.predelay))
+        }
+        let ready = channel.convolution.ready()
+        let start = PARTITION - ready.len()
+        for i in 0..run {
+            let frame = done + i
+            output[frame] = channel.dry[start + i] * blend.dry.peek(frame) + ready[i] * blend.wet.peek(frame)
+            channel.dry[start + i] = input[frame]
+        }
+        channel.convolution.advance(run, kernel, mut transform)
+        done += run
+    }
+}
+
+pub struct Convolver {
+    priv stretch: f64
+    priv file: Option<FileImpulse>
+    /// Rate the kernels were built for; 0 before the first `prepare`.
+    priv rate: f64 = 0.0
+    priv choice: u64 = IMPULSE_DEFAULT
+    priv predelay_ms: f64 = PREDELAY_DEFAULT
+    priv predelay: u64 = 0
+    priv dry: dsp.SmoothedParam
+    priv wet: dsp.SmoothedParam
+    /// Kernels in the order of the impulse choices. The last is the file's, empty without a file.
+    priv kernels: Vec<StereoKernel> = []
+    priv transform: Transform
+    priv left: Channel
+    priv right: Channel
+}
+
+/// The convolver as a processor, with live meters for the editor. `file` is the decoded impulse of
+/// the `Loaded file` choice, which is silent without one.
+pub fn new(settings: ImpulseSettings, file: Option<FileImpulse>) -> kit.EffectProcessor<Convolver> {
+    kit.EffectProcessor.metered(Convolver.new(settings.stretch, file))
+}
+
+/// The convolver a project saved in `blob`. Fails when the blob names a file and `file` is `.None`:
+/// the project would play without its impulse, and nobody would know why.
+pub fn restored(blob: plugin.StateBlob, file: Option<FileImpulse>) -> kit.EffectProcessor<Convolver>
+    fails { plugin.PluginError } {
+    let settings = ImpulseSettings.from_blob(blob)?
+    if settings.file is .Some(path) && file is .None { fail failed("$path: the impulse file is not loaded") }
+    new(settings, file)
+}
+
+priv fn Convolver.new(stretch: f64, file: Option<FileImpulse>) -> Convolver {
+    Convolver {
+        stretch,
+        file: file.clone(),
+        dry: .new(DRY_DEFAULT.to_f32()),
+        wet: .new(WET_DEFAULT.to_f32()),
+        transform: .new(),
+        left: .new(0, 0),
+        right: .new(0, 0),
+    }
+}
+
+/// Makes the kernels and the state for `rate`.
+priv fn Convolver.build(mut e: Convolver, rate: f64) {
+    let kernels: Vec<StereoKernel> = []
+    for space in 0..SPACES.len() {
+        kernels.push(StereoKernel.new(generate(space, rate, e.stretch), mut e.transform))
+    }
+    kernels.push(if e.file is .Some(file) {
+        StereoKernel.new(file.fit(rate, e.stretch), mut e.transform)
+    } else {
+        StereoKernel {}
+    })
+    let longest: u64 = 1
+    for kernel in kernels { longest = std.num.max(longest, kernel.partitions()) }
+    let predelay_frames = dsp.ms_to_frames(PREDELAY_RANGE.1, rate) + 2
+    e.kernels = kernels
+    e.left = .new(longest, predelay_frames)
+    e.right = .new(longest, predelay_frames)
+    e.rate = rate
+}
+
+priv fn Convolver.update_predelay(mut e: Convolver) {
+    e.predelay = dsp.ms_to_frames(e.predelay_ms, if e.rate > 0.0 { e.rate } else { kit.DEFAULT_SAMPLE_RATE })
+}
+
+impl kit.Effect for Convolver {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        if (sample_rate - e.rate).abs() > std.f64.EPSILON { e.build(sample_rate) }
+        e.dry.set_rate(sample_rate)
+        e.dry.snap()
+        e.wet.set_rate(sample_rate)
+        e.wet.snap()
+        e.update_predelay()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            IMPULSE => e.choice = kit.choice_of(value, IMPULSE_LABELS.len()),
+            PREDELAY => {
+                e.predelay_ms = kit.within(value, PREDELAY_RANGE)
+                e.update_predelay()
+            }
+            DRY => e.dry.set(kit.within(value, DRY_RANGE).to_f32()),
+            WET => e.wet.set(kit.within(value, WET_RANGE).to_f32()),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let blend = Blend { predelay: e.predelay + 1, dry: e.dry, wet: e.wet }
+        let input = block.input
+        e.left.render(input.left, mut left, e.kernels[e.choice].left, mut e.transform, blend)
+        e.right.render(input.right, mut right, e.kernels[e.choice].right, mut e.transform, blend)
+        e.dry.advance(block.frames)
+        e.wet.advance(block.frames)
+    }
+
+    fn latency(_e: Self) -> u32 { PARTITION.to_u32() }
+}

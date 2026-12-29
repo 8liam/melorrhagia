@@ -1,0 +1,172 @@
+/// Tests of the convolver.
+///
+/// Two tests of the Rust version are not here. `convolvers_share_spaces_until_none_uses_them` tests
+/// a static list that Blood cannot have, see `convolver.blood`. The CPU budget of a long impulse is
+/// a timing test that Rust ignores too; `daw/parity.sh speed` measures the time.
+namespace plugin.convolver
+
+const SECOND: u64 = 48_000
+const LAST: f64 = 5.0
+
+/// A fully wet convolver that plays `file`, or a generated space without one.
+priv fn wet_rig(
+    settings: ImpulseSettings,
+    file: Option<FileImpulse>,
+    choice: f64,
+) -> testkit.Rig<kit.EffectProcessor<Convolver>> {
+    let rig = testkit.Rig.new(new(settings, file), params())
+    rig.set(IMPULSE, choice)
+    rig.set(DRY, 0.0)
+    rig.set(WET, 1.0)
+    rig
+}
+
+/// `channels` of equal length written to a 16-bit WAV file and read back.
+priv fn through_wav(rate: u32, channels: [Vec<f32>]) -> FileImpulse fails { codec.Error, plugin.PluginError } {
+    let samples: Vec<f32> = []
+    for frame in 0..channels[0].len() {
+        for channel in channels { samples.push(channel[frame]) }
+    }
+    let format = wav.Format { sample_rate: rate, channels: channels.len().to_u16(), depth: .Sixteen }
+    let audio = wav.decode(wav.encode(samples, format)?, SECOND)?
+    FileImpulse.of_samples(audio.sample_rate, audio.channels, audio.samples)?
+}
+
+/// `length` zeros with `gain` at each of `places`.
+priv fn taps(length: u64, places: [u64], gain: f32) -> Vec<f32> {
+    let samples = testkit.silence(length)
+    for place in places { samples[place] = gain }
+    samples
+}
+
+/// A convolver playing a one-sample impulse file, fully wet.
+priv fn unit_rig() -> testkit.Rig<kit.EffectProcessor<Convolver>> fails { codec.Error, plugin.PluginError } {
+    wet_rig(ImpulseSettings {}, .Some(through_wav(testkit.SAMPLE_RATE, [taps(64, [0], 1.0)])?), LAST)
+}
+
+/// Whether `output` is `input` later by `shift` frames.
+priv fn is_shifted(input: [f32], output: [f32], shift: u64) -> bool {
+    for frame in 0..output.len() {
+        let wanted = if frame < shift { 0.0f32 } else { input[frame - shift] }
+        if (wanted - output[frame]).abs() >= 1.0e-5 { return false }
+    }
+    true
+}
+
+test "a unit impulse passes the input after the latency" {
+    let rig = unit_rig()?
+    assert rig.latency() == PARTITION.to_u32()
+    let input = testkit.noise(0.5, 8000, 3)
+    let output = rig.run(plugin.Stereo { left: input, right: input }, [])
+    assert is_shifted(input, output.left, PARTITION)
+    assert is_shifted(input, output.right, PARTITION)
+}
+
+test "the dry path lines up with the wet path" {
+    let rig = testkit.Rig.new(new(ImpulseSettings {}, .None), params())
+    rig.set(DRY, 1.0)
+    rig.set(WET, 0.0)
+    let input = testkit.noise(0.5, 4000, 7)
+    assert is_shifted(input, rig.mono(input), PARTITION)
+}
+
+test "pre delay moves the wet signal later" {
+    let rig = unit_rig()?
+    rig.set(PREDELAY, 10.0)
+    let input = testkit.noise(0.5, 4000, 5)
+    assert is_shifted(input, rig.mono(input), PARTITION + SECOND / 100)
+}
+
+test "every generated space rings and stays finite" {
+    let rig = wet_rig(ImpulseSettings {}, .None, 0.0)
+    for choice in 0..IMPULSE_FILE {
+        rig.set(IMPULSE, choice.to_f64())
+        let output = rig.mono(testkit.impulse(0, SECOND / 4))
+        assert testkit.is_finite(output)
+        assert testkit.rms(output[PARTITION + SECOND / 20..]) > 1.0e-4
+    }
+}
+
+test "the loaded file choice is silent without a file" {
+    let rig = wet_rig(ImpulseSettings {}, .None, LAST)
+    assert testkit.peak(rig.mono(testkit.noise(0.5, 4000, 2))) < 1.0e-6
+}
+
+/// Level a second into the tail of the wood room.
+priv fn late_level(stretch: f64) -> f32 {
+    let rig = wet_rig(ImpulseSettings { stretch }, .None, 1.0)
+    let output = rig.mono(testkit.impulse(0, SECOND * 2))
+    testkit.rms(output[PARTITION + SECOND..])
+}
+
+test "stretch lengthens the tail" {
+    assert late_level(STRETCH_RANGE.1) > late_level(STRETCH_RANGE.0) * 10.0
+}
+
+test "a stereo file keeps its channels apart" {
+    let file = through_wav(testkit.SAMPLE_RATE, [taps(256, [0], 0.5), taps(256, [100], 0.5)])?
+    let rig = wet_rig(ImpulseSettings {}, .Some(file), LAST)
+    let input = testkit.impulse(0, 2000)
+    let output = rig.run(plugin.Stereo { left: input, right: input }, [])
+    assert testkit.loudest_frame(output.left) == PARTITION
+    assert testkit.loudest_frame(output.right) == PARTITION + 100
+}
+
+test "a file at another rate is resampled" {
+    let file = through_wav(testkit.SAMPLE_RATE / 2, [taps(1000, [0, 500], 0.7)])?
+    let rig = wet_rig(ImpulseSettings {}, .Some(file), LAST)
+    let output = rig.mono(testkit.impulse(0, 4000))
+    // The second tap sits 500 frames in at half the rate: 1000 at ours.
+    assert output[PARTITION + 1000].abs() > 0.5
+    assert output[PARTITION + 500].abs() < 1.0e-3
+}
+
+test "channels past the second fold into both and bad samples are silent" {
+    let file = FileImpulse.of_samples(48_000, 4, [0.1, 0.2, 0.5, 0.5, 4.0, std.f32.NAN, 0.0, 0.0])?
+    assert file.left == [0.6f32, 1.0]
+    assert file.right == [0.7f32, 0.0]
+}
+
+test "a file is cut at the longest impulse and an empty one is refused" {
+    let long = FileImpulse.of_samples(100, 1, testkit.silence(5000))?
+    assert long.left.len() == 1200
+    let refused = try { FileImpulse.of_samples(48_000, 2, [])?.left.is_empty() } catch {
+        error => "$error" == "processor openstudio.convolver could not be created: no audio frames",
+    }
+    assert refused
+}
+
+test "settings round trip through the blob" {
+    assert ImpulseSettings {}.to_blob().is_empty()
+    let settings = ImpulseSettings { file: .Some("/tmp/space.wav"), stretch: 1.5 }
+    // The bytes the Rust version writes.
+    assert settings.to_blob().bytes == std.bytes.of_str("{\"file\":\"/tmp/space.wav\",\"stretch\":1.5}")
+    assert ImpulseSettings.from_blob(settings.to_blob())? == settings
+    let wild = ImpulseSettings { stretch: 40.0 }
+    assert ImpulseSettings.from_blob(wild.to_blob())?.stretch == STRETCH_RANGE.1
+    let partial = plugin.StateBlob { bytes: std.bytes.of_str("{\"file\":\"a.wav\"}") }
+    assert ImpulseSettings.from_blob(partial)? == ImpulseSettings { file: .Some("a.wav") }
+}
+
+/// Whether a blob with `text` is refused as an invalid state.
+priv fn is_refused(text: str) -> bool {
+    try { ImpulseSettings.from_blob(plugin.StateBlob { bytes: std.bytes.of_str(text) })? == ImpulseSettings {} } catch {
+        plugin.PluginError.InvalidState { .. } => return true,
+        _ => return false,
+    }
+    false
+}
+
+test "a blob that is no settings is refused" {
+    assert is_refused("not json")
+    assert is_refused("{\"stretch\":1.0,\"gain\":2.0}")
+}
+
+test "a blob with a file needs the file" {
+    let blob = ImpulseSettings { file: .Some("/nonexistent/space.wav") }.to_blob()
+    let failure = try { "${restored(blob, .None)?.effect.stretch}" } catch { error => "$error" }
+    assert failure.contains("could not be created: /nonexistent/space.wav")
+    let file = through_wav(testkit.SAMPLE_RATE, [taps(2, [0], 1.0)])?
+    let made = restored(ImpulseSettings { file: .Some("unit.wav"), stretch: 1.25 }.to_blob(), .Some(file))?
+    assert made.effect.stretch == 1.25
+}
