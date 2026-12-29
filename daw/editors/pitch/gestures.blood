@@ -1,0 +1,209 @@
+/// Mouse and wheel on the key grid. All places are points on its canvas.
+namespace editors.pitch
+
+/// The key grid on the canvas: right of the keyboard, below the ruler.
+fn grid_of(size: ui.Size) -> ui.Rect {
+    ui.Rect.new(
+        KEYS_WIDTH, RULER_HEIGHT, std.f32.max(size.w - KEYS_WIDTH, 0.0), std.f32.max(size.h - RULER_HEIGHT, 0.0)
+    )
+}
+
+/// The x of a frame of the result.
+fn Span.x(span: Span, frame: f64, grid: ui.Rect) -> f32 {
+    grid.x + ((frame - span.start) / std.f64.max(span.frames, 1.0) * grid.w.to_f64()).to_f32()
+}
+
+/// The y of a pitch.
+fn Span.y(span: Span, key: f32, grid: ui.Rect) -> f32 { grid.y + (span.top - key) * span.row }
+
+/// The frame of the result under `x`, 0 before the start.
+fn Span.frame(span: Span, x: f32, grid: ui.Rect) -> u64 {
+    let share = (x - grid.x) / std.f32.max(grid.w, 1.0)
+    std.f64.max(std.f64.round(span.start + share.to_f64() * span.frames), 0.0).to_u64()
+}
+
+/// The pitch under `y`.
+fn Span.key(span: Span, y: f32, grid: ui.Rect) -> f32 { span.top - (y - grid.y) / span.row }
+
+fn PitchEditor.grid(p: PitchEditor) -> ui.Rect { grid_of(p.canvas.get()) }
+
+/// A note under the pointer, and the end of it that the pointer grabs.
+@derive(Copy, Eq, Show)
+struct Hit { index: u64, edge: Option<Edge> = .None }
+
+fn PitchEditor.hit(p: PitchEditor, at: [f32; 2]) -> Option<Hit> {
+    let .Some(voice) = p.voice else { return .None }
+    let grid = p.grid()
+    let key = p.span.key(at[1], grid)
+    for index in 0..voice.doc.notes.len() {
+        let left = p.span.x(voice.doc.notes[index].out_start.to_f64(), grid)
+        let right = p.span.x(voice.doc.notes[index].out_end.to_f64(), grid)
+        if at[0] < left || at[0] >= right { continue }
+        if std.f32.abs(voice.doc.target(voice.doc.notes[index]) - key) > GRAB_ROWS { continue }
+        let reach = std.f32.min(EDGE_REACH, (right - left) * EDGE_SHARE)
+        let edge: Option<Edge> = if at[0] < left + reach {
+            .Some(.Start)
+        } else if at[0] >= right - reach { .Some(.End) } else { .None }
+        return .Some(Hit { index, edge })
+    }
+    .None
+}
+
+fn PitchEditor.grid_heard(
+    mut p: PitchEditor, e: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    let at: [f32; 2] = [e.x, e.y]
+    match e.act {
+        .Down { clicks } => p.pressed(at, clicks, e.mods, mut s)
+        .Drag => p.dragged(at, e.mods)
+        .Up | .Cancel => {
+            let _ = touch.press(e)
+            p.finish_drag(mut s)
+            p.hover(at)
+        }
+        .Move | .Over => p.hover(at)
+        .Scroll { dx, dy } => p.wheel(at, [dx, dy], e.mods)
+        _ => return
+    }
+    touch.cursor = p.cursor()
+}
+
+fn PitchEditor.cursor(p: PitchEditor) -> ui.PointerCursor {
+    let stretches = p.drag is .Some(drag) && drag.kind is .Edge(_, _)
+    if stretches || p.over_edge { .ResizeEW } else { .Default }
+}
+
+priv fn PitchEditor.hover(mut p: PitchEditor, at: [f32; 2]) {
+    p.over_edge = if p.hit(at) is .Some(hit) { hit.edge is .Some(_) } else { false }
+}
+
+priv fn PitchEditor.pressed(mut p: PitchEditor, at: [f32; 2], clicks: u32, mods: ui.Mods, mut s: state.Studio) {
+    p.finish_drag(mut s)
+    let hit = p.hit(at)
+    if clicks == 2 && hit is .Some(note) {
+        p.split(note.index, .Some(p.span.frame(at[0], p.grid())), mut s)
+        return
+    }
+    let kind: DragKind = .Marquee
+    if hit is .Some(note) {
+        let index = note.index
+        if note.edge is .Some(edge) {
+            p.selection = [index]
+            kind = .Edge(index, edge)
+        } else {
+            let chosen = p.selection.contains(index)
+            if mods.shift {
+                p.selection = [other for other in p.selection if other != index]
+                if !chosen {
+                    p.selection.push(index)
+                    p.selection.sort()
+                }
+            } else if !chosen { p.selection = [index] }
+            kind = .Pitch(index)
+        }
+    } else if !mods.shift { p.selection = [] }
+    p.drag = .Some(Drag { kind, from: at, at })
+    p.redraw()
+}
+
+priv fn PitchEditor.dragged(mut p: PitchEditor, at: [f32; 2], mods: ui.Mods) {
+    let drag = p.drag ?? return
+    let away: [f32; 2] = [at[0] - drag.from[0], at[1] - drag.from[1]]
+    if !drag.moved && std.f32.hypot(away[0], away[1]) < DRAG_THRESHOLD { return }
+    drag.moved = true
+    drag.at = at
+    p.drag = .Some(drag)
+    let grid = p.grid()
+    let voice = std.mem.replace(mut p.voice, .None) ?? return
+    // A move past the last key leaves the notes where they were.
+    match drag.kind {
+        .Pitch(grabbed) => {
+            let shift = Shift { grabbed, keys: -away[1] / p.span.row, free: mods.opt }
+            let notes = p.selection.clone()
+            voice.drag({ mut doc => (try move_notes(mut doc, notes, shift)) }) ?? ()
+        }
+        .Edge(index, edge) => {
+            let frame = p.span.frame(at[0], grid)
+            voice.drag({ mut doc => (try stretch_note(mut doc, index, edge, frame)) }) ?? ()
+        }
+        .Marquee => p.selection = p.span.notes_between(voice.doc, drag.from, at, grid)
+    }
+    p.voice = .Some(move voice)
+    p.redraw()
+}
+
+/// The notes that a rectangle between two points touches.
+priv fn Span.notes_between(
+    span: Span, doc: media.pitch.PitchDoc, a: [f32; 2], b: [f32; 2], grid: ui.Rect,
+) -> Vec<u64> {
+    let first = span.frame(std.f32.min(a[0], b[0]), grid)
+    let last = span.frame(std.f32.max(a[0], b[0]), grid)
+    let low = span.key(std.f32.max(a[1], b[1]), grid)
+    let high = span.key(std.f32.min(a[1], b[1]), grid)
+    let found: Vec<u64> = []
+    for index in 0..doc.notes.len() {
+        if doc.notes[index].out_start > last || doc.notes[index].out_end < first { continue }
+        let target = doc.target(doc.notes[index])
+        if target >= low && target <= high { found.push(index) }
+    }
+    move found
+}
+
+/// Ends the running drag as one undo step.
+fn PitchEditor.finish_drag(mut p: PitchEditor, mut s: state.Studio) {
+    if std.mem.replace(mut p.drag, .None) is .None { return }
+    if std.mem.replace(mut p.voice, .None) is .Some(open) {
+        let voice = open
+        voice.commit()
+        p.voice = .Some(move voice)
+    }
+    p.keep(mut s)
+    p.redraw()
+}
+
+/// The wheel in points, positive to the right and down.
+fn PitchEditor.wheel(mut p: PitchEditor, at: [f32; 2], by: [f32; 2], mods: ui.Mods) {
+    if p.voice is .None { return }
+    let grid = p.grid()
+    let zoom = std.f64.pow(ZOOM_STEP, (-by[1] / WHEEL_LINE).to_f64())
+    if mods.cmd { p.zoom_time(zoom, at[0]) }
+    else if mods.opt {
+        let key = p.span.key(at[1], grid)
+        let row = std.f32.clamp(p.span.row * zoom.to_f32(), ROW_HEIGHT_MIN, ROW_HEIGHT_MAX)
+        p.span.top = key + (p.span.top - key) * p.span.row / row
+        p.span.row = row
+    } else {
+        let turned = mods.shift && by[0] == 0.0
+        let (dx, dy) = if turned { (by[1], by[0]) } else { (by[0], by[1]) }
+        p.span.top -= dy / p.span.row
+        p.span.start += dx.to_f64() / std.f32.max(grid.w, 1.0).to_f64() * p.span.frames
+    }
+    p.clamp_view()
+    p.redraw()
+}
+
+/// Zooms time around `x`; a factor above 1 zooms in.
+priv fn PitchEditor.zoom_time(mut p: PitchEditor, factor: f64, x: f32) {
+    let .Some(voice) = p.voice else { return }
+    let grid = p.grid()
+    let share = ((x - grid.x) / std.f32.max(grid.w, 1.0)).to_f64()
+    let at = p.span.start + share * p.span.frames
+    let least = voice.rate() * VIEW_SECONDS_MIN
+    let all = std.f64.max(voice.length(), least)
+    p.span.frames = std.f64.clamp(p.span.frames / factor, least, all)
+    p.span.start = at - share * p.span.frames
+}
+
+/// Keeps the view on the audio and the keyboard.
+priv fn PitchEditor.clamp_view(mut p: PitchEditor) {
+    let .Some(voice) = p.voice else { return }
+    p.span.start = std.f64.clamp(p.span.start, 0.0, std.f64.max(voice.length() - p.span.frames, 0.0))
+    let highest = media.pitch.KEY_MAX + 1.0
+    p.span.top = std.f32.clamp(p.span.top, std.f32.min(p.grid().h / p.span.row, highest), highest)
+}
+
+/// Frames in a second.
+fn Voice.rate(v: Voice) -> f64 { std.num.max(v.doc.track.sample_rate, 1).to_f64() }
+
+/// Frames of the result.
+fn Voice.length(v: Voice) -> f64 { std.num.max(v.doc.out_frames(), 1).to_f64() }

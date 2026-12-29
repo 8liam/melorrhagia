@@ -1,13 +1,15 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the playlist, the piano roll, the channel rack and the mixer. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack and the mixer. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
 | `desk.blood` | the playlist and the piano roll side by side, their menus, and what is dragged between panels |
 | `app.blood` | the state of the window, its messages, opening and saving |
-| `desk.blood` | the docked editors, the open menu and what is dragged between panels |
+| `layout.blood` | the browser beside the desk, and what is dragged between panels |
+| `menus.blood` | the open menu |
+| `desk.blood` | the playlist behind the others, and the messages of the editors and the rack |
 | `floating.blood` | the panels that float, their order and who has the keyboard |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
@@ -89,7 +91,7 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet", and so do Edit pitch, Convert to MIDI, Consolidate, Edit automation and the search for a tempo in the playlist. The playlist and the piano roll share the window side by side, because floating panels are not ported. There is no menu bar, no recording and no MIDI input, and no autosave.
+- Commands whose panel is not ported say "Not available yet". Link to controller has no dialog yet, so its button in the automation editor only waits for a moved control. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input, and no autosave.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.

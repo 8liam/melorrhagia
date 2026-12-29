@@ -134,6 +134,8 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 
 | From | Panel | From | Panel |
 | --- | --- | --- | --- |
+| 10 | pitch editor | 20 | audio editor |
+| 30 | automation editor | | |
 | 100 | toolbar | 600 | mixer |
 | 200 | free | 700 | browser |
 | 300 | channel rack | 800 | performance |
@@ -239,7 +241,7 @@ if touch.press(e) { s.ask(.PlayStop) }
 A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
 
 - **Keys.** The app puts the table into `v.key`. The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
-- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. `App.menu_view` draws the one open menu, which `touch.menu` keeps, and gives the pick to the panel that the hundred of its canvas names. `editors.Editor.menu` is an example with submenus.
+- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas. `App.menu_view` draws it and gives the pick to its panel. `editors.Editor.menu` is an example with submenus.
 - **Dialogs.** The app draws a dialog last, over everything, and it is the only one that hears input. [unsaved.blood](../daw/app/unsaved.blood) is the example. A panel asks through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
 - **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app keeps `carried`, the payload and where the pointer is, and draws its name there. The panel under the pointer gets it with the `Up`: `Editor.drop(payload, at, s)`. A panel that starts a drag answers `carries()`. The playlist does that for its patterns, the browser is to do the same.
@@ -421,9 +423,9 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 | `cx.request_animation_frame` | `advance` returns true while something moves, and the canvas is `live` |
 | `cx.subscribe`, `cx.emit` | a message, or a return value of the function that handled the event |
 | `Tooltip` | `touch.tip_owner()` and `bloodkit.Tip` |
-| `PopupMenu`, `ContextMenu` | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control` |
+| `PopupMenu`, `ContextMenu` | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control`. A glyph before a label is `m.picture(bloodkit.picture_of(glyph))` |
 | `Dropdown` | an `Lcd` with `menu: true`, and `touch.drop_down(e)` |
-| `TextInput` | `v.field` with `theme.field(..)` |
+| `TextInput` | `v.field` with `theme.field(..)`, and three points of room around it for the glow of the focus |
 | `FloatingPanel` | `bloodkit.Panel` |
 | `uniform_list` | one canvas that paints the rows that show, see [Speed](#speed) |
 | `overflow_y_scroll` | `v.scroll` for boxes, an offset in the state for a canvas |

@@ -16,6 +16,14 @@ enum Wish {
     /// A new project from a template, which carries the date of now.
     Start(project.templates.BuiltinTemplate),
     RestartAudio,
+    /// Ask for folders to add to the browser.
+    PickFolders,
+    /// Ask where to write the audio of the audio editor.
+    SaveAudio,
+    /// Look which recent projects are still there.
+    LookForRecent,
+    /// Show a file in the file manager.
+    Reveal(str),
     /// The device under the engine failed.
     Recover(state.DeviceEvent),
 }
@@ -31,8 +39,18 @@ struct App {
     saving: Option<(state.Ticket, Option<Next>)> = .None
     opening: Option<state.Ticket> = .None
     wishes: Vec<Wish> = []
-    /// What is dragged from one panel to another, and where the pointer is.
-    carried: Option<(state.Dragged, [f32; 2])> = .None
+    /// The Convert to MIDI dialog.
+    to_midi: Option<MidiDialog> = .None
+    /// The dialog with the envelope of an automation clip.
+    automation: Option<editors.automation.AutomationEditor> = .None
+    /// What the rig does with clips just now.
+    clip_work: Vec<ClipWork> = []
+    /// Where each canvas lies, in the order they are drawn.
+    places: Vec<ui.CanvasSpot> = []
+    /// Files of another program fell here. The loop asks the window for their names.
+    fallen: Option<(f32, f32)> = .None
+    /// Where the pointer holds the edge of the browser.
+    grip: f32 = 0.0
     /// The window may close.
     done: bool = false
     /// `Revs.shown` when the view was built last.
@@ -43,7 +61,10 @@ struct App {
 
 fn App.new(move studio: state.Studio) -> App {
     let theme = bloodkit.Theme.of(theme_of(studio.settings.theme))
-    App { studio, theme }
+    let a = App { studio, theme }
+    a.studio.focus_panel(.Some(.Playlist))
+    a.panels.toolbar.keys = chords()
+    move a
 }
 
 fn seconds_now() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / NS_PER_SECOND }
@@ -59,20 +80,24 @@ fn theme_of(choice: core.ThemeChoice) -> bloodkit.ThemeChoice {
 }
 
 fn sent(e: bloodkit.Event) -> Msg { .Dialog(e) }
+fn chrome(e: bloodkit.Event) -> Msg { .Chrome(e) }
 
 impl ui.App<Msg> for App {
     fn draw(a: App, mut v: ui.View<Msg>) {
-        a.panels.keys(mut v)
-        for bound in KEYS { v.key(bound.key, bound.mods, .Command(bound.command)) }
+        // The first one to ask for a key gets it, so the keys of a panel come before those of the app.
+        a.panels.keys(mut v, a.studio)
+        for bound in KEYS { if bound.serves(std.os.target_os()) { v.key(bound.key, bound.mods, .Command(bound.command)) } }
         v.stack(ROOT_KEY, ui.Box.fill()) { mut v =>
-            v.col(PANELS_KEY, ui.Box.fill()) { mut v => a.panels.view(mut v, a.studio, a.touch, a.theme) }
+            a.layout(mut v)
             v.scope("rack settings", { move m => Msg.ChannelRack(m) }) { mut v => a.panels.rack.settings_view(mut v, a.studio, a.touch, a.theme) }
+            a.carried_view(mut v)
+            a.menu_view(mut v)
+            if a.to_midi is .Some(dialog) { dialog.view(mut v, a.touch, a.theme) }
+            a.automation_view(mut v)
             if a.touch.tip_owner() is .Some((at, _)) {
                 let window = ui.Size { w: v.width(), h: v.height() }
                 a.tip(at).view(mut v, a.touch, window, a.theme)
             }
-            if a.carried is .Some((_, at)) { a.carried_view(mut v, at) }
-            if a.touch.menu is .Some(_) { a.menu_view(mut v) }
             if a.asking is .Some(_) { unsaved_view(mut v, a.touch) }
         }
     }
@@ -81,29 +106,53 @@ impl ui.App<Msg> for App {
         match msg {
             .Command(command) => a.studio.ask(command)
             .Dialog(e) => a.answer(e, mut cmds)
+            .Chrome(e) => {
+                a.touch.hear(e, mut cmds, chrome)
+                if e.id.family == EDGE { a.move_edge(e) }
+            }
+            .Frame(e) => a.frame_heard(e, mut cmds)
+            .Menu(e) => a.menu_on(e, mut cmds)
             .Toolbar(m) => {
                 let own = ui.Cmds.new<toolbar.Msg>()
                 a.panels.toolbar.on(m, mut a.studio, mut a.touch, mut own)
-                pass_on(move own, mut cmds) { move m => .Toolbar(m) }
+                pass_on(move own, mut cmds, { move m => Msg.Toolbar(m) })
             }
             .ChannelRack(m) => a.rack_sent(m, mut cmds)
             .Mixer(m) => a.mixer_sent(m, mut cmds)
-            .Frame(e) => a.frame_heard(e, mut cmds)
-            .Menu(e) => a.menu_heard(e, mut cmds)
             .Playlist(m) => a.playlist_sent(m, mut cmds)
             .PianoRoll(m) => a.piano_sent(m, mut cmds)
+            .Performance(m) => {
+                if m is .Touch(e) && e.act is .Down { .. } { a.take_front(.Performance) }
+                let own = ui.Cmds.new<performance.Msg>()
+                a.panels.performance.on(m, mut a.studio, mut a.touch, mut own)
+                pass_on(move own, mut cmds, { move m => Msg.Performance(m) })
+            }
+            .Browser(m) => {
+                let own = ui.Cmds.new<browser.Msg>()
+                a.panels.browser.on(m, mut a.studio, mut a.touch, mut own)
+                pass_on(move own, mut cmds, { move m => Msg.Browser(m) })
+            }
+            .Pitch(m) => a.pitch_sent(m, mut cmds)
+            .Audio(m) => a.audio_sent(m, mut cmds)
+            .Automation(m) => a.automation_sent(m, mut cmds)
+            .ToMidi(e) => a.midi_heard(e, mut cmds)
         }
     }
 }
 
 impl bloodkit.Painter for App {
     fn paint(a: App, mut b: bloodkit.Brush, spot: ui.CanvasSpot) {
-        if spot.id.family == bloodkit.TIPS {
-            bloodkit.paint_tip(mut b, bloodkit.whole(spot), a.theme)
-        } else if spot.id.family == bloodkit.MENUS { a.menu_paint(mut b, spot) }
-            else if spot.id.family == bloodkit.PANELS { a.frame_paint(mut b, spot) }
-            else if spot.id.family >= DIALOG_FAMILIES { unsaved_paint(mut b, spot, a.touch, a.theme) }
-            else { a.panels.paint(mut b, spot, a.studio, a.touch, a.theme) }
+        match spot.id.family {
+            bloodkit.TIPS => bloodkit.paint_tip(mut b, bloodkit.whole(spot), a.theme)
+            bloodkit.MENUS => a.menu_paint(mut b, spot)
+            bloodkit.PANELS => a.frame_paint(mut b, spot)
+            bloodkit.ICONS => bloodkit.paint_icon(mut b, spot, a.theme)
+            EDGE => b.fill(0.0, 0.0, spot.at.w, spot.at.h, a.theme.background)
+            DIALOG_SHADE | DIALOG_FACE | DIALOG_BUTTON => unsaved_paint(mut b, spot, a.touch, a.theme)
+            _ => if a.automation is .Some(dialog) && editor_of(spot.id) == AUTOMATION {
+                dialog.paint(mut b, spot, a.studio, a.touch, a.theme)
+            } else { a.panels.paint(mut b, spot, a.studio, a.touch, a.theme) }
+        }
     }
 
     fn advance(mut a: App, now_ns: u64) -> bool {
@@ -111,6 +160,23 @@ impl bloodkit.Painter for App {
         let moved = live != a.live
         a.live = live
         a.panels.advance(a.studio, now_ns) || moved
+    }
+
+    fn placed(mut a: App, spots: [ui.CanvasSpot]) {
+        a.places.clear()
+        for spot in spots { a.places.push(spot) }
+        a.panels.placed(spots)
+    }
+
+    /// Files of another program that hang over the window or fall on it.
+    fn told(mut a: App, note: ui.NativeNote, _window: ui.Window) -> bool {
+        match note {
+            .Drag { x, y } => a.studio.carry(.Files([]), x, y)
+            .DragLeft => a.studio.stop_carrying()
+            .Drop { x, y } => a.fallen = .Some((x, y))
+            .Menu { .. } => return false
+        }
+        true
     }
 
     fn look(a: App) -> bloodkit.Look {
@@ -123,6 +189,7 @@ impl bloodkit.Painter for App {
 /// Carries out what was asked for and tells the news to whom they concern. True when the view has to be
 /// built again.
 fn App.settle(mut a: App) -> bool needs { std.Log } {
+    a.settle_drop()
     for command in a.studio.take_asked() { a.run(command) }
     for news in a.studio.take_news() { a.told(news) }
     let choice = theme_of(a.studio.settings.theme)
@@ -137,8 +204,15 @@ fn App.told(mut a: App, news: state.News) {
     match news {
         .Finished { ticket, failure } => a.finished(ticket, failure)
         .Device(event) => a.wishes.push(.Recover(event))
+        .PickFolders => a.wishes.push(.PickFolders)
+        .LookForRecent => a.wishes.push(.LookForRecent)
+        .Reveal(path) => a.wishes.push(.Reveal(path.clone()))
+        .OpenAutomation(id) => a.automation = .Some(editors.automation.AutomationEditor.open(id, a.studio))
+        .OpenProject(path) => a.request(.OpenRecent(path.clone()))
+        .ImportMidi(_) => a.studio.set_hint(NOT_YET)
         _ => {}
     }
+    a.clip_told(news)
     a.panel_told(news)
     a.panels.told(news, mut a.studio)
 }
