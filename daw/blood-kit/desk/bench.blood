@@ -1,0 +1,144 @@
+/// Measures frames without a window. The graphics card draws into a picture, and its time does not
+/// count: only the time this thread spends on a core does.
+namespace bloodkit.desk
+
+const FRAMES: u64 = 600
+const WARM: u64 = 60
+const FRAME_NS: u64 = 16_666_667
+/// Points of the wheel in one frame, and the frames before it turns back.
+const SCROLL: f32 = 24.0
+const SCROLL_TURN: u64 = 100
+/// Slower, or the song would leave the screen.
+const FAR_SCROLL: f32 = 1.0
+/// Shows about 300 bars, so nearly all clips of the visible tracks.
+const FAR_ZOOM: f32 = 0.35
+const ZOOM_STEP: f32 = 1.02
+const ZOOM_TURN: u64 = 60
+const ZOOM_X: f32 = 600.0
+const POINTER_X: f32 = 1300.0
+const POINTER_Y: f32 = 720.0
+/// `CLOCK_THREAD_CPUTIME_ID` of macOS: the time this thread has spent on a core.
+const THREAD_CLOCK: u32 = 16
+
+extern service Core {
+    fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+@derive(Copy, Eq)
+enum Phase { Play, Scroll, Zoom, Far, Roll, Knob, Idle }
+
+const PHASES: [Phase; 7] = [.Play, .Scroll, .Zoom, .Far, .Roll, .Knob, .Idle]
+
+fn Phase.name(phase: Phase) -> str {
+    match phase {
+        .Play => "meters and playhead"
+        .Scroll => "scroll the playlist"
+        .Zoom => "zoom at the pointer"
+        .Far => "scroll, zoomed far out"
+        .Roll => "scroll the piano roll"
+        .Knob => "turn a knob"
+        .Idle => "rest"
+    }
+}
+
+/// What the frames of a phase cost, in nanoseconds of this thread.
+struct Run {
+    times: Vec<u64>
+    allocs: Vec<u64>
+    walls: Vec<u64>
+    layouts: Vec<u64>
+    paints: Vec<u64>
+    /// Sprites in the last frame.
+    sprites: u64 = 0
+}
+
+/// One move of a phase before frame `i`.
+fn act(mut host: bloodkit.Host<Msg, Desk>, phase: Phase, i: u64) {
+    let forth: f32 = if i / SCROLL_TURN % 2 == 0 { 1.0 } else { -1.0 }
+    match phase {
+        .Scroll => host.input(.Wheel { x: POINTER_X, y: POINTER_Y, dy: SCROLL * 0.25 * forth, dx: SCROLL * forth, precise: true })
+        .Far => host.input(
+            .Wheel { x: POINTER_X, y: POINTER_Y, dy: FAR_SCROLL * 0.25 * forth, dx: FAR_SCROLL * forth, precise: true }
+        )
+        .Roll => host.input(.Wheel { x: POINTER_X, y: POINTER_Y, dy: 0.0, dx: SCROLL * forth, precise: true })
+        .Zoom => {
+            host.app.list.zoom_at(ZOOM_X, if i / ZOOM_TURN % 2 == 0 { ZOOM_STEP } else { 1.0 / ZOOM_STEP })
+            host.scene.invalidate()
+        }
+        .Knob => {
+            host.app.knobs[3] = std.f32.fract(i.to_f32() * 0.01)
+            host.scene.invalidate()
+        }
+        .Play | .Idle => {}
+    }
+}
+
+fn measure(mut host: bloodkit.Host<Msg, Desk>, phase: Phase) -> Run needs { ui.WindowHost, Core } {
+    host.app = Desk.demo(.Clot)
+    host.app.page = if phase is .Roll { .Roll } else { .Playlist }
+    host.app.playing = phase is .Play
+    // The content of the first measurements, so that numbers can be compared: a rack and a mixer, and
+    // no panel over the song that is zoomed out.
+    host.app.drop_panel(0)
+    if phase is .Far {
+        host.app.list.zoom = FAR_ZOOM
+        host.app.panels.clear()
+    }
+    host.scene.invalidate()
+    let run = Run {
+        times: Vec.with_capacity<u64>(FRAMES), allocs: Vec.with_capacity<u64>(FRAMES), walls: Vec.with_capacity<u64>(FRAMES)
+        layouts: Vec.with_capacity<u64>(FRAMES), paints: Vec.with_capacity<u64>(FRAMES)
+    }
+    for i in 0..WARM + FRAMES {
+        let before = std.perf.heap_allocs()
+        let wall = std.perf.now_ns()
+        let began = Core.clock_ns(THREAD_CLOCK)
+        act(mut host, phase, i)
+        host.input(.Tick { now_ns: host.scene.now_ns + FRAME_NS })
+        let drew = host.frame()
+        let spent = Core.clock_ns(THREAD_CLOCK) - began
+        let took = std.perf.now_ns() - wall
+        let allocs = std.perf.heap_allocs() - before
+        if i < WARM || !drew { continue }
+        run.times.push(spent)
+        run.allocs.push(allocs)
+        run.walls.push(took)
+        run.layouts.push(host.cost.layout)
+        run.paints.push(host.cost.paint)
+    }
+    run.sprites = host.stage.brush.out.images.len()
+    move run
+}
+
+/// A share of the way through the sorted counts, so 0.5 for the middle.
+fn percentile(counts: Vec<u64>, share: f32) -> u64 {
+    if counts.is_empty() { return 0 }
+    let sorted = counts.clone()
+    sorted.sort()
+    sorted[((sorted.len() - 1).to_f32() * share + 0.5).to_u64()]
+}
+
+/// Nanoseconds as milliseconds with three places.
+fn ms(ns: u64) -> str {
+    let micros = (ns + 500) / 1000
+    let rest = micros % 1000
+    "${micros / 1000}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+
+/// Runs every phase and prints a table in milliseconds.
+fn bench() -> bool needs { ui.WindowHost, Core, std.sys.Stdio } fails { bloodkit.KitError } {
+    let host = bloodkit.Host.open<Msg, Desk>(TITLE, WINDOW_W, WINDOW_H, .Headless { scale: .Retina2x }, Desk.demo(.Clot))?
+    defer host.window.close()
+    std.sys.Stdio.eprintln(
+        "| Phase | Frames | p50 | p95 | p99 | max | Layout, wall p50 | Paint, wall p50 | Whole frame, wall p50 | Allocations p50 / max | Sprites |"
+    )
+    std.sys.Stdio.eprintln("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for phase in PHASES {
+        let run = measure(mut host, phase)
+        let line = "| ${phase.name()} | ${run.times.len()} |"
+        for share in [0.5f32, 0.95, 0.99, 1.0] { line = "$line ${ms(percentile(run.times, share))} |" }
+        line = "$line ${ms(percentile(run.layouts, 0.5))} | ${ms(percentile(run.paints, 0.5))} | ${ms(percentile(run.walls, 0.5))} |"
+        std.sys.Stdio.eprintln("$line ${percentile(run.allocs, 0.5)} / ${percentile(run.allocs, 1.0)} | ${run.sprites} |")
+    }
+    true
+}
