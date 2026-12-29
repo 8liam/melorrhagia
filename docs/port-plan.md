@@ -12,18 +12,19 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | serde, serde_json | `daw/serde` | Done for the shapes in use so far. Flattened, untagged and content-tagged types are written by hand |
 | `crates/plugin/src/{param,state,registry,processor,chain}` | `daw/plugin` | Done |
 | `builtin/dsp` | `daw/plugin/dsp` | Done. `gain_tap` and `pitch_cell` are values a processor reports, see `daw/plugin/live.blood` |
-| `builtin/{effect,segments,factory,metered}.rs`, `instrument`, `sample_kit` | `daw/plugin/kit`, `daw/plugin/builtins` | Done, except reading sample files (`reference`, `load`, `BlobController`), which needs B15 |
+| `builtin/{effect,segments,factory,metered}.rs`, `instrument`, `sample_kit` | `daw/plugin/kit`, `daw/plugin/builtins` | Done. What reads sample files is `daw/plugin/files` |
 | `builtin/dynamics_kit` | `daw/plugin/dynamics`, the oversampler in `daw/plugin/dsp` | Done |
 | `builtin/display` | `daw/plugin/display` | Done |
 | `crates/plugin/src/{layout,visual}` | `daw/plugin/{layout,visual}` | Done |
-| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B2 and B3 |
+| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players is in `daw/plugin/files`, without a filament yet (B2) |
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
+| `builtin/{sampler,pads,slicer,drums,kick}` | `daw/plugin/{sampler,pads,slicer,drums,kick}`, `daw/plugin/files` | Done. `plugin.files` reads and decodes the files a saved processor names, no host calls it yet |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
-| Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
+| Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
@@ -64,6 +65,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | The device driver for C2 | `port/audio-io` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
 | B4 | `port/reverbs` |
+| B3, B10 | `port/instruments-a` |
 
 ## Order
 
@@ -127,7 +129,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 |---|---|---:|---:|
 | B1 | multiband, limiter, maximizer, compressor (done), deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
 | B2 | filter, eq, filament | 5,874 | 45 |
-| B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
+| B3 | sampler, pads, slicer, drums, kick (done) | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
 | B5 | prism | 6,532 | 49 |
 | B6 | wavetable with its file reader, xenology | 7,348 | 45 |

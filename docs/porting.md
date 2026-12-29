@@ -48,6 +48,7 @@ daw/plugin/layout     editor layouts and their pictures (package layout)
 daw/plugin/display    curves the effect pictures share (package display)
 daw/plugin/<family>   one processor (package plugin.<family>)
 daw/plugin/builtins   every processor in one enum, and the catalog
+daw/plugin/files      reads the audio files processors play and makes them (package plugin.files)
 daw/core              the project model, every edit with its inverse, musical time
 daw/media             reading and writing audio files, the peak cache, audio editor sessions
 daw/media/signal      resampling, stretching, peaks, loudness (package media.signal)
@@ -237,11 +238,16 @@ Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the
 
 | Processor, defaults | Rust, ns per frame | Blood |
 |---|---:|---:|
+| Bass Drum | 10.6 | 24.4 |
 | Compressor | 6.1 | 10.5 |
 | Convolver | 64.7 | 74.0 |
 | Delay | 5.8 | 5.3 |
+| Drum Pads, four struck | 15.2 | 15.8 |
+| Drum Synth, four struck | 26.3 | 43.8 |
+| Loop Slicer, four slices | 16.7 | 14.7 |
 | Plate | 36.3 | 35.4 |
 | Reverb | 34.5 | 30.4 |
+| Sampler, four notes | 15.2 | 15.6 |
 | Shimmer | 92.7 | 97.1 |
 | Synth, four notes | 13.9 | 14.7 |
 | Soft Clipper | 21.1 | 25.8 |
@@ -284,8 +290,13 @@ Results so far:
 | Compressor | -144.5 dBFS, from `pow(10, x)` |
 | Convolver | -128.9 dBFS, from the `f32` transform of `realfft`; `dsp.Fft` counts in `f64` |
 | Delay | bit equal, except one old project at -93.7 dBFS |
+| Drum Pads | bit equal |
+| Drum Synth | bit equal |
+| Bass Drum | bit equal |
+| Loop Slicer | bit equal, except where a slice goes through the formant warp: -102.0 dBFS |
 | Plate | bit equal |
 | Reverb | -134.3 dBFS, from `sin_cos` and `tanh` |
+| Sampler | bit equal |
 | Shimmer | -124.8 dBFS, from `tanh` |
 | Soft Clipper | -126.4 dBFS, from `tanh` |
 | Spring | bit equal |
@@ -300,11 +311,12 @@ Aim for bit equality. When a case is not equal, find the first frame that differ
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Six cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves.
+Nine cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
+- Three slicer cases go through that warp and reach -115.4, -102.0 and -118.2 dBFS. One step on every sample of the loop moves Rust's own output by -109.2, -100.0 and -114.9 dBFS.
 
 The media report asks for equal bits and names a limit where the maths does not allow that:
 
@@ -364,9 +376,29 @@ Several families are ported at once, and all of them touch the three files of st
 
 Not there yet:
 
-- Reading sample files. `reference`, `load` and `BlobController` of `sample_kit` need the decoder (B15), and the first family that plays files ports them. Playback itself is `kit.Playhead`.
-- Handing decoded files to a processor in general. The convolver takes its impulse through `plugin.builtins.instantiate_with_file`, and `instantiate` fails when its blob names a file. The sample players may need a wider form.
 - Presets, task B14. Leave out the tests that count them and say so in the test file.
+
+### Processors that play files
+
+A processor never opens a file. It says which files its state names, and whoever may read files hands them over decoded. [The sampler](../daw/plugin/sampler/sampler.blood) is the short example, [the pads](../daw/plugin/pads/pads.blood) the one with many files.
+
+1. `new(..)` takes `kit.Sample` values, one or two channels at the rate of the file. `sample.view_of()` gives both sides as a `plugin.Stereo`, `sample.overview(columns)` the peaks for the editor. `kit.Playhead` plays one through once.
+2. `file_of(blob)`, or `files_of(blob)`, returns the references in the state: `pack:/` or an absolute path.
+3. `restored(blob, mut files)` takes each with `kit.take_file(mut files, reference)`. A file that could not be read arrives with its reason. Rust decides what happens then: the sampler cannot be made, a pad stays silent. A file that the host never looked for is always an error.
+4. In `daw/plugin/builtins/catalog.blood` the family gets an arm in `files_of` and one in `built`, besides its `Entry`.
+5. Tests with made-up samples stay in the family. Those with real files go to `daw/plugin/files`, which may read them.
+6. If the defaults play nothing, give the golden cases a state in `crates/project/examples/goldens/players.rs`. A case takes a `blob` as text. Settings at their lowest and highest are often silent too, so look at the last column of the report, the golden peak.
+
+A host makes every processor through `plugin.files`, which does the whole job:
+
+```blood
+let packs = library.packs.root(std.sys.Process.self_path()?)
+let instance = plugin.files.instantiate(config, packs, setup)?
+```
+
+It asks `plugin.builtins.files_of(config)` for the references, decodes each with `plugin.files.load`, and calls `plugin.builtins.instantiate_with_files`. The convolver's impulse goes the same way. A host that decodes on several threads, or keeps files between two calls, does those three steps itself. No host calls it yet: the engine (C1, C2) and the app will, on the UI thread or a worker. To save a file that the user picked, turn its path into `plugin.files.reference(path, packs)`. `Instance.blob` is the state to save and `Instance.overview` what the sample display draws.
+
+Two things differ from Rust. The sampler's default sound is compiled into the Rust program. Blood has no way to embed a file, so an empty state names `pack:/Instruments/Synth/Lead - Soft [A3].wav`, and the sampler cannot be made without the packs. And pads that play the same file share one copy, where Rust decodes it for every layer. Two processors with the same file each hold a copy, as in Rust: `std.sync.Shared` is linear and would make every type around a processor linear too.
 
 ## Build time
 
