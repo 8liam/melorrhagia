@@ -15,6 +15,7 @@ mod kit;
 mod legacy;
 mod maths;
 mod media;
+mod players;
 mod project;
 mod random;
 

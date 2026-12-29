@@ -1,0 +1,354 @@
+/// The Loop Slicer processor. The loop is read and decoded before it is made, never on the audio
+/// thread.
+namespace plugin.slicer
+
+@derive(Copy, Default)
+struct SliceVoice {
+    head: SliceReader
+    /// Index of the slice, for its envelope.
+    slice: u64 = 0
+    /// Its cut group, 0 for none.
+    group: f64 = 0.0
+    left: f64 = 0.0
+    right: f64 = 0.0
+    /// Formant warp of the voice's own `dsp.FormantWarp`, or `.None` to play the
+    /// slice as read.
+    warp: Option<f64> = .None
+    /// Frames still to flush out of the warp once the slice has ended.
+    tail: u64 = 0
+}
+
+/// Source frames of a slice, `end` excluded.
+@derive(Copy)
+struct Region {
+    first: u64
+    end: u64
+}
+
+/// What a key plays: a slice, and its repitch in semitones.
+@derive(Copy)
+struct KeyTarget {
+    slice: u64
+    semitones: f64
+}
+
+pub struct Slicer {
+    /// Silent without one.
+    priv audio: Option<kit.Sample>
+    priv regions: Vec<Region>
+    /// What each key plays, by its distance from the base key plus `MAX_KEY`.
+    priv keys: Vec<Option<KeyTarget>>
+    priv params: Vec<f64>
+    priv limits: Vec<plugin.ParamDescriptor>
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv voices: kit.Voices<SliceVoice>
+    /// One formant warp per voice, allocated in `prepare`.
+    priv warps: Vec<dsp.FormantWarp> = []
+}
+
+/// A slicer that plays the slices of `cut` from `audio`. Silent without either.
+pub fn new(move audio: Option<kit.Sample>, cut: Option<SlicerLoop>) -> Slicer {
+    let limits = params()
+    let regions = regions_of(audio, cut)
+    Slicer {
+        keys: key_table(cut, regions.len()),
+        audio,
+        regions,
+        params: [param.default for param in limits],
+        limits,
+        voices: kit.Voices.new(),
+    }
+}
+
+/// The loop file of the state in `blob`. `.None` for an empty slicer.
+pub fn file_of(blob: plugin.StateBlob) -> Option<str> fails { plugin.PluginError } {
+    if loop_of(blob)? is .Some(cut) { .Some(cut.path.clone()) } else { .None }
+}
+
+/// The slicer a project saved in `blob`, with its loop taken from `files`. A file that could not be
+/// read leaves it silent. One the host never looked for is an error: the project would play without
+/// its loop, and nobody would know why.
+pub fn restored(blob: plugin.StateBlob, mut files: Vec<kit.SampleFile>) -> Slicer fails { plugin.PluginError } {
+    let .Some(cut) = loop_of(blob)? else { return new(.None, .None) }
+    // Rust plays nothing for a loop without a name.
+    if cut.path.is_empty() { return new(.None, .Some(cut)) }
+    let .Some(file) = kit.take_file(mut files, cut.path) else {
+        fail plugin.PluginError.CreateFailed {
+            id: plugin.ProcessorId.new(plugin.SLICER_ID),
+            reason: "${cut.path}: the loop file is not loaded",
+        }
+    }
+    new(std.Result.ok(move file.sample), .Some(cut))
+}
+
+priv fn loop_of(blob: plugin.StateBlob) -> Option<SlicerLoop> fails { plugin.PluginError } {
+    if blob.is_empty() { return .None }
+    .Some(SlicerLoop.from_blob(blob) ?? fail plugin.PluginError.InvalidState {
+        id: plugin.ProcessorId.new(plugin.SLICER_ID),
+        reason: "expected a loop slicer JSON blob",
+    })
+}
+
+priv fn regions_of(audio: Option<kit.Sample>, cut: Option<SlicerLoop>) -> Vec<Region> {
+    let .Some(sample) = audio else { return [] }
+    let .Some(slices) = cut else { return [] }
+    // The decoder keeps the file's rate, so this scale is 1 unless
+    // the file changed since it was sliced.
+    let scale = sample.rate / slices.sample_rate.to_f64()
+    let regions: Vec<Region> = []
+    for index in 0..slices.starts.len() {
+        let first = scaled(slices.starts[index], scale, sample.len())
+        let end = scaled(slices.slice_end(index), scale, sample.len())
+        if end > first { regions.push(Region { first, end }) }
+    }
+    regions
+}
+
+priv fn scaled(at: u64, scale: f64, length: u64) -> u64 { std.num.min((at.to_f64() * scale).round().to_u64(), length) }
+
+/// What each key plays: the key map of `cut`, or `slices` slices on
+/// consecutive keys from the base key.
+priv fn key_table(cut: Option<SlicerLoop>, slices: u64) -> Vec<Option<KeyTarget>> {
+    let table: Vec<Option<KeyTarget>> = Vec.filled((2 * MAX_KEY + 1).to_u64(), .None)
+    if cut is .Some(mapped) && !mapped.keys.is_empty() {
+        for key in mapped.keys {
+            let at = key.offset.to_i32() + MAX_KEY
+            if at < 0 { continue }
+            let semitones = key.cents.to_f64() / CENTS_PER_SEMITONE
+            table[at.to_u64()] = .Some(KeyTarget { slice: key.slice.to_u64(), semitones })
+        }
+        return table
+    }
+    let first = MAX_KEY.to_u64()
+    for slice in 0..std.num.min(slices, table.len() - first) {
+        table[first + slice] = .Some(KeyTarget { slice, semitones: 0.0 })
+    }
+    table
+}
+
+/// Peaks of the loop for the editor's display.
+pub fn Slicer.overview(p: Slicer) -> Option<Vec<f32>> {
+    if p.audio is .Some(audio) { .Some(audio.overview(OVERVIEW_COLUMNS)) } else { .None }
+}
+
+/// The value of the parameter `id`.
+@inline
+priv fn Slicer.of(p: Slicer, id: plugin.ParamId) -> f64 { p.params[id.raw.to_u64()] }
+
+/// What `key` plays with the current base key.
+priv fn Slicer.target(p: Slicer, key: u8) -> Option<KeyTarget> {
+    let at = key.to_i32() - p.of(BASE_KEY).to_i32() + MAX_KEY
+    if at < 0 || at.to_u64() >= p.keys.len() { return .None }
+    let target = p.keys[at.to_u64()]?
+    if target.slice < p.regions.len() { .Some(target) } else { .None }
+}
+
+priv fn Slicer.note_on(mut p: Slicer, note: plugin.NoteEvent) {
+    let source = if p.audio is .Some(audio) { audio.rate } else { return }
+    let .Some(target) = p.target(note.key) else { return }
+    let slice = target.slice
+    // A grouped slice cuts its own group; Cut Itself makes one more group
+    // of every slice outside the groups.
+    let group = p.of(shape_id(slice, CUT_GROUP))
+    if group > 0.0 || p.params[CUT] > 0.0 { p.cut_group(group) }
+    let direction = if p.of(main_id(slice, REVERSE)) > 0.0 { -1.0 } else { 1.0 }
+    // The slice's fine tune plus the note's own fine pitch.
+    let cents = p.of(chop_id(slice, FINE)) + note.fine_pitch.to_f64()
+    let fine = cents / CENTS_PER_SEMITONE
+    let pitch = kit.ratio(p.of(main_id(slice, PITCH)) + target.semitones + fine)
+    let gain = p.of(main_id(slice, GAIN)) * note.velocity.clamp(0.0, 1.0).to_f64()
+    let (left, right) = kit.balance(p.of(main_id(slice, PAN)))
+    // Resampling moves the formants with the pitch; chop mode moves them
+    // back, and the formant shift moves them on from there.
+    let kept = if p.of(CHOP_MODE) > 0.0 { pitch } else { 1.0 }
+    let warp = kept / kit.ratio(p.of(chop_id(slice, FORMANT)))
+    let span = SliceSpan {
+        first: p.regions[slice].first,
+        end: p.regions[slice].end,
+        step: direction * source / p.rate * pitch,
+        stretch: p.of(shape_id(slice, STRETCH)),
+        fade_out_ms: p.of(fade_id(slice)),
+    }
+    let at = p.voices.start(note, VOICES)
+    p.voices.slots[at].data = SliceVoice {
+        head: SliceReader.start(span, p.rate),
+        slice,
+        group,
+        left: left * gain,
+        right: right * gain,
+    }
+    if (warp - 1.0).abs() > WARP_UNITY && at < p.warps.len() { p.fill_warp(at, warp) }
+}
+
+/// Fades every voice of `group` out.
+priv fn Slicer.cut_group(mut p: Slicer, group: f64) {
+    let fade = kit.CUT_FADE_MS * 0.001 * p.rate
+    for i in 0..p.voices.slots.len() {
+        if p.voices.slots[i].data.group == group { p.voices.slots[i].data.head.cut(fade) }
+    }
+}
+
+/// Turns the formant warp of voice `at` on and fills its latency from the slice, so its output lines
+/// up with the note.
+priv fn Slicer.fill_warp(mut p: Slicer, at: u64, warp: f64) {
+    let .Some(audio) = p.audio else { return }
+    p.warps[at].reset()
+    let latency = p.warps[at].latency()
+    let voice = p.voices.slots[at].data
+    voice.warp = .Some(warp)
+    voice.tail = latency
+    for _ in 0..latency { let _ = voice.next_warped(mut p.warps[at], audio.view_of(), warp) }
+    p.voices.slots[at].data = voice
+}
+
+/// The next frame through the formant warp, which is `latency` frames behind and flushed with silence
+/// at the end.
+priv fn SliceVoice.next_warped(
+    mut voice: SliceVoice,
+    mut formants: dsp.FormantWarp,
+    audio: plugin.Stereo,
+    warp: f64,
+) -> Option<(f64, f64)> {
+    let input = (0.0f32, 0.0f32)
+    if voice.head.read(audio) is .Some(frame) {
+        input = (frame.0.to_f32(), frame.1.to_f32())
+    } else {
+        if voice.tail == 0 { return .None }
+        voice.tail -= 1
+    }
+    let (left, right) = formants.tick(input.0, input.1, warp)
+    .Some((left.to_f64(), right.to_f64()))
+}
+
+/// The envelope of `slice`: its own times, or the loop's where they are 0.
+priv fn Slicer.envelope(p: Slicer, slice: u64) -> kit.Adsr {
+    let own_attack = p.of(shape_id(slice, SLICE_ATTACK))
+    let own_release = p.of(shape_id(slice, SLICE_RELEASE))
+    let attack = if own_attack > 0.0 { own_attack } else { p.params[ATTACK] }
+    let release = if own_release > 0.0 { own_release } else { p.params[RELEASE] }
+    kit.Adsr.new(attack.max(MIN_ATTACK_MS), 1.0, 1.0, release, p.rate)
+}
+
+impl kit.Segmented for Slicer {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.note_on(note),
+            .NoteOff(note) => p.voices.release(note),
+            .AllNotesOff => p.voices.release_all(),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .PitchBend { .. } | .NoteExpression(_) => {}
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let .Some(audio) = p.audio else { return }
+        let level = p.params[LEVEL]
+        for i in 0..p.voices.slots.len() {
+            if !p.voices.slots[i].amp.active() { continue }
+            let adsr = p.envelope(p.voices.slots[i].data.slice)
+            if p.voices.slots[i].data.warp is .Some(warp) {
+                add_warped(
+                    mut p.voices.slots[i],
+                    mut p.warps[i],
+                    audio.view_of(),
+                    Sound { adsr, level, warp },
+                    mut left,
+                    mut right,
+                )
+            } else {
+                let sound = Sound { adsr, level, warp: 1.0 }
+                add_voice(mut p.voices.slots[i], audio.view_of(), sound, mut left, mut right)
+            }
+        }
+        for n in 0..left.len() {
+            left[n] = kit.output(left[n].to_f64())
+            right[n] = kit.output(right[n].to_f64())
+        }
+    }
+}
+
+/// How one voice sounds in this block.
+@derive(Copy)
+struct Sound {
+    adsr: kit.Adsr
+    level: f64
+    warp: f64
+}
+
+/// Adds a voice that plays its slice as read.
+priv fn add_voice(
+    mut slot: kit.Slot<SliceVoice>,
+    audio: plugin.Stereo,
+    sound: Sound,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let head = slot.data.head
+    let amp = slot.amp
+    let (near, far) = (slot.data.left, slot.data.right)
+    for n in 0..left.len() {
+        if !amp.active() { break }
+        let .Some(frame) = head.read(audio) else {
+            amp = kit.Envelope.new()
+            break
+        }
+        let gain = amp.next(sound.adsr) * sound.level
+        left[n] += (frame.0 * near * gain).to_f32()
+        right[n] += (frame.1 * far * gain).to_f32()
+    }
+    slot.data.head = head
+    slot.amp = amp
+}
+
+/// `add_voice` through the voice's formant warp.
+priv fn add_warped(
+    mut slot: kit.Slot<SliceVoice>,
+    mut formants: dsp.FormantWarp,
+    audio: plugin.Stereo,
+    sound: Sound,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let voice = slot.data
+    let amp = slot.amp
+    for n in 0..left.len() {
+        if !amp.active() { break }
+        let .Some(frame) = voice.next_warped(mut formants, audio, sound.warp) else {
+            amp = kit.Envelope.new()
+            break
+        }
+        let gain = amp.next(sound.adsr) * sound.level
+        left[n] += (frame.0 * voice.left * gain).to_f32()
+        right[n] += (frame.1 * voice.right * gain).to_f32()
+    }
+    slot.data = voice
+    slot.amp = amp
+}
+
+impl plugin.Processor for Slicer {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        let rate = std.num.max(setup.sample_rate, 1).to_f64()
+        if rate != p.rate || p.warps.is_empty() {
+            p.warps.clear()
+            for _ in 0..VOICES {
+                let warp = dsp.FormantWarp.new()
+                warp.allocate(rate)
+                p.warps.push(warp)
+            }
+        }
+        p.rate = rate
+    }
+
+    fn reset(mut p: Self) { p.voices.reset() }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        let at = id.raw.to_u64()
+        if at < p.params.len() { p.params[at] = p.limits[at].clamp(value) }
+    }
+}

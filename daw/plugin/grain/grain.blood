@@ -1,0 +1,269 @@
+/// The Grain Cloud processor. Reading and decoding the file finishes before it is made, on the UI
+/// thread, never on the audio thread.
+namespace plugin.grain
+
+pub struct GrainCloud {
+    /// Silent without one.
+    priv sample: Option<kit.Sample>
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    /// Always `VOICES` long.
+    priv clouds: Vec<Cloud>
+    /// Always `GRAINS` long.
+    priv grains: Vec<Grain>
+    /// Grains from here on are all idle.
+    priv used: u64 = 0
+    priv age: u64 = 0
+    priv noise: kit.Noise = kit.Noise.new()
+    /// Pitch bend in semitones.
+    priv bend: f64 = 0.0
+}
+
+/// One held note.
+@derive(Copy)
+struct Cloud {
+    note: Option<plugin.NoteEvent> = .None
+    envelope: kit.Envelope = kit.Envelope.new()
+    age: u64 = 0
+    /// Frames until the next grain.
+    timer: f64 = 0.0
+    /// Scan offset as a fraction of the sample.
+    scan: f64 = 0.0
+    velocity: f64 = 0.0
+    /// This frame's envelope level.
+    level: f64 = 0.0
+}
+
+@derive(Copy)
+struct Grain {
+    active: bool = false
+    cloud: u64 = 0
+    /// Read position in sample frames.
+    position: f64 = 0.0
+    /// Sample frames per output frame; negative plays backwards.
+    step: f64 = 0.0
+    age: f64 = 0.0
+    length: f64 = 0.0
+    left_gain: f64 = 0.0
+    right_gain: f64 = 0.0
+}
+
+pub fn info() -> plugin.ProcessorInfo { kit.instrument_info(plugin.GRAIN_ID, NAME) }
+pub fn params() -> Vec<plugin.ParamDescriptor> { kit.descriptors(SPECS) }
+
+/// A cloud that plays `sample`.
+pub fn new(move sample: Option<kit.Sample>) -> GrainCloud {
+    GrainCloud {
+        sample,
+        params: kit.defaults(SPECS),
+        clouds: Vec.filled(VOICES, Cloud {}),
+        grains: Vec.filled(GRAINS, Grain {}),
+    }
+}
+
+/// The file the state in `blob` plays: a path or a `pack:/` reference.
+pub fn file_of(blob: plugin.StateBlob) -> str fails { plugin.PluginError } { plugin.sampler.file_of(blob)? }
+
+/// The cloud a project saved in `blob`, with its file taken from `files`. Fails without the file.
+pub fn restored(blob: plugin.StateBlob, mut files: Vec<kit.SampleFile>) -> GrainCloud fails { plugin.PluginError } {
+    new(.Some(plugin.sampler.loaded(blob, mut files)?))
+}
+
+/// Peaks of the sample for the editor's display.
+pub fn GrainCloud.overview(p: GrainCloud) -> Option<Vec<f32>> {
+    if p.sample is .Some(sample) { .Some(sample.overview(plugin.sampler.OVERVIEW_COLUMNS)) } else { .None }
+}
+
+/// Whether this cloud is a better one to take than `other`.
+priv fn Cloud.frees_before(cloud: Cloud, other: Cloud) -> bool {
+    if cloud.envelope.active() != other.envelope.active() { return !cloud.envelope.active() }
+    if cloud.envelope.released() != other.envelope.released() { return cloud.envelope.released() }
+    cloud.age < other.age
+}
+
+priv fn GrainCloud.start(mut p: GrainCloud, note: plugin.NoteEvent) {
+    let best = 0
+    for i in 1..std.num.clamp(p.params[POLYPHONY].to_u64(), 1, VOICES) {
+        if p.clouds[i].frees_before(p.clouds[best]) { best = i }
+    }
+    p.age = p.age.saturating_add(1)
+    for i in 0..GRAINS {
+        if p.grains[i].cloud == best { p.grains[i].active = false }
+    }
+    let envelope = kit.Envelope.new()
+    envelope.trigger()
+    p.clouds[best] =
+        Cloud { note: .Some(note), envelope, age: p.age, velocity: note.velocity.clamp(0.0, 1.0).to_f64() }
+}
+
+/// Releases the clouds of the note that `end` ends, or every cloud.
+priv fn GrainCloud.release(mut p: GrainCloud, end: Option<plugin.NoteEvent>) {
+    for i in 0..VOICES {
+        if end is .Some(off) && !(p.clouds[i].note is .Some(start) && start.is_ended_by(off)) { continue }
+        p.clouds[i].envelope.release()
+    }
+}
+
+/// The first idle grain. The slots below `used` are the only ones that can be busy.
+priv fn GrainCloud.free_grain(p: GrainCloud) -> Option<u64> {
+    for i in 0..p.used {
+        if !p.grains[i].active { return .Some(i) }
+    }
+    if p.used < GRAINS { .Some(p.used) } else { .None }
+}
+
+/// What a segment reads from the parameters.
+@derive(Copy)
+struct Spray {
+    adsr: kit.Adsr
+    /// Frames of one grain.
+    length: f64
+    /// Frames between grains, before the jitter.
+    interval: f64
+    jitter: f64
+    /// How much of the sample the scan crosses per frame.
+    scan: f64
+    /// The rate of the sample.
+    source: f64
+    frames: u64
+}
+
+/// Starts a grain of cloud `at`, unless every grain is busy.
+priv fn GrainCloud.spawn(mut p: GrainCloud, at: u64, spray: Spray) {
+    let .Some(slot) = p.free_grain() else { return }
+    let .Some(note) = p.clouds[at].note else { return }
+    let jitter = p.noise.next() * 0.5 * p.params[SPREAD]
+    let start = (p.params[POSITION] + p.clouds[at].scan + jitter).rem_euclid(1.0)
+    let semitones = note.pitch() - p.params[ROOT] + p.params[PITCH] + p.bend + p.noise.next() * p.params[PITCH_SPREAD]
+    let step = kit.ratio(semitones) * spray.source / p.rate
+    if 0.5 + 0.5 * p.noise.next() < p.params[REVERSE] { step = -step }
+    let (left_gain, right_gain) = pan_gains(p.noise.next() * p.params[STEREO])
+    p.grains[slot] = Grain {
+        active: true,
+        cloud: at,
+        position: start * (spray.frames.to_f64() - 1.0),
+        step,
+        length: spray.length,
+        left_gain,
+        right_gain,
+    }
+    p.used = std.num.max(p.used, slot + 1)
+}
+
+/// Equal power gains for `pan`, -1 (left) to 1 (right). Both are 1 in the middle. Grain Haze shares it.
+pub fn pan_gains(pan: f64) -> (f64, f64) {
+    let angle = (pan + 1.0) * std.f64.PI / 4.0
+    (angle.cos() * SQRT_2, angle.sin() * SQRT_2)
+}
+
+/// `position` in a ring of `length`.
+@inline
+pub fn wrapped(position: f64, length: f64) -> f64 {
+    if position >= 0.0 && position < length { position } else { position.rem_euclid(length) }
+}
+
+/// Moves every cloud on by a frame and starts the grains that are due.
+priv fn GrainCloud.advance(mut p: GrainCloud, spray: Spray) {
+    for i in 0..VOICES {
+        if p.clouds[i].note.is_none() { continue }
+        p.clouds[i].level = p.clouds[i].envelope.next(spray.adsr) * p.clouds[i].velocity
+        if !p.clouds[i].envelope.active() {
+            p.clouds[i].note = .None
+            for grain in 0..p.used {
+                if p.grains[grain].cloud == i { p.grains[grain].active = false }
+            }
+            continue
+        }
+        p.clouds[i].scan = wrapped(p.clouds[i].scan + spray.scan, 1.0)
+        p.clouds[i].timer -= 1.0
+        if p.clouds[i].timer <= 0.0 && !p.clouds[i].envelope.released() {
+            let jitter = 1.0 + spray.jitter * p.noise.next()
+            p.clouds[i].timer += spray.interval * jitter.max(0.05)
+            p.spawn(i, spray)
+        }
+    }
+    while p.used > 0 && !p.grains[p.used - 1].active { p.used -= 1 }
+}
+
+/// The next frame of every grain together.
+@inline
+priv fn mixed(mut grains: [Grain], clouds: [Cloud], sample: plugin.Stereo, shape: u64, gain: f64) -> (f64, f64) {
+    let (left, right) = (0.0f64, 0.0f64)
+    let length = sample.left.len()
+    let span = length.to_f64()
+    for i in 0..grains.len() {
+        let grain = grains[i]
+        if !grain.active { continue }
+        let level = window(shape, grain.age / grain.length) * clouds[grain.cloud].level * gain
+        let position = wrapped(grain.position, span)
+        let index = std.num.min(position.to_u64(), length - 1)
+        let next = if index + 1 < length { index + 1 } else { 0 }
+        let fraction = position - index.to_f64()
+        let (near, far) = (sample.left[index].to_f64(), sample.right[index].to_f64())
+        left += (near + (sample.left[next].to_f64() - near) * fraction) * level * grain.left_gain
+        right += (far + (sample.right[next].to_f64() - far) * fraction) * level * grain.right_gain
+        let age = grain.age + 1.0
+        grains[i].age = age
+        grains[i].position = grain.position + grain.step
+        if age >= grain.length { grains[i].active = false }
+    }
+    (left, right)
+}
+
+impl kit.Segmented for GrainCloud {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.start(note),
+            .NoteOff(note) => p.release(.Some(note)),
+            .AllNotesOff => p.release(.None),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(_) => {}
+            .PitchBend { value, .. } => p.bend = kit.bend_semitones(value),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (rate, frames) = if p.sample is .Some(sample) { (sample.rate, sample.len()) } else {
+            std.slice.fill(mut left, 0.0)
+            std.slice.fill(mut right, 0.0)
+            return
+        }
+        let (size, density) = (p.params[SIZE], p.params[DENSITY])
+        let spray = Spray {
+            adsr: .new(p.params[ATTACK], p.params[DECAY], p.params[SUSTAIN], p.params[RELEASE], p.rate),
+            length: (size * 0.001 * p.rate).max(2.0),
+            interval: p.rate / density,
+            jitter: p.params[SPRAY],
+            scan: p.params[SCAN] * rate / p.rate / frames.to_f64(),
+            source: rate,
+            frames,
+        }
+        let gain = p.params[LEVEL] / (density * size * 0.001).max(1.0).sqrt()
+        let shape = p.params[WINDOW].to_u64()
+        for n in 0..left.len() {
+            p.advance(spray)
+            let .Some(sample) = p.sample else { return }
+            let (near, far) = mixed(mut p.grains[..p.used], p.clouds, sample.view_of(), shape, gain)
+            left[n] = kit.output(near)
+            right[n] = kit.output(far)
+        }
+    }
+}
+
+impl plugin.Processor for GrainCloud {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) { p.rate = std.num.max(setup.sample_rate, 1).to_f64() }
+
+    fn reset(mut p: Self) {
+        for i in 0..VOICES { p.clouds[i] = Cloud {} }
+        for i in 0..GRAINS { p.grains[i] = Grain {} }
+        p.used = 0
+        p.bend = 0.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) { kit.set(SPECS, mut p.params[..], id, value) }
+}

@@ -1,0 +1,164 @@
+/// Waveform similarity overlap-add over one slice. Two grains cross-fade
+/// over each hop. The newer grain starts near where the slice should be by
+/// now, shifted to where it best continues the older one, so the pitch stays
+/// and the grains do not cancel. The first hop is the slice as recorded, so
+/// its attack stays sharp and on time.
+namespace plugin.slicer
+
+/// What a slice plays: a region of the sample, how fast, and how stretched.
+@derive(Copy, Default)
+struct SliceSpan {
+    /// First source frame.
+    first: u64 = 0
+    /// First source frame after the slice.
+    end: u64 = 0
+    /// Source frames per output frame; negative plays backwards.
+    step: f64 = 0.0
+    /// Length against the unstretched slice, 1 for as recorded.
+    stretch: f64 = 0.0
+    /// Fade into the slice's end in milliseconds, at least `EDGE_FADE_MS`.
+    fade_out_ms: f64 = 0.0
+}
+
+@derive(Copy, Default)
+struct Stretcher {
+    span: SliceSpan
+    /// Slice length in source frames.
+    length: f64 = 0.0
+    /// Output frames per hop, half a grain.
+    hop: u64 = 0
+    /// Output frames into the current hop.
+    phase: u64 = 0
+    /// Output frames played, and how many there are.
+    played: f64 = 0.0
+    total: f64 = 0.0
+    /// Source frames travelled at the start of the current hop, by the grain
+    /// fading out and the grain fading in.
+    fading: f64 = 0.0
+    rising: f64 = 0.0
+}
+
+fn Stretcher.new(span: SliceSpan, rate: f64) -> Stretcher {
+    let length = span.end.saturating_sub(span.first).to_f64()
+    Stretcher {
+        span,
+        length,
+        hop: std.num.max((STRETCH_GRAIN_MS * 0.001 * rate / 2.0).to_u64(), 1),
+        total: length / span.step.abs() * span.stretch,
+    }
+}
+
+fn Stretcher.remaining(s: Stretcher) -> f64 { s.total - s.played }
+
+/// The next frame, or `.None` once the slice has ended.
+fn Stretcher.read(mut s: Stretcher, sample: plugin.Stereo) -> Option<(f64, f64)> {
+    if s.remaining() <= 0.0 { return .None }
+    if s.phase == s.hop { s.next_grain(sample) }
+    let travelled = s.phase.to_f64() * s.span.step.abs()
+    let old = s.frame(sample, s.fading + travelled)
+    let new = s.frame(sample, s.rising + travelled)
+    let weight = s.phase.to_f64() / s.hop.to_f64()
+    s.phase += 1
+    s.played += 1.0
+    .Some((old.0 + (new.0 - old.0) * weight, old.1 + (new.1 - old.1) * weight))
+}
+
+/// Lets the newer grain play on as the older one and starts the next.
+priv fn Stretcher.next_grain(mut s: Stretcher, sample: plugin.Stereo) {
+    let speed = s.span.step.abs()
+    let hop = s.hop.to_f64() * speed
+    let old = s.rising + hop
+    // A grain lasts two hops; keep all of it inside the slice.
+    let latest = (s.length - 2.0 * hop).max(0.0)
+    let nominal = (s.played * speed / s.span.stretch).min(latest)
+    let reach = (hop / STRETCH_TOLERANCE_DIVISOR).floor()
+    let coarse = (2.0 * reach / STRETCH_CANDIDATES).max(1.0)
+    let near = s.best_start(sample, old, nominal, latest, Search { reach, step: coarse })
+    s.rising = s.best_start(sample, old, near, latest, Search { reach: coarse, step: 1.0 })
+    s.fading = old
+    s.phase = 0
+}
+
+/// How far to look for a grain each way, and in what steps.
+@derive(Copy)
+priv struct Search {
+    reach: f64
+    step: f64
+}
+
+/// The start within reach of `around`, at most `latest`, that sounds most like the hop from `old`.
+priv fn Stretcher.best_start(
+    s: Stretcher,
+    sample: plugin.Stereo,
+    old: f64,
+    around: f64,
+    latest: f64,
+    search: Search,
+) -> f64 {
+    let best = around
+    let high = (around + search.reach).min(latest)
+    let score = -std.f64.INFINITY
+    let candidate = (around - search.reach).max(0.0)
+    while candidate <= high {
+        let found = s.likeness(sample, old, candidate)
+        if found > score {
+            best = candidate
+            score = found
+        }
+        candidate += search.step
+    }
+    best
+}
+
+/// How alike the hops from `a` and `b` are, -1 to 1 times the level of
+/// `a`, whichever is louder.
+priv fn Stretcher.likeness(s: Stretcher, sample: plugin.Stereo, a: f64, b: f64) -> f64 {
+    let speed = s.span.step.abs()
+    let stride = std.num.max(s.hop / STRETCH_MATCH_POINTS, 1)
+    let (product, energy) = (0.0f64, 0.0f64)
+    let at = 0u64
+    while at < s.hop {
+        let offset = at.to_f64() * speed
+        let x = s.mono(sample, a + offset)
+        let y = s.mono(sample, b + offset)
+        product += x * y
+        energy += y * y
+        at += stride
+    }
+    if energy > 0.0 { product / energy.sqrt() } else { 0.0 }
+}
+
+/// Both sides together of the frame `travelled` frames into the slice, silent past its end.
+@inline
+priv fn Stretcher.mono(s: Stretcher, sample: plugin.Stereo, travelled: f64) -> f64 {
+    if travelled >= s.length { return 0.0 }
+    let index = s.position(travelled).to_u64()
+    if index >= sample.left.len() || index >= sample.right.len() { return 0.0 }
+    sample.left[index].to_f64() + sample.right[index].to_f64()
+}
+
+/// The source frame `travelled` frames into the slice, in play order.
+@inline
+priv fn Stretcher.position(s: Stretcher, travelled: f64) -> f64 {
+    if s.span.step < 0.0 {
+        (s.span.end.to_f64() - 1.0 - travelled).max(s.span.first.to_f64())
+    } else {
+        s.span.first.to_f64() + travelled
+    }
+}
+
+/// The interpolated frame, silent past the slice's end.
+@inline
+priv fn Stretcher.frame(s: Stretcher, sample: plugin.Stereo, travelled: f64) -> (f64, f64) {
+    let end = std.num.min(s.span.end, sample.left.len())
+    let position = s.position(travelled)
+    let index = position.to_u64()
+    if travelled >= s.length || index >= end { return (0.0, 0.0) }
+    let next = std.num.min(index + 1, end - 1)
+    let fraction = position - index.to_f64()
+    let (a, b) = (sample.left[index].to_f64(), sample.right[index].to_f64())
+    (
+        a + (sample.left[next].to_f64() - a) * fraction,
+        b + (sample.right[next].to_f64() - b) * fraction,
+    )
+}

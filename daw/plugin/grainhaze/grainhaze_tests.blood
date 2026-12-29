@@ -1,0 +1,169 @@
+/// Tests of Grain Haze.
+namespace plugin.grainhaze
+
+const SECOND: u64 = 48_000
+/// Measurements skip the first quarter second, while the buffer fills.
+const SETTLED: u64 = SECOND / 4
+
+/// Fully wet, forward, unpitched grains with no feedback.
+const PLAIN: [(u32, f64); 5] = [(MIX, 1.0), (REVERSE, 0.0), (RANDOM_PITCH, 0.0), (FEEDBACK, 0.0), (STEREO, 0.0)]
+
+priv fn rig(settings: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<GrainHaze>> {
+    let rig = testkit.Rig.new(new(), params())
+    for (id, value) in settings { rig.set(id, value) }
+    rig
+}
+
+priv fn plain(extra: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<GrainHaze>> {
+    let rig = rig(PLAIN)
+    for (id, value) in extra { rig.set(id, value) }
+    rig
+}
+
+/// Whether `semitones` is a whole step of the scale.
+priv fn in_scale(steps: [i64], semitones: f64) -> bool {
+    semitones.fract() == 0.0 && steps.any({ step => step == (semitones.to_i64() % OCTAVE + OCTAVE) % OCTAVE })
+}
+
+/// Whether the read rate `step` is a step of the scale, to rounding error.
+priv fn on_scale(steps: [i64], step: f64) -> bool {
+    let semitones = OCTAVE.to_f64() * step.abs().log2()
+    (semitones - semitones.round()).abs() < 1.0e-9 && in_scale(steps, semitones.round())
+}
+
+test "mix zero is transparent" {
+    let rig = rig([(MIX, 0.0), (FEEDBACK, 0.9), (RANDOM_PITCH, 12.0)])
+    let input = testkit.Audio { left: testkit.noise(0.8, SECOND, 3), right: testkit.noise(0.8, SECOND, 4) }
+    let output = rig.run(input.view_of(), [])
+    assert output.left == input.left
+    assert output.right == input.right
+}
+
+test "freeze holds the buffer after the input stops" {
+    let settings = [(BUFFER, BUFFER_RANGE.0), (SPREAD, 50.0)]
+    let tone = testkit.sine(440.0, 0.5, SECOND)
+    let silence = testkit.silence(SECOND)
+
+    let frozen = plain(settings)
+    let _ = frozen.mono(tone)
+    frozen.change(FREEZE, 1.0)
+    let held = frozen.mono(silence)
+    assert testkit.is_finite(held)
+    assert testkit.rms(held[SECOND - SECOND / 4..]) > 0.05
+
+    let free = plain(settings)
+    let _ = free.mono(tone)
+    assert testkit.rms(free.mono(silence)[SECOND - SECOND / 4..]) < 1.0e-6
+}
+
+test "pitch up an octave doubles the frequency" {
+    let rig = plain([(PITCH, 12.0), (SPREAD, 20.0)])
+    let output = rig.mono(testkit.sine(440.0, 0.5, SECOND))
+    let settled = output[SETTLED..]
+    assert testkit.tone_power(settled, 880.0) > 10.0 * testkit.tone_power(settled, 440.0)
+    // Grains restart at random phases, which smears the line by a few hertz; the octave still stands far
+    // above the input pitch.
+    assert testkit.cents(testkit.peak_frequency(settled, 880.0, 50), 880.0).abs() < 25.0
+}
+
+test "snap lands on the scale" {
+    let scales: Vec<(u64, Vec<i64>)> = [
+        (SCALE_MAJOR, MAJOR_STEPS.to_vec()),
+        (SCALE_MINOR, MINOR_STEPS.to_vec()),
+        (SCALE_PENTATONIC, PENTATONIC_STEPS.to_vec()),
+        (SCALE_CHROMATIC, CHROMATIC_STEPS.to_vec()),
+    ]
+    for step in 0i64..961 {
+        let semitones = (step - 480).to_f64() * 0.05
+        assert snap(SCALE_OFF, semitones) == semitones
+        for i in 0..scales.len() {
+            let snapped = snap(scales[i].0, semitones)
+            assert in_scale(scales[i].1, snapped)
+            // Never further than the widest gap in the scale.
+            assert (snapped - semitones).abs() <= 1.5
+        }
+        assert (snap(SCALE_CHROMATIC, semitones) - semitones).abs() <= 0.5
+    }
+}
+
+/// Renders `input` on both sides and drops the output.
+priv fn feed(mut haze: GrainHaze, input: [f32]) {
+    let (left, right) = (testkit.silence(input.len()), testkit.silence(input.len()))
+    let block = plugin.Block {
+        frames: input.len(),
+        input: plugin.Stereo { left: input, right: input },
+        sidechain: .None,
+        events: [],
+        transport: plugin.TransportInfo.default(),
+    }
+    kit.Effect.render(mut haze, block, mut left, mut right)
+}
+
+test "scale lock snaps random pitches" {
+    let haze = GrainHaze.new()
+    for (id, value) in [(RANDOM_PITCH, 12.0f64), (PITCH, 0.4), (SCALE, SCALE_MINOR.to_f64()), (DENSITY, 100.0)] {
+        kit.Effect.set_param(mut haze, id, value)
+    }
+    kit.Effect.prepare(mut haze, SECOND.to_f64(), testkit.BLOCK)
+    let input = testkit.noise(0.5, SECOND, 8)
+    let seen = 0u64
+    for start in 0..SECOND / testkit.BLOCK {
+        feed(mut haze, input[start * testkit.BLOCK..(start + 1) * testkit.BLOCK])
+        for grain in haze.grains {
+            if !grain.active { continue }
+            seen += 1
+            assert on_scale(MINOR_STEPS, grain.step)
+        }
+    }
+    assert seen > 1000
+
+    kit.Effect.set_param(mut haze, SCALE, SCALE_OFF.to_f64())
+    kit.Effect.reset(mut haze)
+    feed(mut haze, input[..testkit.BLOCK])
+    assert haze.grains.any({ grain => grain.active && !on_scale(CHROMATIC_STEPS, grain.step) })
+}
+
+test "renders repeat exactly" {
+    let settings: Vec<(u32, f64)> = [
+        (RANDOM_PITCH, 7.0),
+        (SCALE, SCALE_PENTATONIC.to_f64()),
+        (REVERSE, 0.5),
+        (FEEDBACK, 0.6),
+        (STEREO, 1.0),
+        (MIX, 0.7),
+    ]
+    let input = testkit.Audio { left: testkit.noise(0.5, SECOND, 11), right: testkit.noise(0.5, SECOND, 12) }
+    let first = rig(settings)
+    let expected = first.run(input.view_of(), [])
+    let second = rig(settings)
+    for _ in 0..2 {
+        let again = second.run(input.view_of(), [])
+        assert again.left == expected.left && again.right == expected.right
+        second.reset()
+    }
+}
+
+test "silence stays silent and finite" {
+    for freeze in [0.0f64, 1.0] {
+        let rig = rig([
+            (FEEDBACK, FEEDBACK_RANGE.1),
+            (RANDOM_PITCH, 24.0),
+            (PITCH, -24.0),
+            (REVERSE, 0.5),
+            (SIZE, SIZE_RANGE.0),
+            (DENSITY, DENSITY_RANGE.1),
+            (MIX, 1.0),
+            (FREEZE, freeze),
+        ])
+        let output = rig.play(SECOND, [])
+        assert testkit.is_finite(output.left) && testkit.is_finite(output.right)
+        assert testkit.peak(output.left) == 0.0 && testkit.peak(output.right) == 0.0
+    }
+}
+
+test "heavy feedback stays bounded" {
+    let rig = rig([(FEEDBACK, FEEDBACK_RANGE.1), (DENSITY, DENSITY_RANGE.1), (SIZE, SIZE_RANGE.1), (MIX, 1.0)])
+    let output = rig.mono(testkit.noise(1.0, 4 * SECOND, 21))
+    assert testkit.is_finite(output)
+    assert testkit.peak(output) < 8.0
+}

@@ -1,0 +1,163 @@
+/// Tests of Step Bass. Rust counts note starts in a field that exists only in its test build. Here
+/// `onsets` finds them by the filter envelope, which jumps up at a start and falls otherwise.
+namespace plugin.stepbass
+
+const TEMPO: f64 = 120.0
+const FRAMES_PER_BEAT: f64 = 24_000.0
+
+priv fn playing(position_beats: f64) -> plugin.TransportInfo {
+    plugin.TransportInfo { playing: true, tempo: TEMPO, position_beats, beats_per_bar: 4 }
+}
+
+priv fn rig(values: [(u64, f64)]) -> testkit.Rig<StepBass> {
+    let rig = testkit.Rig.new(new(), params())
+    for (id, value) in values { rig.change(id.to_u32(), value) }
+    rig
+}
+
+/// The parameter `field` of step `number`, counted from 1.
+priv fn of_step(number: u64, field: u64) -> u64 { STEP + (number - 1) * STEP_STRIDE + field }
+
+/// The frames at which notes start while `key` is held from frame `press` on, with the sequencer on. The
+/// frames are played one at a time, and must sound as they do in blocks.
+priv fn onsets(values: [(u64, f64)], transport: plugin.TransportInfo, press: u64, seconds: f64) -> Vec<u64> {
+    let count = testkit.frames(seconds)
+    let blocks = rig(values)
+    blocks.change(SEQUENCER.to_u32(), 1.0)
+    blocks.transport = transport
+    let heard = blocks.play(count, [testkit.on(48, press)])
+    assert testkit.is_clean(heard.left)
+
+    let single = rig(values)
+    single.change(SEQUENCER.to_u32(), 1.0)
+    single.transport = transport
+    let starts: Vec<u64> = []
+    for frame in 0..count {
+        let before = single.processor.voice.filter_env
+        let events: Vec<plugin.Event> = if frame == press { [testkit.on(48, 0)] } else { [] }
+        let out = single.play(1, events)
+        assert out.left[0] == heard.left[frame]
+        if single.processor.voice.filter_env > before { starts.push(frame) }
+    }
+    starts
+}
+
+test "played notes are tuned" {
+    let bass = rig([(CUTOFF, 12_000.0), (RESONANCE, 0.0), (ENV_MOD, 0.0)])
+    let audio = bass.play(testkit.frames(0.5), [testkit.on(45, 0)])
+    assert testkit.is_clean(audio.left)
+    assert testkit.peak(audio.left) > 0.1
+    assert testkit.cents(testkit.pitch(audio.left[testkit.frames(0.1)..], 110.0), 110.0).abs() <= 5.0
+}
+
+test "steps land on the tempo grid" {
+    let start = 0.1
+    let starts = onsets([], playing(start), 0, 2.0)
+    // The held step starts at once.
+    assert starts[0] == 0
+    let expected: Vec<f64> = []
+    let step = 1.0f64
+    while ((step * 0.25 - start) * FRAMES_PER_BEAT).round() < testkit.frames(2.0).to_f64() {
+        expected.push(((step * 0.25 - start) * FRAMES_PER_BEAT).round())
+        step += 1.0
+    }
+    assert starts.len() - 1 == expected.len()
+    for i in 0..expected.len() { assert (starts[i + 1].to_f64() - expected[i]).abs() <= 1.0 }
+}
+
+test "the rate off steps and slides shape the pattern" {
+    let starts = onsets(
+        [(RATE, 0.0), (LENGTH, 4.0), (of_step(2, STEP_ON), 0.0), (of_step(3, STEP_SLIDE), 1.0)],
+        playing(0.0),
+        0,
+        2.0,
+    )
+    // 1/8 steps at 120 BPM are 0.25 s: steps 1, 3 (4 slides from 3) of each four-step bar start notes,
+    // so two onsets per second.
+    let step: u64 = 12_000
+    assert starts == [0, 2 * step, 4 * step, 6 * step]
+}
+
+test "a stopped transport runs from the key press" {
+    let press: u64 = 1000
+    let starts = onsets([], plugin.TransportInfo {}, press, 1.0)
+    for i in 0..starts.len() {
+        assert (starts[i].to_f64() - (press + i * 6000).to_f64()).abs() <= 1.0
+    }
+    assert starts.len() >= 7
+}
+
+test "releasing the key stops the pattern" {
+    let bass = rig([(SEQUENCER, 1.0)])
+    bass.transport = playing(0.0)
+    let audio = bass.play(testkit.frames(1.0), [testkit.on(48, 0), testkit.off(48, testkit.frames(0.3))])
+    assert testkit.peak(audio.left) > 0.05
+    assert testkit.peak(audio.left[testkit.frames(0.4)..]) == 0.0
+}
+
+test "extreme settings stay finite" {
+    for high in [false, true] {
+        for sequencer in [0.0f64, 1.0] {
+            let bass = rig([])
+            for param in params() { bass.change(param.id.raw, if high { param.max } else { param.min }) }
+            bass.change(SEQUENCER.to_u32(), sequencer)
+            bass.change(LEVEL.to_u32(), 1.0)
+            bass.transport = playing(0.0)
+            let audio = bass.play(testkit.frames(1.0), [
+                testkit.on(0, 0),
+                testkit.on(127, 100),
+                testkit.off(127, testkit.frames(0.5)),
+                testkit.off(0, testkit.frames(0.6)),
+            ])
+            assert testkit.is_clean(audio.left)
+            assert testkit.peak(audio.left) > 0.0 || !high
+            assert testkit.peak(audio.left[testkit.frames(0.7)..]) == 0.0
+        }
+    }
+}
+
+/// The ladder saturates a saw with resonance fed back, which is not symmetric, so the raw voice drifts
+/// off zero. The output must not.
+test "a held note has no dc offset" {
+    for wave in [0.0f64, 1.0] {
+        let bass = rig([(WAVE, wave)])
+        let audio = bass.play(testkit.frames(2.0), [testkit.on(36, 0)])
+        assert testkit.is_clean(audio.left)
+        let held = audio.left[testkit.frames(0.5)..]
+        let sum = 0.0f64
+        for sample in held { sum += sample.to_f64() }
+        let level = testkit.peak(held).to_f64()
+        assert level > 0.05
+        assert (sum / held.len().to_f64()).abs() < level * 1.0e-3
+    }
+}
+
+test "stopping the transport ends a key whose note off was lost" {
+    let bass = rig([(SEQUENCER, 1.0)])
+    bass.transport = playing(0.0)
+    assert testkit.peak(bass.play(testkit.frames(1.0), [testkit.on(48, 0)]).left) > 0.05
+    // Stopped, and the key's note off never arrives.
+    bass.transport = plugin.TransportInfo {}
+    let stopped = bass.play(testkit.frames(10.0), [])
+    assert testkit.peak(stopped.left[testkit.frames(0.1)..]) == 0.0
+}
+
+test "a key pressed while stopped still runs the pattern" {
+    let bass = rig([(SEQUENCER, 1.0)])
+    bass.transport = playing(0.0)
+    let _ = bass.play(testkit.frames(0.5), [])
+    bass.transport = plugin.TransportInfo {}
+    let stopped = bass.play(testkit.frames(1.0), [testkit.on(48, 100)])
+    assert testkit.peak(stopped.left[testkit.frames(0.5)..]) > 0.05
+}
+
+test "the step strip follows the pattern length" {
+    let all = params()
+    let values = [param.default for param in all]
+    values[LENGTH] = 8.0
+    let steps = pattern(layout.Values { params: all, values })
+    assert steps.len() == 16
+    let active: u64 = 0
+    for step in steps { if step.active { active += 1 } }
+    assert active == 8
+}
