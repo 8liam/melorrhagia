@@ -1,0 +1,129 @@
+/// Loading and saving edited audio.
+namespace media
+
+/// Decodes `path` at its own sample rate, so a save keeps the rate.
+pub fn load_audio(path: str) -> media.edit.AudioDoc needs { std.sys.Fs } fails { AudioFileError } {
+    let data = std.sys.Fs.read(path) catch { e => fail .Media(.Io(e)) }
+    let info = probe_bytes(data) catch { e => fail .Media(e) }
+    let buffer = decode_bytes(data, info.sample_rate) catch { e => fail .Media(e) }
+    media.edit.AudioDoc.from_buffer(buffer)
+}
+
+/// Decodes `path` resampled to `sample_rate`.
+pub fn load_audio_at(path: str, sample_rate: u32) -> media.edit.AudioDoc
+    needs { std.sys.Fs } fails { AudioFileError } {
+    let buffer = decode_file(path, sample_rate) catch { e => fail .Media(e) }
+    media.edit.AudioDoc.from_buffer(buffer)
+}
+
+/// A session over the audio in `path`, decoded at its own sample rate.
+pub fn open_session(path: str) -> media.edit.EditSession needs { std.sys.Fs } fails { AudioFileError } {
+    media.edit.EditSession.new(load_audio(path)?, .Some(path.clone()))
+}
+
+/// Writes the audio of a session to `output` as a new WAV file. Replacing the source
+/// file needs `overwrite`.
+pub fn save_session(mut session: media.edit.EditSession, output: str, overwrite: bool) -> media.edit.EditReport
+    needs { std.sys.Fs } fails { AudioFileError } {
+    check_output(session.source(), output, overwrite)?
+    save_wav(session.doc(), output)?
+    session.mark_saved()
+    session.doc().report()
+}
+
+/// `<source name> edit.wav` in `dir`, numbered when taken. Editing a copy
+/// again numbers it instead of adding another suffix.
+pub fn unused_output(dir: str, source: str) -> str needs { std.sys.Fs } fails { AudioFileError } {
+    let stem = file_stem(source)
+    let base = match try std.text.rsplit_once(stem, EDITED_SUFFIX) {
+        .Ok(parts) if !parts.before.is_empty() && is_copy_number(parts.after) => parts.before.clone(),
+        _ => stem,
+    }
+    numbered_name(dir, base, EDITED_SUFFIX, MAX_EDIT_NAMES) ?? fail .NoFreeName(dir.clone())
+}
+
+/// Whether `text` is nothing, or a space and a number.
+fn is_copy_number(text: str) -> bool {
+    if text.is_empty() { return true }
+    let digits = std.bytes.of_str(text).view_of()
+    digits.len() > 1 && digits[0] == ' ' && digits[1..].all({ digit => digit >= '0' && digit <= '9' })
+}
+
+/// The first of `<base><suffix>.wav`, `<base><suffix> 2.wav` and so on up to `most` that is not
+/// in `folder` yet.
+fn numbered_name(folder: str, base: str, suffix: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    for number in 1..most + 1 {
+        let name = if number == 1 { "$base$suffix.$SAVE_EXTENSION" } else { "$base$suffix $number.$SAVE_EXTENSION" }
+        let path = std.path.join(folder, name)
+        if !(std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    }
+    .None
+}
+
+/// The file name in `path` without its extension.
+fn file_stem(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let name = std.path.file_name_in(flavor, path) ?? path.clone()
+    match std.path.extension_view_in(flavor, name) {
+        .Some(extension) => std.text.strip_suffix(name, ".$extension") ?? name.clone(),
+        .None => name.clone(),
+    }
+}
+
+/// Checks that `output` is an absolute `.wav` path and, unless
+/// `overwrite`, not the `source` file itself (compared after resolving
+/// links and `..`).
+pub fn check_output(source: Option<str>, output: str, overwrite: bool)
+    needs { std.sys.Fs } fails { AudioFileError } {
+    let flavor = std.path.host_flavor()
+    let wav = match std.path.extension_view_in(flavor, output) {
+        .Some(extension) => std.text.eq_ignore_ascii_case(extension, SAVE_EXTENSION),
+        .None => false,
+    }
+    if !wav || !std.path.is_abs_in(flavor, output) { fail .OutputPath(output.clone()) }
+    if overwrite { return }
+    if source is .Some(path) && real_path(path) == real_path(output) { fail .OverwriteSource(output.clone()) }
+}
+
+/// `path` with links and `..` resolved as far as the file system allows;
+/// a missing file resolves through its folder.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(real) { return real.clone() }
+    let flavor = std.path.host_flavor()
+    let folder = std.path.parent_in(flavor, path) ?? return path.clone()
+    let name = std.path.file_name_in(flavor, path) ?? return path.clone()
+    match try std.sys.Fs.resolve(folder) {
+        .Ok(real) => std.path.join(real, name),
+        .Err(_) => path.clone(),
+    }
+}
+
+/// Writes `doc` to `path` as a 32-bit float WAV file. The file is written
+/// beside the target first and renamed over it, so a failed write leaves an
+/// existing file whole.
+pub fn save_wav(doc: media.edit.AudioDoc, path: str) needs { std.sys.Fs } fails { AudioFileError } {
+    let channels = doc.planes.len()
+    let samples: Vec<f32> = Vec.filled(doc.samples(), 0.0)
+    for channel in 0..channels {
+        let plane = doc.planes[channel].view_of()
+        for frame in 0..plane.len() { samples[frame * channels + channel] = plane[frame] }
+    }
+    let format = wav.Format { sample_rate: doc.sample_rate, channels: doc.channels(), depth: .Float }
+    let bytes = wav.encode(samples, format) catch {
+        e => fail .Media(.Encoder { format: WAV_NAME, reason: "$e" })
+    }
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail .Media(.Io(e)) }
+}
+
+/// Decodes `source`, applies `ops` in order (cut and copy feed later
+/// pastes) and writes the result to `output`. Replacing `source` needs
+/// `overwrite`. Nothing is written when an op fails.
+pub fn edit_file(source: str, output: str, ops: [media.edit.EditOp], overwrite: bool) -> media.edit.EditReport
+    needs { std.sys.Fs } fails { AudioFileError } {
+    check_output(.Some(source.clone()), output, overwrite)?
+    let doc = load_audio(source)?
+    let memory = media.edit.EditMemory {}
+    for op in ops { media.edit.apply_op(mut doc, mut memory, op) catch { e => fail .Edit(e) } }
+    save_wav(doc, output)?
+    doc.report()
+}

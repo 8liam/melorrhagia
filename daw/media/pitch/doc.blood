@@ -1,0 +1,192 @@
+/// Edits of a pitch doc. Each checks first and changes nothing on error.
+namespace media.pitch
+
+priv fn within(name: str, value: f32, min: f32, max: f32) fails { PitchError } {
+    if !(value >= min && value <= max) { fail .Range { name: name.clone(), value, min, max } }
+}
+
+priv fn PitchDoc.check_note(doc: PitchDoc, index: u64) fails { PitchError } {
+    if index >= doc.notes.len() { fail .NoNote { index, notes: doc.notes.len() } }
+}
+
+/// Shortest note, in frames.
+pub fn PitchDoc.min_frames(doc: PitchDoc) -> u64 {
+    (doc.track.sample_rate.to_f64() * MIN_NOTE_SECONDS).round().to_u64()
+}
+
+/// The notes and settings, to save them.
+pub fn PitchDoc.sheet(doc: PitchDoc) -> core.PitchSheet {
+    core.PitchSheet { frames: doc.track.frames, settings: doc.settings, notes: doc.notes.clone() }
+}
+
+/// Puts saved notes and settings back.
+pub fn PitchDoc.restore(mut doc: PitchDoc, sheet: core.PitchSheet) fails { PitchError } {
+    if sheet.frames != doc.track.frames || sheet.settings.scale.root >= core.KEYS_PER_OCTAVE { fail .Sheet }
+    check_settings(sheet.settings)?
+    let (end, out_end) = (0u64, 0u64)
+    for note in sheet.notes {
+        if note.start < end || note.end <= note.start { fail .Sheet }
+        if note.out_start < out_end || note.out_end <= note.out_start { fail .Sheet }
+        end = note.end
+        out_end = note.out_end
+        within("pitch", note.center, 0.0, KEY_MAX)?
+        // The same limits as for a new edit.
+        let _ = changed(note, NoteChange {
+            shift: .Some(note.shift),
+            correction: note.correction,
+            drift: .Some(note.drift),
+            vibrato: .Some(note.vibrato),
+            formant: .Some(note.formant),
+            gain_db: .Some(note.gain_db),
+        })?
+    }
+    if end > doc.track.frames || out_end > doc.out_limit() { fail .Sheet }
+    doc.notes = sheet.notes.clone()
+    doc.settings = sheet.settings
+}
+
+/// The last frame a result may reach, so its audio fits in memory.
+priv fn PitchDoc.out_limit(doc: PitchDoc) -> u64 {
+    (doc.track.sample_rate.to_f64() * MAX_FILE_SECONDS * 2.0).to_u64()
+}
+
+priv fn check_settings(settings: core.PitchSettings) fails { PitchError } {
+    within("correction", settings.correction, 0.0, 1.0)?
+    within("transition_ms", settings.transition_ms, 0.0, TRANSITION_MS_MAX)?
+}
+
+/// Changes the settings of the whole file.
+pub fn PitchDoc.set_settings(mut doc: PitchDoc, settings: core.PitchSettings) fails { PitchError } {
+    check_settings(settings)?
+    doc.settings = settings
+}
+
+/// Changes one note.
+pub fn PitchDoc.change(mut doc: PitchDoc, index: u64, change: NoteChange) fails { PitchError } {
+    doc.check_note(index)?
+    doc.notes[index] = changed(doc.notes[index], change)?
+}
+
+/// `old` with the new values, if all of them are in range.
+priv fn changed(old: core.PitchNote, change: NoteChange) -> core.PitchNote fails { PitchError } {
+    let note = old.clone()
+    if change.shift is .Some(shift) {
+        within("pitch", note.center + shift, 0.0, KEY_MAX)?
+        note.shift = shift
+    }
+    if change.correction is .Some(correction) {
+        within("correction", correction, 0.0, 1.0)?
+        note.correction = .Some(correction)
+    }
+    if change.drift is .Some(drift) {
+        within("drift", drift, 0.0, AMOUNT_MAX)?
+        note.drift = drift
+    }
+    if change.vibrato is .Some(vibrato) {
+        within("vibrato", vibrato, 0.0, AMOUNT_MAX)?
+        note.vibrato = vibrato
+    }
+    if change.formant is .Some(formant) {
+        within("formant", formant, -FORMANT_MAX, FORMANT_MAX)?
+        note.formant = formant
+    }
+    if change.gain_db is .Some(gain) {
+        within("gain_db", gain, GAIN_DB_MIN, GAIN_DB_MAX)?
+        note.gain_db = gain
+    }
+    note
+}
+
+/// Cuts a note in two at a frame of the result. Both halves keep its
+/// edits and get their own centre, so a slide splits into its two notes.
+pub fn PitchDoc.split(mut doc: PitchDoc, index: u64, at: u64) fails { PitchError } {
+    doc.check_note(index)?
+    let left = doc.notes[index].clone()
+    let min = doc.min_frames()
+    if at < left.out_start + min || at + min > left.out_end { fail .Split }
+    let ratio = (left.end - left.start).to_f64() / (left.out_end - left.out_start).to_f64()
+    // On a hop, so no hop belongs to both halves.
+    let hop = doc.track.hop
+    let cut = left.start.to_f64() + (at - left.out_start).to_f64() * ratio
+    let cut = (cut / hop.to_f64()).round().to_u64() * hop
+    if cut <= left.start || cut >= left.end { fail .Split }
+    let right = left.clone()
+    left.end = cut
+    left.out_end = at
+    right.start = cut
+    right.out_start = at
+    doc.recenter(mut left)
+    doc.recenter(mut right)
+    doc.notes[index] = left
+    doc.notes.insert(index + 1, right) catch { _ => fail .Split }
+}
+
+/// Joins a note with the one after it, whatever lies between them. The
+/// result keeps the first note's edits.
+pub fn PitchDoc.join(mut doc: PitchDoc, index: u64) fails { PitchError } {
+    doc.check_note(index)?
+    let next = doc.notes.try_remove(index + 1) ?? fail .NothingToJoin(index)
+    let joined = doc.notes[index].clone()
+    joined.end = next.end
+    joined.out_end = next.out_end
+    doc.recenter(mut joined)
+    doc.notes[index] = joined
+}
+
+priv fn PitchDoc.recenter(doc: PitchDoc, mut note: core.PitchNote) {
+    let sung = sung(doc.track.pitch, doc.hops(note))
+    if !sung.is_empty() { note.center = center(sung) }
+}
+
+/// Moves a note's edges to frames of the result, stretching the audio
+/// between them. A touching neighbour gives or takes the time; a gap
+/// shrinks until it is used up.
+pub fn PitchDoc.stretch(mut doc: PitchDoc, index: u64, start: u64, end: u64) fails { PitchError } {
+    doc.check_note(index)?
+    let min = doc.min_frames()
+    if end < start.saturating_add(min) { fail .Stretch(index) }
+    let (from, to) = (doc.notes[index].out_start, doc.notes[index].out_end)
+    let touches_before = index > 0 && doc.notes[index - 1].out_end == from
+    if index > 0 {
+        let before = doc.notes[index - 1].clone()
+        let edge = if touches_before { start } else { before.out_end }
+        if start < edge || edge < before.out_start + min { fail .Stretch(index) }
+    }
+    let has_next = index + 1 < doc.notes.len()
+    let touches_after = has_next && doc.notes[index + 1].out_start == to
+    if has_next {
+        let after = doc.notes[index + 1].clone()
+        let edge = if touches_after { end } else { after.out_start }
+        if end > edge || after.out_end < edge.saturating_add(min) { fail .Stretch(index) }
+    } else if end > std.num.min(std.num.max(doc.track.frames, to).saturating_mul(2), doc.out_limit()) {
+        fail .Stretch(index)
+    }
+    if touches_before { doc.notes[index - 1].out_end = start }
+    if touches_after { doc.notes[index + 1].out_start = end }
+    doc.notes[index].out_start = start
+    doc.notes[index].out_end = end
+}
+
+/// Takes back the pitch, level, formant and time edits of a note. Its
+/// edges go back only as far as its neighbours allow.
+pub fn PitchDoc.reset(mut doc: PitchDoc, index: u64) fails { PitchError } {
+    doc.check_note(index)?
+    let note = doc.notes[index].clone()
+    let clean = core.PitchNote.unedited(note.start, note.end, note.center)
+    clean.out_start = note.out_start
+    clean.out_end = note.out_end
+    doc.notes[index] = clean
+    // A neighbour stretched into this note's place keeps it there.
+    let stretched = try doc.stretch(index, note.start, note.end)
+    if stretched is .Err(error) && !(error is .Stretch(_)) { fail error.clone() }
+}
+
+/// Whether the result would differ from the source.
+pub fn PitchDoc.is_edited(doc: PitchDoc) -> bool {
+    for note in doc.notes {
+        if note.out_start != note.start || note.out_end != note.end { return true }
+        if note.drift != 1.0 || note.vibrato != 1.0 || note.formant != 0.0 || note.gain_db != 0.0 { return true }
+        if doc.target(note) != note.center { return true }
+    }
+    false
+}
