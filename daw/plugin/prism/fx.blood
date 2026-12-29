@@ -1,0 +1,292 @@
+/// The effect rack: Hyper, distortion (the built-in shapes or Prism's own modes), flanger, phaser,
+/// chorus, delay, compressor, reverb, EQ and a filter, in that order, driven by Prism's own parameters.
+namespace plugin.prism
+
+/// The effects, in the order they run.
+@derive(Copy, Eq)
+enum Unit { Hyper, Distortion, Shaper, Flanger, Phaser, Chorus, Delay, Compressor, Reverb, Eq, Filter }
+
+priv const UNITS: [Unit; 11] =
+    [.Hyper, .Distortion, .Shaper, .Flanger, .Phaser, .Chorus, .Delay, .Compressor, .Reverb, .Eq, .Filter]
+
+/// The Prism parameter that switches a unit on. The distortion and the shaper share one, and
+/// Distortion Mode picks between them.
+fn Unit.switch_of(unit: Unit) -> u64 {
+    match unit {
+        .Hyper => HYPER_ON,
+        .Distortion | .Shaper => DIST_ON,
+        .Flanger => FLANGER_ON,
+        .Phaser => PHASER_ON,
+        .Chorus => CHORUS_ON,
+        .Delay => DELAY_ON,
+        .Compressor => COMP_ON,
+        .Reverb => REVERB_ON,
+        .Eq => EQ_ON,
+        .Filter => FX_FILTER_ON,
+    }
+}
+
+/// A Prism parameter forwarded to the parameter `target` of a unit, plus an offset.
+@derive(Copy)
+struct Route {
+    param: u64
+    unit: Unit
+    target: u32
+    offset: f64
+}
+
+/// Routes to the parameters of a unit, each a Prism parameter and the name it has there.
+priv fn routes_to(unit: Unit, params: [plugin.ParamDescriptor], pairs: [(u64, str)]) -> Vec<Route> {
+    [Route { param, unit, target: id_of(params, name), offset: 0.0 } for (param, name) in pairs]
+}
+
+priv fn id_of(params: [plugin.ParamDescriptor], name: str) -> u32 {
+    let at: u64 = 0
+    // Running past the end stops the evaluation of `FORWARDED`.
+    while params[at].name != name { at += 1 }
+    params[at].id.raw
+}
+
+/// Routes to one of Prism's own effects, whose ids count up from 0.
+priv fn routes_in_order(unit: Unit, params: [u64]) -> Vec<Route> {
+    [Route { param: params[id], unit, target: id.to_u32(), offset: 0.0 } for id in 0..params.len()]
+}
+
+/// Every forwarded parameter.
+priv const FORWARDED: Vec<Route> = all_routes()
+
+priv fn all_routes() -> Vec<Route> {
+    let routes = routes_in_order(.Hyper, [HYPER_RATE, HYPER_DETUNE, HYPER_UNISON, HYPER_MIX])
+    let shape = id_of(plugin.distortion.params(), "Shape")
+    routes.push(Route { param: DIST_SHAPE, unit: .Distortion, target: shape, offset: DISTORTION_SHAPE_OFFSET })
+    routes.append_move(routes_to(.Distortion, plugin.distortion.params(), [(DIST_DRIVE, "Drive"), (DIST_MIX, "Mix")]))
+    routes.append_move(routes_in_order(.Shaper, [DIST_MODE, DIST_DRIVE, DIST_MIX]))
+    routes.append_move(routes_to(.Flanger, plugin.flanger.params(), [
+        (FLANGER_RATE, "Rate"),
+        (FLANGER_DEPTH, "Depth"),
+        (FLANGER_FEEDBACK, "Feedback"),
+        (FLANGER_MIX, "Mix"),
+    ]))
+    routes.append_move(routes_to(.Phaser, plugin.phaser.params(), [
+        (PHASER_RATE, "Rate"),
+        (PHASER_DEPTH, "Depth"),
+        (PHASER_FEEDBACK, "Feedback"),
+        (PHASER_MIX, "Mix"),
+    ]))
+    routes.append_move(routes_to(.Chorus, plugin.chorus.params(), [
+        (CHORUS_RATE, "Rate"),
+        (CHORUS_DEPTH, "Depth"),
+        (CHORUS_MIX, "Mix"),
+    ]))
+    routes.append_move(routes_to(.Delay, plugin.delay.params(), [
+        (DELAY_SYNC, "Sync"),
+        (DELAY_TIME, "Time"),
+        (DELAY_FEEDBACK, "Feedback"),
+        (DELAY_MIX, "Mix"),
+        (DELAY_PING_PONG, "Ping-pong"),
+    ]))
+    routes.append_move(routes_to(.Compressor, plugin.compressor.params(), [
+        (COMP_THRESHOLD, "Threshold"),
+        (COMP_RATIO, "Ratio"),
+        (COMP_ATTACK, "Attack"),
+        (COMP_RELEASE, "Release"),
+        (COMP_GAIN, "Makeup"),
+    ]))
+    routes.append_move(routes_to(.Reverb, plugin.reverb.params(), [
+        (REVERB_SIZE, "Size"),
+        (REVERB_DECAY, "Decay"),
+        (REVERB_DAMPING, "Damping"),
+        (REVERB_MIX, "Mix"),
+    ]))
+    routes.append_move(routes_to(.Eq, plugin.eq.params(), [
+        (EQ_LOW_FREQ, "Low shelf freq"),
+        (EQ_LOW_GAIN, "Low shelf gain"),
+        (EQ_HIGH_FREQ, "High shelf freq"),
+        (EQ_HIGH_GAIN, "High shelf gain"),
+    ]))
+    routes.append_move(routes_to(.Filter, plugin.filter.params(), [
+        (FX_FILTER_TYPE, "Mode"),
+        (FX_FILTER_CUTOFF, "Cutoff"),
+        (FX_FILTER_RESONANCE, "Resonance"),
+        (FX_FILTER_MIX, "Mix"),
+    ]))
+    routes
+}
+
+struct FxChain {
+    hyper: Hyper
+    distortion: kit.EffectProcessor<plugin.distortion.Distortion>
+    shaper: Shaper
+    flanger: kit.EffectProcessor<plugin.flanger.Flanger>
+    phaser: kit.EffectProcessor<plugin.phaser.Phaser>
+    chorus: kit.EffectProcessor<plugin.chorus.Chorus>
+    delay: plugin.delay.Delay
+    compressor: kit.EffectProcessor<plugin.compressor.Compressor>
+    reverb: kit.EffectProcessor<plugin.reverb.Reverb>
+    eq: kit.EffectProcessor<plugin.eq.Equalizer>
+    filter: kit.EffectProcessor<plugin.filter.Filter>
+    /// The state of each unit's switch, and whether it runs, in `UNITS` order.
+    switched: [bool; 11] = [false; 11]
+    on: [bool; 11] = [false; 11]
+    /// Whether Distortion Mode picks one of Prism's own shapers.
+    own_mode: bool = false
+    /// What the next effect reads.
+    left: Vec<f32> = []
+    right: Vec<f32> = []
+    /// The value last sent for each modulated effect parameter.
+    applied: [f64; 10]
+}
+
+/// Builds the effects. Allocates; call on the UI thread.
+fn FxChain.new() -> FxChain {
+    let applied = [0.0f64; 10]
+    for index in 0..FX_DESTS { applied[index] = SPECS[FX_DEST_PARAMS[index]].default }
+    FxChain {
+        hyper: .new(),
+        distortion: plugin.distortion.new(),
+        shaper: Shaper {},
+        flanger: plugin.flanger.new(),
+        phaser: plugin.phaser.new(),
+        chorus: plugin.chorus.new(),
+        delay: plugin.delay.new(),
+        compressor: plugin.compressor.new(),
+        reverb: plugin.reverb.new(),
+        eq: plugin.eq.new(),
+        filter: plugin.filter.new(),
+        applied,
+    }
+}
+
+fn FxChain.prepare(mut fx: FxChain, setup: plugin.ProcessSetup) {
+    plugin.Processor.prepare(mut fx.hyper, setup)
+    plugin.Processor.prepare(mut fx.distortion, setup)
+    plugin.Processor.prepare(mut fx.shaper, setup)
+    plugin.Processor.prepare(mut fx.flanger, setup)
+    plugin.Processor.prepare(mut fx.phaser, setup)
+    plugin.Processor.prepare(mut fx.chorus, setup)
+    plugin.Processor.prepare(mut fx.delay, setup)
+    plugin.Processor.prepare(mut fx.compressor, setup)
+    plugin.Processor.prepare(mut fx.reverb, setup)
+    plugin.Processor.prepare(mut fx.eq, setup)
+    plugin.Processor.prepare(mut fx.filter, setup)
+    fx.left = Vec.filled(setup.max_block_frames, 0.0)
+    fx.right = Vec.filled(setup.max_block_frames, 0.0)
+}
+
+fn FxChain.reset(mut fx: FxChain) {
+    for unit in UNITS { fx.reset_unit(unit) }
+}
+
+priv fn FxChain.reset_unit(mut fx: FxChain, unit: Unit) {
+    match unit {
+        .Hyper => plugin.Processor.reset(mut fx.hyper),
+        .Distortion => plugin.Processor.reset(mut fx.distortion),
+        .Shaper => plugin.Processor.reset(mut fx.shaper),
+        .Flanger => plugin.Processor.reset(mut fx.flanger),
+        .Phaser => plugin.Processor.reset(mut fx.phaser),
+        .Chorus => plugin.Processor.reset(mut fx.chorus),
+        .Delay => plugin.Processor.reset(mut fx.delay),
+        .Compressor => plugin.Processor.reset(mut fx.compressor),
+        .Reverb => plugin.Processor.reset(mut fx.reverb),
+        .Eq => plugin.Processor.reset(mut fx.eq),
+        .Filter => plugin.Processor.reset(mut fx.filter),
+    }
+}
+
+/// Forwards a Prism parameter. Switching an effect on clears its tail.
+fn FxChain.set(mut fx: FxChain, param: u64, value: f64) {
+    if param == DIST_MODE { fx.own_mode = value >= 1.0 }
+    for index in 0..UNITS.len() {
+        let unit = UNITS[index]
+        if unit.switch_of() == param { fx.switched[index] = value > 0.0 }
+        let picked = match unit {
+            .Distortion => !fx.own_mode,
+            .Shaper => fx.own_mode,
+            _ => true,
+        }
+        let on = fx.switched[index] && picked
+        if on && !fx.on[index] { fx.reset_unit(unit) }
+        fx.on[index] = on
+    }
+    for index in 0..FX_DESTS {
+        if FX_DEST_PARAMS[index] == param { fx.applied[index] = value }
+    }
+    fx.forward(param, value)
+}
+
+priv fn FxChain.forward(mut fx: FxChain, param: u64, value: f64) {
+    for index in 0..FORWARDED.len() {
+        let route = FORWARDED[index]
+        if route.param == param {
+            fx.set_unit(route.unit, plugin.ParamId { raw: route.target }, value + route.offset)
+        }
+    }
+}
+
+priv fn FxChain.set_unit(mut fx: FxChain, unit: Unit, id: plugin.ParamId, value: f64) {
+    match unit {
+        .Hyper => plugin.Processor.set_param(mut fx.hyper, id, value),
+        .Distortion => plugin.Processor.set_param(mut fx.distortion, id, value),
+        .Shaper => plugin.Processor.set_param(mut fx.shaper, id, value),
+        .Flanger => plugin.Processor.set_param(mut fx.flanger, id, value),
+        .Phaser => plugin.Processor.set_param(mut fx.phaser, id, value),
+        .Chorus => plugin.Processor.set_param(mut fx.chorus, id, value),
+        .Delay => plugin.Processor.set_param(mut fx.delay, id, value),
+        .Compressor => plugin.Processor.set_param(mut fx.compressor, id, value),
+        .Reverb => plugin.Processor.set_param(mut fx.reverb, id, value),
+        .Eq => plugin.Processor.set_param(mut fx.eq, id, value),
+        .Filter => plugin.Processor.set_param(mut fx.filter, id, value),
+    }
+}
+
+/// Moves the modulated effect parameters to their base values in `params` plus `mods`, sending only
+/// the ones that changed.
+fn FxChain.modulate(mut fx: FxChain, mods: [f64], params: [f64]) {
+    for index in 0..FX_DESTS {
+        let param = FX_DEST_PARAMS[index]
+        let (low, high) = (SPECS[param].min, SPECS[param].max)
+        let amount = mods[index]
+        let value = if amount == 0.0 {
+            params[param]
+        } else if param == FX_FILTER_CUTOFF {
+            params[param] * dsp.exp2(amount * MOD_CUTOFF_SEMITONES / SEMITONES_PER_OCTAVE)
+        } else {
+            params[param] + amount * (high - low)
+        }.clamp(low, high)
+        if value != fx.applied[index] {
+            fx.applied[index] = value
+            fx.forward(param, value)
+        }
+    }
+}
+
+/// Runs the effects that are on over `left` and `right` in place.
+fn FxChain.process(mut fx: FxChain, mut left: [f32], mut right: [f32], transport: plugin.TransportInfo) {
+    let frames = left.len()
+    // Not prepared yet.
+    if fx.left.len() < frames { return }
+    for index in 0..UNITS.len() {
+        if !fx.on[index] { continue }
+        std.slice.copy_from(mut fx.left[..frames], left)
+        std.slice.copy_from(mut fx.right[..frames], right)
+        let block = plugin.Block {
+            frames,
+            input: plugin.Stereo { left: fx.left[..frames], right: fx.right[..frames] },
+            events: [],
+            transport,
+        }
+        match UNITS[index] {
+            .Hyper => plugin.Processor.process(mut fx.hyper, block, mut left, mut right),
+            .Distortion => plugin.Processor.process(mut fx.distortion, block, mut left, mut right),
+            .Shaper => plugin.Processor.process(mut fx.shaper, block, mut left, mut right),
+            .Flanger => plugin.Processor.process(mut fx.flanger, block, mut left, mut right),
+            .Phaser => plugin.Processor.process(mut fx.phaser, block, mut left, mut right),
+            .Chorus => plugin.Processor.process(mut fx.chorus, block, mut left, mut right),
+            .Delay => plugin.Processor.process(mut fx.delay, block, mut left, mut right),
+            .Compressor => plugin.Processor.process(mut fx.compressor, block, mut left, mut right),
+            .Reverb => plugin.Processor.process(mut fx.reverb, block, mut left, mut right),
+            .Eq => plugin.Processor.process(mut fx.eq, block, mut left, mut right),
+            .Filter => plugin.Processor.process(mut fx.filter, block, mut left, mut right),
+        }
+    }
+}
