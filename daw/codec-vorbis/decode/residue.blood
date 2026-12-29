@@ -1,0 +1,151 @@
+namespace vorbis
+
+priv const PASSES: u64 = 8
+
+@derive(Copy, Eq)
+priv enum ResidueKind {
+    /// Vector elements are spread over the partition.
+    Spread,
+    /// Vector elements follow each other.
+    Packed,
+    /// As `Packed`, with the channels interleaved into one vector.
+    Mixed,
+}
+
+@derive(Copy)
+priv struct ResidueClass { books: [Option<u64>; 8] }
+
+/// The fine spectrum's layout (Vorbis I section 8).
+priv struct Residue {
+    kind: ResidueKind
+    begin: u64
+    end: u64
+    partition: u64
+    class_book: u64
+    classes: Vec<ResidueClass>
+    /// Passes after which no class has a book.
+    passes: u64
+}
+
+priv fn read_residue(mut r: BitReader, books: Vec<Codebook>) -> Residue fails { Error } {
+    let kind: ResidueKind = match read_bits(mut r, 16)? {
+        0 => .Spread,
+        1 => .Packed,
+        2 => .Mixed,
+        _ => fail .Malformed,
+    }
+    let begin = read_bits(mut r, 24)?
+    let end = read_bits(mut r, 24)?
+    let partition = read_bits(mut r, 24)? + 1
+    let class_count = read_bits(mut r, 6)? + 1
+    let class_book = read_bits(mut r, 8)?
+    if class_book >= books.len() || end < begin { fail .Malformed }
+    let masks: Vec<u64> = []
+    for _ in 0..class_count {
+        let low = read_bits(mut r, 3)?
+        let high = if read_flag(mut r)? { read_bits(mut r, 5)? } else { 0u64 }
+        masks.push(high << 3 | low)
+    }
+    let classes: Vec<ResidueClass> = []
+    let passes: u64 = 0
+    for mask in masks {
+        let class = ResidueClass { books: [.None, .None, .None, .None, .None, .None, .None, .None] }
+        for pass in 0..PASSES {
+            if (mask >> pass & 1) == 0 { continue }
+            let book = read_bits(mut r, 8)?
+            if book >= books.len() || books[book].values.is_empty() { fail .Malformed }
+            class.books[pass] = .Some(book)
+            passes = std.num.max(passes, pass + 1)
+        }
+        classes.push(class)
+    }
+    Residue { kind, begin, end, partition, class_book, classes: move classes, passes }
+}
+
+/// Adds the coded vectors to `out`, which holds one vector of `length` for
+/// each entry of `active`. Vectors that are not active take no bits. A packet
+/// that ends early leaves the rest as it was.
+priv fn decode_residue(
+    s: Residue,
+    books: Vec<Codebook>,
+    mut r: BitReader,
+    active: [bool],
+    length: u64,
+    mut out: [f32],
+    mut classes: Vec<u8>,
+) fails { Error } {
+    let begin = std.num.min(s.begin, length)
+    let parts = (std.num.min(s.end, length) - begin) / s.partition
+    if classes.len() < parts * active.len() { classes = Vec.filled(parts * active.len(), 0u8) }
+    let group = books[s.class_book].dimensions
+    for pass in 0..s.passes {
+        let first: u64 = 0
+        while first < parts {
+            let last = std.num.min(first + group, parts)
+            if pass == 0 {
+                for lane in 0..active.len() {
+                    if !active[lane] { continue }
+                    let word = read_entry(books[s.class_book].huffman, mut r)?
+                    split_classes(word, s.classes.len(), group, mut classes.slice_mut(lane * parts + first, lane * parts + last))
+                }
+            }
+            for part in first..last {
+                for lane in 0..active.len() {
+                    if !active[lane] { continue }
+                    let class = classes[lane * parts + part].to_u64()
+                    if s.classes[class].books[pass] is .Some(book) {
+                        let at = lane * length + begin + part * s.partition
+                        add_partition(s.kind, books[book], mut r, mut out[at..at + s.partition])?
+                    }
+                }
+            }
+            first = last
+        }
+    }
+}
+
+/// Splits a class codeword into digits, the first partition on top.
+@overflow(wrap)
+priv fn split_classes(word: u64, class_count: u64, group: u64, mut out: [u8]) {
+    let rest = word
+    for i in 0..group {
+        let at = group - 1 - i
+        if at < out.len() { out[at] = (rest % class_count).to_u8() }
+        rest /= class_count
+    }
+}
+
+@inline(always)
+priv fn add_partition(kind: ResidueKind, book: Codebook, mut r: BitReader, mut out: [f32]) fails { Error } {
+    if kind == .Spread { return add_spread(book, mut r, mut out)? }
+    match book.dimensions {
+        2 => add_packed(2, book, mut r, mut out)?,
+        4 => add_packed(4, book, mut r, mut out)?,
+        n => add_packed(n, book, mut r, mut out)?,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_packed(dimensions: u64, book: Codebook, mut r: BitReader, mut out: [f32]) fails { Error } {
+    let values: [f32] = book.values
+    let at: u64 = 0
+    while at + dimensions <= out.len() {
+        let vector = read_entry(book.huffman, mut r)? * dimensions
+        for i in 0..dimensions { out[at + i] += values[vector + i] }
+        at += dimensions
+    }
+    if at < out.len() {
+        let vector = read_entry(book.huffman, mut r)? * dimensions
+        for i in 0..out.len() - at { out[at + i] += values[vector + i] }
+    }
+}
+
+@overflow(wrap)
+priv fn add_spread(book: Codebook, mut r: BitReader, mut out: [f32]) fails { Error } {
+    let step = out.len() / book.dimensions
+    for i in 0..step {
+        let vector = read_entry(book.huffman, mut r)? * book.dimensions
+        for j in 0..book.dimensions { out[i + j * step] += book.values[vector + j] }
+    }
+}

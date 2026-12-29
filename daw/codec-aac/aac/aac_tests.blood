@@ -1,0 +1,137 @@
+namespace aac
+
+priv fn failure(data: [u8]) -> Option<codec.Error> {
+    try {
+        let _ = read_config(data)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "settings are read, and other profiles refused" {
+    assert read_config([0x11, 0x90])? == Config { sample_rate: 48000, channels: 2 }
+    assert read_config([0x15, 0x88])? == Config { sample_rate: 8000, channels: 1 }
+    // A rate in full: 5 bits of type, 4 of escape, 24 of rate, 4 of channels.
+    assert read_config([0x17, 0x80, 0x56, 0x22, 0x10])? == Config { sample_rate: 44100, channels: 2 }
+    assert failure([]) == .Some(.Truncated)
+    assert failure([0x11]) == .Some(.Truncated)
+    // HE-AAC, 960 samples per frame, 5.1 channels, a reserved rate.
+    assert failure([0x2b, 0x92, 0x08, 0x00]) == .Some(.Unsupported)
+    assert failure([0x11, 0x94]) == .Some(.Unsupported)
+    assert failure([0x11, 0xb0]) == .Some(.Unsupported)
+    assert failure([0x16, 0x90]) == .Some(.Malformed)
+}
+
+/// A book is complete when its codewords fill the code space exactly.
+priv fn fills(lengths: [u8]) -> bool {
+    let sum: u64 = 0
+    for length in lengths { sum += 1u64 << (32 - length.to_u64()) }
+    sum == 1u64 << 32
+}
+
+test "every codebook is complete and reads back its own codewords" {
+    let books = spectrum_books()
+    for i in 0..books.len() {
+        let lengths = BOOK_LENGTHS[BOOK_STARTS[i]..BOOK_STARTS[i + 1]]
+        assert fills(lengths)
+        for k in 0..lengths.len() {
+            let word = BOOK_WORDS[BOOK_STARTS[i] + k] << (32 - lengths[k].to_u32())
+            let r = bits.BitReader.new([(word >> 24).to_u8(), (word >> 16 & 0xff).to_u8(), (word >> 8 & 0xff).to_u8(), (word & 0xff).to_u8()])
+            assert read_word(books[i], mut r) == k
+            assert r.position() == lengths[k].to_u64()
+        }
+    }
+    assert fills(SCALE_LENGTHS)
+}
+
+test "codebook values count up from the least one" {
+    let books = spectrum_books()
+    assert books[0].values[..4] == [-1i8, -1, -1, -1]
+    assert books[0].values[80 * 4..] == [1i8, 1, 1, 1]
+    assert books[4].values[..4] == [-4i8, -4, -4, -3]
+    assert books[10].values[288 * 2..] == [16i8, 16]
+}
+
+test "the slopes of both windows add up to one" {
+    for n in [SHORT_LINES, FRAME] {
+        for slope in [sine_slope(n), bessel_slope(n, LONG_ALPHA), bessel_slope(n, SHORT_ALPHA)] {
+            for i in 0..n { assert (slope[i] * slope[i] + slope[n - 1 - i] * slope[n - 1 - i] - 1.0).abs() < 1e-6 }
+        }
+    }
+}
+
+test "band tables rise and end at the last line" {
+    for rate in [96000u32, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 1] {
+        let b = band_set(rate)
+        assert band_start(b, false, b.long_count) == FRAME
+        assert band_start(b, true, b.short_count) == SHORT_LINES
+        for i in 0..b.long_count { assert band_start(b, false, i) < band_start(b, false, i + 1) }
+        for i in 0..b.short_count { assert band_start(b, true, i) < band_start(b, true, i + 1) }
+        assert b.long_limit <= b.long_count
+    }
+}
+
+test "noise shaping runs one way or the other" {
+    let f = ShapeFilter { bands: 1, order: 1, downwards: false, taps: [0.0; 12] }
+    f.taps[0] = -0.5
+    let lines: Vec<f32> = [1.0, 0.0, 0.0, 0.0]
+    run_filter(f, mut lines)
+    assert lines == [1.0f32, 0.5, 0.25, 0.125]
+    f.downwards = true
+    lines = [0.0, 0.0, 0.0, 1.0]
+    run_filter(f, mut lines)
+    assert lines == [0.125f32, 0.25, 0.5, 1.0]
+}
+
+test "intensity copies and mid and side split" {
+    let to: Vec<f32> = [0.0, 0.0]
+    copy_scaled([1.0, -2.0], -0.5, mut to)
+    assert to == [-0.5f32, 1.0]
+    let mid: Vec<f32> = [3.0]
+    let side: Vec<f32> = [1.0]
+    split_sum(mut mid, mut side)
+    assert mid == [4.0f32] && side == [2.0f32]
+}
+
+test "noise has the energy the factor asks for" {
+    let lines = Vec.filled(32, 0.0f32)
+    let state = NOISE_SEED
+    draw_noise(mut lines, 100.0, mut state)
+    let energy: f32 = 0.0
+    for line in lines { energy += line * line }
+    assert (energy.sqrt() - 100.0).abs() < 0.01
+    assert state != NOISE_SEED
+}
+
+@overflow(wrap)
+priv fn next_random(state: u32) -> u32 {
+    let x = state ^ state << 13
+    x ^= x >> 17
+    x ^ x << 5
+}
+
+test "random packets decode or fail, and add a whole frame or nothing" {
+    let state: u32 = 0x0bad_f00d
+    let good: u64 = 0
+    for channels in [1u8, 2] {
+        let d = Decoder.new(Config { sample_rate: 44100, channels })?
+        for round in 0..4000u64 {
+            let packet: Vec<u8> = []
+            for _ in 0..round % 200 {
+                state = next_random(state)
+                packet.push((state >> 9 & 0xff).to_u8())
+            }
+            // An element of the right kind, so that more than its first bits are read.
+            if packet.len() > 0 { packet[0] = if channels == 2 { 0x20 } else { 0x00 } }
+            let out: Vec<f32> = []
+            let fault: Option<codec.Error> = try {
+                d.decode(packet, mut out)?
+                .None
+            } catch { e => .Some(e) }
+            let done = fault is .None
+            assert out.len() == (if done { FRAME * channels.to_u64() } else { 0 })
+            for x in out { assert x.is_finite() }
+            if done { good += 1 }
+        }
+    }
+    assert good > 0
+}

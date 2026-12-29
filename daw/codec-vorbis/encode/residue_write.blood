@@ -1,0 +1,199 @@
+namespace vorbis
+
+/// Most values one codeword stands for.
+priv const MOST_DIMENSIONS: u64 = 8
+
+/// Buffers for coding the residue of a block.
+priv struct ResidueScratch {
+    /// The values of each coded vector, one after the other.
+    lanes: Vec<i32>
+    classes: Vec<u8>
+}
+
+/// Codes the channels of one submap. `steps` holds `n` values a channel.
+priv fn write_submap(p: ResiduePlan, pens: Vec<Pen>, members: [u64], heard: [bool], n: u64, steps: [i32], mut s: ResidueScratch, mut w: BitWriter) {
+    let count = members.len()
+    let total = count * n
+    if s.lanes.len() < total { s.lanes = Vec.filled(total, 0) }
+    let lanes: u64 = 0
+    if p.layout.kind == .Mixed {
+        let any = false
+        for i in 0..count {
+            any = any || heard[members[i]]
+            spread_lane(steps[members[i] * n..(members[i] + 1) * n], i, count, mut s.lanes[..total])
+        }
+        if any { lanes = 1 }
+    } else {
+        for c in members {
+            if !heard[c] { continue }
+            std.slice.copy_from(mut s.lanes[lanes * n..(lanes + 1) * n], steps[c * n..(c + 1) * n])
+            lanes += 1
+        }
+    }
+    if lanes == 0 { return }
+    let length = if p.layout.kind == .Mixed { total } else { n }
+    let parts = p.layout.end / p.layout.partition
+    if s.classes.len() < parts * lanes { s.classes = Vec.filled(parts * lanes, 0u8) }
+    for lane in 0..lanes {
+        let values = s.lanes[lane * length..(lane + 1) * length]
+        for part in 0..parts {
+            let vector = values[part * p.layout.partition..(part + 1) * p.layout.partition]
+            s.classes[lane * parts + part] = if p.layout.kind == .Mixed {
+                sort_mixed(p.base, vector, count)
+            } else {
+                sort_packed(p.base, vector)
+            }
+        }
+    }
+    write_lanes(p.layout, pens, parts, lanes, length, mut s, mut w)
+}
+
+@overflow(wrap)
+priv fn spread_lane(lane: [i32], first: u64, stride: u64, mut out: [i32]) {
+    assert out.len() == lane.len() * stride && first < stride
+    for i in 0..lane.len() { out[i * stride + first] = lane[i] }
+}
+
+/// Class of a partition of one channel, by its peak and its sum.
+@overflow(wrap)
+priv fn sort_packed(b: ResidueBase, vector: [i32]) -> u8 {
+    let peak: i32 = 0
+    let sum: i32 = 0
+    for value in vector {
+        peak = std.num.max(peak, size_of(value))
+        sum += size_of(value)
+    }
+    let scale = (100.0 / vector.len().to_f64()).to_f32()
+    let share = (sum.to_f32() * scale).to_i32()
+    let class: u64 = 0
+    while class + 1 < b.classes {
+        if peak <= b.peaks[class] && (b.totals[class] < 0 || share < b.totals[class]) { break }
+        class += 1
+    }
+    class.to_u8()
+}
+
+/// Class of a partition of interleaved channels, by the peak of the first
+/// channel and that of the others.
+@overflow(wrap)
+priv fn sort_mixed(b: ResidueBase, vector: [i32], channels: u64) -> u8 {
+    let first: i32 = 0
+    let others: i32 = 0
+    let at: u64 = 0
+    while at < vector.len() {
+        first = std.num.max(first, size_of(vector[at]))
+        for k in 1..channels { others = std.num.max(others, size_of(vector[at + k])) }
+        at += channels
+    }
+    let class: u64 = 0
+    while class + 1 < b.classes {
+        if first <= b.peaks[class] && others <= b.totals[class] { break }
+        class += 1
+    }
+    class.to_u8()
+}
+
+priv fn write_lanes(r: Residue, pens: Vec<Pen>, parts: u64, lanes: u64, length: u64, mut s: ResidueScratch, mut w: BitWriter) {
+    let group = pens[r.class_book].dimensions
+    for pass in 0..r.passes {
+        let first: u64 = 0
+        while first < parts {
+            let last = std.num.min(first + group, parts)
+            if pass == 0 {
+                for lane in 0..lanes {
+                    let word: u64 = 0
+                    for i in first..first + group {
+                        word *= r.classes.len()
+                        if i < parts { word += s.classes[lane * parts + i].to_u64() }
+                    }
+                    write_entry(pens[r.class_book], word, mut w)
+                }
+            }
+            for part in first..last {
+                for lane in 0..lanes {
+                    let class = s.classes[lane * parts + part].to_u64()
+                    if r.classes[class].books[pass] is .Some(book) {
+                        let at = lane * length + part * r.partition
+                        write_vectors(pens[book], mut s.lanes[at..at + r.partition], mut w)
+                    }
+                }
+            }
+            first = last
+        }
+    }
+}
+
+/// Codes `values` with one book and leaves what it could not express.
+priv fn write_vectors(p: Pen, mut values: [i32], mut w: BitWriter) {
+    match p.dimensions {
+        2 => write_each(p, 2, mut values, mut w),
+        4 => write_each(p, 4, mut values, mut w),
+        n => write_each(p, n, mut values, mut w),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_each(p: Pen, dimensions: u64, mut values: [i32], mut w: BitWriter) {
+    let at: u64 = 0
+    while at + dimensions <= values.len() {
+        write_entry(p, nearest_entry(p, dimensions, mut values[at..at + dimensions]), mut w)
+        at += dimensions
+    }
+}
+
+/// The entry closest to `v`, which is taken off `v`. The books list their
+/// steps from the middle outwards: 0, -1, 1, -2, 2 and so on.
+@inline(always)
+@overflow(wrap)
+priv fn nearest_entry(p: Pen, dimensions: u64, mut v: [i32]) -> u64 {
+    assert v.len() == dimensions && dimensions <= MOST_DIMENSIONS
+    let middle = p.side >> 1
+    let places: [i32; 8] = [0; 8]
+    let entry: i32 = 0
+    for i in 0..dimensions {
+        let k = dimensions - 1 - i
+        let place = if p.step == 1 { v[k] - p.least } else { (v[k] - p.least + (p.step >> 1)) / p.step }
+        places[k] = place
+        let turn = if place < middle { ((middle - place) << 1) - 1 } else { (place - middle) << 1 }
+        entry = entry * p.side + std.num.clamp(turn, 0, p.side - 1)
+    }
+    let found = entry.to_u64()
+    if found >= p.entries || p.lengths[found] == 0 { return search_entry(p, dimensions, mut v) }
+    for k in 0..dimensions { v[k] -= places[k] * p.step + p.least }
+    found
+}
+
+/// Tries every entry that has a codeword. Used where the nearest has none.
+@inline(never)
+@overflow(wrap)
+priv fn search_entry(p: Pen, dimensions: u64, mut v: [i32]) -> u64 {
+    let top = p.least + p.step * (p.side - 1)
+    let value: [i32; 8] = [0; 8]
+    let best: [i32; 8] = [0; 8]
+    let least: i32 = -1
+    let found = p.entries
+    for entry in 0..p.entries {
+        if p.lengths[entry] > 0 {
+            let square: i32 = 0
+            for k in 0..dimensions { square += (value[k] - v[k]) * (value[k] - v[k]) }
+            if least == -1 || square < least {
+                best = value
+                least = square
+                found = entry
+            }
+        }
+        // Counts in the order of the lattice: 0, step, -step, and so on.
+        let k: u64 = 0
+        while k < dimensions && value[k] >= top {
+            value[k] = 0
+            k += 1
+        }
+        if k < dimensions {
+            if value[k] >= 0 { value[k] += p.step }
+            value[k] = -value[k]
+        }
+    }
+    if found < p.entries { for k in 0..dimensions { v[k] -= best[k] } }
+    found
+}

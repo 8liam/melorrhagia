@@ -1,0 +1,163 @@
+namespace wav
+
+/// A chunk with its head and the byte that makes its length even.
+priv fn chunk(name: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(name)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push(0) }
+    out
+}
+
+priv fn file(chunks: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let size: u64 = 4
+    for c in chunks { size += c.len() }
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(size.to_u32())
+    out.push_bytes(b"WAVE")
+    for c in chunks { out.push_bytes(c) }
+    out
+}
+
+priv fn format_chunk(format: u16, channels: u16, block: u16, bits: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(format)
+    out.push_u16_le(channels)
+    out.push_u32_le(8000)
+    out.push_u32_le(8000 * block.to_u32())
+    out.push_u16_le(block)
+    out.push_u16_le(bits)
+    chunk("fmt ", out)
+}
+
+priv fn put_size(mut data: Vec<u8>, at: u64, size: u32) {
+    for k in 0..4u64 { data[at + k] = (size >> (8 * k).to_u32() & 0xff).to_u8() }
+}
+
+priv fn unwritten(channels: u16, sample_rate: u32, data_bytes: u64) -> Option<codec.Error> {
+    try {
+        let head = header(Format { sample_rate, channels, depth: .Float }, data_bytes)?
+        if head.len() == 0 { .Some(.Malformed) } else { .None }
+    } catch { e => .Some(e) }
+}
+
+priv fn refusal(data: [u8]) -> Option<codec.Error> { try { decode(data, 100000)?.fault } catch { e => .Some(e) } }
+
+priv const FOUR: [u8; 8] = [0, 0x40, 0, 0xc0, 0, 0x20, 0, 0x80]
+priv const FOUR_SAMPLES: [f32; 4] = [0.5, -0.5, 0.25, -1.0]
+
+test "chunks nobody asked for are skipped, also after an odd length" {
+    let audio = decode(file([chunk("LIST", [1, 2, 3]), format_chunk(PLAIN, 2, 4, 16), chunk("data", FOUR)]), 10)?
+    assert audio.sample_rate == 8000 && audio.channels == 2
+    assert std.slice.eq(audio.samples, FOUR_SAMPLES)
+    assert audio.fault is .None
+}
+
+test "the format may come after the samples" {
+    let audio = decode(file([chunk("data", FOUR), format_chunk(PLAIN, 1, 2, 16)]), 10)?
+    assert std.slice.eq(audio.samples, FOUR_SAMPLES)
+}
+
+test "samples of an odd depth fill the top of their bytes" {
+    assert std.slice.eq(decode(file([format_chunk(PLAIN, 1, 2, 12), chunk("data", FOUR)]), 10)?.samples, FOUR_SAMPLES)
+}
+
+test "sizes that were never filled in reach to the end of the file" {
+    for size in [0u32, std.u32.MAX] {
+        let data = file([format_chunk(PLAIN, 1, 2, 16), chunk("data", FOUR)])
+        let at = data.len() - 12
+        put_size(mut data, 4, size)
+        put_size(mut data, at, size)
+        let audio = decode(data, 10)?
+        assert std.slice.eq(audio.samples, FOUR_SAMPLES)
+    }
+}
+
+test "a size past the end gives what is there and says so" {
+    let data = file([format_chunk(PLAIN, 1, 2, 16), chunk("data", FOUR)])
+    let at = data.len() - 12
+    put_size(mut data, at, 5000)
+    let audio = decode(data, 10000)?
+    assert std.slice.eq(audio.samples, FOUR_SAMPLES)
+    assert audio.fault is .Some(.Truncated)
+}
+
+test "a file over 4 GB has its sizes in a chunk of their own" {
+    let sizes: Vec<u8> = []
+    sizes.push_u64_le(100)
+    sizes.push_u64_le(FOUR.len())
+    sizes.push_u64_le(4)
+    let data = file([chunk("ds64", sizes), format_chunk(PLAIN, 1, 2, 16), chunk("data", FOUR), chunk("LIST", [1, 2])])
+    for k in 0..4u64 { data[k] = b"RF64"[k] }
+    let at = data.len() - 10 - 12
+    put_size(mut data, 4, std.u32.MAX)
+    put_size(mut data, at, std.u32.MAX)
+    assert std.slice.eq(decode(data, 10)?.samples, FOUR_SAMPLES)
+}
+
+test "what cannot be read is refused" {
+    assert refusal([]) is .Some(.Truncated)
+    assert refusal(b"RIFF1234AVI 12345678") is .Some(.WrongFormat)
+    assert refusal(file([])) is .Some(.Truncated)
+    assert refusal(file([format_chunk(0x55, 2, 1, 0), chunk("data", FOUR)])) is .Some(.Unsupported)
+    assert refusal(file([format_chunk(PLAIN, 0, 1, 16), chunk("data", FOUR)])) is .Some(.Malformed)
+    assert refusal(file([format_chunk(MS_ADPCM, 1, 8, 8), chunk("data", FOUR)])) is .Some(.Unsupported)
+    assert refusal(file([chunk("fmt ", [1, 0]), chunk("data", FOUR)])) is .Some(.Malformed)
+}
+
+test "a written file reads back at every depth" {
+    let samples: [f32] = [0.0, 0.5, -0.25, 1.0, -1.0, 0.125]
+    for depth in [Depth.Sixteen, .TwentyFour, .Float] {
+        for channels in [1u16, 2, 6] {
+            let audio = decode(encode(samples, Format { sample_rate: 48000, channels, depth })?, 100)?
+            assert audio.sample_rate == 48000 && audio.channels == channels.to_u64()
+            assert audio.samples.len() == samples.len() && audio.fault is .None
+            for i in 0..samples.len() { assert (audio.samples[i] - samples[i]).abs() < 0.00005 }
+        }
+    }
+}
+
+test "samples past full scale are cut in whole numbers and kept in floats" {
+    let out: Vec<u8> = []
+    pack([2.0, -2.0], .Sixteen, mut out)
+    assert std.slice.eq(out, [0xff, 0x7f, 0x01, 0x80])
+    out.clear()
+    pack([2.0], .Float, mut out)
+    assert std.slice.eq(out, [0, 0, 0, 0x40])
+}
+
+test "a file that cannot be written is refused" {
+    assert unwritten(1, 0, 0) is .Some(.InvalidInput)
+    assert unwritten(0, 8000, 0) is .Some(.InvalidInput)
+    assert unwritten(2, 8000, 1 << 32) is .Some(.InvalidInput)
+    assert unwritten(20000, 8000, 0) is .Some(.InvalidInput)
+    assert unwritten(2, 8000, 80) is .None
+}
+
+@overflow(wrap)
+priv fn next_noise(state: u32) -> u32 { state * 1103515245 + 12345 & 0x7fff_ffff }
+
+test "no cut and no damage traps" {
+    let whole: Vec<Vec<u8>> = [
+        file([format_chunk(PLAIN, 2, 4, 16), chunk("data", FOUR)])
+        file([format_chunk(MS_ADPCM, 1, 8, 4), chunk("data", [0, 16, 0, 100, 0, 50, 0, 0x1f])])
+        file([format_chunk(IMA_ADPCM, 1, 8, 4), chunk("data", [100, 0, 0, 0, 0x80, 1, 2, 3])])
+        encode([0.0, 0.5, -0.25], Format { sample_rate: 48000, channels: 3, depth: .TwentyFour })?
+    ]
+    let state: u32 = 1
+    for data in whole {
+        for n in 0..data.len() { let _ = refusal(data[..n]) }
+        for _ in 0..3000 {
+            let copy = data.clone()
+            for _ in 0..3 {
+                state = next_noise(state)
+                let at = (state >> 8).to_u64() % copy.len()
+                state = next_noise(state)
+                copy[at] = (state >> 16 & 0xff).to_u8()
+            }
+            let _ = refusal(copy)
+        }
+    }
+}

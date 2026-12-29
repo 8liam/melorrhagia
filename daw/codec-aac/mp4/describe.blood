@@ -1,0 +1,153 @@
+namespace mp4
+
+priv const WAVE: u32 = kind_of("wave")
+priv const ESDS: u32 = kind_of("esds")
+priv const ALAC: u32 = kind_of("alac")
+priv const DFLA: u32 = kind_of("dfLa")
+priv const MP4A: u32 = kind_of("mp4a")
+priv const FLAC: u32 = kind_of("fLaC")
+priv const MP3: u32 = kind_of(".mp3")
+priv const LPCM: u32 = kind_of("lpcm")
+
+/// Flags of an `lpcm` entry.
+priv const IS_FLOAT: u64 = 1
+priv const IS_BIG_ENDIAN: u64 = 2
+priv const IS_SIGNED: u64 = 4
+
+/// Reads the first sample entry of an `stsd` atom.
+priv fn read_description(data: [u8], stsd: Atom) -> Track fails { codec.Error } {
+    let f = fields(data, stsd)
+    let table_version = number(mut f, 1)
+    let at = stsd.at + 8
+    if at > stsd.end { fail .Malformed }
+    let .Some(entry) = next_atom(data, mut at, stsd.end) else { fail .Malformed }
+    f = fields(data, entry)
+    f.at = 8
+    let version = number(mut f, 2)
+    f.at += 6
+    let channels = number(mut f, 2)
+    let bits = number(mut f, 2)
+    f.at += 4
+    let rate = (number(mut f, 4) >> 16).to_u32()
+    let flags: u64 = 0
+    // The same version numbers mean something else in a newer table.
+    if table_version == 0 && version == 1 {
+        f.at += 16
+    } else if table_version == 0 && version == 2 {
+        f.at += 4
+        let exact = std.f64.from_bits(number(mut f, 8))
+        rate = if exact >= 1.0 && exact <= std.u32.MAX.to_f64() { exact.to_u32() } else { 0 }
+        channels = number(mut f, 4)
+        f.at += 4
+        bits = number(mut f, 4)
+        flags = number(mut f, 4)
+        f.at += 8
+    }
+    if left(f) == 0 && f.at > f.data.len() { fail .Malformed }
+    let track = Track.new(codec_of(entry.kind, bits, flags), rate, channels.to_u32())
+    let inside = entry
+    inside.at = entry.at + f.at
+    read_config(data, inside, mut track)
+    // QuickTime wraps the settings once more.
+    if find(data, inside, WAVE) is .Some(wave) { read_config(data, wave, mut track) }
+    track
+}
+
+/// Whole numbers, or floating point numbers of 32 or 64 bits.
+priv fn plain(bits: u8, is_float: bool, big_endian: bool) -> Codec {
+    .Pcm(codec.Layout { bits, is_float, is_signed: true, big_endian })
+}
+
+priv fn codec_of(kind: u32, bits: u64, flags: u64) -> Codec {
+    let short: u8 = if bits == 8 { 8 } else { 16 }
+    match kind {
+        x if x == MP4A => .Aac,
+        x if x == ALAC => .Alac,
+        x if x == FLAC => .Flac,
+        x if x == MP3 => .Mp3,
+        x if x == kind_of("raw ") => .Pcm(codec.Layout { bits: 8, is_float: false, is_signed: false, big_endian: true }),
+        x if x == kind_of("twos") => plain(short, false, true),
+        x if x == kind_of("sowt") => plain(short, false, false),
+        x if x == kind_of("in24") => plain(24, false, true),
+        x if x == kind_of("in32") => plain(32, false, true),
+        x if x == kind_of("fl32") => plain(32, true, true),
+        x if x == kind_of("fl64") => plain(64, true, true),
+        x if x == LPCM => {
+            let is_float = flags & IS_FLOAT != 0
+            let known = if is_float { bits == 32 || bits == 64 } else { bits == 8 || bits == 16 || bits == 24 || bits == 32 }
+            if !known { return .Other }
+            .Pcm(codec.Layout {
+                bits: bits.to_u8()
+                is_float
+                is_signed: flags & IS_SIGNED != 0
+                big_endian: flags & IS_BIG_ENDIAN != 0
+            })
+        },
+        _ => .Other,
+    }
+}
+
+/// Takes the decoder settings from the atoms inside a sample entry.
+priv fn read_config(data: [u8], parent: Atom, mut track: Track) {
+    let at = parent.at
+    while next_atom(data, mut at, parent.end) is .Some(atom) {
+        // All three start with a version and flags. FLAC settings include them.
+        let body = data[std.num.min(atom.at + 4, atom.end)..atom.end]
+        match atom.kind {
+            x if x == ESDS => read_stream_descriptor(body, mut track),
+            x if x == ALAC => track.config = body.to_vec(),
+            x if x == DFLA => track.config = data[atom.at..atom.end].to_vec(),
+            _ => {},
+        }
+    }
+}
+
+/// Tags of the descriptors in an `esds` atom (ISO/IEC 14496-1 section 7.2.6).
+priv const STREAM: u64 = 3
+priv const DECODER: u64 = 4
+priv const SETTINGS: u64 = 5
+/// Bytes of a decoder descriptor before the settings.
+priv const DECODER_BYTES: u64 = 12
+
+/// Takes the codec and its settings from an MPEG-4 elementary stream descriptor.
+pub fn read_stream_descriptor(body: [u8], mut track: Track) {
+    let f = Fields { data: body, at: 0 }
+    while left(f) > 0 {
+        let tag = number(mut f, 1)
+        let size = descriptor_size(mut f)
+        if tag == STREAM {
+            f.at += 2
+            let flags = number(mut f, 1)
+            if flags & 0x80 != 0 { f.at += 2 }
+            if flags & 0x40 != 0 {
+                let url = number(mut f, 1)
+                f.at += url
+            }
+            if flags & 0x20 != 0 { f.at += 2 }
+        } else if tag == DECODER {
+            track.codec = match number(mut f, 1) {
+                0x40 | 0x66 | 0x67 | 0x68 => .Aac,
+                0x69 | 0x6b => .Mp3,
+                _ => .Other,
+            }
+            f.at += DECODER_BYTES
+        } else if tag == SETTINGS {
+            let from = std.num.min(f.at, body.len())
+            track.config = body[from..from + std.num.min(size, body.len() - from)].to_vec()
+            return
+        } else {
+            f.at += size
+        }
+    }
+}
+
+/// Seven bits in each byte, and the top bit set when another follows.
+priv fn descriptor_size(mut f: Fields) -> u64 {
+    let size: u64 = 0
+    for _ in 0..4 {
+        let byte = number(mut f, 1)
+        size = size << 7 | byte & 0x7f
+        if byte & 0x80 == 0 { break }
+    }
+    size
+}

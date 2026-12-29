@@ -1,0 +1,227 @@
+namespace vorbis
+
+/// Heights are fitted on a scale of 1024 steps over 140 dB.
+priv const TOP_HEIGHT: i64 = 1023
+/// A curve point's height may be this far from a line before it is split, and
+/// the mean square error this large.
+priv const MOST_OVER: f32 = 60.0
+priv const MOST_UNDER: f32 = 30.0
+priv const MOST_ERROR: f32 = 500.0
+/// Lines this many decibels below the mask still count as heard.
+priv const HEARD_MARGIN: f32 = 18.0
+priv const NO_HEIGHT: i64 = -200
+/// Marks a height that equals its interpolation and is not sent.
+priv const UNSENT: u64 = 0x8000
+priv const HEIGHT_MASK: u64 = 0x7fff
+
+/// A line of the mask: its height and whether the spectrum reaches it.
+@derive(Copy)
+priv struct FitPoint {
+    height: i32
+    heard: i32
+}
+
+/// Sums over the points of one group, for a least squares line.
+@derive(Copy)
+priv struct FitGroup {
+    x0: i64
+    x1: i64
+    heard: PointSums
+    unheard: PointSums
+}
+
+@derive(Copy)
+priv struct PointSums {
+    x: i32
+    y: i32
+    xx: i32
+    xy: i32
+    count: i32
+}
+
+priv const NO_SUMS: PointSums = PointSums { x: 0, y: 0, xx: 0, xy: 0, count: 0 }
+
+/// Fits the floor's points to the mask and writes a height for each. Returns
+/// false when no line is above the bottom of the scale.
+priv fn fit_floor(f: FloorPlan, levels: [f32], mask: [f32], mut points: [FitPoint], mut heights: [u64]) -> bool {
+    let shape = f.shape
+    let n = shape.xs[1]
+    let posts = shape.xs.len()
+    rate_points(levels[..n], mask[..n], mut points[..n])
+    let groups: [FitGroup; 64] = [FitGroup { x0: 0, x1: 0, heard: NO_SUMS, unheard: NO_SUMS }; 64]
+    let heard: i32 = 0
+    for i in 0..posts - 1 {
+        groups[i] = sum_group(points[..n], shape.xs[shape.order[i]], shape.xs[shape.order[i + 1]])
+        heard += groups[i].heard.count
+    }
+    if heard == 0 { return false }
+    let place: [u64; 65] = [0; 65]
+    for i in 0..posts { place[shape.order[i]] = i }
+    // Each point has a height for the line on its left and one for its right.
+    let left: [i64; 65] = [NO_HEIGHT; 65]
+    let right: [i64; 65] = [NO_HEIGHT; 65]
+    let whole = fit_line(groups[..posts - 1], f.fit_weight) ?? (0, 0)
+    left[0] = whole.0
+    right[0] = whole.0
+    left[1] = whole.1
+    right[1] = whole.1
+    let below: [u64; 65] = [0; 65]
+    let above: [u64; 65] = [1; 65]
+    let tried: [u64; 65] = [0; 65]
+    for i in 2..posts {
+        let at = place[i]
+        let low = below[at]
+        let high = above[at]
+        if tried[low] == high { continue }
+        tried[low] = high
+        let low_y = joint_height(left[low], right[low])
+        let high_y = joint_height(left[high], right[high])
+        if line_fits(shape.xs[low], low_y, shape.xs[high], high_y, points[..n]) { continue }
+        let first = fit_line(groups[place[low]..at], f.fit_weight)
+        let second = fit_line(groups[at..place[high]], f.fit_weight)
+        if first is .None && second is .None { continue }
+        // A side without points takes its neighbor's height at the split.
+        let a = first ?? (low_y, (second ?? (0, 0)).0)
+        let b = second ?? (a.1, high_y)
+        right[low] = a.0
+        if low == 0 { left[low] = a.0 }
+        left[i] = a.1
+        right[i] = b.0
+        left[high] = b.1
+        if high == 1 { right[high] = b.1 }
+        let j = at
+        while j > 0 && above[j - 1] == high {
+            j -= 1
+            above[j] = i
+        }
+        j = at + 1
+        while j < posts && below[j] == low {
+            below[j] = i
+            j += 1
+        }
+    }
+    settle_heights(shape, left, right, mut heights)
+    true
+}
+
+/// Turns the fitted heights into one for each point and marks those that the
+/// lines around them already predict.
+priv fn settle_heights(shape: Floor1, left: [i64; 65], right: [i64; 65], mut heights: [u64]) {
+    heights[0] = joint_height(left[0], right[0]).to_u64()
+    heights[1] = joint_height(left[1], right[1]).to_u64()
+    for i in 2..shape.xs.len() {
+        let guess = guess_height(shape, i, heights)
+        let fitted = joint_height(left[i], right[i])
+        heights[i] = if fitted >= 0 && fitted.to_u64() != guess { fitted.to_u64() } else { guess | UNSENT }
+    }
+}
+
+@inline
+priv fn guess_height(shape: Floor1, i: u64, heights: [u64]) -> u64 {
+    let n = shape.neighbors[i]
+    point_on_line(shape.xs[n.low], heights[n.low] & HEIGHT_MASK, shape.xs[n.high], heights[n.high] & HEIGHT_MASK, shape.xs[i]).to_u64()
+}
+
+@inline
+priv fn joint_height(left: i64, right: i64) -> i64 {
+    if left < 0 { right } else if right < 0 { left } else { (left + right) >> 1 }
+}
+
+@overflow(wrap)
+priv fn rate_points(levels: [f32], mask: [f32], mut out: [FitPoint]) {
+    assert levels.len() == out.len() && mask.len() == out.len()
+    for i in 0..out.len() {
+        let height = std.num.clamp((mask[i] * 7.3142857 + 1023.5).to_i32(), 0, TOP_HEIGHT.to_i32())
+        out[i] = FitPoint { height, heard: if levels[i] + HEARD_MARGIN >= mask[i] { 1 } else { 0 } }
+    }
+}
+
+/// Sums the points from `x0` to `x1`, both included. Points at height 0 count as absent.
+@overflow(wrap)
+priv fn sum_group(points: [FitPoint], x0: u64, x1: u64) -> FitGroup {
+    let all = NO_SUMS
+    let heard = NO_SUMS
+    let part = points[x0..std.num.min(x1 + 1, points.len())]
+    let start = x0.to_i32()
+    for k in 0..part.len() {
+        let x = start + k.to_i32()
+        let y = part[k].height
+        let used = if y != 0 { 1i32 } else { 0i32 }
+        let near = used & part[k].heard
+        all.x += x * used
+        all.y += y
+        all.xx += x * x * used
+        all.xy += x * y
+        all.count += used
+        heard.x += x * near
+        heard.y += y * near
+        heard.xx += x * x * near
+        heard.xy += x * y * near
+        heard.count += near
+    }
+    let unheard = PointSums {
+        x: all.x - heard.x
+        y: all.y - heard.y
+        xx: all.xx - heard.xx
+        xy: all.xy - heard.xy
+        count: all.count - heard.count
+    }
+    FitGroup { x0: x0.to_i64(), x1: x1.to_i64(), heard, unheard }
+}
+
+/// The heights at both ends of the best line through `groups`, or none when
+/// the points do not fix one.
+priv fn fit_line(groups: [FitGroup], fit_weight: f32) -> Option<(i64, i64)> {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let xx: f64 = 0.0
+    let xy: f64 = 0.0
+    let count: f64 = 0.0
+    for g in groups {
+        let share = (g.unheard.count + g.heard.count).to_f32() * fit_weight / (g.heard.count + 1).to_f32()
+        let weight = share.to_f64() + 1.0
+        x += g.unheard.x.to_f64() + g.heard.x.to_f64() * weight
+        y += g.unheard.y.to_f64() + g.heard.y.to_f64() * weight
+        xx += g.unheard.xx.to_f64() + g.heard.xx.to_f64() * weight
+        xy += g.unheard.xy.to_f64() + g.heard.xy.to_f64() * weight
+        count += g.unheard.count.to_f64() + g.heard.count.to_f64() * weight
+    }
+    let scale = count * xx - x * x
+    if !(scale > 0.0) { return .None }
+    let start = (y * xx - xy * x) / scale
+    let slope = (count * xy - x * y) / scale
+    let y0 = (start + slope * groups[0].x0.to_f64()).round_ties_even().to_i64()
+    let y1 = (start + slope * groups[groups.len() - 1].x1.to_f64()).round_ties_even().to_i64()
+    .Some((std.num.clamp(y0, 0, TOP_HEIGHT), std.num.clamp(y1, 0, TOP_HEIGHT)))
+}
+
+/// Whether the line stays close enough to the points.
+@overflow(wrap)
+priv fn line_fits(x0: u64, y0: i64, x1: u64, y1: i64, points: [FitPoint]) -> bool {
+    let width = (x1 - x0).to_i64()
+    let rise = y1 - y0
+    let base = rise / width
+    let turn = if rise < 0 { -1i64 } else { 1i64 }
+    let extra = rise.abs() - base.abs() * width
+    let y = y0
+    let error: i64 = 0
+    let square: i64 = 0
+    for x in x0..x1 {
+        let point = points[x]
+        let height = point.height.to_i64()
+        square += (y - height) * (y - height)
+        // The first point is checked even at height 0.
+        if point.heard != 0 && (height != 0 || x == x0) {
+            if y.to_f32() + MOST_OVER < height.to_f32() || y.to_f32() - MOST_UNDER > height.to_f32() { return false }
+        }
+        y += base
+        error += extra
+        if error >= width {
+            error -= width
+            y += turn
+        }
+    }
+    let count = width.to_f32()
+    if MOST_OVER * MOST_OVER / count > MOST_ERROR || MOST_UNDER * MOST_UNDER / count > MOST_ERROR { return true }
+    (square / width).to_f32() <= MOST_ERROR
+}
