@@ -1,0 +1,142 @@
+/// Voice allocation, the memory of held notes and the musical clock.
+namespace plugin.stack
+
+struct Engine {
+    rate: f64 = kit.DEFAULT_RATE
+    priv voices: kit.Voices<Voice>
+    priv held: kit.HeldNotes = kit.HeldNotes.new()
+    /// Pitch of the last note, where the next one glides from.
+    priv last_key: Option<f64> = .None
+    /// Pitch bend in semitones.
+    bend: f64 = 0.0
+    /// Song position in beats at the next frame to render.
+    beats: f64 = 0.0
+    beats_per_frame: f64 = FALLBACK_BEATS
+    playing: bool = false
+    /// Free-running LFO phases in cycles.
+    priv lfo_phase: [f64; 2] = [0.0; 2]
+    priv notes_started: u32 = 0
+}
+
+/// Allocates.
+fn Engine.new() -> Engine { Engine { voices: kit.Voices.new() } }
+
+fn Engine.reset(mut engine: Engine) {
+    engine.voices.reset()
+    engine.held.clear()
+    engine.last_key = .None
+    engine.bend = 0.0
+    engine.lfo_phase = [0.0; 2]
+}
+
+/// Detune, pan and level of unison copy `index` of `count`. The unison mix trades the centre copies against
+/// the outer ones; at its default every copy plays at full level.
+priv fn copy_at(params: [f64], index: u64, count: u64) -> Copy {
+    if count < 2 { return Copy {} }
+    let position = 2.0 * index.to_f64() / (count - 1).to_f64() - 1.0
+    let middle = (count - 1).to_f64() / 2.0
+    let mix = params[UNISON_MIX]
+    let is_centre = (index.to_f64() - middle).abs() < 1.0
+    Copy {
+        detune: position * params[UNISON_DETUNE] / CENTS,
+        pan: position * params[UNISON_WIDTH],
+        gain: (2.0 * (if is_centre { 1.0 - mix } else { mix })).min(1.0),
+    }
+}
+
+@overflow(wrap)
+priv fn Engine.seed(mut engine: Engine, note: plugin.NoteEvent) -> u32 {
+    engine.notes_started += 1
+    note.key.to_u32() ^ (engine.notes_started * NOTE_SEED_HASH)
+}
+
+fn Engine.note_on(mut engine: Engine, note: plugin.NoteEvent, params: [f64]) {
+    let glides = params[GLIDE] > 0.0
+    let from = if glides { engine.last_key ?? note.pitch() } else { note.pitch() }
+    let count = std.num.clamp(params[UNISON].to_u64(), 1, MAX_UNISON)
+    let random_phase = params[RANDOM_PHASE] >= 0.5
+    if params[VOICE_MODE].to_u64() == MODE_POLY {
+        for index in 0..count {
+            let seed = engine.seed(note)
+            let at = engine.voices.start(note, kit.POLYPHONY)
+            engine.voices.slots[at].data.start(note, from, copy_at(params, index, count), seed, random_phase)
+        }
+    } else {
+        engine.held.push(note)
+        let seed = engine.seed(note)
+        for index in 0..count { engine.play_mono(note, params, index, copy_at(params, index, count), from, seed) }
+    }
+    engine.last_key = .Some(note.pitch())
+}
+
+/// Plays unison copy `index` on the voice that is its own in the mono modes: moves a held one, or starts it
+/// again.
+@overflow(wrap)
+priv fn Engine.play_mono(
+    mut engine: Engine,
+    note: plugin.NoteEvent,
+    params: [f64],
+    index: u64,
+    copy: Copy,
+    from: f64,
+    seed: u32,
+) {
+    let retrigger = params[VOICE_MODE].to_u64() == MODE_MONO
+    let is_held = engine.voices.slots[index].note.is_some()
+        && engine.voices.slots[index].data.active()
+        && !engine.voices.slots[index].amp.released()
+    if is_held {
+        engine.voices.slots[index].data.retarget(note, params[GLIDE] > 0.0)
+        if retrigger { engine.voices.slots[index].data.restrike(note) }
+    } else {
+        engine.voices.slots[index].data.start(note, from, copy, seed + index.to_u32(), params[RANDOM_PHASE] >= 0.5)
+    }
+    if retrigger || !is_held { engine.voices.slots[index].amp.trigger() }
+    engine.voices.slots[index].note = .Some(note)
+}
+
+fn Engine.note_off(mut engine: Engine, end: plugin.NoteEvent, params: [f64]) {
+    if params[VOICE_MODE].to_u64() == MODE_POLY {
+        engine.voices.release(end)
+        return
+    }
+    engine.held.remove(end)
+    let ends_sounding = if engine.voices.slots[0].note is .Some(note) { note.is_ended_by(end) } else { false }
+    if !ends_sounding { return }
+    if engine.held.last() is .Some(next) { engine.note_on(next, params) } else { engine.voices.release(end) }
+}
+
+/// Ends each of `ended`.
+fn Engine.end_all(mut engine: Engine, ended: NoteList, params: [f64]) {
+    for at in 0..ended.count { engine.note_off(ended.notes[at], params) }
+}
+
+fn Engine.all_notes_off(mut engine: Engine) {
+    engine.held.clear()
+    engine.last_key = .None
+    engine.voices.release_all()
+}
+
+/// Renders every voice into `left` and `right` (added, not overwritten).
+fn Engine.render(mut engine: Engine, mut patch: Patch, params: [f64], mut left: [f32], mut right: [f32]) {
+    let frames = left.len().to_f64()
+    for index in 0..LFOS {
+        let at = params[LFO + index * LFO_LEN..]
+        let beats = LFO_SYNC_BEATS[at[LFO_SYNC_CHOICE].to_u64()]
+        let free = at[LFO_RATE] / engine.rate
+        let synced = beats > 0.0
+        patch.lfos[index] = LfoFrame {
+            wave: at[LFO_WAVE].to_u64(),
+            phase: (if synced { engine.beats / beats } else { engine.lfo_phase[index] }) + at[LFO_PHASE],
+            step: if synced { engine.beats_per_frame / beats } else { free },
+        }
+        engine.lfo_phase[index] += free * frames
+    }
+    engine.beats += engine.beats_per_frame * frames
+    for at in 0..engine.voices.slots.len() {
+        if engine.voices.slots[at].note.is_none() || !engine.voices.slots[at].amp.active() { continue }
+        // The envelope of the slot only says whether the note is held. The voice has its own.
+        if engine.voices.slots[at].amp.released() { engine.voices.slots[at].data.release() }
+        if !engine.voices.slots[at].data.render(patch, mut left, mut right) { engine.voices.free(at) }
+    }
+}
