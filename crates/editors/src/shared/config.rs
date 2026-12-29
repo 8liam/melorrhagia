@@ -196,3 +196,45 @@ pub(super) const COLOR: &str = "Color";
 pub(super) const INVALID_PROPERTIES: &str = "Enter a valid value for each field.";
 pub(super) const PROPERTIES_WIDTH: f32 = 220.0;
 pub(super) const PROPERTIES_HEIGHT: f32 = 360.0;
+
+/// Length of one stroke of a grid line in pixels, and how far, as a share of
+/// it, its end moves.
+pub(super) const GRID_LENGTH: f32 = 110.0;
+pub(super) const GRID_LENGTH_SHIFT: f32 = 0.5;
+/// Weakest part of a dried bar line, and of the lines between.
+pub(super) const GRID_BAR_FAINTEST: f32 = 0.75;
+pub(super) const GRID_FAINTEST: f32 = 0.45;
+/// Strength from which a part of a bar line has swollen, and its width then.
+pub(super) const GRID_SWELLS: f32 = 0.6;
+pub(super) const GRID_SWOLLEN: f32 = 2.0;
+/// Seeds of the marks there is one of.
+pub(super) const PLAYHEAD_SEED: &str = "playhead";
+pub(super) const CUT_SEED: &str = "cut";
+pub(super) const MARQUEE_SEED: &str = "marquee";
+/// Width of the run at the play position. The exact column is in its middle.
+pub(super) const PLAYHEAD_WIDTH: f32 = 3.0;
+/// What dries behind the playhead: pixels behind it and opacity.
+pub(super) const PLAYHEAD_TRAIL: [(f32, f32); 4] =
+    [(4.0, 0.55), (8.0, 0.35), (13.0, 0.2), (19.0, 0.1)];
+pub(super) const PLAYHEAD_STREAK: f32 = 3.0;
+/// Beads that run down the playhead at once, their size, and the seconds the
+/// fastest takes from the top to the bottom.
+pub(super) const PLAYHEAD_BEADS: u64 = 3;
+pub(super) const PLAYHEAD_BEAD: (f32, f32) = (5.0, 11.0);
+pub(super) const PLAYHEAD_BEAD_SECONDS: f32 = 2.6;
+/// Width of the line round the box a drag selects with.
+pub(super) const MARQUEE_LINE: f32 = 1.5;
+/// Width of the grip on the edge of an item under the pointer.
+pub(super) const GRIP_WIDTH: f32 = 3.0;
+/// Finding the bed of a name: steps tried, how much darker each is, the
+/// darkest bed for pale ink as a share of the face, how much thicker the bed
+/// is than it must be, and how far a pale bed goes toward white.
+pub(super) const WRITING_STEPS: usize = 24;
+pub(super) const WRITING_DARKER: f32 = 0.95;
+pub(super) const WRITING_DEEPEST: f32 = 0.6;
+pub(super) const WRITING_THICKER: f32 = 0.88;
+pub(super) const WRITING_THINNER: f32 = 0.3;
+/// How much of the streaks under a name its bed covers, and its room around
+/// the name.
+pub(super) const WRITING_COVER: f32 = 0.92;
+pub(super) const WRITING_ROOM: f32 = 3.0;

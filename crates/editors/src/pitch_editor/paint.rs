@@ -1,20 +1,23 @@
-//! Painting the key grid and the notes. A note is a feather: a vane as wide
-//! as the voice is loud, along the pitch it will have, with that pitch as
-//! its quill. The pitch as sung stays behind it as a thin line.
+//! Painting the key grid and the notes. A note is a run of blood: as thick as
+//! the voice is loud, along the pitch it will have, with that pitch as a line
+//! down its middle. The pitch as sung stays behind it as a thin dried line.
 
 use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, SharedString, TextAlign, TextRun,
-    Window, fill, point, px, size,
+    Window, point, px, size,
 };
 use studio_media::pitch::{PitchDoc, PitchNote};
 use studio_ui::ThemeColors;
+use studio_ui::blood::{self, Ink, Seed};
 
 use super::config::*;
 use super::types::View;
 use crate::piano_roll::keyboard::{black, key_color, note_name};
 use crate::playlist::ruler::{format_time, step_for};
+use crate::shared::marks::{bead, grid_line, marquee, wander};
+use crate::shared::snap::LineKind;
 use crate::shared::types::quad;
 
 /// What one paint of the grid needs.
@@ -23,6 +26,8 @@ pub(super) struct GridPaint {
     pub(super) shifts: Arc<Vec<f32>>,
     pub(super) loudest: f32,
     pub(super) selection: std::collections::BTreeSet<usize>,
+    /// The note whose end the pointer is on.
+    pub(super) grabbed: Option<usize>,
     pub(super) marquee: Option<(Point<Pixels>, Point<Pixels>)>,
     pub(super) view: View,
     pub(super) colors: ThemeColors,
@@ -36,15 +41,61 @@ pub(super) fn grid_bounds(canvas: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(canvas.origin + inset, size(width, height))
 }
 
-/// One point along a feather, in window pixels.
+/// One point along a run, in window pixels.
 #[derive(Debug, Clone, Copy)]
-struct Barb {
+struct Sample {
     x: f32,
     /// Pitch after the edits, and as sung.
     y: f32,
     sung: f32,
-    /// Half height of the vane.
+    /// Half the thickness of the run, from the loudness.
     half: f32,
+    /// Pixels from the start of the note, for what must not move with the view.
+    along: f32,
+}
+
+/// Paints the band along `run` from `upper` to `lower`, both in pixels down
+/// from the pitch.
+fn band(
+    run: &[Sample],
+    upper: impl Fn(&Sample) -> f32,
+    lower: impl Fn(&Sample) -> f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    if run.len() < 2 {
+        return;
+    }
+    let above = run.iter().map(|at| point(px(at.x), px(at.y + upper(at))));
+    let below = run.iter().rev();
+    let below = below.map(|at| point(px(at.x), px(at.y + lower(at))));
+    let mut path = PathBuilder::fill();
+    path.add_polygon(&above.chain(below).collect::<Vec<_>>(), true);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints a line of `width` along `run` at the height `at`.
+fn line(
+    run: &[Sample],
+    at: impl Fn(&Sample) -> f32,
+    width: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut path = PathBuilder::stroke(px(width));
+    for (step, sample) in run.iter().enumerate() {
+        let to = point(px(sample.x), px(at(sample)));
+        if step == 0 {
+            path.move_to(to);
+        } else {
+            path.line_to(to);
+        }
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn text(
@@ -93,8 +144,7 @@ impl GridPaint {
             if let Some((a, b)) = self.marquee {
                 let (left, top) = (a.x.min(b.x), a.y.min(b.y));
                 let area = size(a.x.max(b.x) - left, a.y.max(b.y) - top);
-                let bounds = Bounds::new(point(left, top), area);
-                quad(window, bounds, self.colors.selection);
+                marquee(Bounds::new(point(left, top), area), self.colors, window);
             }
         });
         self.keys(canvas, grid, window, cx);
@@ -152,8 +202,16 @@ impl GridPaint {
             if x >= f32::from(grid.right()) {
                 break;
             }
-            let height = f32::from(canvas.size.height);
-            quad(window, rect(x.floor(), top, 1.0, height), colors.grid_beat);
+            let index = (seconds / step.seconds).round() as u64;
+            grid_line(
+                px(x.floor()),
+                canvas.top()..canvas.bottom(),
+                canvas.top(),
+                LineKind::Beat,
+                colors.grid_beat,
+                Seed::of((GRID_SEED, index)),
+                window,
+            );
             let origin = point(px(x + LABEL_INSET), px(top));
             let label = format_time(seconds, step);
             text(label, origin, RULER_HEIGHT, colors.text_muted, window, cx);
@@ -176,7 +234,8 @@ impl GridPaint {
         window.with_content_mask(Some(ContentMask { bounds: strip }), |window| {
             for (key, y) in self.visible_keys(grid) {
                 let face = rect(left, y, KEYS_WIDTH - 1.0, self.view.row - 1.0);
-                quad(window, face, key_color(key, colors));
+                let seed = Seed::of((KEY_SEED, key));
+                blood::pool(face, key_color(key, colors), seed, window);
                 if key.is_multiple_of(studio_core::KEYS_PER_OCTAVE)
                     || self.view.row >= NAME_ROW_HEIGHT
                 {
@@ -190,19 +249,19 @@ impl GridPaint {
 
     /// Points along a note, `POINT_PIXELS` apart or one a hop. The part of a
     /// note outside the grid gets none.
-    fn barbs(
+    fn samples(
         &self,
         note: &PitchNote,
         (left, right): (f32, f32),
         grid: Bounds<Pixels>,
-    ) -> Vec<Barb> {
+    ) -> Vec<Sample> {
         let hops = self.doc.hops(note);
         let count = (((right - left) / POINT_PIXELS) as usize).clamp(1, hops.len().max(1));
         let span = right - left;
         let shown = f32::from(grid.left()) - span.min(TAPER_PIXELS)
             ..=f32::from(grid.right()) + span.min(TAPER_PIXELS);
         let mut last = note.center;
-        let mut barbs = Vec::new();
+        let mut samples = Vec::new();
         for step in 0..=count {
             let share = step as f32 / count as f32;
             let x = left + share * span;
@@ -223,16 +282,19 @@ impl GridPaint {
             let shift = self.shifts.get(hop).copied().unwrap_or(0.0);
             let level = self.doc.track.level.get(hop).copied().unwrap_or(0.0);
             let loud = (level / self.loudest).clamp(0.0, 1.0).sqrt();
-            let tip = ((x - left).min(right - x) / TAPER_PIXELS).clamp(0.0, 1.0);
-            let rows = FEATHER_ROWS_MIN + loud * (FEATHER_ROWS - FEATHER_ROWS_MIN);
-            barbs.push(Barb {
+            // The finger lands with a full drop and lifts off dry.
+            let landing = ((x - left) / LANDING_PIXELS).clamp(0.0, 1.0);
+            let lifting = ((right - x) / TAPER_PIXELS).clamp(0.0, 1.0);
+            let rows = RUN_ROWS_MIN + loud * (RUN_ROWS - RUN_ROWS_MIN);
+            samples.push(Sample {
                 x,
                 y: self.view.y(sung + shift, grid),
                 sung: self.view.y(sung, grid),
-                half: rows * self.view.row * tip.sqrt(),
+                half: rows * self.view.row * landing.sqrt() * lifting.sqrt(),
+                along: x - left,
             });
         }
-        barbs
+        samples
     }
 
     fn note(
@@ -247,11 +309,13 @@ impl GridPaint {
         let colors = self.colors;
         let selected = self.selection.contains(&index);
         let (left, right) = ends;
-        let vane = if selected {
+        let blood = if selected {
             colors.note_selected
         } else {
-            colors.clip_audio
+            colors.note
         };
+        // Splitting and joining keep the start of a note, and so its shape.
+        let seed = Seed::of((NOTE_SEED, note.start));
         // The key the note lands on.
         let target = self.doc.target(note);
         let row = rect(
@@ -260,46 +324,65 @@ impl GridPaint {
             right - left,
             self.view.row,
         );
-        let radius = px(TARGET_RADIUS);
-        window.paint_quad(fill(row, vane.opacity(TARGET_ALPHA)).corner_radii(radius));
+        let stain = colors.background.blend(blood.opacity(TARGET_ALPHA));
+        blood::pool(row, Ink::dry(stain), seed, window);
 
-        let barbs = self.barbs(note, ends, grid);
-        if barbs.len() < 2 {
+        let run = self.samples(note, ends, grid);
+        if run.len() < 2 {
             return;
         }
-        let along = |y: fn(&Barb) -> f32, width: f32, color: Hsla, window: &mut Window| {
-            let mut path = PathBuilder::stroke(px(width));
-            for (step, barb) in barbs.iter().enumerate() {
-                let to = point(px(barb.x), px(y(barb)));
-                if step == 0 {
-                    path.move_to(to);
-                } else {
-                    path.line_to(to);
+        let sung = colors.text_muted.opacity(SUNG_ALPHA);
+        line(&run, |at| at.sung, SUNG_WIDTH, sung, window);
+
+        let uneven = |part: u64, at: &Sample| {
+            let wobble = wander(seed.part(part), at.along / WOBBLE_PIXELS);
+            at.half * (1.0 + WOBBLE * wobble)
+        };
+        let up = |at: &Sample| -uneven(0, at).max(RUN_HALF_MIN);
+        let down = |at: &Sample| uneven(1, at).max(RUN_HALF_MIN);
+        let thick = Hsla {
+            l: blood.l * THICK_LIGHTNESS,
+            ..blood
+        };
+        band(&run, up, down, thick, window);
+        // The lamp is over the left shoulder: the rim is wider below.
+        band(
+            &run,
+            |at| up(at) * CORE_ABOVE,
+            |at| down(at) * CORE_BELOW,
+            blood,
+            window,
+        );
+        let shine = colors.clip_ink.opacity(SHINE_ALPHA);
+        let glint = |at: &Sample| {
+            let width = wander(seed.part(2), at.along / SHINE_PIXELS) - SHINE_ABOVE;
+            if at.half > SHINE_MIN_HALF { width } else { 0.0 }
+        };
+        for run in run.split(|at| glint(at) <= 0.0) {
+            let middle = |at: &Sample| up(at) * SHINE_PLACE;
+            let half = |at: &Sample| at.half * SHINE_WIDTH * glint(at).sqrt();
+            band(
+                run,
+                |at| middle(at) - half(at),
+                |at| middle(at) + half(at),
+                shine,
+                window,
+            );
+        }
+        let pitch = if selected {
+            colors.ink_on(blood)
+        } else {
+            colors.text
+        };
+        line(&run, |at| at.y, PITCH_WIDTH, pitch, window);
+        if self.grabbed == Some(index) || selected {
+            for at in [run.first(), run.last()].into_iter().flatten() {
+                if at.x == left || at.x == right {
+                    let center = point(px(at.x), px(at.y));
+                    bead(center, px(END_BEAD), colors.accent, seed, window);
                 }
             }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        };
-        let sung = colors.text_muted.opacity(SUNG_ALPHA);
-        along(|barb| barb.sung, SUNG_WIDTH, sung, window);
-        let mut feather = PathBuilder::fill();
-        let upper = barbs.iter().map(|barb| (barb.x, barb.y - barb.half));
-        let lower = barbs.iter().rev().map(|barb| (barb.x, barb.y + barb.half));
-        for (step, (x, y)) in upper.chain(lower).enumerate() {
-            let to = point(px(x), px(y));
-            if step == 0 {
-                feather.move_to(to);
-            } else {
-                feather.line_to(to);
-            }
         }
-        feather.close();
-        if let Ok(path) = feather.build() {
-            window.paint_path(path, vane.opacity(FEATHER_ALPHA));
-        }
-        let quill = if selected { colors.accent } else { colors.text };
-        along(|barb| barb.y, QUILL_WIDTH, quill, window);
         if right - left >= NAME_NOTE_WIDTH {
             let cents = ((target - target.round()) * PERCENT).round() as i32;
             let key = target.round().clamp(0.0, studio_media::pitch::KEY_MAX) as u8;

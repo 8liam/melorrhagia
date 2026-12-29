@@ -10,5 +10,5 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use paint::CHANNEL_ICON_CHOICES;
+pub use paint::{CHANNEL_ICON_CHOICES, paint_sprite};
 pub use types::*;

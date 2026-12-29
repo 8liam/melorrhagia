@@ -747,12 +747,13 @@ impl Editor {
         {
             self.update_gesture(event.position, event.modifiers, cx);
         } else if self.gesture.is_none() {
-            let hover = self
+            let grip = self
                 .resize_target(event.position, event.modifiers, cx)
-                .is_some();
+                .map(|(item, edge)| (item.id(), edge));
             let divider = self.on_lane_divider(event.position);
-            if (self.resize_hover, self.divider_hover) != (hover, divider) {
-                (self.resize_hover, self.divider_hover) = (hover, divider);
+            if (self.grip, self.divider_hover) != (grip, divider) {
+                (self.grip, self.divider_hover) = (grip, divider);
+                self.resize_hover = grip.is_some();
                 cx.notify();
             }
         }

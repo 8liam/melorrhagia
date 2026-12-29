@@ -35,7 +35,7 @@ thread_local! {
 
 /// Paints `icon` centered in `bounds` from the sprite atlas, which has one
 /// picture for each size, wherever the glyph moves.
-pub(super) fn paint_sprite(
+pub fn paint_sprite(
     icon: FlIcon,
     bounds: Bounds<Pixels>,
     color: Hsla,

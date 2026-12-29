@@ -1,20 +1,22 @@
 //! Timeline painting and text pass.
 
 use gpui::{
-    App, Bounds, ContentMask, Hsla, PathBuilder, Pixels, SharedString, TextAlign, TextRun, Window,
+    App, Bounds, BoxShadow, ContentMask, Hsla, Pixels, SharedString, TextAlign, TextRun, Window,
     fill, point, px, size,
 };
 use studio_core::Tick;
 use studio_core::time::{frames_per_tick, ticks_per_bar};
 use studio_state::AppState;
-use studio_ui::{Theme, theme};
+use studio_ui::blood::Seed;
+use studio_ui::{FlIcon, Theme, paint_sprite, theme};
 
 use super::{Editor, Item, Kind, Layout};
-use crate::piano_roll::config::{GHOST_ALPHA, NOTE_LABEL_MIN_WIDTH, REPEAT_ALPHA};
+use crate::piano_roll::config::NOTE_LABEL_MIN_WIDTH;
 use crate::playlist::gain as playlist_gain;
 use crate::playlist::ruler::{RulerMode, format_time, time_marks, time_step};
 use crate::shared::{
     config::*,
+    marks::{self, Writing},
     snap::{LineKind, bar_label_stride, grid_spacing, line_kind},
 };
 use crate::{
@@ -32,6 +34,11 @@ struct Label {
     color: Hsla,
     /// Space between the left edge of `bounds` and the text.
     inset: Pixels,
+    /// Calm blood under the text and icon, for names on wet marks.
+    bed: Option<Hsla>,
+    icon: Option<(FlIcon, Bounds<Pixels>)>,
+    /// What the label may paint on.
+    mask: Bounds<Pixels>,
 }
 
 impl Label {
@@ -47,6 +54,23 @@ impl Label {
             bounds,
             color,
             inset: px(LABEL_INSET),
+            bed: None,
+            icon: None,
+            mask: bounds,
+        }
+    }
+
+    /// A name written on a wet mark that is visible in `mask`.
+    fn on_blood(
+        text: impl Into<SharedString>,
+        bounds: Bounds<Pixels>,
+        writing: Writing,
+        mask: Bounds<Pixels>,
+    ) -> Self {
+        Self {
+            bed: Some(writing.bed),
+            mask,
+            ..Self::new(text, bounds, writing.ink)
         }
     }
 
@@ -55,66 +79,86 @@ impl Label {
         self
     }
 
+    /// A glyph to paint with the text, at `place`.
+    fn icon(mut self, icon: Option<(FlIcon, Bounds<Pixels>)>) -> Self {
+        self.icon = icon;
+        self
+    }
+
     fn paint(self, window: &mut Window, cx: &mut App) {
-        if self.bounds.size.width <= self.inset || self.bounds.size.height <= px(0.0) {
-            return;
-        }
-        let run = TextRun {
-            len: self.text.len(),
-            font: window.text_style().font(),
-            color: self.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window
-            .text_system()
-            .shape_line(self.text, px(LABEL_SIZE), &[run], None);
+        let room = self.bounds.size.width > self.inset && self.bounds.size.height > px(0.0);
+        let line = (room && !self.text.is_empty()).then(|| {
+            let run = TextRun {
+                len: self.text.len(),
+                font: window.text_style().font(),
+                color: self.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(self.text, px(LABEL_SIZE), &[run], None)
+        });
         let origin = self.bounds.origin + point(self.inset, px(0.0));
+        let written = line.as_ref().map(|line| {
+            let width = line.width().min(self.bounds.right() - origin.x);
+            Bounds::new(origin, size(width, self.bounds.size.height))
+        });
+        let glyph = self.icon.map(|(_, place)| place);
+        if let Some(bed) = self.bed
+            && let Some(under) = match (glyph, written) {
+                (Some(glyph), Some(written)) => Some(glyph.union(&written)),
+                (glyph, written) => glyph.or(written),
+            }
+        {
+            let mask = ContentMask { bounds: self.mask };
+            window.with_content_mask(Some(mask), |window| paint_bed(under, bed, window));
+        }
+        if let Some((icon, place)) = self.icon {
+            let mask = ContentMask { bounds: self.mask };
+            window.with_content_mask(Some(mask), |window| {
+                paint_sprite(icon, place, self.color, window, cx);
+            });
+        }
         let mask = ContentMask {
             bounds: self.bounds,
         };
-        window.with_content_mask(Some(mask), |window| {
-            let _ = line.paint(
-                origin,
-                self.bounds.size.height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        });
+        if let Some(line) = line {
+            window.with_content_mask(Some(mask), |window| {
+                let height = self.bounds.size.height;
+                let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+            });
+        }
     }
+}
+
+/// Lays calm blood `under` a name, soft at its edge like a place where a thick
+/// smear has settled.
+fn paint_bed(under: Bounds<Pixels>, bed: Hsla, window: &mut Window) {
+    let height = px(WRITING_HEIGHT).min(under.size.height);
+    let top = under.top() + (under.size.height - height) / 2.0;
+    let place = Bounds::from_corners(
+        point(under.left() - px(WRITING_ROOM), top),
+        point(under.right() + px(WRITING_ROOM), top + height),
+    );
+    let corner = (height / 2.0).into();
+    let ink = bed.opacity(WRITING_COVER);
+    let soft = BoxShadow {
+        color: ink,
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(WRITING_SOFT),
+        spread_radius: px(0.0),
+        inset: false,
+    };
+    window.paint_drop_shadows(place, corner, &[soft]);
+    window.paint_quad(fill(place, ink).corner_radii(corner));
 }
 
 pub(crate) fn quad(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
     if bounds.size.width > px(0.0) && bounds.size.height > px(0.0) {
         window.paint_quad(fill(bounds, color));
     }
-}
-
-/// Green downward triangle on the ruler at the play position.
-pub(crate) fn paint_play_marker(ruler: Bounds<Pixels>, x: f32, color: Hsla, window: &mut Window) {
-    let tip = point(ruler.left() + px(x.floor() + LINE / 2.0), ruler.bottom());
-    let half = px(PLAY_MARKER_WIDTH / 2.0);
-    let top = tip.y - px(PLAY_MARKER_HEIGHT);
-    let mut path = PathBuilder::fill();
-    path.move_to(point(tip.x - half, top));
-    path.line_to(point(tip.x + half, top));
-    path.line_to(tip);
-    path.close();
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
-    }
-}
-
-pub(crate) fn paint_playhead(grid: Bounds<Pixels>, x: f32, color: Hsla, window: &mut Window) {
-    let origin = grid.origin + point(px(x.floor()), px(0.0));
-    quad(
-        window,
-        Bounds::new(origin, size(px(LINE), grid.size.height)),
-        color,
-    );
 }
 
 impl Editor {
@@ -153,19 +197,11 @@ impl Editor {
                 self.paint_items(layout, palette, window, cx, &mut labels);
                 self.paint_velocity(layout, palette, window);
                 if let Some(rectangle) = self.preview.rectangle {
-                    quad(
-                        window,
-                        rectangle.intersect(&layout.grid()),
-                        palette.colors.selection,
-                    );
+                    let area = rectangle.intersect(&layout.grid());
+                    marks::marquee(area, palette.colors, window);
                 }
                 if let Some(x) = self.preview.slice_x {
-                    paint_playhead(
-                        layout.grid(),
-                        f32::from(x - layout.grid().left()),
-                        palette.colors.accent,
-                        window,
-                    );
+                    marks::cut_line(layout.grid(), x, palette.colors.accent, window);
                 }
                 for label in labels {
                     label.paint(window, cx);
@@ -192,14 +228,12 @@ impl Editor {
             let left = grid.left() + px(self.viewport.x(start).max(0.0));
             let right = grid.left() + px(self.viewport.x(end).min(layout.width()));
             if right > left {
-                quad(
-                    window,
-                    Bounds::new(
-                        point(left, ruler.top()),
-                        size(right - left, ruler.size.height),
-                    ),
-                    palette.colors.timeline_selection,
+                let band = Bounds::new(
+                    point(left, ruler.top()),
+                    size(right - left, ruler.size.height),
                 );
+                let (wash, edge) = (palette.colors.timeline_selection, palette.colors.accent);
+                marks::region(band, wash, edge, SELECTION_SEED, window);
             }
         }
         if self.kind == Kind::PianoRoll && self.model.pattern_end != Tick::ZERO {
@@ -216,7 +250,8 @@ impl Editor {
                     palette.colors.border.opacity(PATTERN_END_ALPHA),
                 );
                 if end >= 0.0 {
-                    paint_playhead(grid, end, palette.colors.text_muted, window);
+                    let color = palette.colors.text_muted;
+                    marks::cut_line(grid, grid.left() + px(end), color, window);
                 }
             }
         }
@@ -225,6 +260,8 @@ impl Editor {
         if time_ruler {
             self.paint_time_ruler(layout, ruler, palette, window, labels);
         }
+        // Bars and beats run down from the top of the content, not of the view.
+        let top = grid.top() - px(self.viewport.scroll_y);
         // Each time signature segment draws its own grid from its start.
         let segments = self.model.meter.segments();
         for (index, segment) in segments.iter().enumerate() {
@@ -250,8 +287,13 @@ impl Editor {
                     LineKind::Beat => palette.colors.grid_beat,
                     LineKind::Step => palette.colors.grid_step,
                 };
-                let line = Bounds::new(point(x, grid.top()), size(px(LINE), grid.size.height));
-                quad(window, line.intersect(&grid), color);
+                if x >= grid.left() && x < grid.right() {
+                    let seed = Seed::of((GRID_SEED, start + offset));
+                    marks::grid_line(x, grid.top()..grid.bottom(), top, kind, color, seed, window);
+                    if bar_line && !time_ruler {
+                        marks::ruler_tick(ruler, x, color, seed, window);
+                    }
+                }
                 if bar_line && !time_ruler && (offset / bar).is_multiple_of(stride) {
                     let label_span = spacing.max(bar.saturating_mul(stride));
                     let width = (grid.right() - x)
@@ -291,8 +333,8 @@ impl Editor {
             let next = marks.peek().map_or(grid.right(), |next| {
                 grid.left() + px(self.viewport.x_at(next.tick).floor())
             });
-            let tick = Bounds::new(point(x, ruler.top()), size(px(LINE), ruler.size.height));
-            quad(window, tick, palette.colors.grid_bar);
+            let seed = Seed::of((GRID_SEED, mark.tick.0));
+            marks::ruler_tick(ruler, x, palette.colors.grid_bar, seed, window);
             let bounds = Bounds::new(
                 point(x, ruler.top()),
                 size(next.min(grid.right()) - x, ruler.size.height),
@@ -332,18 +374,17 @@ impl Editor {
         let mut neighbors: Option<studio_core::ClipNeighbors> = None;
         window.with_content_mask(Some(ContentMask { bounds: grid }), |window| {
             if self.kind == Kind::PianoRoll && self.settings.ghosts {
-                let ghost = palette.colors.text_muted.opacity(GHOST_ALPHA);
                 let candidates = self
                     .model
                     .ghost_spans
                     .candidates(&self.model.ghosts, ticks.clone());
                 for item in &self.model.ghosts[candidates] {
-                    if item.end() > ticks.start && rows.contains(&item.row()) {
-                        piano::note_face(
-                            self.model.item_bounds(item, layout, self.viewport),
-                            ghost,
-                            window,
-                        );
+                    if let Item::Note(note) = item
+                        && item.end() > ticks.start
+                        && rows.contains(&item.row())
+                    {
+                        let bounds = self.model.item_bounds(item, layout, self.viewport);
+                        piano::ghost_mark(note, bounds, palette.colors, window);
                     }
                 }
             }
@@ -358,15 +399,12 @@ impl Editor {
                     && rows.contains(&item.row())
                     && !self.preview.hidden.contains(&item.id())
                 {
-                    let color = piano::note_color(note, false, palette.colors);
-                    piano::note_face(
-                        self.model.item_bounds(item, layout, self.viewport),
-                        color.opacity(REPEAT_ALPHA),
-                        window,
-                    );
+                    let bounds = self.model.item_bounds(item, layout, self.viewport);
+                    piano::repeat_mark(note, bounds, palette.colors, window);
                 }
             }
-            for item in rest.chain(&self.preview.items) {
+            let dragged = self.preview.items.iter().map(|item| (item, true));
+            for (item, dragged) in rest.map(|item| (item, false)).chain(dragged) {
                 if item.end() <= ticks.start
                     || item.start() >= ticks.end
                     || !rows.contains(&item.row())
@@ -375,19 +413,27 @@ impl Editor {
                 }
                 let bounds = self.model.item_bounds(item, layout, self.viewport);
                 let selected = self.selection.contains(&item.id());
+                let grip = self
+                    .grip
+                    .and_then(|(id, edge)| (id == item.id()).then_some(edge));
                 match item {
                     Item::Note(note) => {
                         let color = piano::note_color(note, selected, palette.colors);
-                        piano::note_face(bounds, color, window);
+                        piano::note_mark(note, selected, bounds, palette.colors, window);
+                        let writing = marks::writing(color, &palette.colors);
+                        if let Some(edge) = grip {
+                            let place = piano::seamed(bounds);
+                            marks::grip(place, edge, palette.colors.text, window);
+                        }
                         let visible = bounds.intersect(&grid);
                         let show_name = visible.size.width >= px(NOTE_LABEL_MIN_WIDTH);
                         if !show_name && note.expr.glide == studio_core::Glide::Off {
                             continue;
                         }
-                        let ink = palette.colors.ink_on(color);
-                        piano::glide_mark(note, bounds, ink, window);
+                        piano::glide_mark(note, bounds, writing.ink, window);
                         if show_name {
-                            labels.push(Label::new(keyboard::note_name(note.key), visible, ink));
+                            let name = keyboard::note_name(note.key);
+                            labels.push(Label::on_blood(name, visible, writing, visible));
                         }
                     }
                     &Item::Clip { clip, row } => {
@@ -405,16 +451,30 @@ impl Editor {
                             &self.clips,
                             palette.colors,
                         );
-                        let face = playlist::face(base, muted, selected, palette.colors);
-                        playlist::surface(clip, bounds, face, muted, palette.colors, window);
-                        let ink = playlist::ink(face, muted, palette.colors);
+                        let state = playlist::ClipState {
+                            muted,
+                            selected,
+                            dragged,
+                        };
+                        let face = playlist::face(base, state, palette.colors);
+                        playlist::surface(clip, bounds, base, state, palette.colors, window);
+                        if let Some(edge) = grip {
+                            let place = playlist::seamed(bounds);
+                            marks::grip(place, edge, palette.colors.text, window);
+                        }
+                        let writing = marks::writing(face, &palette.colors);
                         let visible = bounds.intersect(&grid);
-                        playlist::type_icon(clip.source, bounds, visible, ink, window);
                         let place = playlist::title_bounds(clip.source, bounds, visible);
-                        if let Some(title) = title
-                            && place.size.width > px(MIN_TITLE_WIDTH)
-                        {
-                            labels.push(Label::new(title, place, ink).inset(0.0));
+                        let title = title.filter(|_| place.size.width > px(MIN_TITLE_WIDTH));
+                        let icon = playlist::type_icon(clip.source, bounds, visible);
+                        if title.is_some() || icon.is_some() {
+                            let caption = playlist::caption(bounds).intersect(&grid);
+                            let title = title.unwrap_or_default();
+                            labels.push(
+                                Label::on_blood(title, place, writing, caption)
+                                    .inset(0.0)
+                                    .icon(icon),
+                            );
                         }
                         let ink = playlist::overview_ink(muted, palette.colors);
                         let body = playlist::body(bounds);
@@ -476,7 +536,13 @@ impl Editor {
                                 .fades(&clip)
                         {
                             crate::playlist::fades::paint(
-                                &clip, fades, bounds, body, visible, ink, window,
+                                &clip,
+                                fades,
+                                bounds,
+                                body,
+                                visible,
+                                (ink, writing.ink),
+                                window,
                             );
                             playlist_gain::paint(&clip, bounds, visible, ink, window);
                             if let Some((text, place)) = playlist_gain::label(&clip, visible) {

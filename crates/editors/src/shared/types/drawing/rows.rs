@@ -1,8 +1,9 @@
 //! The rows behind the items: track chips with their lanes, or keys.
 
-use gpui::{App, Bounds, ContentMask, Edges, Pixels, Window, fill, point, px, size};
+use gpui::{App, Bounds, ContentMask, Pixels, Window, fill, point, px, size};
 use studio_core::PlaylistTrack;
 use studio_state::AppState;
+use studio_ui::blood::{self, Flow, Ink, Seed};
 use studio_ui::{FlIcon, Theme};
 
 use super::{Editor, Kind, Label, Layout, quad};
@@ -44,7 +45,7 @@ impl Editor {
                         let track = &project.playlist.tracks[row];
                         let chip = layout.track_chip(top, height);
                         self.paint_track(row, track, chip, palette, window);
-                        self.label_track(row, track, chip, palette, window, labels, rows);
+                        self.label_track(row, track, chip, palette, labels, rows);
                         grid.left()
                     }
                     Kind::PianoRoll => {
@@ -82,28 +83,28 @@ impl Editor {
         let track_color = Theme::project_color(track.color);
         window.paint_quad(
             fill(chip, color.blend(track_color.opacity(TRACK_TINT_ALPHA)))
-                .corner_radii(px(TRACK_CHIP_CORNER))
-                .border_widths(Edges {
-                    left: px(TRACK_BAR_WIDTH),
-                    ..Edges::default()
-                })
-                .border_color(track_color),
+                .corner_radii(px(TRACK_CHIP_CORNER)),
         );
+        let seed = Seed::of(track.id);
+        let bar = Bounds::new(chip.origin, size(px(TRACK_BAR_WIDTH), chip.size.height));
+        blood::smear(bar, Flow::Down, track_color, seed, window);
+        // The mute light: a wet bead, or the spot where one dried.
         let led = if track.muted {
-            palette.colors.led_off
+            Ink::dry(palette.colors.led_off)
         } else {
-            palette.colors.led_on
+            Ink::wet(palette.colors.led_on)
         };
         let side = px(TRACK_LED_SIZE);
         let inset = px(TRACK_LED_INSET) + side;
         let light = Bounds::new(chip.bottom_right() - point(inset, inset), size(side, side));
-        window.paint_quad(
-            fill(light, led)
-                .corner_radii(side / 2.0)
-                // A locked switch gets a ring, so solos visibly skip it.
-                .border_widths(if track.mute_locked { px(LINE) } else { px(0.0) })
-                .border_color(palette.colors.text),
-        );
+        let seed = seed.part(TRACK_LED_PART);
+        blood::pool(light, led, seed, window);
+        if track.mute_locked {
+            // A locked switch gets a ring, so solos visibly skip it.
+            let radius = side / 2.0 + px(TRACK_LOCK_ROOM);
+            let ink = palette.colors.text;
+            blood::ring(light.center(), radius, px(LINE), ink, seed, window);
+        }
     }
 
     /// The icon and name at the top of a track's chip. A grouped track is
@@ -118,7 +119,6 @@ impl Editor {
         track: &PlaylistTrack,
         chip: Bounds<Pixels>,
         palette: Theme,
-        window: &mut Window,
         labels: &mut Vec<Label>,
         visible: Bounds<Pixels>,
     ) {
@@ -126,13 +126,14 @@ impl Editor {
         if track.grouped {
             inset += px(TRACK_GROUP_INDENT);
         }
-        if let Some(icon) = track.icon {
+        let mut icon = None;
+        if let Some(chosen) = track.icon {
             let glyph = Bounds::new(
                 chip.origin + point(inset, px(TRACK_ICON_INSET)),
                 size(px(TRACK_ICON_SIZE), px(TRACK_ICON_SIZE)),
             );
             if glyph.bottom() <= chip.bottom() {
-                FlIcon::for_channel_icon(icon).paint(glyph, palette.colors.text, window);
+                icon = Some((FlIcon::for_channel_icon(chosen), glyph));
                 inset += px(TRACK_ICON_SIZE + TRACK_ICON_INSET);
             }
         }
@@ -144,9 +145,11 @@ impl Editor {
                     chip.size.height.min(px(TRACK_NAME_HEIGHT)),
                 ),
             );
-            labels.push(
-                Label::new(name.clone(), place.intersect(&visible), palette.colors.text).inset(0.0),
-            );
+            let label = Label::new(name.clone(), place.intersect(&visible), palette.colors.text);
+            labels.push(Label {
+                mask: chip.intersect(&visible),
+                ..label.inset(0.0).icon(icon)
+            });
         }
     }
 
@@ -193,11 +196,12 @@ fn paint_key(
     let black_width = header.size.width * BLACK_KEY_SHARE;
     quad(window, header, palette.colors.white_key);
     if keyboard::black(key) {
-        quad(
-            window,
-            Bounds::new(header.origin, size(black_width, header.size.height)),
-            keyboard::key_color(key, palette.colors),
+        let face = Bounds::new(
+            header.origin,
+            size(black_width, header.size.height - px(LINE)),
         );
+        let color = keyboard::key_color(key, palette.colors);
+        blood::pool(face, color, Seed::of((KEY_SEED, key)), window);
     }
     if let Some(label) = keyboard::label(key) {
         let place = Bounds::from_corners(

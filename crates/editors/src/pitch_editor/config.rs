@@ -106,18 +106,45 @@ pub(super) const ZOOM_STEP: f64 = 1.15;
 /// Pixel delta of one wheel line.
 pub(super) const WHEEL_LINE_PIXELS: f32 = 16.0;
 
-/// Distance between points of a feather, in pixels.
+/// Seeds of the marks.
+pub(super) const NOTE_SEED: &str = "pitch-note";
+pub(super) const KEY_SEED: &str = "pitch-key";
+pub(super) const GRID_SEED: &str = "pitch-grid";
+pub(super) const FRAME_SEED: &str = "pitch-frame";
+/// Distance between points of a run, in pixels.
 pub(super) const POINT_PIXELS: f32 = 2.0;
-/// Half height of the loudest feather, in rows, and of the quietest.
-pub(super) const FEATHER_ROWS: f32 = 0.62;
-pub(super) const FEATHER_ROWS_MIN: f32 = 0.1;
-/// Length over which a feather narrows to its tips, in pixels.
-pub(super) const TAPER_PIXELS: f32 = 7.0;
-pub(super) const QUILL_WIDTH: f32 = 1.5;
+/// Half the thickness of the loudest run, in rows, and of the quietest.
+pub(super) const RUN_ROWS: f32 = 0.62;
+pub(super) const RUN_ROWS_MIN: f32 = 0.1;
+/// Thinnest half a run keeps, in pixels.
+pub(super) const RUN_HALF_MIN: f32 = 0.6;
+/// Lengths over which a run swells at its start and dries out at its end.
+pub(super) const LANDING_PIXELS: f32 = 3.0;
+pub(super) const TAPER_PIXELS: f32 = 14.0;
+/// How uneven the edges are, as a share of the thickness, and the distance
+/// between two swells.
+pub(super) const WOBBLE: f32 = 0.2;
+pub(super) const WOBBLE_PIXELS: f32 = 9.0;
+/// Lightness of the thick rim as a share of the blood's, and the part of the
+/// run above and below the pitch that is thinner than the rim.
+pub(super) const THICK_LIGHTNESS: f32 = 0.55;
+pub(super) const CORE_ABOVE: f32 = 0.86;
+pub(super) const CORE_BELOW: f32 = 0.62;
+/// Reflections: opacity, distance between two, the chance above which one
+/// shows, its place and half width as shares of the thickness, and the
+/// thinnest half run that has any.
+pub(super) const SHINE_ALPHA: f32 = 0.75;
+pub(super) const SHINE_PIXELS: f32 = 22.0;
+pub(super) const SHINE_ABOVE: f32 = 0.25;
+pub(super) const SHINE_PLACE: f32 = 0.55;
+pub(super) const SHINE_WIDTH: f32 = 0.14;
+pub(super) const SHINE_MIN_HALF: f32 = 2.5;
+/// Width of the line of the pitch down the middle of a run.
+pub(super) const PITCH_WIDTH: f32 = 1.5;
 pub(super) const SUNG_WIDTH: f32 = 1.0;
-pub(super) const TARGET_RADIUS: f32 = 3.0;
-pub(super) const TARGET_ALPHA: f32 = 0.16;
-pub(super) const FEATHER_ALPHA: f32 = 0.7;
+/// Drop on an end that can be dragged.
+pub(super) const END_BEAD: f32 = 7.0;
+pub(super) const TARGET_ALPHA: f32 = 0.34;
 pub(super) const SUNG_ALPHA: f32 = 0.6;
 pub(super) const OUT_OF_SCALE_ALPHA: f32 = 0.32;
 pub(super) const ROOT_ALPHA: f32 = 0.10;

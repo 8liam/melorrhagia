@@ -17,7 +17,7 @@ mod layout;
 mod model;
 mod properties;
 
-pub(crate) use drawing::{paint_play_marker, paint_playhead, quad};
+pub(crate) use drawing::quad;
 pub(crate) use editor::{Editor, edits::apply_batch};
 use editor::{Playhead, Surface};
 pub(crate) use layout::Layout;

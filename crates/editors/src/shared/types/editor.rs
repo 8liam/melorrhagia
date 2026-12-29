@@ -17,7 +17,7 @@ use studio_ui::theme;
 
 use super::{
     EditorParts, Gesture, Item, Kind, Layout, Model, Preview, Properties, Settings, SharedLayout,
-    ToolbarPlacement, paint_play_marker,
+    ToolbarPlacement,
 };
 use crate::piano_roll::view::PianoView;
 use crate::playlist::cache::ClipCache;
@@ -30,7 +30,9 @@ mod controls;
 pub(crate) mod edits;
 mod envelope;
 mod pointer;
-use crate::shared::{config::*, selection::Selection, viewport::Viewport};
+use crate::shared::{
+    config::*, marks, resize::ResizeEdge, selection::Selection, viewport::Viewport,
+};
 
 pub(crate) struct Editor {
     pub(in crate::shared) kind: Kind,
@@ -50,6 +52,8 @@ pub(crate) struct Editor {
     pub(in crate::shared) preview: Preview,
     /// Whether the pointer is over a resize handle, for the cursor.
     pub(in crate::shared) resize_hover: bool,
+    /// The item and edge that handle belongs to.
+    pub(in crate::shared) grip: Option<(u64, ResizeEdge)>,
     /// Whether the pointer is over the event lane's divider, for the cursor.
     pub(in crate::shared) divider_hover: bool,
     pub(super) properties: Option<Properties>,
@@ -96,6 +100,7 @@ impl Editor {
             gesture: None,
             preview: Preview::default(),
             resize_hover: false,
+            grip: None,
             divider_hover: false,
             properties: None,
             velocity: kind == Kind::PianoRoll,
@@ -327,6 +332,12 @@ impl Editor {
         (x >= 0.0 && x < self.layout.get().width()).then_some(x.floor())
     }
 
+    /// `playhead_column`, and whether the song runs past it.
+    fn playhead_state(&self, cx: &App) -> Option<(f32, bool)> {
+        let playing = AppState::global(cx).engine.read(cx).state().playing;
+        Some((self.playhead_column(cx)?, playing))
+    }
+
     pub(in crate::shared) fn current_playhead(&self, cx: &App) -> Tick {
         self.playhead_tick(cx, false).unwrap_or(Tick::ZERO)
     }
@@ -426,8 +437,9 @@ impl Render for Surface {
 
 pub(super) struct Playhead {
     owner: WeakEntity<Editor>,
-    /// The pixel column drawn last, if the playhead was in view.
-    drawn: Rc<Cell<Option<f32>>>,
+    /// The pixel column drawn last, if the playhead was in view, and whether
+    /// it was running.
+    drawn: Rc<Cell<Option<(f32, bool)>>>,
     _events: Subscription,
 }
 
@@ -439,11 +451,11 @@ impl Playhead {
                 event,
                 EngineEvent::PlayheadMoved | EngineEvent::TransportChanged
             ) {
-                let column = this
+                let state = this
                     .owner
                     .upgrade()
-                    .and_then(|owner| owner.read(cx).playhead_column(cx));
-                if column != this.drawn.get() {
+                    .and_then(|owner| owner.read(cx).playhead_state(cx));
+                if state != this.drawn.get() {
                     cx.notify();
                 }
             }
@@ -465,21 +477,21 @@ impl Render for Playhead {
             move |_, (), window, cx| {
                 if let Some(owner) = owner.upgrade() {
                     let editor = owner.read(cx);
-                    let column = editor.playhead_column(cx);
-                    drawn.set(column);
-                    if let Some(x) = column {
+                    let state = editor.playhead_state(cx);
+                    drawn.set(state);
+                    if let Some((x, playing)) = state {
+                        let mut pulse = studio_ui::blood::pulse(cx);
+                        // Nothing moves on a line that stands still.
+                        pulse.flowing &= playing;
                         let layout = editor.layout.get();
                         let color = theme(cx).colors.playhead;
                         let grid = layout.grid();
                         let ruler = layout.ruler_bounds();
                         // The line starts at the ruler, so it crosses the marker lane.
                         let track = Bounds::from_corners(ruler.bottom_left(), grid.bottom_right());
-                        match editor.kind {
-                            Kind::Playlist => playlist::playhead::paint(track, x, color, window),
-                            Kind::PianoRoll => piano_roll::playhead::paint(track, x, color, window),
-                        }
+                        marks::playhead(track, x, color, pulse, window);
                         window.with_content_mask(Some(ContentMask { bounds: ruler }), |window| {
-                            paint_play_marker(ruler, x, color, window);
+                            marks::play_marker(ruler, x, color, window);
                         });
                     }
                 }

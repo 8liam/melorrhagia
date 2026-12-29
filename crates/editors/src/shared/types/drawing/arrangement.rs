@@ -1,15 +1,17 @@
 //! Playlist arrangement overlays: the time selection and the time markers.
 
-use gpui::{App, Bounds, PathBuilder, Pixels, Window, point, px, size};
+use gpui::{App, Bounds, Pixels, Window, point, px, size};
 use studio_core::TimeMarker;
 use studio_state::AppState;
 use studio_ui::Theme;
+use studio_ui::blood::Seed;
 
 use super::{Editor, Label, Layout, quad};
 use crate::playlist::config::{
     LOOP_GRID_ALPHA, LOOP_RULER_ALPHA, MARKER_FLAG_WIDTH, MARKER_LABEL_WIDTH, MARKER_NAME_INSET,
 };
-use crate::shared::config::LINE;
+use crate::shared::config::{LOOP_SEED, MARKER_SEED};
+use crate::shared::marks;
 
 /// Width of the name of a marker at `x`, up to the `next` marker and the
 /// grid's right edge at `end`.
@@ -67,35 +69,22 @@ impl Editor {
             let left = grid.left() + px(self.viewport.x(region.start).max(0.0));
             let right = grid.left() + px(self.viewport.x(region.end).min(layout.width()));
             if right > left {
-                let width = right - left;
                 let accent = palette.colors.accent;
-                quad(
-                    window,
-                    Bounds::new(point(left, ruler.top()), size(width, ruler.size.height)),
-                    accent.opacity(LOOP_RULER_ALPHA),
-                );
-                quad(
-                    window,
-                    Bounds::new(point(left, grid.top()), size(width, grid.size.height)),
-                    accent.opacity(LOOP_GRID_ALPHA),
-                );
+                let band = |place: Bounds<Pixels>| {
+                    Bounds::from_corners(
+                        point(left, place.top()),
+                        point(right, place.bottom()),
+                    )
+                };
+                let wash = accent.opacity(LOOP_RULER_ALPHA);
+                marks::region(band(ruler), wash, accent, LOOP_SEED, window);
+                quad(window, band(grid), accent.opacity(LOOP_GRID_ALPHA));
             }
         }
         for (marker, cell) in self.marker_cells(&playlist.markers) {
             let color = palette.colors.text;
-            quad(
-                window,
-                Bounds::new(cell.origin, size(px(LINE), cell.size.height)),
-                color,
-            );
-            let mut flag = PathBuilder::fill();
-            flag.move_to(cell.origin);
-            flag.line_to(cell.origin + point(px(MARKER_FLAG_WIDTH), px(0.0)));
-            flag.line_to(cell.origin + point(px(0.0), px(MARKER_FLAG_WIDTH)));
-            flag.close();
-            if let Ok(path) = flag.build() {
-                window.paint_path(path, color);
-            }
+            let seed = Seed::of((MARKER_SEED, marker.at.0));
+            marks::flag(cell, MARKER_FLAG_WIDTH, color, seed, window);
             let text = match marker.signature {
                 Some(signature) => format!(
                     "{} {}/{}",

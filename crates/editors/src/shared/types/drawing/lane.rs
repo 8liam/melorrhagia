@@ -1,12 +1,13 @@
 //! The event lane under the notes, its divider and the piano roll's scrollbar.
 
-use gpui::{Bounds, ContentMask, Hsla, Pixels, Window, fill, point, px, size};
+use gpui::{Bounds, ContentMask, Hsla, Pixels, Window, point, px, size};
 use studio_ui::Theme;
+use studio_ui::blood::{self, Ink, Seed};
 
 use super::{Editor, Item, Layout, quad};
 use crate::piano_roll::{curve_lane, paint as piano, velocity_lane};
 use crate::shared::config::*;
-use crate::shared::scrollbar;
+use crate::shared::{marks, scrollbar};
 
 /// The dots in the middle of the lane divider that mark it as draggable.
 fn paint_grip(divider: Bounds<Pixels>, color: Hsla, window: &mut Window) {
@@ -24,9 +25,8 @@ impl Editor {
         let content = self.model.content_height();
         if let Some(thumb) = scrollbar::thumb(layout.scrollbar(), content, self.viewport.scroll_y) {
             let thumb = thumb.dilate(-px(SCROLLBAR_THUMB_INSET));
-            window.paint_quad(
-                fill(thumb, palette.colors.tool_bevel).corner_radii(thumb.size.width / 2.0),
-            );
+            let seed = Seed::of(SCROLLBAR_SEED);
+            blood::pool(thumb, palette.colors.tool_bevel, seed, window);
         }
     }
 
@@ -48,9 +48,8 @@ impl Editor {
                 for point in self.lane_events(param) {
                     let x = lane.left() + px(self.viewport.x(point.time).floor());
                     let bar = velocity_lane::bar(lane, x, point.value);
-                    quad(window, bar, color);
-                    let head = velocity_lane::head(bar);
-                    window.paint_quad(fill(head, color).corner_radii(head.size.width / 2.0));
+                    let seed = Seed::of((EVENT_SEED, point.time.0));
+                    marks::standing_drip(bar, velocity_lane::head(bar), color, seed, window);
                 }
             });
             return;
@@ -104,9 +103,13 @@ impl Editor {
                 if let Some((x, note, selected)) = column {
                     let color = piano::note_color(&note, selected, palette.colors);
                     let bar = velocity_lane::bar(lane, lane.left() + px(x), target.value(&note));
-                    quad(window, bar, color);
-                    let head = velocity_lane::head(bar);
-                    window.paint_quad(fill(head, color).corner_radii(head.size.width / 2.0));
+                    let ink = if note.muted && !selected {
+                        Ink::dry(color)
+                    } else {
+                        Ink::wet(color)
+                    };
+                    let seed = Seed::of(note.id);
+                    marks::standing_drip(bar, velocity_lane::head(bar), ink, seed, window);
                 }
             };
             for item in items.chain(&self.preview.items) {
