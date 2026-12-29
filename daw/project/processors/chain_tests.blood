@@ -1,0 +1,148 @@
+/// Tests of chains in the processor host. Its nodes are the stand-ins of `fakes_tests.blood`.
+namespace project.processors
+
+/// What a stand-in was created from, by instance.
+priv fn starts(fakes: std.sync.Shared<std.sync.Mutex<Fakes>>) -> Vec<Vec<u8>> {
+    fakes.with { lock => lock.with { mut seen => [blob.bytes.clone() for blob in seen.started] } }
+}
+
+test "chain edits reach the running instance" {
+    let fakes = new_fakes()
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let (slot, node) = add_chain(mut model)?
+        let host = test_host()
+        // Held, so the instance counts as running.
+        let running = host.sync(model)
+        assert running.len() == 1
+        let key = slot.with_node(node)
+        assert key.host() == slot
+        assert host.guest(key) == .Some(2)
+        let chain = chain_in(model, slot)
+        let eq = chain.add_plugin(plugin.ProcessorConfig.new(plugin.EQ_ID), [0.0, 0.0]) ?? node
+        assert eq != node
+        assert (try chain.connect(plugin.CableEnds.audio(plugin.INPUT_NODE, eq), 0.0)) is .Ok(_)
+        assert (try chain.name_macro(0, "Push")) is .Ok(_)
+        change_chain(mut model, slot, chain)
+        assert summary(host.sync(model)).is_empty()
+        assert (host.chain_nodes(slot) ?? []).len() == 2
+        assert host.slots().param(slot, plugin.ParamId { raw: 0 }) is .Some(named) && named.name == "M1 Push"
+        // Undo takes the node away again, and the first one was created once.
+        assert (try chain.remove(eq)) is .Ok(_)
+        change_chain(mut model, slot, chain)
+        assert summary(host.sync(model)).is_empty()
+        assert (host.chain_nodes(slot) ?? []).len() == 1
+        host.close()
+        let _ = summary(running)
+    }
+    assert starts(fakes).len() == 1
+    assert fakes.with({ lock => lock.with({ mut seen => seen.closed.clone() }) }) == [2]
+}
+
+test "a chain nobody runs is installed again" {
+    let fakes = new_fakes()
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let (slot, node) = add_chain(mut model)?
+        let host = test_host()
+        assert summary(host.sync(model)) == ["install 0"]
+        let chain = chain_in(model, slot)
+        assert (try chain.set_plugin(node, .Some(0.5), .None)) is .Ok(_)
+        change_chain(mut model, slot, chain)
+        assert summary(host.sync(model)) == ["install 0"]
+        host.close()
+    }
+    // The node starts from the state it had, which the project never saw.
+    let nothing: Vec<u8> = []
+    assert starts(fakes) == [nothing, blob_of(EDITED)]
+    assert fakes.with({ lock => lock.with({ mut seen => seen.closed.clone() }) }) == [2, 2]
+}
+
+test "saving captures the state of nodes" {
+    let fakes = new_fakes()
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let (slot, node) = add_chain(mut model)?
+        let host = test_host()
+        let running = host.sync(model)
+        let live = host.live_config(model, slot) ?? plugin.ProcessorConfig.new("")
+        assert live.state.chain is .Some(saved)
+            && saved.view().processor(node) is .Some(config) && config.state.blob.bytes == blob_of(EDITED)
+        let key = slot.with_node(node)
+        assert model.processor(key) is .Some(config) && config.state.blob.bytes.is_empty()
+        host.capture_blobs(mut model)
+        assert model.processor(key) is .Some(config) && config.state.blob.bytes == blob_of(EDITED)
+        // The instance has that state already.
+        assert summary(host.sync(model)).is_empty()
+        host.close()
+        let _ = summary(running)
+    }
+}
+
+test "a reloaded node leaves the chain running" {
+    let fakes = new_fakes()
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let (slot, node) = add_chain(mut model)?
+        let host = test_host()
+        let running = host.sync(model)
+        assert host.reload(slot.with_node(node))
+        assert !host.reload(slot.with_node(plugin.NodeId { raw: 30 }))
+        assert summary(host.sync(model)).is_empty()
+        assert starts(fakes).len() == 2
+        assert host.crashes().is_empty()
+        // Its helper process is gone.
+        fakes.with { lock => lock.with { mut seen => seen.crashed = true } }
+        assert host.crashes() == [(slot.with_node(node), "gone")]
+        host.close()
+        let _ = summary(running)
+    }
+    // The new processor waited in the mailbox of a chain nobody played.
+    assert fakes.with({ lock => lock.with({ mut seen => seen.discarded.clone() }) }) == [2]
+}
+
+test "a missing plugin in a chain has an error of its own" {
+    let fakes = new_fakes()
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let (slot, node) = add_chain(mut model)?
+        let host = test_host()
+        let running = host.sync(model)
+        assert host.error(slot).is_none()
+        assert host.error(slot.with_node(node)).is_some()
+        provide { FakePlugins(fakes) } {
+            host.retry_failed()
+            assert summary(host.sync(model)).is_empty()
+            assert host.error(slot.with_node(node)).is_none()
+        }
+        host.close()
+        let _ = summary(running)
+    }
+}
+
+/// Not in Rust: there `ChainController` is tested with the window of a plugin.
+test "a plugin in a chain hears of its parameters and tells of its own" {
+    let fakes = new_fakes()
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let (slot, node) = add_chain(mut model)?
+        let key = slot.with_node(node)
+        let host = test_host()
+        let running = host.sync(model)
+        change_param(mut model, key, 3, .Some(0.25))
+        assert summary(host.sync(model)).is_empty()
+        let changes: Vec<(core.ProcessorKey, ParamChange)> = []
+        host.idle(mut changes)
+        assert changes == [(key, ParamChange { id: plugin.ParamId { raw: 3 }, value: 2.0, kind: .Perform })]
+        assert host.any_editor_open()
+        host.close()
+        let _ = summary(running)
+    }
+    assert fakes.with({ lock => lock.with({ mut seen => seen.moved.clone() }) }) == [(3, 0.25)]
+}

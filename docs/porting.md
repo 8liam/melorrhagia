@@ -80,6 +80,9 @@ daw/project/presets   presets on disk and the favourites among them
 daw/project/package   a project and its files in one zip
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
+daw/panels/*          one package for each panel: `toolbar`, `levels`
+daw/app               the window, the loop, the keys and the commands
+daw/app/launcher      the small program that opens the library of the app
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface
@@ -209,9 +212,13 @@ There are no lifetimes to write and no reference counts behind your back. `let a
 | `transparent`, or a tuple struct with one field | `transparent: true` on the struct |
 | `tag = "type"` | `tag: "type"` |
 | `deny_unknown_fields` | `deny_unknown_fields: true` |
-| `flatten`, `untagged`, `tag` with `content`, `with` | write `impl serde.Json` by hand |
+| `flatten` on a field | `flatten: true` |
+| `tag` with `content` | `tag: "op", content: "value"` |
+| `untagged`, `with` | write `impl serde.Json` by hand |
 
 An `Option` field without a default may be missing in the text, as in serde. Text with `omit: true` is left out when it is empty.
+
+The derive also describes the type, and that one description has two readers. `serde.schema_of<T>()` returns the JSON Schema that Rust's `schemars` derives, with the doc comments as descriptions. `serde.decode_exact<T>(bytes)` refuses a text with the message `serde` has for it, where `serde.decode` has shorter messages of its own. Use `decode_exact` where a person or a program outside reads the message, as the control protocol does. A type with a hand-written `impl serde.Json` writes its own `shape`. `default: "<json>"` states a default that the schema shows and the field cannot express, and `rust: "path"` names the Rust type of a text where the message or the schema depends on it.
 
 ## Numbers and maths
 
@@ -513,6 +520,8 @@ What brought the engine from 20% behind to this:
 | Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
 | `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
 
+The same command times an edit on its way to the engine in the project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback of 64 frames that takes the song. Rust needs 55 µs and Blood 48 µs, the fastest of three runs each. The Rust side leaves out what gpui adds in the app. The Blood side is all the app does, `Studio.change` and `Rig.serve`.
+
 The same command times presets and MIDI files, in ms:
 
 | Work | Rust | Blood |
@@ -561,6 +570,7 @@ test "output never passes the threshold" {
 | `preset-sound` | every factory preset played for half a second | finite, not silent, no clipping that Rust does not have, peak and loudness within 0.1 dB |
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
 | `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
+| `control` | the JSON Schemas of commands, requests and responses, 16,570 request lines and 8,000 response lines, half of them damaged, and 270 samples of errors. A program of its own, `parity.control.main` | the same schemas as JSON, the same bytes written back, and the same messages |
 
 Results so far:
 
@@ -824,13 +834,13 @@ let instance = plugin.files.instantiate(config, packs, setup)?
 
 It asks `plugin.builtins.files_of(config)` for the references, decodes each with `plugin.files.load`, and calls `plugin.builtins.instantiate_with_files`. The convolver's impulse goes the same way. So does Filament's file, except that `plugin.files.load_resynthesis` first makes it into a map, which takes seconds for a long file: the app runs that on a worker, keeps the maps in a `plugin.filament.MapCache` and hands them over in `Files.resynthesis`. A host that decodes on several threads, or keeps files between two calls, does those three steps itself. No host calls it yet: the engine (C1, C2) and the app will, on the UI thread or a worker. To save a file that the user picked, turn its path into `plugin.files.reference(path, packs)`. `Instance.blob` is the state to save and `Instance.overview` what the sample display draws.
 
-Atlas names patches instead of sounds: SFZ files that name samples of their own, or presets of an SF2 file. `plugin.files.load_patches` reads them into `Files.patches`, and `plugin.atlas` parses the text and the font without touching a file. The samples of an SFZ file are decoded one after the other, where Rust uses every core: `instantiate` asks for no `std.tasks.Tasks`, which only `main` and tests can provide. Load a large patch on a worker. Rust also shares loaded patches between all Atlas processors, here each has its own copy.
+Atlas names patches instead of sounds: SFZ files that name samples of their own, or presets of an SF2 file. `plugin.files.load_patches` reads them into `Files.patches`, and `plugin.atlas` parses the text and the font without touching a file. The samples of an SFZ file are decoded one after the other, where Rust uses every core: `instantiate` asks for no `std.tasks.Tasks`, which only `main` and tests can provide. Load a large patch on a worker. All Atlas processors of a host share a loaded patch, as in Rust.
 
 Wavetable and Prism get their files from `plugin.files.load_wavetable`. It reads them with `media.decode_interleaved`, which keeps every channel, because Rust averages all channels of a wavetable file and `media.decode_file` folds those after the second into the first two. The parity cases `imported` play a file with four channels.
 
 Grain Cloud starts with the sound of the sampler and takes it with `plugin.sampler.loaded`.
 
-Two things differ from Rust. The sampler's default sound is compiled into the Rust program. Blood has no way to embed a file, so an empty state names `pack:/Instruments/Synth/Lead - Soft [A3].wav`, and the sampler cannot be made without the packs. And pads that play the same file share one copy, where Rust decodes it for every layer. Two processors with the same file each hold a copy, as in Rust: `std.sync.Shared` is linear and would make every type around a processor linear too.
+Two things differ from Rust. The sampler's default sound is compiled into the Rust program. Blood has no way to embed a file, so an empty state names `pack:/Instruments/Synth/Lead - Soft [A3].wav`, and the sampler cannot be made without the packs. And pads that play the same file share one copy, where Rust decodes it for every layer. Two processors with the same file also share one copy, see [what instances share](#what-instances-share). In Rust each decodes its own.
 
 ### A curve drawn while the song plays
 
@@ -840,7 +850,59 @@ Rust's Slackline shares its curves with the editor through a sequence lock for e
 2. The host sends each `CurveChange` to the audio thread, which calls `Slackline.redraw(change)`. That does not touch the heap, keeps what was recorded and fades to the new curve.
 3. `SlacklineBank.blob()` is the state to save.
 
-No host does step 2 yet. Until one does, making the processor again also works, but it forgets what it recorded.
+`ProcessorHost.sync` does steps 1 and 2. It compares the blobs of the running and the wanted state, returns a `HostCommand.Edit`, and `deliver` hands it to `EngineHandle.edit_processor`. The app only calls `sync` after an edit, as for everything else.
+
+### What changes while it plays
+
+Two processors take a new blob without being made again: Slackline its curves (`plugin.builtins.live_edit`), and Weave its chain. No other built-in has data that can move under a playing note, in Rust or here. All others are made again when their blob changes. Parameters are always live.
+
+For a chain `sync` calls `ChainController.update`. Nodes that stay keep their sound, new ones fade in and old ones come back through a mailbox. What the app has to do:
+
+- Call `ProcessorHost.sync` after each edit and undo.
+- While a control is dragged, call `set_node_param` or `set_cable_gain`. The project gets the final value with an ordinary edit.
+- Call `ProcessorHost.idle` on every frame of the interface. It frees the nodes that chains let go of and the files nobody plays.
+- Close every processor with `EngineProcessor.close`. A Weave that is only dropped leaks its mailbox, and a shared table that is not closed stays in memory.
+
+### What instances share
+
+Rust keeps large tables in a `static` and hands every instance an `Arc`. `std.sync.Shared` is linear, and would make every type around a processor linear too. [`kit.Lent`](../daw/plugin/kit/lent.blood) is the way around it: a value that is the instance's own, or the handle of a `std.hot` box that holds this instance's `Shared`.
+
+- `lent.with({ table => .. })` reads in place. It takes no heap and no lock that another instance could hold. Each instance has a box of its own, so two threads never meet at one.
+- A closure cannot change `p` while it reads a field of `p`. Take the field out first: `let held = std.mem.replace(mut p.tables, kit.Lent.away())`, and put it back after.
+- A `kit.Shelf` keeps the values of one kind by key and lends them. `plugin.builtins.Shelves` has one for each kind. `ProcessorHost` owns them, and `plugin.files.instantiate_sharing` takes them. `plugin.files.instantiate` and tests go without, and then every instance has its own.
+- The generated tables stay until the host closes. Kernels of the convolver and files go when `sweep` finds that no instance reads them. A file is known by path, time and length, so a changed one is read again.
+- Read once for each block or voice, not for each sample: a read costs about 25 ns.
+
+`daw/parity.sh instances` measures it. Milliseconds for the first and the second instance in one host, the fastest of ten runs on a busy Mac, and the growth of the resident memory by ten instances, the median. Before means before they shared:
+
+| Processor | First, Rust ms | Before | Now | Second, Rust ms | Before | Now | Ten, Rust MB | Before | Now |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Prism | 21 | 7.58 | 7.19 | 0.34 | 7.13 | 0.30 | 49 | 110 | 39 |
+| Convolver | 16 | 23 | 23 | 0.18 | 23 | 0.17 | 45 | 126 | 47 |
+| Filament | 6.79 | 6.63 | 6.21 | 0.03 | 6.50 | 0.05 | 10 | 38 | 11 |
+| Wavetable | 20 | 25 | 24 | 0.01 | 25 | 0.02 | 18 | 157 | 18 |
+| Xenology | 8.90 | 1.15 | 1.11 | 0.22 | 1.02 | 0.21 | 46 | 55 | 46 |
+| Atlas | 3.36 | 4.14 | 4.31 | 0.13 | 4.49 | 0.16 | 29 | 39 | 30 |
+| Atlas, SFZ file | 1.29 | 2.17 | 2.07 | 0.14 | 1.74 | 0.12 | 32 | 75 | 36 |
+| Sampler | 1.27 | 3.48 | 3.85 | 1.09 | 3.08 | 1.53 | 40 | 50 | 12 |
+| Drum Pads, one file on every pad | 18 | 1.91 | 1.94 | 18 | 1.65 | 0.03 | 594 | 50 | 13 |
+| Grain Cloud | 1.39 | 3.33 | 3.37 | 1.12 | 3.14 | 1.56 | 40 | 47 | 12 |
+
+The memory that is left belongs to the instances: voices, delay lines and reverbs. Rust decodes the file of a sampler, the pads or Grain Cloud for each instance, and the pads for each layer.
+
+### Hosted plugins in a project
+
+`daw/project/hosted` is the layer of `project.processors.Plugins` over `daw/hosting`. A `Session` holds the plugins the interface thread knows, `HostedPlugins(session)` serves `Plugins`, and `engine.hosted` plays the other half.
+
+```blood
+let session = project.hosted.Session.new(known, modules)?
+provide { project.hosted.HostedPlugins(session) } {
+    let commands = host.sync(model)     // makes, reloads and closes plugins
+    let _ = session.collect()           // often: closes what the engine let go of
+}
+```
+
+A plugin that is no built-in becomes a guest, on a channel, in an effect slot or as a node of a chain. `host_param_changed` tells the editor of a node when a macro or an undo moved its parameter. `project.processors.prepare_export` makes the processors of a project for a file, plugins included.
 
 ## Build time
 
@@ -910,8 +972,14 @@ The tests that touch files or devices run every time, which is most of the last 
 - `xs.view_of_mut()[a..b]` is read only. Take `xs.slice_mut(a, b)`.
 - A function stored in a field cannot fail or take an argument with `move`, and what it returns counts as a view of its arguments.
 - `let kernel = if fresh { x.a } else { x.b }` copies the one it picks when it owns memory, on the heap and without a message. Call the function in each branch, or `match` with one call per arm.
-- A `static` list has no counterpart. What Rust shares that way, such as the convolver's kernels or Prism's generated wavetables (8 MB), every instance owns.
-- `blood check` in a fresh worktree needs a `package.lock`. Run `blood pkg lock`, and do not commit the file.
+- A `static` list has no counterpart. What Rust shares that way belongs to whoever makes the instances, see [what instances share](#what-instances-share).
+- `package.lock` is committed, and `blood build` fails without it. Run `blood pkg lock` after a change to a `package.blood`, and commit the result.
+- `match move x { .A(a) => .., other => x = other }` clones the payload of the arm that catches the rest, on the heap. Ask `if !(x is .A(_)) { return }` first.
+- A closure given on to another function needs `from {}` in its type: `|mut GuestNode| -> () from {}`.
+- `.clone()` on a value of a type parameter is refused when the result leaves a closure. Clone where the type is known.
+- A layer can only be provided in `main` and in tests. Any other function asks for the service with `needs`.
+- `for each in mut list` does not take elements that only move. Use `for each in move list`, or `Vec.drain_with` for linear ones.
+- A `linear struct` can only be taken apart in its own package. Give it a `close`.
 - `Dep { name: "utils.paths" }` is not enough for a package with capabilities. Grant them: `Dep { name: "utils.paths", caps: [.Env, .Fs] }`.
 - A `Vec` cannot hold slices. A parameter of the type `[[f32]]` takes a literal: `f([left[..], right[..]])`.
 - A tuple is no place: `(a, b) = f()` is refused. Bind new names and assign each.
@@ -970,10 +1038,24 @@ The tests that touch files or devices run every time, which is most of the last 
 - A list of linear values starts with `Vec.new_linear<T>()` and ends with `Vec.drain_with(move xs, { move x => x.close() })`.
 - `std.hot.box_new_shared` wants a type that can be dropped. For a linear value take `try_box_new_shared` and `try_box_into_inner`.
 - A `match` pattern takes a constant only when its value is one literal. `const NAME: i32 = TEXT + 1` is refused there, so write the number out.
+- Every `Dep` on a package with `ffi`, or on one whose tests provide `ui.WindowHost` or a callback, needs `allow_ffi: true`. If one package of the workspace leaves it out, the tests of the package it names are refused with "package does not declare capability `.Ffi`".
+- An `extern service` is provided in the body of `main`, a `test` or an `@export` function, and nowhere else. Helpers take it with `needs`. One with `@indirect` functions goes into a second `provide` inside that of `std.Unsafe`.
+- A `fork` cannot reach `std.sys.Env` or `std.sys.Stdio`. Read what a worker needs before, and put it into the job.
+- A dynamic library sees no arguments of the process. The program that opens it hands them over. `ffi.symbols` lists the names of its `@export` functions too.
+- `std.sys.Host` holds the environment, files and clock. Next to `std.sys.MemFs` or `std.sys.Env.Empty` provide `std.sys.Clock.Live` alone. `std.sys.Env.Test.set(NAME, value)` sets a variable for one test.
+- `mut` is refused in a return type. Return an index, or take a closure that gets the value.
+- An arm for errors of several types cannot print them. Name the variants that carry a text.
+- A default on a field cannot call a function whose types have to be inferred.
 - `assert x is .P { b }` does not bind `b` for the lines after it. Write `let .P { b } = x else { fail .. }`.
 - `\x` in a text takes ASCII only.
 - The arms of a `catch` cover every case of an error. `_ => ?` passes the rest on and is not reported as a silent catch.
 - `std::path::absolute` keeps a `/` at the end of a path, and joining an empty path adds one. A sample without a name showed it.
+- Type arguments stand in `<..>` in code and in `::<..>` inside `quote { .. }`.
+- `text + text` does not exist, and neither does `trim_end_matches`. Write `"$a$b"`.
+- A `match` arm `.Err(error)` binds what `catch { error => .. }` binds. An enum error takes no `Type(error)` pattern.
+- `std.path.is_under_in(flavor, path, folder)` is false for the folder itself, where Rust's `starts_with` is true.
+- A package without capabilities cannot name the errors of one that has some. `control` keeps such an error as its code and message, and `control.outside` makes it from the typed error.
+- A generic type that a `quote` builds is a borrowed view until it has a name: `let made = quote { .. }` first.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate

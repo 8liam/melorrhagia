@@ -10,8 +10,7 @@ namespace project.processors
 ///
 /// It holds plugins, so it has to be closed.
 pub linear struct ProcessorHost {
-    /// The folder of the installed packs.
-    packs: Option<str>
+    sources: Sources
     setup: plugin.ProcessSetup
     live: Vec<Live>
     /// Unused engine slots, oldest freed first so a slot is not reused while the engine's previous
@@ -21,8 +20,6 @@ pub linear struct ProcessorHost {
     /// `confirm_delivered`, and only then are they free.
     removing: Vec<u32>
     slots: project.compile.ProcessorSlots
-    /// The files that Filaments play, analyzed.
-    maps: plugin.filament.MapCache
     /// Whether files are analyzed elsewhere, as `defer_analysis` asks, rather than by `sync`.
     deferring: bool = false
     /// References that the last `sync` waits for.
@@ -37,6 +34,9 @@ struct Live {
     config: plugin.ProcessorConfig
     /// `.None` when the instance could not be created or has to be made again.
     controller: Option<Control>
+    /// The controller of a chain, one exactly when `controller` is `Chain`. A list, because a value
+    /// inside an option cannot be changed in place.
+    chain: Vec<plugin.weave.ChainController<plugin.builtins.AnyProcessor>>
     error: Option<plugin.PluginError> = .None
     /// State saved from an instance that `reinstall_all` dropped, so the new instance continues where
     /// it left off instead of at the last project save. Used only while the project still has the same
@@ -52,7 +52,7 @@ struct Live {
 
 /// The UI thread's half of an instance. A built-in has nothing but its parameters.
 @derive(Copy, Eq)
-enum Control { Builtin, Guest(u64) }
+enum Control { Builtin, Guest(u64), Chain }
 
 /// The files of an instance as an editor draws them.
 @derive(Eq)
@@ -65,22 +65,22 @@ pub struct Pictures {
 
 /// A dropped instance's own state, waiting for the instance that replaces it.
 struct Carried {
-    /// The project's data when the state was saved.
+    /// The project's configuration when the state was saved.
     project: plugin.ProcessorConfig
-    blob: plugin.StateBlob
+    /// The same with what the instance saved, nodes of a chain included.
+    saved: plugin.ProcessorConfig
 }
 
 /// A host with no instances. `setup` is the engine's rate and block size, `packs` the folder of the
 /// installed packs.
 pub fn ProcessorHost.new(setup: plugin.ProcessSetup, packs: Option<str>) -> ProcessorHost {
     ProcessorHost {
-        packs: packs.clone(),
+        sources: Sources.new(packs),
         setup,
-        live: [],
+        live: Vec.new_linear(),
         free: [slot.to_u32() for slot in 0..core.MAX_PROCESSORS],
         removing: [],
         slots: project.compile.ProcessorSlots.new(),
-        maps: plugin.filament.MapCache.new(),
     }
 }
 
@@ -97,13 +97,14 @@ pub fn ProcessorHost.take_pending(mut host: ProcessorHost) -> Vec<str> {
 /// Keeps an analysis for the instances that play its file.
 pub fn ProcessorHost.keep_analysis(mut host: ProcessorHost, move analysis: Analysis) {
     let Analysis { stamp, analyzed } = move analysis
-    if move stamp is .Some(known) { host.maps.put(known, analyzed) }
+    if move stamp is .Some(known) { host.sources.maps.put(known, analyzed) }
 }
 
-/// Frees every plugin's UI half. The engine frees the processors.
+/// Frees every plugin's UI half, and the chains' controllers. The engine frees the processors.
 pub fn ProcessorHost.close(move host: ProcessorHost) needs { Plugins } {
-    let ProcessorHost { live, .. } = move host
-    for each in live { if each.controller is .Some(.Guest(handle)) { Plugins.close(handle) } }
+    let ProcessorHost { live, sources, .. } = move host
+    Vec.drain_with(move live, { move each => each.close() })
+    sources.close()
 }
 
 /// The engine slot of every instance, for `project.compile.compile_song`.
@@ -129,48 +130,102 @@ pub fn ProcessorHost.pictures(host: ProcessorHost, key: core.ProcessorKey) -> Op
     if own.controller is .None { .None } else { .Some(own.pictures.clone()) }
 }
 
-/// The handle of a hosted plugin for the editor calls of `Plugins`, `.None` for a built-in.
+/// The handle of a hosted plugin for the editor calls of `Plugins`, `.None` for a built-in. A key of a
+/// chain's node gives that plugin's.
 pub fn ProcessorHost.guest(host: ProcessorHost, key: core.ProcessorKey) -> Option<u64> {
+    if key.node() is .Some(node) { return host.live[host.place(key.host())?].node_control(node) }
     if host.live[host.place(key)?].controller? is .Guest(handle) { .Some(handle) } else { .None }
 }
 
-/// Lets every plugin do its own work and collects the parameter changes the plugins made themselves,
-/// keyed by owner.
+/// The handle of a hosted plugin inside a chain.
+fn Live.node_control(live: Live, node: plugin.NodeId) -> Option<u64> {
+    if live.chain.is_empty() { return .None }
+    let .Some(instance) = live.chain[0].node(node) else { return .None }
+    if instance.control == 0 { .None } else { .Some(instance.control) }
+}
+
+/// The nodes of a chain that are hosted plugins, with their handles.
+priv fn Live.guest_nodes(live: Live) -> Vec<(core.ProcessorKey, u64)> {
+    if live.chain.is_empty() { return [] }
+    [(live.key.with_node(node.id), node.control) for node in live.chain[0].nodes if node.control != 0]
+}
+
+/// Every hosted plugin with its owner, those inside chains included.
+priv fn ProcessorHost.guests(host: ProcessorHost) -> Vec<(core.ProcessorKey, u64)> {
+    let all: Vec<(core.ProcessorKey, u64)> = []
+    for i in 0..host.live.len() {
+        if host.live[i].controller is .Some(.Guest(handle)) { all.push((host.live[i].key, handle)) }
+        all.append_move(host.live[i].guest_nodes())
+    }
+    all
+}
+
+/// The plugin nodes of the chain a channel or slot plays, for a key of either or of a node: their
+/// parameters, and why one could not be made. `.None` when it plays no chain.
+pub fn ProcessorHost.chain_nodes(host: ProcessorHost, key: core.ProcessorKey)
+    -> Option<Vec<plugin.weave.NodeInstance>> {
+    let at = host.place(key.host())?
+    if host.live[at].chain.is_empty() { .None } else { .Some([node.clone() for node in host.live[at].chain[0].nodes]) }
+}
+
+/// Moves a parameter of a node while a control is dragged. One that a macro holds stays where the macro
+/// puts it. The project gets the final value with an ordinary edit.
+pub fn ProcessorHost.set_node_param(host: ProcessorHost, key: core.ProcessorKey, id: plugin.ParamId, value: f64) {
+    let (Option.Some(node), Option.Some(at)) = (key.node(), host.place(key.host())) else { return }
+    if !host.live[at].chain.is_empty() { host.live[at].chain[0].set_node_param(node, id, value) }
+}
+
+/// Moves the gain of a chain's cable while a control is dragged, in dB.
+pub fn ProcessorHost.set_cable_gain(
+    host: ProcessorHost,
+    key: core.ProcessorKey,
+    ends: plugin.CableEnds,
+    gain_db: f32,
+) {
+    let .Some(at) = host.place(key.host()) else { return }
+    if !host.live[at].chain.is_empty() { host.live[at].chain[0].set_cable_gain(ends, gain_db) }
+}
+
+/// Lets every plugin do its own work, frees what chains and closed instances let go of, and collects the parameter changes the
+/// plugins made themselves, keyed by owner.
 pub fn ProcessorHost.idle(mut host: ProcessorHost, mut out: Vec<(core.ProcessorKey, ParamChange)>)
     needs { Plugins } {
+    for i in 0..host.live.len() {
+        if !host.live[i].chain.is_empty() { retire(host.live[i].chain[0].idle()) }
+    }
+    host.sources.shelves.sweep()
     let changes: Vec<ParamChange> = []
-    for each in host.live {
-        let .Some(.Guest(handle)) = each.controller else { continue }
+    for (key, handle) in host.guests() {
         Plugins.idle(handle)
         Plugins.drain_param_changes(handle, mut changes)
-        for change in changes { out.push((each.key, change)) }
+        for change in changes { out.push((key, change)) }
         changes.clear()
     }
 }
 
 /// Whether any plugin editor window is open.
 pub fn ProcessorHost.any_editor_open(host: ProcessorHost) -> bool needs { Plugins } {
-    for each in host.live {
-        if each.controller is .Some(.Guest(handle)) { if Plugins.editor_open(handle) { return true } }
-    }
+    for (_, handle) in host.guests() { if Plugins.editor_open(handle) { return true } }
     false
 }
 
 /// Tries instances that could not be created again on the next `sync`, as after a scan found more
 /// plugins. Working instances are kept.
 pub fn ProcessorHost.retry_failed(mut host: ProcessorHost) {
-    for each in mut host.live {
-        if each.error.is_some() {
-            each.error = .None
-            each.stale = true
+    for i in 0..host.live.len() {
+        if host.live[i].error.is_some() {
+            host.live[i].error = .None
+            host.live[i].stale = true
         }
+        if !host.live[i].chain.is_empty() { host.live[i].chain[0].retry_failed() }
     }
 }
 
 /// Recreates one instance on the next `sync`, from the state it had. For a crashed sandboxed plugin
 /// that is the last state its helper sent. Returns whether there is such an instance.
 pub fn ProcessorHost.reload(mut host: ProcessorHost, key: core.ProcessorKey) -> bool needs { Plugins } {
-    let .Some(at) = host.place(key) else { return false }
+    let .Some(at) = host.place(key.host()) else { return false }
+    if key.node() is .Some(node) { return !host.live[at].chain.is_empty() && host.live[at].chain[0].reload(node) }
     host.live[at].reinstall()
     true
 }
@@ -178,30 +233,42 @@ pub fn ProcessorHost.reload(mut host: ProcessorHost, key: core.ProcessorKey) -> 
 /// Why the helper process of a sandboxed plugin is gone, or why the plugin did not start in one.
 /// `reload` tries again.
 pub fn ProcessorHost.crashed(host: ProcessorHost, key: core.ProcessorKey) -> Option<str> needs { Plugins } {
-    let each = host.live[host.place(key)?]
-    match each.controller {
-        .Some(.Guest(handle)) => match Plugins.sandbox(handle) {
+    if host.guest(key) is .Some(handle) {
+        return match Plugins.sandbox(handle) {
             .Crashed { reason } => .Some(reason.clone()),
             .Off | .Running => .None,
-        },
-        .Some(.Builtin) => .None,
-        .None => {
-            let .Some(error) = each.error else { return .None }
-            if each.sandboxed { .Some("$error") } else { .None }
         }
     }
+    if host.error(key) is .Some(error) && host.sandboxed(key) { .Some("$error") } else { .None }
 }
 
-/// Every crashed instance with the reason.
+/// Whether an instance was made in a helper process, or should have been.
+priv fn ProcessorHost.sandboxed(host: ProcessorHost, key: core.ProcessorKey) -> bool {
+    let .Some(at) = host.place(key.host()) else { return false }
+    let .Some(id) = key.node() else { return host.live[at].sandboxed }
+    !host.live[at].chain.is_empty() && host.live[at].chain[0].nodes.any { node => node.id == id && node.sandboxed }
+}
+
+/// Every crashed instance with the reason, nodes of chains included.
 pub fn ProcessorHost.crashes(host: ProcessorHost) -> Vec<(core.ProcessorKey, str)> needs { Plugins } {
+    let keys: Vec<core.ProcessorKey> = []
+    for i in 0..host.live.len() {
+        keys.push(host.live[i].key)
+        if host.live[i].chain.is_empty() { continue }
+        for node in host.live[i].chain[0].nodes { keys.push(host.live[i].key.with_node(node.id)) }
+    }
     let found: Vec<(core.ProcessorKey, str)> = []
-    for each in host.live { if host.crashed(each.key) is .Some(reason) { found.push((each.key, reason)) } }
+    for key in keys { if host.crashed(key) is .Some(reason) { found.push((key, reason)) } }
     found
 }
 
 /// Why an instance could not be created, such as a missing plugin.
 pub fn ProcessorHost.error(host: ProcessorHost, key: core.ProcessorKey) -> Option<plugin.PluginError> {
-    host.live[host.place(key)?].error.clone()
+    let at = host.place(key.host())?
+    let .Some(id) = key.node() else { return host.live[at].error.clone() }
+    if host.live[at].chain.is_empty() { return .None }
+    let .Some(node) = host.live[at].chain[0].node(id) else { return .None }
+    node.error.clone()
 }
 
 /// Changes the rate or block size. Every instance is recreated on the next `sync`, starting from the
@@ -228,54 +295,120 @@ pub fn ProcessorHost.confirm_delivered(mut host: ProcessorHost) {
 
 /// The configuration of `key` with the state its instance has right now, for a preset: the project's
 /// copy of a hosted plugin's can lag behind.
-pub fn ProcessorHost.live_config(host: ProcessorHost, project: core.Project, key: core.ProcessorKey)
+pub fn ProcessorHost.live_config(mut host: ProcessorHost, project: core.Project, key: core.ProcessorKey)
     -> Option<plugin.ProcessorConfig> needs { Plugins } {
     let config = project.processor(key)?
     if host.guest(key) is .Some(handle) {
         if Plugins.save_blob(handle) is .Some(blob) { config.state.blob = blob }
+    } else if key.node() is .None && host.place(key) is .Some(at) {
+        host.live[at].capture_nodes(mut config, false)
     }
     .Some(config)
 }
 
-/// Copies each instance's own data into the project, for saving. Built-ins have none. No undo step is
-/// recorded, and the instances are kept. An instance that fails to save keeps the blob captured last.
+/// Copies each instance's own data into the project, for saving. Built-ins have none, except the nodes
+/// of a chain. No undo step is recorded, and the instances are kept. An instance that fails to save keeps
+/// the blob captured last.
 pub fn ProcessorHost.capture_blobs(mut host: ProcessorHost, mut project: core.Project)
     needs { Plugins, std.Log } {
     for i in 0..host.live.len() {
         let key = host.live[i].key
-        let .Some(.Guest(handle)) = host.live[i].controller else { continue }
-        let .Some(blob) = Plugins.save_blob(handle) else {
-            std.Log.warn("keeping the last saved state of a processor: $key")
-            continue
-        }
-        if blob == host.live[i].config.state.blob { continue }
         let .Some(config) = project.processor(key) else { continue }
-        config.state.blob = blob.clone()
-        if project.set_processor(key, config) { host.live[i].config.state.blob = blob }
+        match host.live[i].controller {
+            .Some(.Chain) => {
+                host.live[i].capture_nodes(mut config, true)
+                let state = config.state.clone()
+                if project.set_processor(key, config) { host.live[i].config.state.chain = state.chain }
+            }
+            .Some(.Guest(handle)) => {
+                let .Some(blob) = Plugins.save_blob(handle) else {
+                    std.Log.warn("keeping the last saved state of a processor: $key")
+                    continue
+                }
+                if blob == host.live[i].config.state.blob { continue }
+                config.state.blob = blob.clone()
+                if project.set_processor(key, config) { host.live[i].config.state.blob = blob }
+            }
+            .Some(.Builtin) | .None => {},
+        }
     }
+}
+
+/// Copies the state of the hosted plugins in a chain into `config`. See
+/// `plugin.weave.ChainController.capture` for `keep`.
+priv fn Live.capture_nodes(mut live: Live, mut config: plugin.ProcessorConfig, keep: bool) needs { Plugins } {
+    if live.chain.is_empty() { return }
+    let .Some(saved) = config.state.chain else { return }
+    let chain = saved.view().to_owned()
+    live.chain[0].capture(mut chain, keep, { handle => Plugins.save_blob(handle) })
+    config.state.chain = .Some(Box.new(chain))
 }
 
 /// Drops the instance and keeps its state, so the next `sync` recreates it where it left off.
 fn Live.reinstall(mut live: Live) needs { Plugins } {
     if live.controller is .Some(control) {
-        let blob = live.config.state.blob.clone()
-        if control is .Guest(handle) {
-            if Plugins.save_blob(handle) is .Some(saved) { blob = saved }
-            Plugins.close(handle)
-        }
-        live.carried = .Some(Carried { project: live.config.clone(), blob })
+        let saved = live.config.clone()
+        if control is .Guest(handle) { if Plugins.save_blob(handle) is .Some(blob) { saved.state.blob = blob } }
+        live.capture_nodes(mut saved, false)
+        live.carried = .Some(Carried { project: live.config.clone(), saved })
     }
-    live.controller = .None
+    live.let_go()
     live.error = .None
     live.stale = true
+}
+
+/// Frees the UI thread's half of the instance.
+fn Live.let_go(mut live: Live) needs { Plugins } {
+    if live.controller is .Some(.Guest(handle)) { Plugins.close(handle) }
+    live.controller = .None
+    let chain = std.mem.replace(mut live.chain, Vec.new_linear())
+    Vec.drain_with(move chain, { move each => close_chain(each) })
+}
+
+fn Live.close(move live: Live) needs { Plugins } {
+    let ending = live
+    ending.let_go()
+    let Live { chain, .. } = move ending
+    Vec.drain_with(move chain, { move each => close_chain(each) })
+}
+
+/// Frees a chain's controller and the UI halves of its nodes.
+priv fn close_chain(move chain: plugin.weave.ChainController<plugin.builtins.AnyProcessor>) needs { Plugins } {
+    for node in chain.nodes { if node.control != 0 { Plugins.close(node.control) } }
+    retire(chain.close())
+}
+
+/// Frees processors that no engine plays any more.
+fn retire(move processors: Vec<plugin.builtins.AnyProcessor>) needs { Plugins } {
+    let guests: Vec<u64> = []
+    for processor in move processors { processor.close(mut guests) }
+    for handle in guests { Plugins.discard(handle) }
 }
 
 /// `config` with the state of the dropped instance, where the project still has the processor and data
 /// it had then.
 fn Carried.resume(carried: Carried, config: plugin.ProcessorConfig) -> plugin.ProcessorConfig {
     let resumed = config.clone()
-    if carried.project.processor == config.processor && carried.project.state.blob == config.state.blob {
-        resumed.state.blob = carried.blob.clone()
+    if !same_data(carried.project, config) { return resumed }
+    resumed.state.blob = carried.saved.state.blob.clone()
+    let .Some(wanted) = config.state.chain else { return resumed }
+    let .Some(old) = carried.project.state.chain else { return resumed }
+    let .Some(saved) = carried.saved.state.chain else { return resumed }
+    let chain = wanted.view().to_owned()
+    for node in wanted.view().nodes {
+        let .Plugin(now) = node.kind else { continue }
+        let .Some(before) = old.view().processor(node.id) else { continue }
+        let .Some(kept) = saved.view().processor(node.id) else { continue }
+        if !same_data(before, now.config) { continue }
+        let resumed_node = now.config.clone()
+        resumed_node.state.blob = kept.state.blob.clone()
+        chain.set_processor(node.id, resumed_node) ?? ()
     }
+    resumed.state.chain = .Some(Box.new(chain))
     resumed
+}
+
+/// Whether both are the same processor with the same data besides its parameters.
+priv fn same_data(old: plugin.ProcessorConfig, new: plugin.ProcessorConfig) -> bool {
+    old.processor == new.processor && old.state.blob == new.state.blob
 }

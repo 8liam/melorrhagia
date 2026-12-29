@@ -4,8 +4,8 @@
 #
 #   daw/parity.sh            every comparison
 #   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, compile,
-#                            project, edits, files, media, compose, analysis, flp, presets or
-#                            preset-sound
+#                            project, edits, files, media, compose, analysis, flp, presets,
+#                            preset-sound or control
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -16,6 +16,8 @@
 #   daw/parity.sh flp-speed  milliseconds for the import of a large FL Studio project
 #   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
 #                            median, 99th percentile and longest callback in microseconds
+#   daw/parity.sh instances  milliseconds for the first and the second instance of the processors with
+#                            large tables or files, and the megabytes that ten take
 #   daw/parity.sh device SONG SECONDS FRAMES  plays a demo (black-ice) through the default output
 #                            for 60 seconds in buffers of 64 frames, with the output muted, and
 #                            prints load, dropouts and the slowest callbacks
@@ -46,7 +48,10 @@ fi
 scripts/cargo-slot.sh build --quiet --release -p studio-project --example goldens
 # Blood stops inlining small functions between packages once a program is large. Link-time
 # optimisation does it later, see "Fast loops" in docs/porting.md. Linux needs ld.lld for it.
-blood build parity.main --release --lto thin -o "$blood"
+# The control protocol has its own small program, so that part alone does not need the large one.
+if [[ $* != control ]]; then
+    blood build parity.main --release --lto thin -o "$blood"
+fi
 
 if [[ ${1:-} == speed ]]; then
     shift
@@ -74,6 +79,7 @@ if [[ ${1:-} == speed ]]; then
 fi
 if [[ ${1:-} == media-speed || ${1:-} == analysis-speed || ${1:-} == compile-speed || ${1:-} == flp-speed ]]; then
     folder=$goldens/$1
+    mkdir -p "$goldens"
     # One after the other, so that they do not take each other's processor time.
     "$rust" "--$1" "$folder" > "$goldens/$1.rust"
     "$blood" "$1" "$folder" > "$goldens/$1.blood"
@@ -81,6 +87,17 @@ if [[ ${1:-} == media-speed || ${1:-} == analysis-speed || ${1:-} == compile-spe
         awk -F ', | ms ?' 'BEGIN { print "part, Rust ms, Blood ms, change" }
             { if ($1 != $3) { print "the reports differ at " $1; exit 1 }
               printf "%s, %s, %s, %+.0f %%\n", $1, $2, $4, ($4 / $2 - 1) * 100 }'
+    exit
+fi
+
+if [[ ${1:-} == instances ]]; then
+    folder=$goldens/instances
+    "$rust" "$goldens" instances
+    echo "case, Rust first ms, second ms, ten MB, Blood first ms, second ms, ten MB"
+    while read -r name; do
+        # Each in a process of its own, because the memory of a process seldom shrinks.
+        echo "$("$rust" --instances "$folder" "$name") $("$blood" instances "$folder" "$name" | cut -d ' ' -f 2-)"
+    done < "$folder/names.txt"
     exit
 fi
 
@@ -102,12 +119,17 @@ fi
 
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio engine export compile project edits files media compose analysis flp presets preset-sound
+    set -- maths kit audio engine export compile project edits files media compose analysis flp presets preset-sound control
 fi
 "$rust" "$goldens" "$@"
 failed=0
 for part in "$@"; do
-    "$blood" "$part" "$goldens" || failed=1
+    if [[ $part == control ]]; then
+        blood build parity.control.main --release -o "$blood-control"
+        "$blood-control" "$goldens/control" || failed=1
+    else
+        "$blood" "$part" "$goldens" || failed=1
+    fi
     # The packages that the Blood code wrote have to open in the Rust code too.
     if [[ $part == files ]]; then "$rust" --read-packages "$goldens" || failed=1; fi
 done
