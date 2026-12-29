@@ -79,7 +79,7 @@ Milliseconds of the UI thread for one frame, view, layout and painting together.
 | Scroll the piano roll | 0.262 | 0.295 | 0.309 | 0.342 | 0.368 | 0.373 | 3,891 and 6,748 |
 | Turn a knob | 0.267 | 0.294 | 0.299 | 0.317 | 0.402 | 0.595 | 7,654 and 11,288 |
 
-The desk is slower in total because it shows about half as much again: a menu bar, more widgets, more marks. For each sprite it costs the same or less, 35 against 37 ns while the playlist scrolls. The proof allocated up to once in a frame, the desk never does. The p95 and p99 of the knob come from bursts in which the whole frame, layout included, takes 2.5 times as long. They hit other frames in each run, so they look like the machine and not like the knob.
+The desk is slower in total because it shows about half as much again: a menu bar, more widgets, more marks. For each sprite it costs the same or less, 35 against 37 ns while the playlist scrolls. The proof allocated up to once in a frame, the desk never does. The p95 and p99 of the knob come from bursts in which the whole frame, layout included, takes 2.5 times as long. With the phases in another order the same slowdown hit the piano roll, 0.93 instead of 0.34 ms, so it comes from the machine and not from the knob. Compare only runs that alternate.
 
 A release build takes 19.5 s with an empty cache and 2.6 s after a changed constant, `blood check` 0.6 s. The desk is a program of 4.9 MB with everything inside. Its window uses 132 MB of memory and no processor time at rest.
 
