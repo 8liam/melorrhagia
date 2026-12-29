@@ -144,7 +144,7 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 
 The editors of a clip share the hundred from 0, ten families each.
 
-An editor window counts on its own, because it is a window of its own.
+An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
 
 A message that holds typed text is not `Copy`, and `cmds.scope` refuses it. `pass_on` in [desk.blood](../daw/app/desk.blood) hands the commands of such a panel on instead. [daw/editors/README.md](../daw/editors/README.md) tells what an editor has beside the functions above.
 
@@ -243,7 +243,7 @@ if touch.press(e) { s.ask(.PlayStop) }
 A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
 
 - **Keys.** The app puts the table into `v.key`. The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
-- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas. `App.menu_view` draws it and gives the pick to its panel. `editors.Editor.menu` is an example with submenus.
+- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. `App.menu_view` draws the one open menu, which `touch.menu` keeps, and gives the pick to the panel that the hundred of its canvas names. `editors.Editor.menu` is an example with submenus.
 - **Dialogs.** The app draws a dialog last, over everything, and it is the only one that hears input. [unsaved.blood](../daw/app/unsaved.blood) is the example. A panel asks through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
 - **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app keeps `carried`, the payload and where the pointer is, and draws its name there. The panel under the pointer gets it with the `Up`: `Editor.drop(payload, at, s)`. A panel that starts a drag answers `carries()`. The playlist does that for its patterns, the browser is to do the same.
@@ -444,9 +444,11 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 
 `Control.every_button` lets the right and the middle button press too. `Event.button` says which one went down, and `touch.held_button()` which one a drag is held with. With `menu: true` the right one still opens the menu.
 
-`touch.drop_down(e)` opens a menu on any event it is given, so write `if touch.press(e) { touch.drop_down(e) }`. Menus hang from menus up to four deep, and one that is taller than the window scrolls.
+`touch.drop_down(e)` opens a menu on any event it is given, so write `if touch.press(e) { touch.drop_down(e) }`. Menus hang from menus up to four deep, and one that is taller than the window scrolls. The last argument of `menu_view` sets a smaller limit, as the mixer does for its lists of tracks.
 
 A list that keeps its own scroll offset uses `v.open_list` with a `ui.ListAt`, and lays only the rows that show. See `list_view` in the rack.
+
+To scroll sideways, or both ways, use a row as `open_page` does in [the mixer](../daw/panels/mixer/view.blood). A negative `pad` does not work: the layout takes it as zero, without a word.
 
 Always call `touch.hear(e, ..)` first. It keeps hover, focus, cursor, tooltip and the open menu. Then hand the event to the one reader for its family: `turn`, `press`, `steps`, `pulled`, `panel`, `pick` or `menu_bar`. The reader is also what ends a drag, so an editor that reads `Act.Up` by itself calls `touch.press(e)` there.
 
@@ -545,6 +547,8 @@ Things that cost us time.
 17. **Tooltips and timers wait for `.Tick`.** In a capture send `.Tick { now_ns }` past the 400 ms first.
 18. **A function that calls itself inside a block for a generic** makes the compiler run forever or say `bad_callback`. A menu in a menu in a menu is such a case. Write the levels out.
 19. **`v.key` below a dialog that blocks input is not heard.** The keys of a dialog belong inside its own stack.
+20. **Padding cannot be negative.** `pad: ui.Insets { left: -8.0, .. }` lays the content at 0.
+21. **A box in a row is as wide as it can be** unless you say `w: .Hug`. Small columns side by side spread over the whole row.
 
 ## Accessibility
 

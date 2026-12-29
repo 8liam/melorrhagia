@@ -1,0 +1,157 @@
+/// Changes to a chain, each one undo step, and the plugins that can be added to one.
+namespace param_editor
+
+const ADD_NODE_EDIT: str = "Add chain node"
+const REMOVE_NODE_EDIT: str = "Remove chain node"
+const MOVE_NODE_EDIT: str = "Move chain node"
+const CHANGE_NODE_EDIT: str = "Change chain node"
+const CONNECT_EDIT: str = "Connect cable"
+const DISCONNECT_EDIT: str = "Remove cable"
+const GAIN_EDIT: str = "Set cable gain"
+const MAP_EDIT: str = "Map macro"
+const UNMAP_EDIT: str = "Unmap macro"
+const NAME_EDIT: str = "Rename macro"
+const OPEN_EDIT: str = "Edit chain"
+const NOT_LINKED: str = "No macro moves this parameter"
+/// Vendor of the plugins that name none.
+const UNKNOWN_VENDOR: str = "Unknown vendor"
+
+/// The name shown for a processor that is not installed.
+fn missing_name(id: plugin.ProcessorId) -> str { "${id.text} (not installed)" }
+
+/// Changes the chain of `key` and saves the result as one step called `label`. A refused change shows why
+/// and leaves the project alone. Returns whether the change was allowed.
+fn edit_chain(
+    mut s: state.Studio, key: core.ProcessorKey, label: str,
+    change: |mut plugin.Chain| -> Result<(), plugin.ChainError>,
+) -> bool {
+    let config = s.project().processor(key) ?? return false
+    let chain = plugin.chain_of(config.processor, config.state) ?? return false
+    if change(mut chain) is .Err(why) {
+        s.set_hint("$why")
+        return false
+    }
+    let is_same = if config.state.chain is .Some(own) { own.view() == chain } else { false }
+    if is_same { return true }
+    config.state.chain = .Some(Box.new(chain))
+    s.apply_all(label, [.SetProcessor { target: key, config }]) catch { why => s.set_hint("$why") }
+    true
+}
+
+/// Adds a plugin to the chain of `key` where there is room.
+fn add_chain_plugin(mut s: state.Studio, key: core.ProcessorKey, id: str) -> Option<plugin.NodeId> {
+    let added: Option<plugin.NodeId> = .None
+    let done = edit_chain(mut s, key, ADD_NODE_EDIT, { mut chain =>
+        let at = chain.open_place()
+        match try chain.add_plugin(plugin.ProcessorConfig.new(id), at) {
+            .Ok(node) => {
+                added = .Some(node)
+                .Ok(())
+            }
+            .Err(why) => .Err(why),
+        }
+    })
+    if done { added } else { .None }
+}
+
+/// Adds a key filter that passes every key.
+fn add_chain_keys(mut s: state.Studio, key: core.ProcessorKey) -> Option<plugin.NodeId> {
+    let added = plugin.INPUT_NODE
+    let done = edit_chain(mut s, key, ADD_NODE_EDIT, { mut chain =>
+        added = chain.free_id()
+        let at = chain.open_place()
+        try chain.insert(added, .Keys(plugin.KeyRange { low: 0, high: plugin.MIDI_KEY_MAX, transpose: 0 }), at)
+    })
+    if done { .Some(added) } else { .None }
+}
+
+fn connect_cable(
+    mut s: state.Studio, key: core.ProcessorKey, ends: plugin.CableEnds, gain_db: f32, label: str,
+) -> bool { edit_chain(mut s, key, label, { mut chain => try chain.connect(ends, gain_db) }) }
+
+/// Gives a parameter of a plugin in a chain to macro `knob`, from 0, over its whole range. `key` names the
+/// plugin.
+fn link_param(mut s: state.Studio, key: core.ProcessorKey, param: plugin.ParamId, knob: u64) {
+    let node = key.node() ?? return
+    let _ = edit_chain(mut s, key.host(), MAP_EDIT, { mut chain =>
+        // A parameter that moves to another macro keeps its range.
+        let old = chain.link(node, param) ?? plugin.MacroLink { knob: 0, node, param, min: 0.0, max: 1.0 }
+        try chain.link_macro(plugin.MacroLink { knob: knob.to_u8(), ..old })
+    })
+}
+
+/// Frees a parameter of a plugin in a chain from its macro.
+fn unlink_param(mut s: state.Studio, key: core.ProcessorKey, param: plugin.ParamId) {
+    let node = key.node() ?? return
+    let freed = true
+    let _ = edit_chain(mut s, key.host(), UNMAP_EDIT, { mut chain =>
+        match chain.link(node, param) {
+            .Some(link) => try chain.unlink_macro(link.knob.to_u64(), node, param),
+            .None => {
+                freed = false
+                .Ok(())
+            }
+        }
+    })
+    if !freed { s.set_hint(NOT_LINKED) }
+}
+
+/// Plugins of one vendor, and the vendors of one format.
+struct VendorGroup { vendor: str, entries: Vec<(str, str)> = [] }
+struct FormatGroup { format: host.PluginFormat, vendors: Vec<VendorGroup> = [] }
+
+/// The processors of one kind, as ids and names: the built-in ones, then the others by format and vendor.
+struct PluginGroups { builtins: Vec<(str, str)> = [], formats: Vec<FormatGroup> = [] }
+
+fn PluginGroups.of(known: [plugin.ProcessorInfo], kind: plugin.ProcessorKind) -> PluginGroups {
+    let all = PluginGroups {}
+    for format in host.PLUGIN_FORMATS { all.formats.push(FormatGroup { format }) }
+    for info in known {
+        if info.kind != kind { continue }
+        let entry = (info.id.text.clone(), info.name.clone())
+        let format = host.format_of_id(info.id) ?? {
+            all.builtins.push(entry)
+            continue
+        }
+        let vendor = if info.vendor.trim().is_empty() { UNKNOWN_VENDOR.clone() } else { info.vendor.clone() }
+        for own in mut all.formats { if own.format == format { own.add(vendor, entry) } }
+    }
+    all.formats.retain({ own => !own.vendors.is_empty() })
+    all
+}
+
+/// Keeps the vendors in the order of their names and the plugins of each too.
+priv fn FormatGroup.add(mut g: FormatGroup, vendor: str, entry: (str, str)) {
+    let at: u64 = 0
+    while at < g.vendors.len() && g.vendors[at].vendor < vendor { at += 1 }
+    if at == g.vendors.len() || g.vendors[at].vendor != vendor {
+        // `at` is at most the length, so there is always room.
+        g.vendors.insert(at, VendorGroup { vendor: vendor.clone() }) ?? return
+    }
+    let name = entry.1.lower()
+    let place: u64 = 0
+    while place < g.vendors[at].entries.len() && g.vendors[at].entries[place].1.lower() <= name { place += 1 }
+    g.vendors[at].entries.insert(place, entry.clone()) ?? ()
+}
+
+/// Adds every processor of `kind`: the built-in ones as items, then a menu for each format with one for each
+/// vendor.
+priv fn plugin_items(mut menu: ui.Menu<Msg>, known: [plugin.ProcessorInfo], kind: plugin.ProcessorKind) {
+    let all = PluginGroups.of(known, kind)
+    for (id, name) in all.builtins { menu.item(name, .AddNode(id.clone())) }
+    if !all.formats.is_empty() { menu.line() }
+    for own in all.formats {
+        menu.menu(own.format.label(), { mut menu =>
+            for vendor in own.vendors {
+                menu.menu(vendor.vendor, { mut menu => for (id, name) in vendor.entries { menu.item(name, .AddNode(id.clone())) } })
+            }
+        })
+    }
+}
+
+/// What "Add" offers.
+fn add_menu(mut menu: ui.Menu<Msg>, known: [plugin.ProcessorInfo]) {
+    menu.menu(ADD_INSTRUMENT, { mut menu => plugin_items(mut menu, known, .Instrument) })
+    menu.menu(ADD_EFFECT, { mut menu => plugin_items(mut menu, known, .Effect) })
+    menu.item(KEYS_TITLE, .AddKeys)
+}

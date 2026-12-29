@@ -13,16 +13,16 @@ use studio_project::midi::{MidiScope, save_midi};
 const RATE: u32 = 48_000;
 
 /// Files that commands name, all below the folder of the scripts.
-pub(super) struct Files {
-    pub(super) sounds: Vec<String>,
-    pub(super) patches: Vec<String>,
-    pub(super) presets: Vec<String>,
-    pub(super) songs: Vec<String>,
-    pub(super) tables: Vec<String>,
+pub(crate) struct Files {
+    pub(crate) sounds: Vec<String>,
+    pub(crate) patches: Vec<String>,
+    pub(crate) presets: Vec<String>,
+    pub(crate) songs: Vec<String>,
+    pub(crate) tables: Vec<String>,
 }
 
 impl Files {
-    pub(super) fn write(folder: &Path) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn write(folder: &Path) -> Result<Self, Box<dyn Error>> {
         let at = |name: &str| folder.join(name).display().to_string();
         write_wav(&folder.join("tone.wav"), 4_800, |frame| {
             (f64::from(frame) * 440.0 * std::f64::consts::TAU / f64::from(RATE)).sin() * 0.5
@@ -122,7 +122,7 @@ fn send(project: &mut Project, command: Value) -> Result<Value, Box<dyn Error>> 
 }
 
 /// A project with one of everything a command can change.
-pub(super) fn bench(files: &Files) -> Result<Project, Box<dyn Error>> {
+pub(crate) fn bench(files: &Files) -> Result<Project, Box<dyn Error>> {
     let mut project = Project::new_default();
     let song = &mut project;
     let (tone, clicks) = (files.sounds[0].as_str(), files.sounds[1].as_str());
