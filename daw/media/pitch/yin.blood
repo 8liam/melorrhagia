@@ -1,0 +1,165 @@
+/// The method of `dsp.PitchDetector` (YIN) for audio that is all there: eight analyses go through
+/// the Fourier transform together, in `f32`, and the lags are only looked at up to the first dip.
+/// The period itself comes from exact differences in `f64`, as in the detector.
+namespace media.pitch
+
+/// Lanes of the vectors that sum differences.
+priv const LANES: u64 = 4
+
+/// Buffers for `media.signal.SPECTRA_FRAMES` analyses of one voice.
+struct Yin {
+    rate: f64
+    /// Integration window and longest lag, in frames. An analysis reads two windows.
+    window: u64
+    min_lag: u64
+    max_lag: u64
+    spectra: media.signal.Spectra
+    /// The two windows of every analysis, one after another, and the first ones alone.
+    frames: Vec<f32>
+    heads: Vec<f32>
+    frame_re: Vec<f32>
+    frame_im: Vec<f32>
+    head_re: Vec<f32>
+    head_im: Vec<f32>
+    correlation: Vec<f32>
+    /// Running sum of the squares of the analysis at hand, from its start.
+    energy: Vec<f64>
+}
+
+fn Yin.new(rate: f64) -> Yin {
+    let window = SHORTEST_WINDOW
+    while window.to_f64() < (rate / VOICE_LOW_HZ).ceil() { window *= 2 }
+    let min_lag = std.num.max((rate / VOICE_HIGH_HZ).floor().to_u64(), 2)
+    let spectra = media.signal.Spectra.new(2 * window)
+    let count = media.signal.SPECTRA_FRAMES
+    let zeros: Vec<f32> = Vec.filled(count * 2 * window, 0.0)
+    let bins: Vec<f32> = Vec.filled(count * spectra.bins(), 0.0)
+    Yin {
+        rate,
+        window,
+        min_lag,
+        max_lag: std.num.clamp((rate / VOICE_LOW_HZ).ceil().to_u64(), min_lag, window - 2),
+        spectra,
+        frames: zeros.clone(),
+        heads: zeros.clone(),
+        correlation: zeros,
+        frame_re: bins.clone(),
+        frame_im: bins.clone(),
+        head_re: bins.clone(),
+        head_im: bins,
+        energy: Vec.filled(2 * window + 1, 0.0),
+    }
+}
+
+/// The frequencies of the analyses that start at `start` and every `hop` frames after it. The
+/// audio is silent before its first frame and after its last.
+fn Yin.listen(mut yin: Yin, samples: [f32], gain: f32, start: i64, hop: u64) -> [Option<f64>; 8] {
+    let window = yin.window
+    let size = 2 * window
+    for index in 0..media.signal.SPECTRA_FRAMES {
+        let from = start + (index * hop).to_i64()
+        let first = std.num.min(std.num.max(-from, 0).to_u64(), size)
+        let last = std.num.clamp(samples.len().to_i64() - from, first.to_i64(), size.to_i64()).to_u64()
+        let frame = yin.frames.slice_mut(index * size, (index + 1) * size)
+        for n in 0..first { frame[n] = 0.0 }
+        for n in last..size { frame[n] = 0.0 }
+        if first < last {
+            let begin = (from + first.to_i64()).to_u64()
+            let audio = samples[begin..begin + last - first]
+            for n in 0..audio.len() { frame[first + n] = audio[n] * gain }
+        }
+        yin.heads.items.copy_from_slice(index * size, yin.frames, index * size, window)
+    }
+    yin.correlate()
+    let found: [Option<f64>; 8] = [.None; 8]
+    for index in 0..media.signal.SPECTRA_FRAMES { found[index] = yin.frequency(index) }
+    found
+}
+
+/// Fills `correlation` with the sums of `x[j] * x[j + lag]` over the first window.
+priv fn Yin.correlate(mut yin: Yin) {
+    yin.spectra.forward(yin.frames, mut yin.frame_re, mut yin.frame_im)
+    yin.spectra.forward(yin.heads, mut yin.head_re, mut yin.head_im)
+    // The inverse comes `size` times too large.
+    let scale = 1.0 / (2 * yin.window).to_f32()
+    let bins = yin.frame_re.len()
+    let (re, im) = (yin.frame_re.slice_mut(0, bins), yin.frame_im.slice_mut(0, bins))
+    let (head_re, head_im) = (yin.head_re[..bins], yin.head_im[..bins])
+    for bin in 0..bins {
+        let (ar, ai, br, bi) = (re[bin], im[bin], head_re[bin] * scale, -head_im[bin] * scale)
+        re[bin] = ar * br - ai * bi
+        im[bin] = ar * bi + ai * br
+    }
+    yin.spectra.inverse(yin.frame_re, yin.frame_im, mut yin.correlation)
+}
+
+/// The frequency that one of the analyses heard.
+priv fn Yin.frequency(mut yin: Yin, index: u64) -> Option<f64> {
+    let window = yin.window
+    let size = 2 * window
+    let frame = yin.frames[index * size..(index + 1) * size]
+    let sum = 0.0f64
+    for n in 0..size {
+        let sample = frame[n].to_f64()
+        sum += sample * sample
+        yin.energy[n + 1] = sum
+    }
+    if ((sum - yin.energy[window]) / window.to_f64()).sqrt() < dsp.PITCH_SILENCE_RMS { return .None }
+    let lag = yin.dip(yin.correlation[index * size..index * size + window])?
+    .Some(yin.rate / (lag.to_f64() + refine(frame, window, lag)))
+}
+
+/// The lag of the first dip below the threshold, followed down to its bottom, or of the deepest
+/// dip if it is still clear enough.
+priv fn Yin.dip(yin: Yin, correlation: [f32]) -> Option<u64> {
+    let window = yin.window
+    let base = yin.energy[window]
+    let running = 0.0f64
+    // The lag and depth of the deepest dip, and of the one that is being followed.
+    let (best, deepest) = (yin.min_lag, std.f64.INFINITY)
+    let (falling, depth) = (false, 0.0f64)
+    for lag in 1..yin.max_lag + 1 {
+        // d(lag) = sum x[j]^2 + sum x[j + lag]^2 - 2 sum x[j] x[j + lag].
+        let lagged = yin.energy[lag + window] - yin.energy[lag]
+        let raw = (base + lagged - 2.0 * correlation[lag].to_f64()).max(0.0)
+        running += raw
+        if lag < yin.min_lag { continue }
+        let difference = if running > 0.0 { raw * lag.to_f64() / running } else { 1.0 }
+        if falling && difference >= depth { return .Some(lag - 1) }
+        if falling || difference < dsp.PITCH_THRESHOLD {
+            falling = true
+            depth = difference
+        } else if difference < deepest {
+            best = lag
+            deepest = difference
+        }
+    }
+    if falling { return .Some(yin.max_lag) }
+    if deepest < dsp.PITCH_UNVOICED { .Some(best) } else { .None }
+}
+
+/// The fractional offset of the true minimum from `lag`, from a parabola through the exact
+/// differences at `lag - 1`, `lag` and `lag + 1`.
+priv fn refine(frame: [f32], window: u64, lag: u64) -> f64 {
+    let before = exact_difference(frame, window, lag - 1)
+    let at = exact_difference(frame, window, lag)
+    let after = exact_difference(frame, window, lag + 1)
+    let curve = before - 2.0 * at + after
+    if curve <= 0.0 { return 0.0 }
+    (0.5 * (before - after) / curve).clamp(-0.5, 0.5)
+}
+
+/// The difference at `lag`, summed directly.
+priv fn exact_difference(frame: [f32], window: u64, lag: u64) -> f64 {
+    let now = frame[0..window]
+    let later = frame[lag..lag + window]
+    let sums: [f64; 4] = [0.0; 4]
+    // The shortest window is a multiple of the lanes, and the others are doubled from it.
+    for block in 0..window / LANES {
+        for lane in 0..LANES {
+            let apart = now[LANES * block + lane].to_f64() - later[LANES * block + lane].to_f64()
+            sums[lane] += apart * apart
+        }
+    }
+    sums[0] + sums[1] + (sums[2] + sums[3])
+}
