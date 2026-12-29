@@ -338,7 +338,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Undertow | 36.5 | 33.8 | 0.92 | 1.07, mixed |
 | Waveshaper | 23.8 | 23.8 | 1.00 | 1.02, low |
 
-Only the convolver is more than 15 % behind in one of these cases, with its shortest space. Little is left there but the transforms, and `dsp.Fft` counts in `f64` where Rust's `realfft` counts in `f32`. With an empty kernel the two transforms alone were 3.2 ns slower than Rust's.
+Only the convolver is more than 15 % behind in one of these cases, with its shortest space. With an empty kernel, where little runs but the transforms, it was 3.2 ns behind, which is most of the 5.5 ns. The likely reason is that `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. That is not proven.
 
 What the compressor is behind has no single cause. Taking out one part at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
 
