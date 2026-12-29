@@ -24,7 +24,7 @@ Before the first cargo command in a new worktree, run `scripts/seed-target.sh`. 
 
 ## Everything visible is blood
 
-Read [docs/blood.md](docs/blood.md) before you change anything a user can see. Colors come from the theme or `studio_ui::blood`, marks are drawn with the kit in `studio_ui::blood`, and text uses the app's own typeface. Run `scripts/blood/check-hue.py` on a window capture of what you changed.
+Read [docs/blood.md](docs/blood.md) before you change anything a user can see. Colors come from the theme or `studio_ui::blood`, marks are drawn with the kit in `studio_ui::blood`, and text stays in the interface font: there is no custom typeface. Run `scripts/blood/check-hue.py` on a window capture of what you changed.
 
 ## Keep the MCP server in step with the app
 
