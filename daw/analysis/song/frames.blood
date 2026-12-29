@@ -1,0 +1,211 @@
+/// The two STFT passes the other stages read: a short one for onsets and drums, a long one for pitch
+/// classes, band levels and the mean spectrum. Each pass keeps a few numbers per frame, never whole
+/// spectra.
+namespace analysis.song
+
+/// Onset features per short frame. Frame `i` is centred on `i * hop_secs`.
+struct ShortFrames {
+    /// Seconds between frames.
+    hop_secs: f32
+    /// Spectral flux below `LOW_BAND_HZ` (kick, bass), lightly compressed so quiet low spill from
+    /// noisy hits stays small.
+    low: Vec<f32>
+    /// Spectral flux between `LOW_BAND_HZ` and `HIGH_BAND_HZ`.
+    mid: Vec<f32>
+    /// `mid` times the share of its bins that rose: noise bursts (snare, clap) keep most of their
+    /// flux, tonal onsets keep little.
+    noisy: Vec<f32>
+    /// Spectral flux above `HIGH_BAND_HZ` (hats).
+    high: Vec<f32>
+    /// Power summed over all bins.
+    energy: Vec<f32>
+    /// Spectral centroid in Hz.
+    centroid: Vec<f32>
+}
+
+/// Pitch and band features per long frame. Frame `i` is centred on `i * hop_secs`.
+struct LongFrames {
+    /// Seconds between frames.
+    hop_secs: f32
+    /// Pitch class weights, C first, from `CHORD_CHROMA_MIN_HZ` to `CHORD_CHROMA_MAX_HZ`.
+    chroma: Vec<[f32; 12]>
+    /// The same from `LEAD_CHROMA_MIN_HZ` to `LEAD_CHROMA_MAX_HZ`.
+    lead: Vec<[f32; 12]>
+    /// Power per band of `BAND_EDGES_HZ`.
+    bands: Vec<[f32; 6]>
+    /// Mean power per bin over the whole signal.
+    mean_power: Vec<f32>
+    /// Width of one bin in Hz.
+    bin_hz: f32
+}
+
+/// Neighbouring bins that add to one slot: a pitch class or a band.
+@derive(Copy)
+struct BinRun {
+    slot: u64
+    start: u64
+    end: u64
+}
+
+/// Short pass: band flux, energy and centroid per frame.
+fn short_frames(mono: [f32], sample_rate: u32) -> ShortFrames {
+    let layout = analysis.features.FrameLayout.for_duration(sample_rate, SHORT_FRAME_SECS, SHORT_HOP_FRACTION)
+    let count = layout.frames(mono.len())
+    let out = ShortFrames {
+        hop_secs: layout.hop_secs(sample_rate),
+        low: Vec.with_capacity(count),
+        mid: Vec.with_capacity(count),
+        noisy: Vec.with_capacity(count),
+        high: Vec.with_capacity(count),
+        energy: Vec.with_capacity(count),
+        centroid: Vec.with_capacity(count),
+    }
+    let hz: Vec<f32> = [layout.bin_hz(bin, sample_rate) for bin in 0..layout.bins()]
+    // Bin 0 belongs to no band. The low band ends at `low_end`, the middle one at `mid_end`.
+    let low_end = std.num.max(first_from(hz, analysis.features.LOW_BAND_HZ), 1)
+    let mid_end = std.num.max(first_from(hz, analysis.features.HIGH_BAND_HZ), low_end)
+    let mid_bins = mid_end - low_end
+    let before: Vec<f32> = Vec.filled(hz.len(), 0.0)
+    let now: Vec<f32> = Vec.filled(hz.len(), 0.0)
+    let rises: Vec<f32> = Vec.filled(hz.len(), 0.0)
+    let first = true
+    analysis.features.for_each_frame(mono, layout, { magnitudes =>
+        let (energy, centroid) = energy_and_centroid(magnitudes, hz)
+        out.energy.push(energy)
+        out.centroid.push(centroid)
+        analysis.features.compress(magnitudes[1..low_end], LOW_FLUX_LOG_GAIN, mut now[1..low_end])
+        analysis.features.compress(magnitudes[low_end..], analysis.features.FLUX_LOG_GAIN, mut now[low_end..])
+        // The first frame has nothing to compare with: its whole level would read as flux and dwarf
+        // every real onset.
+        if first {
+            first = false
+        } else {
+            grow(now, before, mut rises)
+        }
+        let middle = rises[low_end..mid_end]
+        let mid = analysis.features.sum32(middle)
+        let breadth = if mid_bins == 0 { 0.0 } else { count_rising(middle).to_f32() / mid_bins.to_f32() }
+        out.low.push(analysis.features.sum32(rises[1..low_end]))
+        out.mid.push(mid)
+        out.noisy.push(mid * breadth)
+        out.high.push(analysis.features.sum32(rises[mid_end..]))
+        std.mem.swap(mut before, mut now)
+    })
+    out
+}
+
+/// The first bin at `edge` or above it.
+priv fn first_from(hz: [f32], edge: f32) -> u64 {
+    for bin in 0..hz.len() {
+        if hz[bin] >= edge { return bin }
+    }
+    hz.len()
+}
+
+/// The summed power of a frame and its spectral centroid, 0 for silence.
+priv fn energy_and_centroid(magnitudes: [f32], hz: [f32]) -> (f32, f32) requires hz.len() == magnitudes.len() {
+    let (energy, weighted, total) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..magnitudes.len() {
+        energy += magnitudes[i] * magnitudes[i]
+        weighted += hz[i] * magnitudes[i]
+        total += magnitudes[i]
+    }
+    (energy, if total > analysis.features.EPSILON { weighted / total } else { 0.0 })
+}
+
+/// How much every bin grew, 0 where it fell.
+priv fn grow(now: [f32], before: [f32], mut rises: [f32])
+    requires before.len() == now.len() && rises.len() == now.len() {
+    for i in 0..now.len() { rises[i] = analysis.features.larger(now[i] - before[i], 0.0) }
+}
+
+/// Bins that rose by more than `NOISY_RISE_FRACTION` of the largest rise.
+priv fn count_rising(rises: [f32]) -> u64 {
+    let peak = analysis.features.largest32(rises)
+    if peak <= 0.0 { return 0 }
+    let least = NOISY_RISE_FRACTION * peak
+    let count = 0u64
+    for rise in rises {
+        if rise > least { count += 1 }
+    }
+    count
+}
+
+/// Long pass: chord and lead chroma, band power, mean spectrum.
+fn long_frames(mono: [f32], sample_rate: u32) -> LongFrames {
+    let layout = analysis.features.FrameLayout.for_duration(sample_rate, LONG_FRAME_SECS, LONG_HOP_FRACTION)
+    let count = layout.frames(mono.len())
+    let hz: Vec<f32> = [layout.bin_hz(bin, sample_rate) for bin in 0..layout.bins()]
+    let chord_runs = runs([pitch_class_in(f, CHORD_CHROMA_MIN_HZ, CHORD_CHROMA_MAX_HZ) for f in hz])
+    let lead_runs = runs([pitch_class_in(f, LEAD_CHROMA_MIN_HZ, LEAD_CHROMA_MAX_HZ) for f in hz])
+    let band_runs = runs([band_at(f) for f in hz])
+    let out = LongFrames {
+        hop_secs: layout.hop_secs(sample_rate),
+        chroma: Vec.with_capacity(count),
+        lead: Vec.with_capacity(count),
+        bands: Vec.with_capacity(count),
+        mean_power: Vec.filled(hz.len(), 0.0),
+        bin_hz: layout.bin_hz(1, sample_rate),
+    }
+    let power: Vec<f32> = Vec.filled(hz.len(), 0.0)
+    analysis.features.for_each_frame(mono, layout, { magnitudes =>
+        add_squares(magnitudes, mut power, mut out.mean_power)
+        out.chroma.push(class_sums(chord_runs, magnitudes))
+        out.lead.push(class_sums(lead_runs, magnitudes))
+        let bands = [0.0f32; 6]
+        for run in band_runs { bands[run.slot] = sum_on(bands[run.slot], power[run.start..run.end]) }
+        out.bands.push(bands)
+    })
+    let frames = count.to_f32()
+    for i in 0..out.mean_power.len() { out.mean_power[i] /= frames }
+    out
+}
+
+/// The square of every magnitude, also added to `total`.
+priv fn add_squares(magnitudes: [f32], mut power: [f32], mut total: [f32])
+    requires power.len() == magnitudes.len() && total.len() == magnitudes.len() {
+    for i in 0..magnitudes.len() {
+        power[i] = magnitudes[i] * magnitudes[i]
+        total[i] += power[i]
+    }
+}
+
+/// The magnitudes of each pitch class added up, from low bins to high.
+priv fn class_sums(classes: [BinRun], magnitudes: [f32]) -> [f32; 12] {
+    let sums = [0.0f32; 12]
+    for run in classes { sums[run.slot] = sum_on(sums[run.slot], magnitudes[run.start..run.end]) }
+    sums
+}
+
+priv fn sum_on(start: f32, values: [f32]) -> f32 {
+    let sum = start
+    for value in values { sum += value }
+    sum
+}
+
+/// Neighbouring bins of one slot joined, from low to high.
+priv fn runs(slots: [Option<u64>]) -> Vec<BinRun> {
+    let found: Vec<BinRun> = []
+    for bin in 0..slots.len() {
+        let .Some(slot) = slots[bin] else { continue }
+        let count = found.len()
+        if count > 0 && found[count - 1].slot == slot && found[count - 1].end == bin {
+            found[count - 1].end = bin + 1
+        } else {
+            found.push(BinRun { slot, start: bin, end: bin + 1 })
+        }
+    }
+    found
+}
+
+priv fn band_at(hz: f32) -> Option<u64> {
+    for band in 0..BAND_COUNT {
+        if hz >= BAND_EDGES_HZ[band] && hz < BAND_EDGES_HZ[band + 1] { return .Some(band) }
+    }
+    .None
+}
+
+priv fn pitch_class_in(hz: f32, low: f32, high: f32) -> Option<u64> {
+    if !(hz >= low && hz < high) { return .None }
+    .Some(analysis.features.hz_to_midi(hz).round().to_u64() % analysis.features.PITCH_CLASSES)
+}

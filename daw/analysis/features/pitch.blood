@@ -1,0 +1,225 @@
+/// Root pitch of a one-shot by YIN on the steady part.
+namespace analysis.features
+
+/// Cents per semitone.
+priv const CENTS: f32 = 100.0
+/// MIDI note numbers per octave, for note names. MIDI 60 is C4.
+priv const MIDI_OCTAVE_OFFSET: i32 = 1
+/// Lags whose differences are summed side by side.
+priv const LAGS_AT_ONCE: u64 = 16
+
+/// The steady pitch of a one-shot, or `None` when it has none.
+///
+/// Method: box-filter and decimate to about `PITCH_DECIMATED_RATE`, then run YIN (cumulative mean
+/// normalized difference, first dip under `PITCH_YIN_THRESHOLD`, parabolic interpolation) on 100 ms
+/// frames every 10 ms over the first `PITCH_MAX_SECS`. Frames quieter than `PITCH_SILENCE_DB` under
+/// the loudest are skipped. The longest run of voiced frames that stay within `PITCH_STABLE_CENTS`
+/// of each other wins, so an 808's opening glide is ignored; its median is the pitch. Confidence is
+/// the run's share of the sounding frames times its mean periodicity. Noisy hits (hats, snares,
+/// claps) find no long run and get `None`. Octave errors are possible on sounds with a weak
+/// fundamental.
+pub fn root_pitch(samples: [f32], sample_rate: u32) -> Option<RootPitch> {
+    pitch_above(samples, sample_rate, PITCH_MIN_HZ)
+}
+
+/// `root_pitch` of a cut-out part of a sound. A part too short to hold the lowest root pitch is
+/// searched again from `SEGMENT_PITCH_MIN_HZ`, which takes about 120 ms.
+pub fn segment_pitch(samples: [f32], sample_rate: u32) -> Option<RootPitch> {
+    if root_pitch(samples, sample_rate) is .Some(found) { return .Some(found) }
+    pitch_above(samples, sample_rate, SEGMENT_PITCH_MIN_HZ)
+}
+
+/// The dip of one frame.
+@derive(Copy)
+struct Dip {
+    /// Pitch of the frame as a MIDI note.
+    midi: f32
+    /// 0 periodic, 1 noise.
+    aperiodicity: f32
+}
+
+/// `root_pitch` looking no lower than `min_hz`.
+priv fn pitch_above(samples: [f32], sample_rate: u32, min_hz: f32) -> Option<RootPitch> {
+    let factor = std.num.max(sample_rate / PITCH_DECIMATED_RATE, 1).to_u64()
+    let rate = sample_rate.to_f32() / factor.to_f32()
+    let limit = std.num.min((PITCH_MAX_SECS * sample_rate.to_f32()).to_u64(), samples.len())
+    let start = first_sound(samples[..limit])?
+    let decimated = box_filtered(samples[start..limit], factor)
+    let max_lag = (rate / min_hz).ceil().to_u64()
+    let min_lag = std.num.max((rate / PITCH_MAX_HZ).floor().to_u64(), 2)
+    let window = std.num.max((PITCH_FRAME_SECS * rate).to_u64(), max_lag + 1)
+    let hop = std.num.max((PITCH_HOP_SECS * rate).to_u64(), 1)
+    let span = window + max_lag
+    if decimated.len() < span { return .None }
+
+    let levels: Vec<f32> = []
+    let dips: Vec<Option<Dip>> = []
+    let yin = Yin.new(max_lag)
+    let at = 0u64
+    while at + span <= decimated.len() {
+        let frame = decimated[at..at + span]
+        levels.push((square_sum(frame[..window]) / window.to_f32()).sqrt())
+        dips.push(yin.first_dip(frame, window, min_lag, rate))
+        at += hop
+    }
+    let loudest = largest32(levels)
+    if loudest <= EPSILON { return .None }
+    let floor = to_db(loudest) - PITCH_SILENCE_DB
+    let sounding = [dips[i] for i in 0..dips.len() if to_db(levels[i]) >= floor]
+    let run = longest_stable_run(sounding)
+    if run.len() < PITCH_MIN_STABLE_FRAMES { return .None }
+    let notes = [dip.midi for dip in run]
+    notes.sort_by(by_value)
+    let midi_float = notes[notes.len() / 2]
+    let aperiodicity = 0.0f32
+    for dip in run { aperiodicity += dip.aperiodicity }
+    let length = run.len().to_f32()
+    let periodicity = 1.0 - aperiodicity / length
+    let confidence = (length / sounding.len().to_f32() * periodicity).clamp(0.0, 1.0)
+    if confidence < PITCH_MIN_CONFIDENCE { return .None }
+    let nearest = midi_float.round().clamp(0.0, 127.0)
+    let midi = nearest.to_u8()
+    .Some(RootPitch {
+        midi,
+        name: note_name(midi),
+        hz: A4_HZ * pow32(2.0, (midi_float - A4_MIDI) / SEMITONES),
+        cents: ((midi_float - nearest) * CENTS).clamp(-CENTS / 2.0, CENTS / 2.0),
+        confidence,
+    })
+}
+
+/// The mean of every `factor` samples; the last group may be smaller.
+priv fn box_filtered(samples: [f32], factor: u64) -> Vec<f32> requires factor > 0 {
+    let means: Vec<f32> = Vec.with_capacity(samples.len() / factor + 1)
+    let start = 0u64
+    while start < samples.len() {
+        let chunk = samples[start..std.num.min(start + factor, samples.len())]
+        means.push(sum32(chunk) / chunk.len().to_f32())
+        start += factor
+    }
+    means
+}
+
+/// Note name with octave, MIDI 60 = "C4".
+pub fn note_name(midi: u8) -> str {
+    let class = PITCH_CLASS_NAMES[midi.to_u64() % PITCH_CLASSES]
+    let octave = midi.to_i32() / 12 - MIDI_OCTAVE_OFFSET
+    "$class$octave"
+}
+
+pub fn hz_to_midi(hz: f32) -> f32 { A4_MIDI + SEMITONES * log2_32(hz / A4_HZ) }
+
+priv fn first_sound(samples: [f32]) -> Option<u64> {
+    let peak = largest_magnitude(samples)
+    if peak <= EPSILON { return .None }
+    let threshold = peak * pow32(10.0, -PITCH_SILENCE_DB / 20.0)
+    for i in 0..samples.len() { if samples[i].abs() >= threshold { return .Some(i) } }
+    .None
+}
+
+/// Buffers of the YIN method for lags up to `max_lag`.
+struct Yin {
+    max_lag: u64
+    /// Filled in groups, so it has room for a whole last group.
+    difference: Vec<f32>
+    normalized: Vec<f32>
+}
+
+priv fn Yin.new(max_lag: u64) -> Yin {
+    Yin {
+        max_lag,
+        difference: Vec.filled(max_lag + 1 + LAGS_AT_ONCE, 0.0),
+        normalized: Vec.filled(max_lag + 1, 1.0),
+    }
+}
+
+/// The first YIN dip of `frame`, which holds `window` samples and the longest lag, or `None`.
+priv fn Yin.first_dip(mut yin: Yin, frame: [f32], window: u64, min_lag: u64, rate: f32) -> Option<Dip> {
+    let max_lag = yin.max_lag
+    let lag = 1u64
+    while lag <= max_lag {
+        if lag + LAGS_AT_ONCE <= max_lag + 1 {
+            let sums = differences(frame[..window], frame[lag..lag + window + LAGS_AT_ONCE - 1])
+            for i in 0..LAGS_AT_ONCE { yin.difference[lag + i] = sums[i] }
+            lag += LAGS_AT_ONCE
+        } else {
+            yin.difference[lag] = difference_at(frame[..window], frame[lag..lag + window])
+            lag += 1
+        }
+    }
+    let running = 0.0f32
+    for i in 1..=max_lag {
+        running += yin.difference[i]
+        yin.normalized[i] = if running > EPSILON { yin.difference[i] * i.to_f32() / running } else { 1.0 }
+    }
+    let values = yin.normalized.view_of()
+    for from in min_lag..max_lag {
+        if !(values[from] < PITCH_YIN_THRESHOLD) { continue }
+        let bottom = from
+        while bottom + 1 < max_lag && values[bottom + 1] < values[bottom] { bottom += 1 }
+        let period = parabolic(values, bottom)
+        return .Some(Dip { midi: hz_to_midi(rate / period), aperiodicity: values[bottom].clamp(0.0, 1.0) })
+    }
+    .None
+}
+
+/// The sum of the squared differences of `a` and `b`, in order.
+priv fn difference_at(a: [f32], b: [f32]) -> f32 requires b.len() == a.len() {
+    let sum = 0.0f32
+    for i in 0..a.len() {
+        let off = a[i] - b[i]
+        sum += off * off
+    }
+    sum
+}
+
+/// `difference_at` for sixteen neighbouring lags. Each lane adds in the same order as the plain sum,
+/// so the results have the same bits.
+priv fn differences(a: [f32], b: [f32]) -> [f32; 16] requires b.len() == a.len() + 15 {
+    let zero = std.simd.f32x4.splat(0.0)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    for i in 0..a.len() {
+        let x = std.simd.f32x4.splat(a[i])
+        let part = b[i..i + 16]
+        let (d0, d1) = (x - std.simd.f32x4.load_slice(part, 0), x - std.simd.f32x4.load_slice(part, 4))
+        let (d2, d3) = (x - std.simd.f32x4.load_slice(part, 8), x - std.simd.f32x4.load_slice(part, 12))
+        s0 = s0 + d0 * d0
+        s1 = s1 + d1 * d1
+        s2 = s2 + d2 * d2
+        s3 = s3 + d3 * d3
+    }
+    let out = [0.0f32; 16]
+    std.simd.f32x4.store_slice(s0, mut out, 0)
+    std.simd.f32x4.store_slice(s1, mut out, 4)
+    std.simd.f32x4.store_slice(s2, mut out, 8)
+    std.simd.f32x4.store_slice(s3, mut out, 12)
+    out
+}
+
+/// The lowest point near `index` by a parabola through its neighbours.
+priv fn parabolic(values: [f32], index: u64) -> f32 requires index > 0 && index + 1 < values.len() {
+    let (left, centre, right) = (values[index - 1], values[index], values[index + 1])
+    let denominator = left - 2.0 * centre + right
+    if denominator.abs() <= EPSILON { return index.to_f32() }
+    index.to_f32() + 0.5 * (left - right) / denominator
+}
+
+/// Longest run of consecutive voiced frames whose pitch stays within `PITCH_STABLE_CENTS` of the
+/// run's first frame.
+priv fn longest_stable_run(frames: [Option<Dip>]) -> Vec<Dip> {
+    let tolerance = PITCH_STABLE_CENTS / CENTS
+    let best: Vec<Dip> = []
+    let current: Vec<Dip> = []
+    for frame in frames {
+        if frame is .Some(dip) {
+            if !current.is_empty() && (dip.midi - current[0].midi).abs() <= tolerance {
+                current.push(dip)
+                continue
+            }
+        }
+        if current.len() > best.len() { best = std.mem.take(mut current) }
+        current.clear()
+        if frame is .Some(dip) { current.push(dip) }
+    }
+    if current.len() > best.len() { current } else { best }
+}

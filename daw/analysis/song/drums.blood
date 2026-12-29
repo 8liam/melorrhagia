@@ -1,0 +1,144 @@
+/// Drum hits on the sixteenth grid, the averaged one-bar pattern and swing.
+namespace analysis.song
+
+/// One drum band's hits per bar.
+struct BandHits {
+    /// 0 to 1 per step, 0 when no hit.
+    strength: Vec<[f32; 16]>
+    /// When each hit peaked.
+    peak_secs: Vec<[f64; 16]>
+}
+
+/// Activity of the three drum bands in one bar, 0 to 1.
+@derive(Copy)
+struct DrumActivity {
+    kick: f32
+    snare: f32
+    hats: f32
+}
+
+/// Drum pattern and per-bar activity.
+struct DrumAnalysis {
+    grid: DrumGrid
+    activity: Vec<DrumActivity>
+}
+
+/// Samples band flux at every sixteenth and averages the bars where drums play.
+///
+/// Each step takes the largest flux from `STEP_WINDOW_BEFORE` before to `STEP_WINDOW_AFTER` after it
+/// (in steps), so late swung hits still count. A hit is a step over `DRUM_HIT_FRACTION` of the band's
+/// `PEAK_QUANTILE` level; its strength is its level over that reference, capped at 1. Kick reads flux
+/// under 150 Hz, snare the noise-weighted mid flux, hats flux over 5 kHz. Bars whose summed activity
+/// reaches `DRUM_BAR_MIN_ACTIVITY` are drum bars.
+///
+/// Swing is the mean delay of off-beat sixteenth hats behind their grid slot, less the mean delay of
+/// on-beat ones (the detector's own lag), over `SWING_FULL_DELAY_STEPS`.
+fn analyze_drums(short: ShortFrames, bars: [Bar]) -> DrumAnalysis {
+    let kick = band_hits(short.low, short.hop_secs, bars)
+    let snare = band_hits(short.noisy, short.hop_secs, bars)
+    let hats = band_hits(short.high, short.hop_secs, bars)
+    let activity: Vec<DrumActivity> = []
+    let drum_bars: Vec<u64> = []
+    for bar in 0..bars.len() {
+        let active = DrumActivity {
+            kick: bar_activity(kick.strength[bar]),
+            snare: bar_activity(snare.strength[bar]),
+            hats: bar_activity(hats.strength[bar]),
+        }
+        if active.kick + active.snare + active.hats >= DRUM_BAR_MIN_ACTIVITY { drum_bars.push(bar) }
+        activity.push(active)
+    }
+    let kick_grid = kick.average(drum_bars)
+    let snare_grid = snare.average(drum_bars)
+    let hats_grid = hats.average(drum_bars)
+    let pattern: Vec<f32> = []
+    pattern.append_copy(kick_grid)
+    pattern.append_copy(snare_grid)
+    pattern.append_copy(hats_grid)
+    let consistency: Vec<f32> = []
+    for bar in drum_bars {
+        let row: Vec<f32> = []
+        for step in 0..STEPS_PER_BAR { row.push(kick.strength[bar][step]) }
+        for step in 0..STEPS_PER_BAR { row.push(snare.strength[bar][step]) }
+        for step in 0..STEPS_PER_BAR { row.push(hats.strength[bar][step]) }
+        consistency.push(cosine(row, pattern))
+    }
+    DrumAnalysis {
+        grid: DrumGrid {
+            kick: kick_grid,
+            snare: snare_grid,
+            hats: hats_grid,
+            swing: swing(hats, bars, drum_bars),
+            bars_used: drum_bars.len().to_u32(),
+            confidence: unit(mean(consistency)),
+        },
+        activity,
+    }
+}
+
+/// Mean strength of every step over `drum_bars`.
+priv fn BandHits.average(hits: BandHits, drum_bars: [u64]) -> Vec<f32> {
+    let steps: Vec<f32> = []
+    for step in 0..STEPS_PER_BAR {
+        let sum = 0.0f32
+        for bar in drum_bars { sum += hits.strength[bar][step] }
+        steps.push(if drum_bars.is_empty() { 0.0 } else { unit(sum / drum_bars.len().to_f32()) })
+    }
+    steps
+}
+
+priv fn band_hits(flux: [f32], hop_secs: f32, bars: [Bar]) -> BandHits {
+    let hits = BandHits { strength: [], peak_secs: [] }
+    let levels: Vec<f32> = []
+    for bar in bars {
+        let peaks = bar.steps
+        for step in 0..STEPS_PER_BAR {
+            let time = bar.steps[step]
+            let (from, to) = (time - STEP_WINDOW_BEFORE * bar.step_secs, time + STEP_WINDOW_AFTER * bar.step_secs)
+            let .Some(peak) = window_peak(flux, hop_secs, from, to) else {
+                levels.push(0.0)
+                continue
+            }
+            levels.push(peak.value)
+            peaks[step] = (peak.frame.to_f64() + parabolic_offset(flux, peak.frame).to_f64()) * hop_secs.to_f64()
+        }
+        hits.peak_secs.push(peaks)
+    }
+    let reference = quantile(levels, PEAK_QUANTILE)
+    for bar in 0..bars.len() {
+        let strength = [0.0f32; 16]
+        for step in 0..STEPS_PER_BAR {
+            let level = levels[bar * STEPS_PER_BAR + step]
+            if reference > analysis.features.EPSILON && level >= DRUM_HIT_FRACTION * reference {
+                strength[step] = (level / reference).min(1.0)
+            }
+        }
+        hits.strength.push(strength)
+    }
+    hits
+}
+
+priv fn bar_activity(steps: [f32; 16]) -> f32 { unit(analysis.features.sum32(steps) / DRUM_FULL_HITS) }
+
+priv fn swing(hats: BandHits, bars: [Bar], drum_bars: [u64]) -> f32 {
+    let (on, on_weight, off, off_weight) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for index in drum_bars {
+        let bar = bars[index]
+        if bar.step_secs <= 0.0 { continue }
+        for step in 0..STEPS_PER_BAR {
+            let weight = hats.strength[index][step].to_f64()
+            if weight <= 0.0 { continue }
+            let delay = (hats.peak_secs[index][step] - bar.steps[step]) / bar.step_secs
+            if step % 2 == 1 {
+                off += weight * delay
+                off_weight += weight
+            } else {
+                on += weight * delay
+                on_weight += weight
+            }
+        }
+    }
+    if off_weight <= 0.0 { return 0.0 }
+    let lag = if on_weight > 0.0 { on / on_weight } else { 0.0 }
+    unit(((off / off_weight - lag) / SWING_FULL_DELAY_STEPS).to_f32())
+}

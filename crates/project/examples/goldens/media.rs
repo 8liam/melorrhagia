@@ -604,7 +604,7 @@ pub fn print_speed(folder: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn time<T>(name: &str, mut work: impl FnMut() -> T) {
+pub fn time<T>(name: &str, mut work: impl FnMut() -> T) {
     let (mut fastest, mut spent, mut runs) = (f64::INFINITY, 0.0, 0);
     while runs < SPEED_RUNS || spent < SPEED_RUN_MS {
         let start = Instant::now();
