@@ -1,0 +1,214 @@
+/// The ducker processor.
+///
+/// In Tempo mode the cycle follows the host's beat: at each block start the
+/// song position resyncs the beat counter, and between blocks (or while
+/// stopped) it runs on at the tempo. In Sidechain mode a hit on the key that
+/// crosses the threshold starts one cycle, which then holds at full volume
+/// until the next hit. The volume follows the curve through an attack and
+/// release smoother so hard shapes do not click.
+namespace plugin.ducker
+
+/// The ducker as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Ducker> { kit.EffectProcessor.metered(Ducker.new()) }
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.DUCKER_ID, NAME, .Effect) }
+
+/// Id of custom point `index`'s time (`field` 0) or level (`field` 1).
+priv fn point_id(index: u64, field: u32) -> u32 { POINT_BASE + index.to_u32() * POINT_STRIDE + field }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let list: Vec<plugin.ParamDescriptor> = [
+        .choice(MODE, MODE_NAME, MODE_LABELS, 0),
+        .choice(RATE, RATE_NAME, RATE_LABELS, RATE_DEFAULT),
+        .choice(SHAPE, SHAPE_NAME, SHAPE_LABELS, SHAPE_PUMP),
+        kit.percent_param(DEPTH, DEPTH_NAME, DEPTH_RANGE, DEPTH_DEFAULT),
+        kit.number_param(TENSION, TENSION_NAME, TENSION_RANGE, TENSION_DEFAULT),
+        kit.percent_param(OFFSET, OFFSET_NAME, OFFSET_RANGE, OFFSET_DEFAULT),
+        kit.ms_linear_param(ATTACK, ATTACK_NAME, ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.ms_linear_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+        kit.db_param(THRESHOLD, THRESHOLD_NAME, THRESHOLD_RANGE, THRESHOLD_DEFAULT),
+    ]
+    for i in 0..CUSTOM_POINTS {
+        for field in 0..2u32 {
+            let at = field.to_u64()
+            list.push(kit.percent_param(point_id(i, field), POINT_NAMES[i][at], POINT_RANGE, POINT_DEFAULTS[i][at]))
+        }
+    }
+    list
+}
+
+pub struct Ducker {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv sidechain: bool = false
+    priv cycle_beats: f64
+    priv depth: f32
+    priv offset: f64 = OFFSET_DEFAULT
+    priv attack_ms: f64 = ATTACK_DEFAULT
+    priv release_ms: f64 = RELEASE_DEFAULT
+    priv attack: f32 = 0.0
+    priv release: f32 = 0.0
+    priv threshold: f32
+    /// The key has to fall under this before it can trigger again.
+    priv rearm: f32 = 0.0
+    priv shape: u64 = SHAPE_PUMP
+    priv tension: f32
+    /// Custom points as set, before sorting.
+    priv points: [[f32; 2]; 4]
+    priv curve: DuckCurve
+    /// Beat counter of Tempo mode.
+    priv beat: f64 = 0.0
+    priv last_position: f64 = 0.0
+    priv was_playing: bool = false
+    /// Phase of the running cycle in Sidechain mode, or `None` when idle.
+    priv triggered: Option<f64> = .None
+    priv armed: bool = true
+    priv key_release: f32 = 0.0
+    priv key: f32 = 0.0
+    /// Smoothed volume.
+    priv gain: f32 = 1.0
+    priv shown: kit.GainMeters
+}
+
+priv fn Ducker.new() -> Ducker {
+    let points = default_points()
+    let tension = TENSION_DEFAULT.to_f32()
+    let ducker = Ducker {
+        cycle_beats: RATE_BEATS[RATE_DEFAULT],
+        depth: DEPTH_DEFAULT.to_f32(),
+        threshold: dsp.db_to_lin(THRESHOLD_DEFAULT.to_f32()),
+        tension,
+        points,
+        curve: .new(SHAPE_PUMP, tension, points),
+        shown: .new(),
+    }
+    ducker.update()
+    ducker
+}
+
+/// The smoothing of a time in ms. A zero time is an instant move.
+priv fn glide(ms: f64, rate: f64) -> f32 { if ms > 0.0 { dsp.time_coef(ms, rate) } else { 0.0 } }
+
+priv fn Ducker.update(mut e: Ducker) {
+    e.attack = glide(e.attack_ms, e.rate)
+    e.release = glide(e.release_ms, e.rate)
+    e.key_release = dsp.time_coef(KEY_RELEASE_MS, e.rate)
+    e.rearm = e.threshold * dsp.db_to_lin(-REARM_DB)
+    e.curve = .new(e.shape, e.tension, e.points)
+}
+
+/// Follows the host clock at block starts and runs free otherwise.
+priv fn Ducker.sync(mut e: Ducker, transport: plugin.TransportInfo) {
+    let moved = transport.position_beats != e.last_position
+    if transport.playing && (moved || !e.was_playing) { e.beat = transport.position_beats }
+    e.last_position = transport.position_beats
+    e.was_playing = transport.playing
+}
+
+/// Phase of the Tempo cycle at `beat`.
+@inline(always)
+priv fn Ducker.tempo_phase(e: Ducker, beat: f64) -> f64 { dsp.part_of_turn(beat / e.cycle_beats - e.offset) }
+
+/// Cycle phase now, or `None` when Sidechain mode is idle.
+priv fn Ducker.phase(e: Ducker) -> Option<f64> {
+    if e.sidechain { e.triggered } else { .Some(e.tempo_phase(e.beat)) }
+}
+
+/// Sidechain mode: follows the key and starts a cycle on a new hit.
+priv fn Ducker.listen(mut e: Ducker, key: f32) {
+    e.key = if key > e.key { key } else { key + (e.key - key) * e.key_release }
+    if e.armed && e.key >= e.threshold {
+        e.armed = false
+        e.triggered = .Some(e.offset)
+    } else if e.key < e.rearm {
+        e.armed = true
+    }
+}
+
+/// Moves a triggered cycle one frame on.
+priv fn Ducker.advance(mut e: Ducker, cycles_per_frame: f64) {
+    if e.triggered is .Some(phase) {
+        let next = phase + cycles_per_frame
+        e.triggered = if next < 1.0 { .Some(next) } else { .None }
+    }
+}
+
+impl kit.Effect for Ducker {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.triggered = .None
+        e.armed = true
+        e.key = 0.0
+        e.gain = 1.0
+        e.shown = .new()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            MODE => {
+                e.sidechain = kit.is_external(value, MODE_SIDECHAIN)
+                e.triggered = .None
+            }
+            RATE => e.cycle_beats = RATE_BEATS[kit.choice_of(value, RATE_LABELS.len())],
+            SHAPE => e.shape = kit.choice_of(value, SHAPE_LABELS.len()),
+            DEPTH => e.depth = kit.within(value, DEPTH_RANGE).to_f32(),
+            TENSION => e.tension = kit.within(value, TENSION_RANGE).to_f32(),
+            OFFSET => e.offset = kit.within(value, OFFSET_RANGE),
+            ATTACK => e.attack_ms = kit.within(value, ATTACK_RANGE),
+            RELEASE => e.release_ms = kit.within(value, RELEASE_RANGE),
+            THRESHOLD => e.threshold = dsp.db_to_lin(kit.within(value, THRESHOLD_RANGE).to_f32()),
+            _ => {
+                if id < POINT_BASE { return }
+                let point = ((id - POINT_BASE) / POINT_STRIDE).to_u64()
+                if point >= CUSTOM_POINTS { return }
+                let field = ((id - POINT_BASE) % POINT_STRIDE).to_u64()
+                e.points[point][field] = kit.within(value, POINT_RANGE).to_f32()
+            }
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        e.sync(block.transport)
+        let tempo = if block.transport.tempo > 0.0 { block.transport.tempo } else { FALLBACK_TEMPO }
+        let beats_per_frame = tempo / dsp.SECONDS_PER_MINUTE / e.rate
+        let cycles_per_frame = beats_per_frame / e.cycle_beats
+        let (curve, depth, attack, release) = (e.curve, e.depth, e.attack, e.release)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let (gain, lowest, beat) = (e.gain, 1.0f32, e.beat)
+        for frame in 0..block.frames {
+            let level: f32 = 1.0
+            if e.sidechain {
+                e.listen(kit.detector_level(true, block, frame))
+                if e.triggered is .Some(phase) { level = curve.level(phase.to_f32()) }
+            } else {
+                level = curve.level(e.tempo_phase(beat).to_f32())
+            }
+            beat += beats_per_frame
+            e.advance(cycles_per_frame)
+            let target = 1.0 - depth * (1.0 - level)
+            gain = target + (gain - target) * (if target < gain { attack } else { release })
+            lowest = lowest.min(gain)
+            left[frame] = in_left[frame] * gain
+            right[frame] = in_right[frame] * gain
+        }
+        e.gain = gain
+        e.beat = beat
+        e.shown.set(0, dsp.lin_to_db(lowest))
+        e.shown.set_cycle(match e.phase() {
+            .Some(phase) => .Some(phase.to_f32()),
+            .None => .None,
+        })
+    }
+
+    fn sidechain_input(_e: Self) -> bool { true }
+
+    fn take_reduction_db(mut e: Self) -> f32 { -e.shown.meter(0) }
+
+    fn report(e: Self, mut live: plugin.Live) { live.readout = .Some(e.shown.readout(METER_LABELS)) }
+}

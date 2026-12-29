@@ -1,0 +1,346 @@
+/// Reads PNG files into eight bits per channel, as Rust's `png` crate does with
+/// `normalize_to_color8`: palettes and fewer bits are expanded, sixteen bits lose their low byte, and
+/// a transparent color becomes an alpha channel.
+namespace png
+
+const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+/// Bytes of a chunk besides its data: length, name and checksum.
+const CHUNK_FRAME: u64 = 12
+const HEADER_BYTES: u64 = 13
+/// The highest side the format allows.
+const MAX_SIDE: u32 = 0x7fff_ffff
+
+/// Color types.
+const GREY: u8 = 0
+const RGB: u8 = 2
+const PALETTE: u8 = 3
+const GREY_ALPHA: u8 = 4
+const RGB_ALPHA: u8 = 6
+
+/// Where the pixels of each pass of an interlaced picture start, and how far apart they are: column,
+/// row, columns, rows.
+const PASSES: [(u64, u64, u64, u64); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+]
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The file does not start as a PNG does.
+    NotPng,
+    /// The file ends too early.
+    Truncated,
+    /// Something in the file breaks the rules of the format.
+    Damaged,
+    /// A side is longer than the caller allows.
+    TooLarge { width: u32, height: u32 },
+}
+
+/// A decoded picture, rows from the top.
+@derive(Eq)
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    /// Values per pixel: grey, grey and alpha, RGB, or RGB and alpha.
+    pub channels: u64
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy)
+struct Header {
+    width: u32
+    height: u32
+    depth: u8
+    color: u8
+    interlaced: bool
+}
+
+/// The whole of a PNG file before its pixels are unpacked.
+struct Parts {
+    header: Header
+    /// Three bytes a color.
+    palette: Vec<u8> = []
+    /// The `tRNS` chunk.
+    transparent: Vec<u8> = []
+    has_transparent: bool = false
+    data: Vec<u8> = []
+}
+
+/// Values stored per pixel.
+priv fn Header.samples(h: Header) -> u64 {
+    match h.color {
+        RGB => 3,
+        GREY_ALPHA => 2,
+        RGB_ALPHA => 4,
+        _ => 1,
+    }
+}
+
+/// Bytes in a row of `width` pixels.
+priv fn Header.row_bytes(h: Header, width: u64) -> u64 { (width * h.samples() * h.depth.to_u64() + 7) / 8 }
+
+priv fn Header.is_valid(h: Header) -> bool {
+    let depth_fits = match h.color {
+        GREY => h.depth is 1 | 2 | 4 | 8 | 16,
+        PALETTE => h.depth is 1 | 2 | 4 | 8,
+        RGB | GREY_ALPHA | RGB_ALPHA => h.depth is 8 | 16,
+        _ => false,
+    }
+    depth_fits && h.width > 0 && h.height > 0 && h.width <= MAX_SIDE && h.height <= MAX_SIDE
+}
+
+/// Decodes the PNG file in `bytes`, with sides of at most `max_side` pixels.
+pub fn decode(bytes: [u8], max_side: u32) -> Image fails { Error } {
+    let parts = read_parts(bytes, max_side)?
+    let h = parts.header
+    let (width, height) = (h.width.to_u64(), h.height.to_u64())
+    let samples = h.samples()
+    // One value of the picture's depth in two bytes would double the memory: rows are kept as eight
+    // bits, and the low byte of sixteen is only needed for the transparent color.
+    let channels = output_channels(h, parts.has_transparent)
+    let image = Image { width, height, channels, pixels: Vec.filled(width * height * channels, 0) }
+    let raw = inflated(h, parts.data)?
+    let at = 0
+    if h.interlaced {
+        for (x, y, dx, dy) in PASSES {
+            if width <= x || height <= y { continue }
+            let (columns, rows) = ((width - x + dx - 1) / dx, (height - y + dy - 1) / dy)
+            let grid = Grid { x, y, dx, dy, columns, rows }
+            at = unpack(mut raw, at, grid, samples, parts, mut image)?
+        }
+    } else {
+        let grid = Grid { x: 0, y: 0, dx: 1, dy: 1, columns: width, rows: height }
+        let _ = unpack(mut raw, at, grid, samples, parts, mut image)?
+    }
+    image
+}
+
+priv fn output_channels(h: Header, transparent: bool) -> u64 {
+    let alpha = if transparent { 1 } else { 0 }
+    match h.color {
+        PALETTE | RGB => 3 + alpha,
+        GREY => 1 + alpha,
+        _ => h.samples(),
+    }
+}
+
+/// Walks the chunks and checks the ones that matter.
+priv fn read_parts(bytes: [u8], max_side: u32) -> Parts fails { Error } {
+    if bytes.len() < SIGNATURE.len() || bytes[0..SIGNATURE.len()] != SIGNATURE { fail Error.NotPng }
+    let parts: Option<Parts> = .None
+    let at = SIGNATURE.len()
+    loop {
+        if bytes.len() - at < CHUNK_FRAME { fail Error.Truncated }
+        let length = std.bytes.load_u32_be(bytes, at).to_u64()
+        if bytes.len() - at - CHUNK_FRAME < length { fail Error.Truncated }
+        let name = bytes[at + 4..at + 8]
+        let data = bytes[at + 8..at + 8 + length]
+        let sum = std.bytes.load_u32_be(bytes, at + 8 + length)
+        // A small first letter marks a chunk that a reader may skip, and must when it is damaged.
+        let needed = name[0] & 0x20 == 0
+        let whole = std.hash.crc32(bytes[at + 4..at + 8 + length]) == sum
+        if needed && !whole { fail Error.Damaged }
+        at += CHUNK_FRAME + length
+        if !whole { continue }
+        if std.bytes.eq(name, b"IHDR") {
+            if parts is .Some(_) { fail Error.Damaged }
+            parts = .Some(Parts { header: read_header(data, max_side)? })
+            continue
+        }
+        let known = parts ?? fail Error.Damaged
+        if std.bytes.eq(name, b"PLTE") {
+            if length % 3 != 0 || length > 768 { fail Error.Damaged }
+            known.palette = data.to_vec()
+        } else if std.bytes.eq(name, b"tRNS") {
+            if known.takes_transparent(length) {
+                known.transparent = data.to_vec()
+                known.has_transparent = true
+            }
+        } else if std.bytes.eq(name, b"IDAT") {
+            known.data.push_bytes(data)
+        } else if std.bytes.eq(name, b"IEND") {
+            check(known)?
+            return known
+        } else if needed {
+            fail Error.Damaged
+        }
+        parts = .Some(known)
+    }
+}
+
+priv fn read_header(data: [u8], max_side: u32) -> Header fails { Error } {
+    if data.len() != HEADER_BYTES { fail Error.Damaged }
+    let header = Header {
+        width: std.bytes.load_u32_be(data, 0),
+        height: std.bytes.load_u32_be(data, 4),
+        depth: data[8],
+        color: data[9],
+        interlaced: data[12] == 1,
+    }
+    // Bytes 10 to 12: the only compression, the only filter set, and plain or Adam7.
+    if !header.is_valid() || data[10] != 0 || data[11] != 0 || data[12] > 1 { fail Error.Damaged }
+    if std.num.max(header.width, header.height) > max_side {
+        fail Error.TooLarge { width: header.width, height: header.height }
+    }
+    header
+}
+
+priv fn check(parts: Parts) fails { Error } {
+    if parts.data.is_empty() { fail Error.Truncated }
+    if parts.header.color == PALETTE && parts.palette.is_empty() { fail Error.Damaged }
+}
+
+/// Whether a `tRNS` chunk of `length` bytes means something here. One that does not is skipped.
+priv fn Parts.takes_transparent(parts: Parts, length: u64) -> bool {
+    let fits = match parts.header.color {
+        PALETTE => !parts.palette.is_empty(),
+        GREY => length >= 2,
+        RGB => length >= 6,
+        // A picture with an alpha channel names no transparent color.
+        _ => false,
+    }
+    fits && !parts.has_transparent && parts.data.is_empty()
+}
+
+/// The filtered rows of every pass.
+priv fn inflated(h: Header, data: [u8]) -> Vec<u8> fails { Error } {
+    let (width, height) = (h.width.to_u64(), h.height.to_u64())
+    let size = 0u64
+    if h.interlaced {
+        for (x, y, dx, dy) in PASSES {
+            if width <= x || height <= y { continue }
+            size += (1 + h.row_bytes((width - x + dx - 1) / dx)) * ((height - y + dy - 1) / dy)
+        }
+    } else {
+        size = (1 + h.row_bytes(width)) * height
+    }
+    // A file may hold more than the picture needs, which is left out.
+    let options = std.compress.deflate.Options { max_out: size + SPARE, size_hint: size }
+    let raw = std.compress.deflate.inflate_zlib(data, options) catch {
+        std.compress.deflate.Error.Truncated => fail Error.Truncated,
+        _ => fail Error.Damaged,
+    }
+    if raw.len() < size { fail Error.Truncated }
+    raw
+}
+
+/// Bytes past the picture that are read before a file counts as damaged.
+const SPARE: u64 = 65_536
+
+/// Which pixels of the picture one pass holds.
+@derive(Copy)
+struct Grid {
+    x: u64
+    y: u64
+    dx: u64
+    dy: u64
+    columns: u64
+    rows: u64
+}
+
+/// Undoes the filters of one pass that starts at `from` and puts its pixels in place. Returns where
+/// the pass ends.
+priv fn unpack(
+    mut raw: Vec<u8>,
+    from: u64,
+    grid: Grid,
+    samples: u64,
+    parts: Parts,
+    mut image: Image,
+) -> u64 fails { Error } {
+    let h = parts.header
+    let bytes = h.row_bytes(grid.columns)
+    let step = std.num.max(samples * h.depth.to_u64() / 8, 1)
+    let above: Vec<u8> = Vec.filled(bytes, 0)
+    let row: Vec<u8> = Vec.filled(bytes, 0)
+    let at = from
+    for line in 0..grid.rows {
+        let filter = raw[at]
+        if filter > 4 { fail Error.Damaged }
+        for i in 0..bytes { row[i] = raw[at + 1 + i] }
+        unfilter(filter, step, mut row, above)
+        at += 1 + bytes
+        for column in 0..grid.columns {
+            let x = grid.x + column * grid.dx
+            let y = grid.y + line * grid.dy
+            put(row, column, parts, mut image.pixels, (y * image.width + x) * image.channels)?
+        }
+        std.mem.swap(mut above, mut row)
+    }
+    at
+}
+
+@overflow(wrap)
+priv fn unfilter(filter: u8, step: u64, mut row: [u8], above: [u8]) {
+    for i in 0..row.len() {
+        let left = if i >= step { row[i - step] } else { 0 }
+        let up = above[i]
+        row[i] += match filter {
+            1 => left,
+            2 => up,
+            3 => ((left.to_u32() + up.to_u32()) / 2).to_u8(),
+            4 => nearest_of(left, up, if i >= step { above[i - step] } else { 0 }),
+            _ => 0,
+        }
+    }
+}
+
+/// The Paeth predictor: whichever neighbour is closest to `left + up - corner`.
+priv fn nearest_of(left: u8, up: u8, corner: u8) -> u8 {
+    let (a, b, c) = (left.to_i32(), up.to_i32(), corner.to_i32())
+    let guess = a + b - c
+    let (pa, pb, pc) = ((guess - a).abs(), (guess - b).abs(), (guess - c).abs())
+    if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { corner }
+}
+
+/// The value `index` of a row at the picture's own depth.
+priv fn value_at(row: [u8], index: u64, depth: u8) -> u32 {
+    match depth {
+        8 => row[index].to_u32(),
+        16 => row[2 * index].to_u32() * 256 + row[2 * index + 1].to_u32(),
+        _ => {
+            let bits = depth.to_u64()
+            let place = index * bits
+            let shift = 8 - bits - place % 8
+            (row[place / 8].to_u32() >> shift.to_u32()) & ((1 << bits.to_u32()) - 1)
+        }
+    }
+}
+
+/// A value of `depth` bits as eight.
+priv fn to_eight(value: u32, depth: u8) -> u8 {
+    match depth {
+        1 => (value * 255).to_u8(),
+        2 => (value * 85).to_u8(),
+        4 => (value * 17).to_u8(),
+        8 => value.to_u8(),
+        _ => (value >> 8).to_u8(),
+    }
+}
+
+/// Writes pixel `column` of a row to `pixels` from `at`.
+priv fn put(row: [u8], column: u64, parts: Parts, mut pixels: [u8], at: u64) fails { Error } {
+    let depth = parts.header.depth
+    if parts.header.color == PALETTE {
+        let index = value_at(row, column, depth).to_u64()
+        if 3 * index + 3 > parts.palette.len() { fail Error.Damaged }
+        for i in 0..3 { pixels[at + i] = parts.palette[3 * index + i] }
+        if parts.has_transparent {
+            pixels[at + 3] = if index < parts.transparent.len() { parts.transparent[index] } else { 255 }
+        }
+        return
+    }
+    let samples = parts.header.samples()
+    let named = parts.has_transparent
+    for i in 0..samples {
+        let value = value_at(row, column * samples + i, depth)
+        pixels[at + i] = to_eight(value, depth)
+        named = named && value == std.bytes.load_u16_be(parts.transparent, 2 * i).to_u32()
+    }
+    if parts.has_transparent { pixels[at + samples] = if named { 0 } else { 255 } }
+}

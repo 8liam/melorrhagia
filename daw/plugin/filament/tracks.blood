@@ -1,0 +1,174 @@
+/// The second half of the analysis: joining peaks into partials, and finding the melody.
+namespace plugin.filament
+
+/// Frames at either end of a partial that the window hangs over.
+priv const EDGE: u64 = ANALYSIS_OVERLAP
+
+/// A partial from birth to death.
+struct Track {
+    start: u64
+    peaks: Vec<Peak>
+}
+
+/// How much the frequency shakes, in bins per frame per frame. Vibrato and slides turn slowly; the peaks
+/// of noise do not.
+priv fn Track.shake(track: Track) -> f64 {
+    let turns = track.peaks.len().saturating_sub(2)
+    let sum = 0.0f64
+    for i in 0..turns {
+        sum += (track.peaks[i].bin - 2.0 * track.peaks[i + 1].bin + track.peaks[i + 2].bin).abs()
+    }
+    sum / std.num.max(turns, 1).to_f64()
+}
+
+/// Holds the pitch over the window at either end: it hangs over the partial's edge there, which pulls
+/// the reading off.
+fn Track.settle(mut track: Track) {
+    let last = track.peaks.len().saturating_sub(1)
+    if last < 2 * EDGE { return }
+    let (first_bin, last_bin) = (track.peaks[EDGE].bin, track.peaks[last - EDGE].bin)
+    for i in 0..EDGE {
+        track.peaks[i].bin = first_bin
+        track.peaks[last - i].bin = last_bin
+    }
+}
+
+/// Whether the partial is a tone and not a piece of noise, in a recording of `frames`.
+fn Track.is_tonal(track: Track, frames: u64) -> bool {
+    track.peaks.len() >= std.num.min(MIN_TRACK, frames) && track.shake() < MAX_SHAKE
+}
+
+/// Joins peaks into partials: the loudest partial picks first, and takes the nearest free peak within
+/// reach.
+fn follow(setup: Setup, spectra: [Vec<Peak>]) -> Vec<Track> {
+    let done: Vec<Track> = []
+    let live: Vec<Track> = []
+    for frame in 0..setup.frames {
+        let peaks = spectra[frame].view_of()
+        let free = Vec.filled(peaks.len(), true)
+        live.sort_by({ a, b => order(b.peaks[b.peaks.len() - 1].amp, a.peaks[a.peaks.len() - 1].amp) })
+        let next: Vec<Track> = Vec.with_capacity(peaks.len())
+        for track in move live {
+            let last = track.peaks[track.peaks.len() - 1].bin
+            if nearest_free(peaks, free, last) is .Some(index) {
+                free[index] = false
+                track.peaks.push(peaks[index])
+                next.push(track)
+            } else {
+                done.push(track)
+            }
+        }
+        for index in 0..peaks.len() {
+            if free[index] { next.push(Track { start: frame, peaks: [peaks[index]] }) }
+        }
+        live = next
+    }
+    for track in move live { done.push(track) }
+    done
+}
+
+/// The free peak closest to `bin` that a partial there may move to, the lower of two as close.
+priv fn nearest_free(peaks: [Peak], free: [bool], bin: f64) -> Option<u64> {
+    let reach = (bin * TRACK_REACH).max(TRACK_BINS)
+    let best: Option<u64> = .None
+    for index in peaks.partition_point({ peak => peak.bin < bin - reach })..peaks.len() {
+        if !(peaks[index].bin <= bin + reach) { break }
+        if !free[index] { continue }
+        if best is .Some(other) && (peaks[other].bin - bin).abs() <= (peaks[index].bin - bin).abs() { continue }
+        best = .Some(index)
+    }
+    best
+}
+
+/// The pitch over time.
+struct Melody {
+    /// Hertz.
+    root: f64
+    /// Octaves from the root at each frame.
+    drift: Vec<f64>
+}
+
+fn melody_of(setup: Setup, samples: [f64], spectra: [Vec<Peak>], progress: f32 -> ()) -> Melody {
+    let detector = dsp.PitchDetector.new()
+    detector.allocate(setup.rate, setup.hop)
+    // Log2 hertz of the frames that have a pitch.
+    let pitches: Vec<Option<f64>> = Vec.filled(setup.frames, .None)
+    let lag = detector.span() / 2
+    for index in 0..samples.len() + lag + setup.hop {
+        let sample = if index < samples.len() { samples[index] } else { 0.0 }
+        if !detector.push(sample.to_f32()) { continue }
+        progress((index.to_f32() / std.num.max(samples.len(), 1).to_f32()).min(1.0))
+        // A detection describes the middle of the input it read.
+        if index + 1 < lag { continue }
+        let frame = (index + 1 - lag) / setup.hop
+        if frame >= setup.frames { continue }
+        if detector.latest() is .Some(pitch) {
+            pitches[frame] = if refine(setup, spectra[frame], pitch.frequency) is .Some(hz) {
+                .Some(hz.log2())
+            } else {
+                .None
+            }
+        }
+    }
+    let known = [pitch for one in pitches if one is .Some(pitch)]
+    if known.is_empty() || known.len().to_f64() < PITCHED_SHARE * setup.frames.to_f64() {
+        return Melody { root: UNPITCHED_ROOT, drift: Vec.filled(setup.frames, 0.0) }
+    }
+    known.sort_by({ a, b => order(a, b) })
+    let root = known[known.len() / 2]
+    Melody { root: root.exp2(), drift: slides(pitches, root) }
+}
+
+/// Octaves from `root` at each frame. Frames without a pitch slide between the ones around them.
+priv fn slides(pitches: [Option<f64>], root: f64) -> Vec<f64> {
+    let drift: Vec<f64> = Vec.with_capacity(pitches.len())
+    let before: Option<(u64, f64)> = .None
+    for frame in 0..pitches.len() {
+        let pitch = pitches[frame] ?? continue
+        let at = pitch - root
+        if before is .Some((from, start)) {
+            for between in from + 1..frame {
+                drift.push(start + (at - start) * (between - from).to_f64() / (frame - from).to_f64())
+            }
+        } else {
+            for _ in 0..frame { drift.push(at) }
+        }
+        drift.push(at)
+        before = .Some((frame, at))
+    }
+    let end = if before is .Some((_, last)) { last } else { 0.0 }
+    while drift.len() < pitches.len() { drift.push(end) }
+    drift
+}
+
+priv fn common_divisor(a: u32, b: u32) -> u32 { if b == 0 { a } else { common_divisor(b, a % b) } }
+
+/// Which harmonic of `pitch` a partial at `hz` is, when it is close to one.
+priv fn harmonic_of(hz: f64, pitch: f64) -> Option<f64> {
+    let number = (hz / pitch).round()
+    if number >= 1.0 && (hz / (number * pitch) - 1.0).abs() < VOTE_REACH { .Some(number) } else { .None }
+}
+
+/// Settles a rough pitch with the partials: moves it up when they all sit on multiples of a higher one,
+/// then to where they agree it is.
+priv fn refine(setup: Setup, peaks: [Peak], rough: f64) -> Option<f64> {
+    let loudest = 0.0f64
+    for peak in peaks { loudest = loudest.max(peak.amp) }
+    let shared = 0u32
+    for peak in peaks {
+        if !(peak.amp > VOTE_FLOOR * loudest) { continue }
+        if harmonic_of(setup.hz(peak.bin), rough) is .Some(number) { shared = common_divisor(shared, number.to_u32()) }
+    }
+    let pitch = rough * std.num.max(shared, 1).to_f64()
+    let (sum, weight) = (0.0f64, 0.0f64)
+    for peak in peaks {
+        if !(peak.amp > VOTE_FLOOR * loudest) { continue }
+        let hz = setup.hz(peak.bin)
+        let number = harmonic_of(hz, pitch) ?? continue
+        if number > VOTE_HARMONICS { continue }
+        let power = peak.amp * peak.amp
+        sum += power * hz / number
+        weight += power
+    }
+    if weight > 0.0 { .Some(sum / weight) } else { .None }
+}
