@@ -212,9 +212,13 @@ There are no lifetimes to write and no reference counts behind your back. `let a
 | `transparent`, or a tuple struct with one field | `transparent: true` on the struct |
 | `tag = "type"` | `tag: "type"` |
 | `deny_unknown_fields` | `deny_unknown_fields: true` |
-| `flatten`, `untagged`, `tag` with `content`, `with` | write `impl serde.Json` by hand |
+| `flatten` on a field | `flatten: true` |
+| `tag` with `content` | `tag: "op", content: "value"` |
+| `untagged`, `with` | write `impl serde.Json` by hand |
 
 An `Option` field without a default may be missing in the text, as in serde. Text with `omit: true` is left out when it is empty.
+
+The derive also describes the type, and that one description has two readers. `serde.schema_of<T>()` returns the JSON Schema that Rust's `schemars` derives, with the doc comments as descriptions. `serde.decode_exact<T>(bytes)` refuses a text with the message `serde` has for it, where `serde.decode` has shorter messages of its own. Use `decode_exact` where a person or a program outside reads the message, as the control protocol does. A type with a hand-written `impl serde.Json` writes its own `shape`. `default: "<json>"` states a default that the schema shows and the field cannot express, and `rust: "path"` names the Rust type of a text where the message or the schema depends on it.
 
 ## Numbers and maths
 
@@ -566,6 +570,7 @@ test "output never passes the threshold" {
 | `preset-sound` | every factory preset played for half a second | finite, not silent, no clipping that Rust does not have, peak and loudness within 0.1 dB |
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
 | `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
+| `control` | the JSON Schemas of commands, requests and responses, 16,570 request lines and 8,000 response lines, half of them damaged, and 270 samples of errors. A program of its own, `parity.control.main` | the same schemas as JSON, the same bytes written back, and the same messages |
 
 Results so far:
 
@@ -1045,6 +1050,12 @@ The tests that touch files or devices run every time, which is most of the last 
 - `\x` in a text takes ASCII only.
 - The arms of a `catch` cover every case of an error. `_ => ?` passes the rest on and is not reported as a silent catch.
 - `std::path::absolute` keeps a `/` at the end of a path, and joining an empty path adds one. A sample without a name showed it.
+- Type arguments stand in `<..>` in code and in `::<..>` inside `quote { .. }`.
+- `text + text` does not exist, and neither does `trim_end_matches`. Write `"$a$b"`.
+- A `match` arm `.Err(error)` binds what `catch { error => .. }` binds. An enum error takes no `Type(error)` pattern.
+- `std.path.is_under_in(flavor, path, folder)` is false for the folder itself, where Rust's `starts_with` is true.
+- A package without capabilities cannot name the errors of one that has some. `control` keeps such an error as its code and message, and `control.outside` makes it from the typed error.
+- A generic type that a `quote` builds is a borrowed view until it has a name: `let made = quote { .. }` first.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate
