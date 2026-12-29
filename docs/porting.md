@@ -361,6 +361,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Multiband | 47.0 | 41.8 | 0.89 | 1.08, mixed |
 | Phaser | 23.2 | 21.2 | 0.91 | 1.10, low |
 | Plate | 31.6 | 26.1 | 0.83 | 0.86, high |
+| Prism, four notes | 117.8 | 62.9 | 0.53 | 0.92, high |
 | Reelcut | 14.9 | 10.4 | 0.70 | 0.74, high |
 | Reverb | 25.7 | 20.6 | 0.80 | 1.11, mixed |
 | Rotary | 28.6 | 19.6 | 0.68 | 0.79, low |
@@ -555,6 +556,7 @@ Results so far:
 | Hex FM | bit equal or at -174.6 dBFS, except with everything moving: -18.4 dBFS, see below |
 | Loop Slicer | bit equal, except where a slice goes through the formant warp: -102.0 dBFS |
 | Plate | bit equal |
+| Prism | -156.5 dBFS, -135.9 with mixed settings, from `dsp.sin` and `dsp.exp2`; with everything moving -108.1 dBFS, from `sinf` in the chorus, flanger and phaser of its rack |
 | Reelcut | bit equal |
 | Reverb | -134.3 dBFS, from `sin_cos` and `tanh` |
 | Rotary | -126.4 dBFS, from `tanhf` and `powf` |
@@ -595,11 +597,12 @@ Bellwood, Drawbar and Tines call their functions in 64 bits, so a difference onl
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Thirty-four cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
+Thirty-five cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - Ten cases of the chorus, the flanger and the phaser follow the sine of `dsp.Lfo`. Apple's `sinf` does not return the nearest `f32` for one input in 75, and is up to 0.56 ULP off. Blood's stays within 0.51. The sine moves the read position or the notches by a step, and feedback repeats it. With Blood's sine written into Rust's `Lfo::sine`, all 15 cases of the three are bit equal.
 - Nine cases of the doubler, grit, stereo, tape and trisquash miss it through `sinf`, `cosf`, `tanhf`, `powf` and `log10f`. With each of them worked out in 64 bits and rounded to `f32` in the Rust code, every case of the nine effects of B12 is bit equal. Several of these cases are loud besides: the limit is absolute, and one step of an `f32` at 3266 is already -72 dBFS.
+- Prism with everything moving reaches -108.1 dBFS, because its rack runs those three effects. With `sin`, `tanh`, `powf` and `log10` of the Rust effects rounded from 64 bits it is at -134.1 dBFS.
 - The Dust Deck with everything high (-98.2 dBFS) and moving (-119.4 dBFS) reads its tape at an `f32` position that `sinf` moves, and `tanhf` follows. With both rounded from 64 bits in the Rust code the two cases are bit equal.
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
 - Tideline in linear phase reaches -108.1 dBFS with everything high and -79.5 dBFS with mixed settings, where the output peaks at 12.8 and 48.8. Rust's transform counts in `f32`. With `RealFftPlanner<f64>` in the Rust code, Rust's own output moves by -108.4 and -79.3 dBFS. The Blood output is nearer to that one: -114.4 and -100.0 dBFS.
@@ -812,7 +815,7 @@ The tests that touch files or devices run every time, which is most of the last 
 - `xs.view_of_mut()[a..b]` is read only. Take `xs.slice_mut(a, b)`.
 - A function stored in a field cannot fail or take an argument with `move`, and what it returns counts as a view of its arguments.
 - `let kernel = if fresh { x.a } else { x.b }` copies the one it picks when it owns memory, on the heap and without a message. Call the function in each branch, or `match` with one call per arm.
-- A `static` list has no counterpart. What Rust shares that way, such as the convolver's kernels, every instance owns.
+- A `static` list has no counterpart. What Rust shares that way, such as the convolver's kernels or Prism's generated wavetables (8 MB), every instance owns.
 - `blood check` in a fresh worktree needs a `package.lock`. Run `blood pkg lock`, and do not commit the file.
 - `Dep { name: "utils.paths" }` is not enough for a package with capabilities. Grant them: `Dep { name: "utils.paths", caps: [.Env, .Fs] }`.
 - A `Vec` cannot hold slices. A parameter of the type `[[f32]]` takes a literal: `f([left[..], right[..]])`.
@@ -850,6 +853,8 @@ The tests that touch files or devices run every time, which is most of the last 
 - `blood test` prints `refused .. superseded before execution` when a source changes while it runs. Those tests did not run: start it again.
 - An index into a `Vec` in a loop checks the length and the sharing at every frame. Copy small state structs into locals before the loop, and write a ring in runs with `slice_mut`: the visualizer went from 7.4 to 2.7 ns, Reelcut from 18 to 14.
 - Biquads in series that run one after the other over a block wait for their own last sample. Run two of them in one loop: the equaliser with everything high went from 65.7 to 47.5 ns.
+- When one oscillator hears another, only a true loop has to run frame by frame. Sort the rest so that each hears a finished block, and inside the loop read all unison voices of a frame at once: Prism with three coupled oscillators went from 129 to 64 ns.
+- A line that starts with `.new(..)` goes on with the `let` above it. Write the type: `Voice.new(..)`.
 - Work out a resting point with the function the loop uses. The Drawbar took `tanh(bias)` from the library and the curve from `kit.fast_tanh`, and silence came out as 2.8e-18 in place of 0.
 - Read which signal a loop over filter states takes. `for state in split { state += (x - state) * c }` in Rust runs two filters beside each other on the same `x`. Two poles in a row write `x = state` as well. The rotary speaker of the Drawbar was off by -24 dBFS over this.
 - A default case can hide a processor. Slackline's first slots change nothing, so its goldens `drawn` and `keys` in `players.rs` give it curves and keys of their own.

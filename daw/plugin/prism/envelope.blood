@@ -1,0 +1,149 @@
+/// Prism's envelopes: attack, hold, decay, sustain and release, each segment with its own curve. With
+/// no hold and straight curves the arithmetic is that of `kit.Envelope`, step for step.
+namespace plugin.prism
+
+/// A release ends at this level.
+priv const ENVELOPE_FLOOR: f64 = 1e-10
+
+@derive(Copy, Eq)
+enum Stage { Idle, Attack, Hold, Decay, Sustain, Release }
+
+/// Rates of one envelope at the current sample rate.
+@derive(Copy)
+struct Shape {
+    attack_step: f64
+    decay_step: f64
+    sustain: f64
+    release_rate: f64
+    hold_frames: u32
+    /// Bend of the attack, decay and release; 0.0 is a straight segment.
+    bends: [f64; 3]
+}
+
+/// Times in milliseconds, the sustain from 0.0 to 1.0.
+@derive(Copy)
+struct Times {
+    attack: f64
+    decay: f64
+    sustain: f64
+    release: f64
+    hold: f64
+}
+
+/// The bend factor of a curve from -1.0 to 1.0. Positive curves sag toward the start value, negative
+/// ones bulge toward the end value. 0.0, which bends nothing, for a straight curve.
+fn bend_factor(curve: f64) -> f64 {
+    if curve == 0.0 { return 0.0 }
+    (curve.clamp(-1.0, 1.0) * CURVE_BEND).exp2() - 1.0
+}
+
+/// `x` from 0.0 to 1.0 bent by a factor from `bend_factor`.
+@inline(always)
+fn bend(x: f64, factor: f64) -> f64 { x / (1.0 + factor * (1.0 - x)) }
+
+/// `bends` are those of the attack, decay and release, from `bend_factor`.
+fn Shape.new(times: Times, bends: [f64; 3], rate: f64) -> Shape {
+    Shape {
+        attack_step: step_of(times.attack, rate),
+        decay_step: step_of(times.decay, rate),
+        sustain: times.sustain,
+        release_rate: step_of(times.release, rate),
+        hold_frames: (times.hold.max(0.0) * 0.001 * rate).to_u32(),
+        bends,
+    }
+}
+
+priv fn step_of(ms: f64, rate: f64) -> f64 { 1.0 / (ms * 0.001 * rate).max(1.0) }
+
+@derive(Copy)
+struct Envelope {
+    stage: Stage = .Idle
+    /// The straight-line level; the output bends it.
+    level: f64 = 0.0
+    release_level: f64 = 0.0
+    hold_left: u32 = 0
+    /// The last output.
+    out: f64 = 0.0
+}
+
+@inline(always)
+fn Envelope.active(envelope: Envelope) -> bool { envelope.stage != .Idle }
+fn Envelope.released(envelope: Envelope) -> bool { envelope.stage == .Release }
+fn Envelope.trigger(mut envelope: Envelope) { envelope.stage = .Attack }
+
+fn Envelope.release(mut envelope: Envelope) {
+    if envelope.active() && !envelope.released() {
+        envelope.stage = .Release
+        // From what is heard, so a bent segment does not jump.
+        envelope.level = envelope.out
+        envelope.release_level = envelope.out
+    }
+}
+
+fn Envelope.next(mut envelope: Envelope, shape: Shape) -> f64 {
+    let out = match envelope.stage {
+        .Idle => envelope.level,
+        .Attack => {
+            envelope.level = (envelope.level + shape.attack_step).min(1.0)
+            if envelope.level >= 1.0 {
+                envelope.hold_left = shape.hold_frames
+                envelope.stage = if shape.hold_frames > 0 { .Hold } else { .Decay }
+            }
+            bend(envelope.level, shape.bends[0])
+        }
+        .Hold => {
+            envelope.hold_left = envelope.hold_left.saturating_sub(1)
+            if envelope.hold_left == 0 { envelope.stage = .Decay }
+            envelope.level
+        }
+        .Decay => envelope.decay(shape),
+        .Sustain => {
+            envelope.level = shape.sustain
+            shape.sustain
+        }
+        .Release => {
+            envelope.level -= envelope.release_level * shape.release_rate
+            if envelope.level <= ENVELOPE_FLOOR { envelope = Envelope {} }
+            if shape.bends[2] == 0.0 || envelope.release_level <= 0.0 {
+                envelope.level
+            } else {
+                envelope.release_level * bend(envelope.level / envelope.release_level, shape.bends[2])
+            }
+        }
+    }
+    envelope.out = out
+    out
+}
+
+priv fn Envelope.decay(mut envelope: Envelope, shape: Shape) -> f64 {
+    let span = 1.0 - shape.sustain
+    envelope.level = (envelope.level - shape.decay_step * span).max(shape.sustain)
+    if envelope.level <= shape.sustain { envelope.stage = .Sustain }
+    if shape.bends[1] == 0.0 || span <= 0.0 { return envelope.level }
+    let left = (envelope.level - shape.sustain) / span
+    shape.sustain + span * bend(left, shape.bends[1])
+}
+
+/// Moves on by `frames` and returns the last level.
+fn Envelope.advance(mut envelope: Envelope, shape: Shape, frames: u64) -> f64 {
+    for _ in 0..frames {
+        let level = envelope.next(shape)
+        // The level stands still from here on.
+        if envelope.stage is .Idle | .Sustain { return level }
+    }
+    envelope.out
+}
+
+/// Writes the levels of the next frames to `levels` and returns how many of them sound. The frame in
+/// which the release ends still counts.
+fn Envelope.fill(mut envelope: Envelope, shape: Shape, mut levels: [f64]) -> u64 {
+    if envelope.stage == .Sustain {
+        std.slice.fill(mut levels, envelope.next(shape))
+        return levels.len()
+    }
+    for n in 0..levels.len() {
+        if !envelope.active() { return n }
+        levels[n] = envelope.next(shape)
+    }
+    levels.len()
+}

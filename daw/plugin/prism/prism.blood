@@ -1,0 +1,252 @@
+/// The Prism processor.
+namespace plugin.prism
+
+pub struct Prism {
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    priv patch: Patch
+    priv tables: TableSet
+    /// `POLYPHONY` of them. The mono modes play the first one only.
+    priv voices: Vec<Voice>
+    priv held: kit.NoteStack = kit.NoteStack.new()
+    /// Pitch of the last note, where the next one glides from.
+    priv last_key: Option<f64> = .None
+    priv age: u64 = 0
+    /// Pitch bend in semitones.
+    priv bend: f64 = 0.0
+    /// The pitch wheel, -1.0 to 1.0, as a modulation source.
+    priv wheel: f64 = 0.0
+    /// Frames rendered since the start of the current block.
+    priv block_frame: u64 = 0
+    /// Cycles each LFO has run, shared by voices that do not retrigger.
+    priv lfo_cycles: [f64; 8] = [0.0; 8]
+    /// Cycles per frame of each LFO in the current control block.
+    priv lfo_rates: [f64; 8] = [0.0; 8]
+    priv work: Work = Work {}
+    priv fx: FxChain
+}
+
+pub fn info() -> plugin.ProcessorInfo { kit.instrument_info(plugin.PRISM_ID, NAME) }
+pub fn params() -> Vec<plugin.ParamDescriptor> { kit.descriptors(SPECS) }
+
+/// Without a file: the imported tables play the first built-in one.
+pub fn new() -> Prism { playing(.new([])) }
+
+/// Restores the state in `blob`. `files` holds the wavetable files it names, as far as they could be
+/// read; the oscillator of a missing one plays the first built-in table.
+pub fn restored(blob: plugin.StateBlob, files: [plugin.wavetable_file.WavetableFile]) -> Prism
+    fails { plugin.PluginError } {
+    let names = plugin.wavetable_file.WavetableFiles.of_state(plugin.PRISM_ID, blob)?
+    playing(.new([names.cycles(0, files), names.cycles(1, files)]))
+}
+
+priv fn playing(move tables: TableSet) -> Prism {
+    let params = kit.defaults(SPECS)
+    Prism {
+        patch: .new(params, kit.DEFAULT_RATE),
+        params,
+        tables,
+        voices: [Voice.new() for _ in 0..POLYPHONY],
+        fx: .new(),
+    }
+}
+
+priv fn Prism.mode(p: Prism) -> u64 { p.params[VOICE_MODE].to_u64() }
+
+priv fn Prism.start(mut p: Prism, note: plugin.NoteEvent) {
+    let glides = p.params[GLIDE] > 0.0
+    p.age += 1
+    if p.mode() == VOICE_POLY { p.start_poly(note, glides) } else { p.start_mono(note, glides) }
+    p.last_key = .Some(note.pitch())
+}
+
+priv fn Prism.start_poly(mut p: Prism, note: plugin.NoteEvent, glides: bool) {
+    // Legato glides only out of a note still held.
+    let slides = glides && (!p.patch.legato || p.is_held())
+    let from = if slides { p.last_key ?? note.pitch() } else { note.pitch() }
+    let best: u64 = 0
+    for index in 1..std.num.clamp(p.params[VOICE_LIMIT].to_u64(), 1, POLYPHONY) {
+        if p.voices[index].frees_before(p.voices[best]) { best = index }
+    }
+    p.voices[best].start(note, from, p.age, p.patch, p.lfo_cycles)
+}
+
+/// Whether a voice sounds that is not released.
+priv fn Prism.is_held(p: Prism) -> bool {
+    for index in 0..p.voices.len() {
+        if p.voices[index].active() && !p.voices[index].released() { return true }
+    }
+    false
+}
+
+/// Whether this voice is a better one to take than `other`: an idle one, else a released one, else the
+/// oldest.
+priv fn Voice.frees_before(voice: Voice, other: Voice) -> bool {
+    if voice.active() != other.active() { return !voice.active() }
+    if voice.released() != other.released() { return voice.released() }
+    voice.age < other.age
+}
+
+/// Plays `note` on the one voice of the mono modes.
+priv fn Prism.start_mono(mut p: Prism, note: plugin.NoteEvent, glides: bool) {
+    if p.voices[0].active() && !p.voices[0].released() {
+        p.voices[0].retarget(note, glides)
+        if p.mode() == VOICE_MONO && !p.patch.legato { p.voices[0].retrigger() }
+        return
+    }
+    // Always Glide slides into a fresh note from the last one too.
+    let from = if glides && p.patch.always_glide { p.last_key ?? note.pitch() } else { note.pitch() }
+    p.voices[0].start(note, from, p.age, p.patch, p.lfo_cycles)
+}
+
+priv fn Prism.stop(mut p: Prism, end: plugin.NoteEvent) {
+    if p.mode() == VOICE_POLY {
+        for index in 0..p.voices.len() {
+            if p.voices[index].is_ended_by(end) { p.voices[index].release() }
+        }
+        return
+    }
+    p.held.remove(end)
+    if !p.voices[0].is_ended_by(end) { return }
+    if p.held.last() is .Some(next) { p.start(next) } else { p.voices[0].release() }
+}
+
+priv fn Voice.is_ended_by(voice: Voice, end: plugin.NoteEvent) -> bool {
+    voice.note is .Some(note) && note.is_ended_by(end)
+}
+
+/// Silences every voice and forgets the held keys.
+priv fn Prism.silence(mut p: Prism) {
+    for index in 0..p.voices.len() { p.voices[index].silence() }
+    p.held.clear()
+}
+
+/// Moves the LFOs to the start of a control block of `frames`.
+priv fn Prism.advance_lfos(mut p: Prism, transport: plugin.TransportInfo, frames: u64) {
+    let tempo = if transport.tempo > 0.0 { transport.tempo } else { FALLBACK_TEMPO }
+    let beats_per_frame = tempo / SECONDS_PER_MINUTE / p.rate
+    for index in 0..LFOS {
+        let lfo = p.patch.lfos[index]
+        let step = if lfo.sync { beats_per_frame / lfo.beats } else { lfo.hz / p.rate }
+        p.lfo_rates[index] = step
+        if lfo.sync && transport.playing {
+            let beats = transport.position_beats + p.block_frame.to_f64() * beats_per_frame
+            p.lfo_cycles[index] = beats / lfo.beats
+        } else {
+            p.lfo_cycles[index] += frames.to_f64() * step
+        }
+    }
+}
+
+/// The modulation of the effects by the newest sounding voice.
+priv fn Prism.effect_mods(p: Prism) -> [f64; 10] {
+    let newest: Option<u64> = .None
+    for index in 0..p.voices.len() {
+        if !p.voices[index].active() { continue }
+        if newest is .Some(best) && p.voices[best].age > p.voices[index].age { continue }
+        newest = .Some(index)
+    }
+    match newest {
+        .Some(index) => p.voices[index].fx_mods,
+        .None => [0.0; 10],
+    }
+}
+
+impl kit.Segmented for Prism {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => {
+                if p.mode() != VOICE_POLY { p.held.push(note) }
+                p.start(note)
+            }
+            .NoteOff(note) => p.stop(note),
+            .AllNotesOff => {
+                p.held.clear()
+                p.last_key = .None
+                for index in 0..p.voices.len() { p.voices[index].release() }
+            }
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(event) => {
+                for index in 0..p.voices.len() {
+                    if p.voices[index].released() { continue }
+                    if p.voices[index].note is .Some(note) && event.is_for(note) {
+                        p.voices[index].expression.apply(event)
+                    }
+                }
+            }
+            .PitchBend { value, .. } => {
+                p.bend = kit.bend_semitones(value)
+                p.wheel = value.clamp(-1.0, 1.0).to_f64()
+            }
+        }
+    }
+
+    fn render(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let start: u64 = 0
+        while start < block.frames {
+            let frames = std.num.min(CONTROL_FRAMES, block.frames - start)
+            let end = start + frames
+            p.advance_lfos(block.transport, frames)
+            let shared = Shared {
+                lfo_cycles: p.lfo_cycles,
+                lfo_rates: p.lfo_rates,
+                bend: p.bend + p.patch.tune,
+                wheel: p.wheel,
+            }
+            for index in 0..p.voices.len() {
+                p.voices[index].render(
+                    mut left[start..end],
+                    mut right[start..end],
+                    p.patch,
+                    p.tables,
+                    shared,
+                    mut p.work,
+                )
+            }
+            start = end
+            p.block_frame += frames
+        }
+        p.fx.modulate(p.effect_mods(), p.params)
+        p.fx.process(mut left, mut right, block.transport)
+        for n in 0..block.frames {
+            left[n] = kit.output(left[n].to_f64())
+            right[n] = kit.output(right[n].to_f64())
+        }
+    }
+}
+
+impl plugin.Processor for Prism {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.rate = std.num.max(setup.sample_rate, 1).to_f64()
+        p.patch = .new(p.params, p.rate)
+        p.fx.prepare(setup)
+    }
+
+    fn reset(mut p: Self) {
+        p.silence()
+        p.last_key = .None
+        p.bend = 0.0
+        p.wheel = 0.0
+        p.lfo_cycles = [0.0; 8]
+        p.age = 0
+        p.fx.reset()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        p.block_frame = 0
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        let index = id.raw.to_u64()
+        if index >= PARAM_COUNT { return }
+        let mode = p.params[VOICE_MODE]
+        kit.set(SPECS, mut p.params, id, value)
+        p.fx.set(index, p.params[index])
+        p.patch = .new(p.params, p.rate)
+        if p.params[VOICE_MODE] != mode { p.silence() }
+    }
+}

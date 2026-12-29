@@ -1,0 +1,481 @@
+/// One Prism voice: three wavetable oscillators with unison, sub, noise, two filters, envelopes and
+/// modulation of its own.
+///
+/// A voice renders a control block in steps, each over all its frames: envelope and glide, oscillators,
+/// sub, noise, filters, level.
+namespace plugin.prism
+
+struct Voice {
+    note: Option<plugin.NoteEvent> = .None
+    age: u64 = 0
+    amp: Envelope = Envelope {}
+    envs: [Envelope; 3] = [Envelope {}; 3]
+    /// Level of each mod envelope at the end of the last control block.
+    env_levels: [f64; 3] = [0.0; 3]
+    /// Level of the amplitude envelope at the end of the last block.
+    amp_level: f64 = 0.0
+    velocity: f64 = 0.0
+    random: f64 = 0.0
+    /// The key it plays now, on its way to `target`.
+    key: f64 = 0.0
+    target: f64 = 0.0
+    glide_distance: f64 = 0.0
+    /// Frames since the pitch envelope last started.
+    pitch_clock: f64 = 0.0
+    /// Frames since the note started.
+    clock: f64 = 0.0
+    /// Control blocks rendered, for the block random source.
+    blocks: u64 = 0
+    lfo_offset: [f64; 8] = [0.0; 8]
+    /// Extra cycles from LFO rate modulation.
+    lfo_drift: [f64; 8] = [0.0; 8]
+    /// Smoothed output of each LFO.
+    lfo_smooth: [f64; 8] = [0.0; 8]
+    /// Only the bend is followed.
+    expression: kit.VoiceExpression = kit.VoiceExpression.new()
+    /// The unison phases of A, then B, then C.
+    phases: [f64; 48] = [0.0; 48]
+    /// Last mono output of each oscillator, for the FM, AM and RM warps.
+    last: [f64; 3] = [0.0; 3]
+    sub_phase: f64 = 0.0
+    noise: kit.Noise = kit.Noise.new()
+    noise_low: f64 = 0.0
+    /// Phase and value of the pitched (held) noise.
+    noise_phase: f64 = 0.0
+    noise_held: f64 = 0.0
+    filters: [FilterState; 2]
+    /// What the last block added to each macro.
+    macro_moves: [f64; 8] = [0.0; 8]
+    /// What the last block added to each effect destination, read by the effect rack.
+    fx_mods: [f64; 10] = [0.0; 10]
+}
+
+/// An idle voice. Allocates.
+fn Voice.new() -> Voice { Voice { filters: [.new(), .new()] } }
+
+/// Work space for one control block of one voice.
+struct Work {
+    osc: OscWork = OscWork {}
+    /// The amplitude, and the key where it glides, of each frame.
+    amps: [f64; 16] = [0.0; 16]
+    keys: [f64; 16] = [0.0; 16]
+    /// Cycles per frame of A, B, C and the sub.
+    steps: [f64; 64] = [0.0; 64]
+    /// The mean over the unison of each frame of A, B and C, and what a coupled warp hears.
+    mono: [f64; 48] = [0.0; 48]
+    other: [f64; 16] = [0.0; 16]
+    ring: RingWork = RingWork {}
+    /// The mix of each route, left and right in turn.
+    buses: [f64; 128] = [0.0; 128]
+    /// What a filter works on, and what comes out in the end.
+    lanes: [f64; 32] = [0.0; 32]
+    out: [f64; 32] = [0.0; 32]
+}
+
+fn Voice.active(voice: Voice) -> bool { voice.amp.active() }
+fn Voice.released(voice: Voice) -> bool { voice.amp.released() }
+
+/// Starts `note`, gliding from key `from`. Clears memory without allocating.
+@overflow(wrap)
+fn Voice.start(mut voice: Voice, note: plugin.NoteEvent, from: f64, age: u64, patch: Patch, lfo_cycles: [f64]) {
+    let seed = age * 0x2545_f491
+    voice.note = .Some(note)
+    voice.expression = .new()
+    voice.age = age
+    voice.velocity = note.velocity.clamp(0.0, 1.0).to_f64()
+    voice.random = hash(seed)
+    voice.key = from
+    voice.target = note.pitch()
+    voice.glide_distance = (voice.target - voice.key).abs()
+    voice.pitch_clock = 0.0
+    voice.clock = 0.0
+    voice.blocks = 0
+    for index in 0..LFOS {
+        let lfo = patch.lfos[index]
+        voice.lfo_offset[index] = lfo.phase + if lfo.restarts() { -lfo_cycles[index] } else { 0.0 }
+        voice.lfo_drift[index] = 0.0
+        voice.lfo_smooth[index] = 0.0
+    }
+    for osc in 0..OSCILLATORS {
+        for index in 0..MAX_UNISON {
+            let place = osc * MAX_UNISON + index
+            let spread = hash(seed ^ (place + 1)) * 0.5 + 0.5
+            voice.phases[place] = (patch.osc[osc].phase + spread * patch.osc[osc].random).fract()
+        }
+        voice.last[osc] = 0.0
+    }
+    voice.sub_phase = 0.0
+    voice.noise = .seeded(age.to_u32())
+    voice.noise_low = 0.0
+    voice.noise_phase = 1.0
+    voice.noise_held = 0.0
+    for index in 0..FILTERS { voice.filters[index].clear() }
+    voice.macro_moves = [0.0; 8]
+    voice.amp = Envelope {}
+    voice.envs = [Envelope {}; 3]
+    voice.trigger()
+    voice.env_levels = [0.0; 3]
+    voice.amp_level = 0.0
+}
+
+/// Moves a sounding mono voice to `note`, sliding when `glide`.
+fn Voice.retarget(mut voice: Voice, note: plugin.NoteEvent, glide: bool) {
+    voice.note = .Some(note)
+    voice.expression = .new()
+    voice.target = note.pitch()
+    if !glide { voice.key = voice.target }
+    voice.glide_distance = (voice.target - voice.key).abs()
+}
+
+/// Starts the envelopes again from where they are.
+fn Voice.retrigger(mut voice: Voice) {
+    voice.pitch_clock = 0.0
+    voice.trigger()
+}
+
+priv fn Voice.trigger(mut voice: Voice) {
+    voice.amp.trigger()
+    for index in 0..voice.envs.len() { voice.envs[index].trigger() }
+}
+
+fn Voice.release(mut voice: Voice) {
+    voice.amp.release()
+    for index in 0..voice.envs.len() { voice.envs[index].release() }
+}
+
+fn Voice.silence(mut voice: Voice) {
+    voice.note = .None
+    voice.amp = Envelope {}
+    voice.envs = [Envelope {}; 3]
+    voice.fx_mods = [0.0; 10]
+}
+
+/// Adds one control block of this voice into `left` and `right`.
+fn Voice.render(
+    mut voice: Voice,
+    mut left: [f32],
+    mut right: [f32],
+    patch: Patch,
+    tables: TableSet,
+    shared: Shared,
+    mut work: Work,
+) {
+    if !voice.active() { return }
+    let frames = left.len()
+    let dests = [0.0f64; 76]
+    voice.modulate(patch, shared, frames, mut dests)
+    // The pitch envelope moves the oscillators and sub once per control block.
+    let bend = voice.sweep(patch.pitch_env, frames) + shared.bend + voice.expression.bend()
+    // Mod envelopes run at the control rate.
+    for index in 0..voice.envs.len() {
+        let shape = patch.envs[index + 1].modulated(index + 1, dests, patch.rate)
+        voice.env_levels[index] = voice.envs[index].advance(shape, frames)
+    }
+    // What follows the key reads it before it glides on.
+    let filters = [voice.filter_block(0, patch, dests), voice.filter_block(1, patch, dests)]
+    let noise_step = voice.noise_step(patch)
+    let osc = [OscBlock {}; 3]
+    for index in 0..OSCILLATORS { osc[index] = voice.osc_block(index, patch, tables, dests, bend) }
+    let sounding = voice.amp.fill(patch.envs[0].modulated(0, dests, patch.rate), mut work.amps[..frames])
+    let gliding = voice.set_steps(patch, osc, bend, sounding, mut work)
+
+    std.slice.fill(mut work.buses[..], 0.0)
+    voice.run_oscillators(patch, tables, osc, sounding, gliding, mut work)
+    let sub_level = (patch.sub_level + dests[DEST_SUB]).clamp(0.0, 1.0)
+    if patch.sub_on && sub_level > 0.0 {
+        let (l, r) = balance_of((patch.sub_pan + dests[DEST_SUB_PAN]).clamp(-1.0, 1.0))
+        voice.run_sub(patch, sounding, (sub_level * l, sub_level * r), mut work)
+    }
+    let noise_level = (patch.noise_level + dests[DEST_NOISE]).clamp(0.0, 1.0)
+    if patch.noise_on && noise_level > 0.0 {
+        let (l, r) = balance_of((patch.noise_pan + dests[DEST_NOISE_PAN]).clamp(-1.0, 1.0))
+        voice.run_noise(patch, sounding, noise_step, (noise_level * l, noise_level * r), mut work)
+    }
+    voice.run_filters(patch, filters, sounding, mut work)
+
+    let gain = (1.0 + patch.velocity * (voice.velocity - 1.0)) * patch.level * (1.0 + dests[DEST_AMP]).clamp(0.0, 2.0)
+    let (l, r) = balance_of(dests[DEST_PAN].clamp(-1.0, 1.0))
+    for n in 0..sounding {
+        let level = work.amps[n] * gain
+        left[n] += (work.out[2 * n] * level * l).to_f32()
+        right[n] += (work.out[2 * n + 1] * level * r).to_f32()
+    }
+    voice.finish_block(shared, frames, dests)
+}
+
+/// Keeps what the next block needs of this one.
+@overflow(wrap)
+priv fn Voice.finish_block(mut voice: Voice, shared: Shared, frames: u64, dests: [f64]) {
+    voice.amp_level = voice.amp.out
+    voice.clock += frames.to_f64()
+    voice.blocks += 1
+    for index in 0..LFOS {
+        let amount = dests[DEST_LFO_RATE + index]
+        if amount != 0.0 {
+            let faster = dsp.exp2(amount * MOD_RATE_OCTAVES) - 1.0
+            voice.lfo_drift[index] += frames.to_f64() * shared.lfo_rates[index] * faster
+        }
+    }
+    for index in 0..MACROS { voice.macro_moves[index] = dests[DEST_MACRO + index] }
+    for index in 0..FX_DESTS { voice.fx_mods[index] = dests[DEST_FX + index] }
+    if !voice.active() {
+        voice.note = .None
+        voice.fx_mods = [0.0; 10]
+    }
+}
+
+/// The pitch envelope's offset in semitones, read in the middle of the block.
+priv fn Voice.sweep(mut voice: Voice, env: kit.PitchEnv, frames: u64) -> f64 {
+    if !env.sweeping(voice.pitch_clock) { return 0.0 }
+    let middle = voice.pitch_clock + frames.to_f64() * 0.5
+    voice.pitch_clock += frames.to_f64()
+    env.semitones(middle)
+}
+
+/// Settings of filter `index`. The ones of a filter that is off mean nothing.
+priv fn Voice.filter_block(voice: Voice, index: u64, patch: Patch, dests: [f64]) -> FilterBlock {
+    if !patch.filters[index].on { return FilterBlock {} }
+    let (base, extra) = (DEST_FILTER[index], DEST_FILTER_EXTRA[index])
+    let mods = FilterMods {
+        cutoff: dests[base + DEST_CUTOFF],
+        resonance: dests[base + DEST_RESONANCE],
+        drive: dests[extra + DEST_DRIVE],
+        mix: dests[extra + DEST_MIX],
+        pan: dests[extra + DEST_FILTER_PAN],
+    }
+    FilterBlock.new(patch.filters[index], voice.key, mods, patch.rate)
+}
+
+/// Settings of oscillator `index`. The ones of an oscillator that is off mean nothing.
+priv fn Voice.osc_block(
+    voice: Voice,
+    index: u64,
+    patch: Patch,
+    tables: TableSet,
+    dests: [f64],
+    bend: f64,
+) -> OscBlock {
+    if !patch.osc[index].on { return OscBlock {} }
+    let block = OscBlock.new(patch.osc[index], index, tables, dests)
+    let step = kit.hz(voice.key + block.pitch + bend) / patch.rate
+    block.level = mip_level(step * block.reach(patch.osc[index].warp_mode))
+    block
+}
+
+/// Samples of the noise per frame, 1.0 for one that is not held.
+priv fn Voice.noise_step(voice: Voice, patch: Patch) -> f64 {
+    let octaves = (voice.key - TRACKING_KEY) * patch.noise_key / SEMITONES_PER_OCTAVE
+    (patch.noise_rate * dsp.exp2(octaves)).min(1.0)
+}
+
+/// Moves the key on by `frames` and writes the steps of every oscillator that plays. Returns whether
+/// the key moved, so the steps differ.
+priv fn Voice.set_steps(
+    mut voice: Voice,
+    patch: Patch,
+    osc: [OscBlock; 3],
+    bend: f64,
+    frames: u64,
+    mut work: Work,
+) -> bool {
+    let gliding = voice.key != voice.target
+    if gliding {
+        for n in 0..frames {
+            voice.glide(patch)
+            work.keys[n] = voice.key
+        }
+    }
+    for index in 0..OSCILLATORS + 1 {
+        let is_sub = index == OSCILLATORS
+        let on = if is_sub { patch.sub_on } else { patch.osc[index].on }
+        if !on { continue }
+        let pitch = bend + if is_sub { 0.0 } else { osc[index].pitch }
+        let scale = if is_sub { patch.sub_ratio / patch.rate } else { 1.0 / patch.rate }
+        let first = index * CONTROL_FRAMES
+        if gliding {
+            for n in 0..frames { work.steps[first + n] = kit.hz(work.keys[n] + pitch) * scale }
+        } else {
+            std.slice.fill(mut work.steps[first..first + frames], kit.hz(voice.key + pitch) * scale)
+        }
+    }
+    gliding
+}
+
+/// Moves the key one frame toward its target.
+priv fn Voice.glide(mut voice: Voice, patch: Patch) {
+    if voice.key == voice.target { return }
+    let most = voice.glide_distance * patch.glide_step
+    let distance = voice.target - voice.key
+    let steady = distance.clamp(-most, most)
+    if patch.glide_curve == 0.0 {
+        voice.key += steady
+        return
+    }
+    voice.key += steady * (1.0 - patch.glide_curve) + distance * patch.glide_ease * patch.glide_curve
+    if (voice.target - voice.key).abs() < GLIDE_SNAP { voice.key = voice.target }
+}
+
+/// The place in `Work.buses` of what source `source` plays into.
+fn Patch.bus_of(patch: Patch, source: u64) -> u64 { patch.routes[source] * CONTROL_FRAMES * 2 }
+
+/// Adds the oscillators to their buses. A hears the sample B plays in the same frame; B and C hear the
+/// one A played a frame before.
+priv fn Voice.run_oscillators(
+    mut voice: Voice,
+    patch: Patch,
+    tables: TableSet,
+    osc: [OscBlock; 3],
+    frames: u64,
+    gliding: bool,
+    mut work: Work,
+) {
+    let order = if patch.osc[0].on && (patch.osc[1].listens() || patch.osc[2].listens()) {
+        if patch.osc[0].listens() && patch.osc[1].on {
+            if patch.osc[1].listens() {
+                voice.run_ring(patch, tables, osc, frames, mut work)
+                [2u64, OSCILLATORS, OSCILLATORS]
+            } else {
+                [1u64, 0, 2]
+            }
+        } else {
+            [0u64, 1, 2]
+        }
+    } else {
+        [2u64, 1, 0]
+    }
+    for index in order {
+        if index < OSCILLATORS && patch.osc[index].on {
+            voice.run_oscillator(index, patch, tables, osc[index], frames, gliding, mut work)
+        }
+    }
+    for index in 0..OSCILLATORS {
+        if patch.osc[index].on { voice.last[index] = work.mono[index * CONTROL_FRAMES + frames - 1] }
+    }
+}
+
+/// Adds oscillator `index` to its bus. The one it listens to has run before.
+priv fn Voice.run_oscillator(
+    mut voice: Voice,
+    index: u64,
+    patch: Patch,
+    tables: TableSet,
+    block: OscBlock,
+    frames: u64,
+    gliding: bool,
+    mut work: Work,
+) {
+    if patch.osc[index].listens() {
+        let source = MOD_SOURCE_OSC[index]
+        let heard = source * CONTROL_FRAMES
+        if !patch.osc[source].on {
+            std.slice.fill(mut work.other[..frames], voice.last[source])
+        } else if index == 0 {
+            std.slice.copy_from(mut work.other[..frames], work.mono[heard..heard + frames])
+        } else {
+            work.other[0] = voice.last[source]
+            std.slice.copy_from(mut work.other[1..frames], work.mono[heard..heard + frames - 1])
+        }
+    }
+    let first = index * CONTROL_FRAMES
+    std.slice.fill(mut work.mono[first..first + frames], 0.0)
+    let run = OscRun {
+        block,
+        mode: patch.osc[index].warp_mode,
+        steps: work.steps[first..first + frames],
+        gliding,
+        other: work.other[..frames],
+    }
+    let bus = patch.bus_of(index)
+    work.osc.play(
+        run,
+        patch.osc[index],
+        tables.tables[block.table],
+        mut voice.phases[index * MAX_UNISON..(index + 1) * MAX_UNISON],
+        mut work.mono[first..first + frames],
+        mut work.buses[bus..bus + 2 * frames],
+    )
+    for n in first..first + frames { work.mono[n] /= patch.osc[index].unison.to_f64() }
+}
+
+/// Adds the sub oscillator at the gains of the left and right channel.
+priv fn Voice.run_sub(mut voice: Voice, patch: Patch, frames: u64, gains: (f64, f64), mut work: Work) {
+    let bus = patch.bus_of(ROUTE_SUB)
+    let first = OSCILLATORS * CONTROL_FRAMES
+    for n in 0..frames {
+        let step = work.steps[first + n].min(MAX_STEP)
+        let sample = kit.oscillator(patch.sub_shape, voice.sub_phase, step, mut voice.noise)
+        voice.sub_phase = (voice.sub_phase + step).fract()
+        work.buses[bus + 2 * n] += sample * gains.0
+        work.buses[bus + 2 * n + 1] += sample * gains.1
+    }
+}
+
+/// Adds the noise at the gains of the left and right channel. Below one `step` per frame it holds each
+/// value for a while.
+priv fn Voice.run_noise(mut voice: Voice, patch: Patch, frames: u64, step: f64, gains: (f64, f64), mut work: Work) {
+    let bus = patch.bus_of(ROUTE_NOISE)
+    let (noise, low) = (voice.noise, voice.noise_low)
+    for n in 0..frames {
+        if step < 1.0 {
+            voice.noise_phase += step
+            if voice.noise_phase >= 1.0 {
+                voice.noise_phase -= voice.noise_phase.floor()
+                voice.noise_held = noise.next()
+            }
+        }
+        let white = if step < 1.0 { voice.noise_held } else { noise.next() }
+        low += patch.noise_coef * (white - low)
+        work.buses[bus + 2 * n] += low * gains.0
+        work.buses[bus + 2 * n + 1] += low * gains.1
+    }
+    voice.noise = noise
+    voice.noise_low = low
+}
+
+/// Sends each route through its filters into `Work.out`. In serial routing Filter 1 feeds Filter 2; in
+/// parallel each filter hears its own sources plus those of Both. A source routed to a filter that is
+/// off passes dry.
+priv fn Voice.run_filters(mut voice: Voice, patch: Patch, blocks: [FilterBlock; 2], frames: u64, mut work: Work) {
+    let count = 2 * frames
+    let (first, second) = (patch.filters[0].on, patch.filters[1].on)
+    work.take(ROUTE_DIRECT, count)
+    if patch.parallel && (first || second) {
+        for index in 0..FILTERS {
+            work.start(index, count)
+            if patch.filters[index].on {
+                work.add_both(count)
+                voice.filters[index].run(blocks[index], mut work.lanes[..count])
+            }
+            work.finish(count)
+        }
+        return
+    }
+    work.start(ROUTE_F1, count)
+    work.add_both(count)
+    if first && !patch.parallel { voice.filters[0].run(blocks[0], mut work.lanes[..count]) }
+    if patch.routed {
+        for n in 0..count { work.lanes[n] += work.buses[ROUTE_F2 * CONTROL_FRAMES * 2 + n] }
+    }
+    if second && !patch.parallel { voice.filters[1].run(blocks[1], mut work.lanes[..count]) }
+    work.finish(count)
+}
+
+/// Copies the bus of `route` to `out`.
+priv fn Work.take(mut work: Work, route: u64, count: u64) {
+    for n in 0..count { work.out[n] = work.buses[route * CONTROL_FRAMES * 2 + n] }
+}
+
+/// Copies the bus of `route` to `lanes`.
+priv fn Work.start(mut work: Work, route: u64, count: u64) {
+    for n in 0..count { work.lanes[n] = work.buses[route * CONTROL_FRAMES * 2 + n] }
+}
+
+/// Adds the bus of the sources that go to both filters to `lanes`.
+priv fn Work.add_both(mut work: Work, count: u64) {
+    for n in 0..count { work.lanes[n] += work.buses[ROUTE_BOTH * CONTROL_FRAMES * 2 + n] }
+}
+
+/// Adds `lanes` to `out`.
+priv fn Work.finish(mut work: Work, count: u64) {
+    for n in 0..count { work.out[n] += work.lanes[n] }
+}

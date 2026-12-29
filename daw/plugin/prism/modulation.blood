@@ -1,0 +1,98 @@
+/// What the modulation matrix makes of a voice's sources in one control block.
+namespace plugin.prism
+
+/// What every voice reads in one control block.
+struct Shared {
+    /// Cycles each LFO has run.
+    lfo_cycles: [f64; 8]
+    /// Cycles per frame of each LFO.
+    lfo_rates: [f64; 8]
+    /// Pitch bend plus master tune, in semitones.
+    bend: f64
+    /// The pitch wheel, -1.0 to 1.0.
+    wheel: f64
+}
+
+/// The value of LFO `index` for this voice, shaped by its mode, delay, rise and smoothing.
+priv fn Voice.lfo(mut voice: Voice, index: u64, patch: Patch, shared: Shared, frames: u64) -> f64 {
+    let lfo = patch.lfos[index]
+    let shaped = lfo.shaped()
+    if shaped && voice.clock < lfo.delay {
+        // One that restarts begins its cycle when the delay ends.
+        if lfo.restarts() {
+            voice.lfo_offset[index] = lfo.phase - shared.lfo_cycles[index]
+            voice.lfo_drift[index] = 0.0
+        }
+        voice.lfo_smooth[index] = 0.0
+        return 0.0
+    }
+    let cycles = shared.lfo_cycles[index] + voice.lfo_offset[index] + voice.lfo_drift[index]
+    if lfo.mode == LFO_ENVELOPE { cycles = cycles.min(lfo.phase + ONE_SHOT_END) }
+    let value = lfo_value(lfo.shape, cycles)
+    if !shaped { return value }
+    if lfo.rise > 0.0 { value *= ((voice.clock - lfo.delay) / lfo.rise).min(1.0) }
+    if lfo.smooth_ms > 0.0 {
+        let coef = 1.0 - (-frames.to_f64() / (lfo.smooth_ms * 0.001 * patch.rate)).exp()
+        voice.lfo_smooth[index] += coef * (value - voice.lfo_smooth[index])
+        value = voice.lfo_smooth[index]
+    }
+    value
+}
+
+/// Writes the value of each source for a block of `frames` to `sources`, which holds zeros. The LFOs
+/// that no row hears stay at zero.
+@overflow(wrap)
+priv fn Voice.read_sources(mut voice: Voice, patch: Patch, shared: Shared, frames: u64, mut sources: [f64]) {
+    for index in 0..voice.env_levels.len() { sources[SOURCE_ENV + index] = voice.env_levels[index] }
+    for index in 0..LFOS {
+        if patch.lfo_runs[index] { sources[source_of(index)] = voice.lfo(index, patch, shared, frames) }
+    }
+    sources[SOURCE_VELOCITY] = voice.velocity
+    sources[SOURCE_KEY] = (voice.key - TRACKING_KEY) / KEY_SOURCE_SPAN
+    sources[SOURCE_RANDOM] = voice.random
+    sources[SOURCE_AMP_ENV] = voice.amp_level
+    sources[SOURCE_MOD_WHEEL] = patch.mod_wheel
+    sources[SOURCE_AFTERTOUCH] = patch.aftertouch
+    sources[SOURCE_BEND] = shared.wheel
+    for index in 0..MACROS {
+        let by = voice.macro_moves[index]
+        sources[SOURCE_MACRO + index] = if by == 0.0 {
+            patch.macros[index]
+        } else {
+            (patch.macros[index] + by).clamp(0.0, 1.0)
+        }
+    }
+    sources[SOURCE_BLOCK_RANDOM] = hash((voice.age << 24) ^ voice.blocks)
+    sources[SOURCE_CONSTANT] = 1.0
+}
+
+/// Adds up the rows of the matrix for a block of `frames` in `dests`, which holds zeros.
+fn Voice.modulate(mut voice: Voice, patch: Patch, shared: Shared, frames: u64, mut dests: [f64]) {
+    let sources = [0.0f64; 29]
+    voice.read_sources(patch, shared, frames, mut sources)
+    for at in 0..patch.row_count {
+        let row = patch.rows[at]
+        let value = sources[row.source]
+        if row.bipolar { value = 2.0 * value - 1.0 }
+        if row.bend != 0.0 {
+            let bent = bend(value.abs().min(1.0), row.bend)
+            value = if value < 0.0 { -bent } else { bent }
+        }
+        if row.aux > 0 { value *= sources[row.aux] }
+        dests[row.dest] += value * row.amount
+    }
+}
+
+/// The shape of envelope `index` with its times modulated.
+fn EnvPatch.modulated(env: EnvPatch, index: u64, dests: [f64], rate: f64) -> Shape {
+    let base = DEST_ENV + index * DEST_ENV_STRIDE
+    let (attack, decay, release) = (dests[base], dests[base + 1], dests[base + 2])
+    if attack == 0.0 && decay == 0.0 && release == 0.0 { return env.shape }
+    let times = Times {
+        attack: env.times.attack * dsp.exp2(attack * MOD_ENV_OCTAVES),
+        decay: env.times.decay * dsp.exp2(decay * MOD_ENV_OCTAVES),
+        release: env.times.release * dsp.exp2(release * MOD_ENV_OCTAVES),
+        ..env.times
+    }
+    Shape.new(times, env.bends, rate)
+}

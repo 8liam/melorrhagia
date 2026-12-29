@@ -1,0 +1,171 @@
+/// Prism's own effects: Hyper, a stack of detuned, slowly drifting delay voices that thickens a sound
+/// like extra unison, and the shaper behind the extra distortion modes.
+namespace plugin.prism
+
+priv const HYPER_RATE_ID: u32 = 0
+priv const HYPER_DETUNE_ID: u32 = 1
+priv const HYPER_UNISON_ID: u32 = 2
+priv const HYPER_MIX_ID: u32 = 3
+/// How much faster each Hyper voice drifts than the one before, so the stack never lines up, and how
+/// much later it plays.
+priv const HYPER_SPEED_STEP: f64 = 0.13
+priv const HYPER_DELAY_STEP: f64 = 0.21
+/// Gain of a Hyper voice on the side it does not lean to.
+priv const HYPER_FAR_GAIN: f64 = 0.4
+
+struct Hyper {
+    rate: f64 = kit.DEFAULT_RATE
+    left: dsp.DelayLine = dsp.DelayLine.new()
+    right: dsp.DelayLine = dsp.DelayLine.new()
+    phases: [f64; 8]
+    hz: f64 = 0.6
+    detune: f64 = 0.4
+    voices: u64 = 4
+    mix: f64 = 0.5
+}
+
+fn Hyper.new() -> Hyper { Hyper { phases: spread_phases() } }
+
+/// Even places over a cycle.
+priv fn spread_phases() -> [f64; 8] { [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875] }
+
+impl plugin.Processor for Hyper {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.rate = std.num.max(setup.sample_rate, 1).to_f64()
+        let frames = (HYPER_BUFFER_MS * 0.001 * p.rate).to_u64() + 2
+        p.left.allocate(frames)
+        p.right.allocate(frames)
+    }
+
+    fn reset(mut p: Self) {
+        p.left.clear()
+        p.right.clear()
+        p.phases = spread_phases()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let base = HYPER_BASE_MS * 0.001 * p.rate
+        let swing = HYPER_SWING_MS * 0.001 * p.rate * p.detune
+        let norm = 1.0 / p.voices.to_f64().sqrt()
+        let far = if p.voices == 1 { 1.0 } else { HYPER_FAR_GAIN }
+        for frame in 0..block.frames {
+            let (wet_left, wet_right) = (0.0f64, 0.0f64)
+            for voice in 0..p.voices {
+                let phase = p.phases[voice] + p.hz * (1.0 + voice.to_f64() * HYPER_SPEED_STEP) / p.rate
+                phase -= phase.floor()
+                p.phases[voice] = phase
+                let delay = base * (1.0 + voice.to_f64() * HYPER_DELAY_STEP)
+                    + swing * (0.5 + 0.5 * dsp.sin(phase * std.f64.TAU))
+                // Odd voices lean right, even ones left.
+                let leans_left = voice % 2 == 0
+                wet_left += p.left.read_frac(delay.to_f32()).to_f64() * if leans_left { 1.0 } else { far }
+                wet_right += p.right.read_frac(delay.to_f32()).to_f64() * if leans_left { far } else { 1.0 }
+            }
+            let (dry_left, dry_right) = (block.input.left[frame], block.input.right[frame])
+            p.left.push(dry_left)
+            p.right.push(dry_right)
+            left[frame] = blended(dry_left.to_f64(), wet_left * norm, p.mix)
+            right[frame] = blended(dry_right.to_f64(), wet_right * norm, p.mix)
+        }
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        match id.raw {
+            HYPER_RATE_ID => p.hz = value.max(0.0),
+            HYPER_DETUNE_ID => p.detune = value.clamp(0.0, 1.0),
+            HYPER_UNISON_ID => p.voices = std.num.clamp(value.max(1.0).to_u64(), 1, HYPER_VOICES),
+            HYPER_MIX_ID => p.mix = value.clamp(0.0, 1.0),
+            _ => {}
+        }
+    }
+}
+
+@inline(always)
+priv fn blended(dry: f64, wet: f64, mix: f64) -> f32 { (dry + (wet - dry) * mix).to_f32() }
+
+priv const SHAPER_MODE_ID: u32 = 0
+priv const SHAPER_DRIVE_ID: u32 = 1
+priv const SHAPER_MIX_ID: u32 = 2
+
+priv const MODE_TUBE: u64 = 1
+priv const MODE_SOFT: u64 = 2
+priv const MODE_HARD: u64 = 3
+priv const MODE_DIODE: u64 = 4
+priv const MODE_FOLD: u64 = 5
+priv const MODE_SINE_FOLD: u64 = 6
+priv const MODE_DOWNSAMPLE: u64 = 7
+priv const MODE_LINEAR_FOLD: u64 = 8
+/// Offset of the tube, whose positive side clips sooner, and what it plays for silence.
+priv const TUBE_BIAS: f64 = 0.2
+priv const TUBE_REST: f64 = 0.2f64.tanh()
+/// Level the diode's negative side approaches.
+priv const DIODE_LEAK: f64 = 0.3
+
+@derive(Copy)
+struct Shaper {
+    mode: u64 = 0
+    /// Linear gain into the shaper.
+    gain: f64 = 0.0
+    /// Drive as a share of its range, for the downsample mode.
+    amount: f64 = 0.0
+    mix: f64 = 0.0
+    held: [f64; 2] = [0.0; 2]
+    hold_clock: f64 = 0.0
+}
+
+priv fn Shaper.shape(shaper: Shaper, sample: f64) -> f64 {
+    let x = sample * shaper.gain
+    match shaper.mode {
+        MODE_TUBE => dsp.tanh(x + TUBE_BIAS) - TUBE_REST,
+        MODE_SOFT => x / (1.0 + x.abs()),
+        MODE_HARD => x.clamp(-1.0, 1.0),
+        MODE_DIODE => if x >= 0.0 { 1.0 - (-x).exp() } else { -DIODE_LEAK * (1.0 - x.exp()) },
+        // Reflects off both ends like a wave folder.
+        MODE_FOLD => ((x + 1.0).rem_euclid(4.0) - 2.0).abs() - 1.0,
+        MODE_SINE_FOLD => (x * (std.f64.PI / 2.0)).sin(),
+        MODE_LINEAR_FOLD => (x + 1.0).rem_euclid(2.0) - 1.0,
+        _ => x,
+    }
+}
+
+impl plugin.Processor for Shaper {
+    fn prepare(mut _p: Self, _setup: plugin.ProcessSetup) {}
+
+    fn reset(mut p: Self) {
+        p.held = [0.0; 2]
+        p.hold_clock = 0.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let hold = 1.0 + p.amount * (DOWNSAMPLE_MAX - 1.0)
+        for frame in 0..block.frames {
+            let (l, r) = (block.input.left[frame].to_f64(), block.input.right[frame].to_f64())
+            let wet = p.held
+            if p.mode == MODE_DOWNSAMPLE {
+                p.hold_clock += 1.0
+                if p.hold_clock >= hold {
+                    p.hold_clock -= hold
+                    p.held = [l, r]
+                }
+                wet = p.held
+            } else {
+                wet = [p.shape(l), p.shape(r)]
+            }
+            left[frame] = blended(l, wet[0], p.mix)
+            right[frame] = blended(r, wet[1], p.mix)
+        }
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        match id.raw {
+            SHAPER_MODE_ID => p.mode = value.max(0.0).to_u64(),
+            SHAPER_DRIVE_ID => {
+                let db = value.clamp(0.0, MOD_DRIVE_DB)
+                p.gain = dsp.pow(10.0, db / 20.0)
+                p.amount = db / MOD_DRIVE_DB
+            }
+            SHAPER_MIX_ID => p.mix = value.clamp(0.0, 1.0),
+            _ => {}
+        }
+    }
+}
