@@ -1,0 +1,293 @@
+/// Per-band compression or limiting after a Linkwitz-Riley split, with the
+/// band audio delayed by a lookahead so the detectors see peaks early.
+namespace dynamics
+
+/// What one band does, in ready-to-use units.
+@derive(Copy)
+pub struct BandSettings {
+    /// Threshold in dBFS.
+    pub threshold_db: f32
+    /// Compression ratio, 1 or more. Ignored when `limit` is set.
+    pub ratio: f32
+    /// Attack coefficient per frame, from `dsp.time_coef`.
+    pub attack: f32
+    /// Release coefficient per frame, from `dsp.time_coef`.
+    pub release: f32
+    /// Linear gain after compression.
+    pub gain: f32
+    /// Infinite ratio with an instant attack.
+    pub limit: bool
+    /// Width of the soft knee around both thresholds, in dB.
+    pub knee_db: f32
+    /// How far a level under `up_threshold_db` is lifted toward it: 0 not
+    /// at all, 1 all the way.
+    pub upward: f32
+    /// Upward threshold in dBFS. One above `threshold_db` acts as if equal.
+    pub up_threshold_db: f32
+    /// Heard. The caller clears it on every band but the soloed ones.
+    pub audible: bool
+    /// Passes the band without compression or gain.
+    pub bypass: bool
+}
+
+/// A band that passes audio unchanged.
+pub const BandSettings.NEUTRAL: BandSettings = BandSettings {
+    threshold_db: 0.0,
+    ratio: 1.0,
+    attack: 0.0,
+    release: 0.0,
+    gain: 1.0,
+    limit: false,
+    knee_db: BAND_KNEE_DB,
+    upward: 0.0,
+    up_threshold_db: 0.0,
+    audible: true,
+    bypass: false,
+}
+
+/// Gain change in dB of a soft knee `knee` dB wide for a level `over` dB past
+/// its threshold, falling or rising by `slope` per dB beyond the knee.
+@inline
+priv fn soft_change(over: f32, slope: f32, knee: f32) -> f32 {
+    if 2.0 * over < -knee {
+        0.0
+    } else if knee > 0.0 && 2.0 * over.abs() <= knee {
+        let edge = over + knee / 2.0
+        slope * edge * edge / (2.0 * knee)
+    } else {
+        slope * over
+    }
+}
+
+/// An upward stage's `lift` in dB for a detector `level` in dBFS, held to the
+/// most a band is lifted and faded out near silence.
+@inline
+pub fn limit_lift(lift: f32, level: f32) -> f32 {
+    let fade = ((level - (LIFT_FLOOR_DB - LIFT_FADE_DB)) / LIFT_FADE_DB).clamp(0.0, 1.0)
+    lift.min(MAX_LIFT_DB) * fade
+}
+
+/// Gain change in dB for a detector level in dB: a cut above the
+/// threshold and a lift below the upward one, without the band's gain.
+@inline
+pub fn BandSettings.gain_db(band: BandSettings, level: f32) -> f32 {
+    let slope = if band.limit { -1.0 } else { 1.0 / band.ratio.max(1.0) - 1.0 }
+    let cut = soft_change(level - band.threshold_db, slope, band.knee_db)
+    if band.upward <= 0.0 { return cut }
+    // An upward threshold above the downward one would contradict it.
+    let under = band.up_threshold_db.min(band.threshold_db) - level
+    cut + limit_lift(soft_change(under, band.upward, band.knee_db), level)
+}
+
+/// One frame summed from its bands. Both sums went through the crossovers and
+/// the lookahead, so blending them does not comb filter.
+@derive(Copy)
+pub struct BandSums {
+    /// The audible bands before compression and gain, left and right.
+    pub dry: (f32, f32)
+    /// The audible bands after them.
+    pub wet: (f32, f32)
+}
+
+/// One band: its settings, ramps and memory.
+struct Band {
+    settings: BandSettings = BandSettings.NEUTRAL
+    makeup: dsp.SmoothedParam = dsp.SmoothedParam.new(1.0)
+    /// 1 while the band is heard, 0 while another one is soloed.
+    audible: dsp.SmoothedParam = dsp.SmoothedParam.new(1.0)
+    /// 1 while the band works, 0 while it is bypassed.
+    engaged: dsp.SmoothedParam = dsp.SmoothedParam.new(1.0)
+    /// Whether `audible` or `engaged` is anything but a steady 1, so bands
+    /// with neither solo nor bypass skip that work.
+    gated: bool = false
+    envelope: f32 = 0.0
+    left: dsp.DelayLine = dsp.DelayLine.new()
+    right: dsp.DelayLine = dsp.DelayLine.new()
+    /// The gain change in the last frame, in dB, without the makeup.
+    change_db: f32 = 0.0
+}
+
+/// Splits, compresses each band and sums. Allocate with `allocate`.
+pub struct BandEngine {
+    priv left: BandSplitter
+    priv right: BandSplitter
+    /// Split a sidechain signal for the detectors.
+    priv key_left: BandSplitter
+    priv key_right: BandSplitter
+    /// `MAX_BANDS` of them.
+    priv bands: Vec<Band>
+    priv lookahead: u64
+    /// Most band gain reduction since the meter last read it, in dB.
+    priv deepest_db: f32
+}
+
+pub fn BandEngine.new() -> BandEngine {
+    BandEngine {
+        left: .new(),
+        right: .new(),
+        key_left: .new(),
+        key_right: .new(),
+        bands: [Band {} for _ in 0..MAX_BANDS],
+        lookahead: 0,
+        deepest_db: 0.0,
+    }
+}
+
+/// Room for lookaheads up to `max_frames`, ramps for `sample_rate`.
+/// Allocates and clears.
+pub fn BandEngine.allocate(mut engine: BandEngine, max_frames: u64, sample_rate: f64) {
+    for i in 0..MAX_BANDS {
+        engine.bands[i].left.allocate(max_frames + 2)
+        engine.bands[i].right.allocate(max_frames + 2)
+        engine.bands[i].makeup.settle(sample_rate)
+        engine.bands[i].audible.settle(sample_rate)
+        engine.bands[i].engaged.settle(sample_rate)
+    }
+    engine.lookahead = std.num.min(engine.lookahead, max_frames)
+    engine.reset()
+}
+
+/// Sets the ramp for `sample_rate` and jumps to the target.
+priv fn dsp.SmoothedParam.settle(mut param: dsp.SmoothedParam, sample_rate: f64) {
+    param.set_rate(sample_rate)
+    param.snap()
+}
+
+/// Band count and crossover frequencies in Hz.
+pub fn BandEngine.configure(mut engine: BandEngine, bands: u64, crossovers: [f64; 4], sample_rate: f64) {
+    engine.left.configure(bands, crossovers, sample_rate)
+    engine.right.configure(bands, crossovers, sample_rate)
+    engine.key_left.configure(bands, crossovers, sample_rate)
+    engine.key_right.configure(bands, crossovers, sample_rate)
+}
+
+/// Settings of band `index`; out-of-range indices are ignored.
+pub fn BandEngine.set_band(mut engine: BandEngine, index: u64, settings: BandSettings) {
+    if index >= MAX_BANDS { return }
+    engine.bands[index].settings = settings
+    engine.bands[index].makeup.set(settings.gain)
+    engine.bands[index].audible.set(if settings.audible { 1.0 } else { 0.0 })
+    engine.bands[index].engaged.set(if settings.bypass { 0.0 } else { 1.0 })
+    engine.bands[index].update_gate()
+}
+
+priv fn Band.update_gate(mut band: Band) {
+    band.gated = band.audible.is_ramping()
+        || band.audible.current() != 1.0
+        || band.engaged.is_ramping()
+        || band.engaged.current() != 1.0
+}
+
+/// Lookahead in frames, limited to the allocated room.
+pub fn BandEngine.set_lookahead(mut engine: BandEngine, frames: u64) {
+    engine.lookahead = std.num.min(frames, engine.bands[0].left.capacity().saturating_sub(1))
+}
+
+/// Frames of delay.
+pub fn BandEngine.latency(engine: BandEngine) -> u64 { engine.lookahead }
+
+pub fn BandEngine.reset(mut engine: BandEngine) {
+    engine.left.reset()
+    engine.right.reset()
+    engine.key_left.reset()
+    engine.key_right.reset()
+    for i in 0..MAX_BANDS {
+        engine.bands[i].envelope = 0.0
+        engine.bands[i].change_db = 0.0
+        engine.bands[i].left.clear()
+        engine.bands[i].right.clear()
+    }
+}
+
+/// The most gain reduction in any band since the last call, in dB, for
+/// a meter. Band makeup is not counted.
+pub fn BandEngine.take_reduction_db(mut engine: BandEngine) -> f32 {
+    let deepest = engine.deepest_db
+    engine.deepest_db = 0.0
+    deepest
+}
+
+/// Bands in use.
+pub fn BandEngine.bands(engine: BandEngine) -> u64 { engine.left.bands() }
+
+/// The gain change of a band, in dB, for a meter per band.
+/// Below zero is a cut, above zero a lift; makeup is not counted.
+pub fn BandEngine.change_db(engine: BandEngine, band: u64) -> f32 { engine.bands[band].change_db }
+
+/// Processes one stereo frame.
+pub fn BandEngine.process(mut engine: BandEngine, left: f32, right: f32) -> (f32, f32) {
+    engine.process_keyed(left, right, .None, 1.0).wet
+}
+
+/// Processes one stereo frame with every band's gain change scaled by
+/// `depth`. The detectors hear `key`, split into the same bands, or the
+/// frame itself without one.
+@inline
+pub fn BandEngine.process_keyed(
+    mut engine: BandEngine,
+    left: f32,
+    right: f32,
+    key: Option<(f32, f32)>,
+    depth: f32,
+) -> BandSums {
+    let count = engine.left.bands()
+    let split_left: [f32; 5] = [0.0; 5]
+    let split_right: [f32; 5] = [0.0; 5]
+    engine.left.split(left, mut split_left)
+    engine.right.split(right, mut split_right)
+    let heard_left = split_left
+    let heard_right = split_right
+    if key is .Some(sides) {
+        engine.key_left.split(sides.0, mut heard_left)
+        engine.key_right.split(sides.1, mut heard_right)
+    }
+    let (dry_left, dry_right, wet_left, wet_right) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for i in 0..count {
+        let level = heard_left[i].abs().max(heard_right[i].abs())
+        let gains = engine.bands[i].follow(level, depth)
+        engine.deepest_db = engine.deepest_db.max(-engine.bands[i].change_db)
+        let (delayed_left, delayed_right) = engine.bands[i].delay(split_left[i], split_right[i], engine.lookahead)
+        let audible_left = delayed_left * gains.1
+        let audible_right = delayed_right * gains.1
+        dry_left += audible_left
+        dry_right += audible_right
+        wet_left += audible_left * gains.0
+        wet_right += audible_right * gains.0
+    }
+    BandSums { dry: (dry_left, dry_right), wet: (wet_left, wet_right) }
+}
+
+/// Moves the detector of a band by one frame. Returns the gain of the band and how much of it is
+/// heard.
+@inline
+priv fn Band.follow(mut band: Band, level: f32, depth: f32) -> (f32, f32) {
+    let coef = if level > band.envelope {
+        if band.settings.limit { 0.0 } else { band.settings.attack }
+    } else {
+        band.settings.release
+    }
+    band.envelope = dsp.flush_denormal(level + (band.envelope - level) * coef)
+    let change_db = depth * band.settings.gain_db(dsp.lin_to_db(band.envelope))
+    let gain = dsp.db_to_lin(change_db) * band.makeup.peek(0)
+    band.makeup.advance(1)
+    let audible: f32 = 1.0
+    if band.gated {
+        audible = band.audible.peek(0)
+        let engaged = band.engaged.peek(0)
+        gain = gain * engaged + (1.0 - engaged)
+        change_db *= engaged
+        band.audible.advance(1)
+        band.engaged.advance(1)
+        band.update_gate()
+    }
+    band.change_db = change_db
+    (gain, audible)
+}
+
+@inline
+priv fn Band.delay(mut band: Band, left: f32, right: f32, frames: u64) -> (f32, f32) {
+    if frames == 0 { return (left, right) }
+    band.left.push(left)
+    band.right.push(right)
+    (band.left.read(frames + 1), band.right.read(frames + 1))
+}
