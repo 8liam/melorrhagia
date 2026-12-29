@@ -180,7 +180,7 @@ fn fl9_song() -> Writer {
         .text(PLUGIN_INTERNAL_NAME, "3x Osc")
         .byte(CHANNEL_ENABLED, 0)
         .text(CHANNEL_NAME_OLD, "Lead");
-    // Channel 2: a generator FeatherDAW lacks.
+    // Channel 2: a generator Melorrhagia lacks.
     w.word(CHANNEL_NEW, 2)
         .byte(CHANNEL_TYPE, 2)
         .text(PLUGIN_INTERNAL_NAME, "Harmor")
@@ -307,7 +307,7 @@ fn maps_channels_and_plugins() {
         imported
             .warnings
             .iter()
-            .any(|line| line.contains("Harmor has no FeatherDAW match")),
+            .any(|line| line.contains("Harmor has no Melorrhagia match")),
         "{:?}",
         imported.warnings
     );
@@ -683,7 +683,7 @@ fn soundfont_player_becomes_atlas_with_its_soundfont() {
         !imported
             .warnings
             .iter()
-            .any(|line| line.contains("no FeatherDAW match")),
+            .any(|line| line.contains("no Melorrhagia match")),
         "{:?}",
         imported.warnings
     );
@@ -1030,14 +1030,14 @@ fn carries_effect_settings_over() {
     assert!(config(7).state.params.is_empty());
     let warned = |text: &str| imported.warnings.iter().any(|line| line.contains(text));
     assert!(
-        warned("Fruity Limiter was replaced by FeatherDAW's Limiter with its settings, except"),
+        warned("Fruity Limiter was replaced by Melorrhagia's Limiter with its settings, except"),
         "{:?}",
         imported.warnings
     );
     assert!(warned(
-        "Fruity Compressor was replaced by FeatherDAW's Compressor; its settings were not carried over."
+        "Fruity Compressor was replaced by Melorrhagia's Compressor; its settings were not carried over."
     ));
-    assert!(warned("in a layout FeatherDAW does not read"));
+    assert!(warned("in a layout Melorrhagia does not read"));
 }
 
 #[test]
@@ -1145,7 +1145,7 @@ fn turns_automation_clips_into_envelopes() {
     );
     assert!(
         imported.warnings.iter().any(|line| line
-            .contains("\"Knob\" was not imported: FeatherDAW cannot automate plugin parameters")),
+            .contains("\"Knob\" was not imported: Melorrhagia cannot automate plugin parameters")),
         "{:?}",
         imported.warnings
     );
@@ -1507,15 +1507,15 @@ fn automates_mapped_plugin_parameters() {
 
     let warned = |text: &str| imported.warnings.iter().any(|line| line.contains(text));
     for text in [
-        "\"Squash\" was not imported: FeatherDAW cannot automate parameter 2 of Fruity Compressor.",
-        "\"Serum\" was not imported: FeatherDAW cannot automate parameter 0 of Serum.",
-        "\"Send\" was not imported: FeatherDAW cannot automate the level of an insert's main \
+        "\"Squash\" was not imported: Melorrhagia cannot automate parameter 2 of Fruity Compressor.",
+        "\"Serum\" was not imported: Melorrhagia cannot automate parameter 0 of Serum.",
+        "\"Send\" was not imported: Melorrhagia cannot automate the level of an insert's main \
          output route.",
-        "\"Slot mix\" was not imported: FeatherDAW cannot automate settings that were not \
+        "\"Slot mix\" was not imported: Melorrhagia cannot automate settings that were not \
          imported.",
-        "\"Empty\" was not imported: FeatherDAW cannot automate plugin parameters.",
-        "\"Osc\" was not imported: FeatherDAW cannot automate parameter 4 of 3x Osc.",
-        "\"Pan\" also drives the level of an insert's main output route, which FeatherDAW \
+        "\"Empty\" was not imported: Melorrhagia cannot automate plugin parameters.",
+        "\"Osc\" was not imported: Melorrhagia cannot automate parameter 4 of 3x Osc.",
+        "\"Pan\" also drives the level of an insert's main output route, which Melorrhagia \
          cannot automate",
     ] {
         assert!(warned(text), "{text}: {:?}", imported.warnings);
@@ -1591,7 +1591,7 @@ fn automates_send_levels_and_slot_switches_and_mix() {
             to: MixerTrackIndex(1),
         }
     );
-    // FL's full send level imports as unity, half of FeatherDAW's range.
+    // FL's full send level imports as unity, half of Melorrhagia's range.
     let halved: Vec<f32> = [0.8_f32, 0.25].iter().map(|level| level / 2.0).collect();
     assert_eq!(values(send), halved);
 
@@ -1616,7 +1616,7 @@ fn automates_send_levels_and_slot_switches_and_mix() {
     assert_eq!(values(mix), [0.8, 0.25]);
 }
 
-/// The value FeatherDAW's output parameter takes for FL's silent setting:
+/// The value Melorrhagia's output parameter takes for FL's silent setting:
 /// the importer's floor, held inside the parameter's range.
 fn output_floor(param: &studio_plugin::ParamDescriptor) -> f64 {
     param.clamp(super::plugin_config::CLIPPER_OUTPUT_FLOOR_DB)

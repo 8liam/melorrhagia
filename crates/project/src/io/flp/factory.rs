@@ -113,7 +113,7 @@ pub(crate) fn apply_stand_ins(imported: &mut FlpImport, factory: &[FactorySample
         imported.missing_samples.retain(|id| *id != sample.id);
         imported.warnings.push(format!(
             "Sample for \"{channel}\" comes with FL Studio and is not on this computer: {raw}. \
-             It plays FeatherDAW's \"{shown}\" instead."
+             It plays Melorrhagia's \"{shown}\" instead."
         ));
     }
 }

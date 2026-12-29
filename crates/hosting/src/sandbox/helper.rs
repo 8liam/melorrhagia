@@ -1,4 +1,4 @@
-//! The helper process: `featherdaw --sandbox-plugin` hosts one plugin.
+//! The helper process: `melorrhagia --sandbox-plugin` hosts one plugin.
 //!
 //! The main thread owns the plugin's controller and editor and answers the
 //! control socket. An audio thread renders blocks from the shared ring.

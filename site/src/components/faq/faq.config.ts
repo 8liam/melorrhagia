@@ -4,14 +4,14 @@ export const faq: FaqProps = {
   headline: "Before you install",
   questions: [
     {
-      question: "What is FeatherDAW?",
+      question: "What is Melorrhagia?",
       answer:
         "A digital audio workstation (DAW): a desktop app for making beats and songs from patterns. It runs on macOS, Windows and Linux. It was called openstudio until December 2026.",
     },
     {
       question: "Is it free?",
       answer:
-        "Yes. FeatherDAW is open source under the MIT license, and the included sample packs are CC0 1.0.",
+        "Yes. Melorrhagia is open source under the MIT license, and the included sample packs are CC0 1.0.",
     },
     {
       question: "Will it feel familiar?",
@@ -21,7 +21,7 @@ export const faq: FaqProps = {
     {
       question: "Which platform is the most tested?",
       answer:
-        "macOS. FeatherDAW was built there, and testing so far is mostly automated. Treat the Windows and Linux builds as the least proven.",
+        "macOS. Melorrhagia was built there, and testing so far is mostly automated. Treat the Windows and Linux builds as the least proven.",
     },
     {
       question: "What can I export?",
@@ -31,7 +31,7 @@ export const faq: FaqProps = {
     {
       question: "What happens if it crashes?",
       answer:
-        "An edited project is backed up every 5 minutes, and the last 10 backups are kept. Your own file is never touched. After a crash, FeatherDAW offers to open the latest backup.",
+        "An edited project is backed up every 5 minutes, and the last 10 backups are kept. Your own file is never touched. After a crash, Melorrhagia offers to open the latest backup.",
     },
     {
       question: "Can I record into it?",

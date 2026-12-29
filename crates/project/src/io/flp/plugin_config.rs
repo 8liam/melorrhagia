@@ -1,11 +1,11 @@
 //! Saved-state layouts of the FL plugins whose settings carry over, and the
-//! FeatherDAW parameters they land on.
+//! Melorrhagia parameters they land on.
 //!
 //! FL saves a native plugin's settings as little-endian 32-bit fields.
 //! Layouts follow PyFLP (github.com/demberto/PyFLP) for Fast Dist and Soft
 //! Clipper, and the field tables Lemon Studio and Honeydew publish for the
 //! others. None of them is documented by Image-Line, so values are mapped
-//! to the nearest FeatherDAW setting and the rest is skipped with a warning.
+//! to the nearest Melorrhagia setting and the rest is skipped with a warning.
 
 /// Bytes of one saved-state field.
 pub(crate) const FIELD_SIZE: usize = 4;
@@ -54,11 +54,11 @@ pub(crate) const OSC_LAYOUT: [OscFields; 3] = [
 /// Full scale of an oscillator's mix and pan.
 pub(crate) const OSC_MIX_FULL: f64 = 128.0;
 pub(crate) const OSC_PAN_FULL: f64 = 64.0;
-/// FeatherDAW's level for an oscillator at full mix. Oscillator 1 always
+/// Melorrhagia's level for an oscillator at full mix. Oscillator 1 always
 /// plays at full mix in FL.
 pub(crate) const OSC_LEVEL_FULL: f64 = 0.72;
 /// FL shapes (sine, triangle, square, saw, rounded saw, noise, custom) as
-/// FeatherDAW waves (sine, triangle, saw, square, noise).
+/// Melorrhagia waves (sine, triangle, saw, square, noise).
 pub(crate) const OSC_SHAPES: [f64; 7] = [0.0, 1.0, 3.0, 2.0, 2.0, 4.0, 2.0];
 pub(crate) const OSC_SKIPPED: &str = "phase, detune, envelopes and filter";
 
@@ -107,10 +107,10 @@ pub(crate) const EQ_TYPE_NOTCH: i32 = 4;
 pub(crate) const EQ_TYPE_LOW_SHELF: i32 = 5;
 pub(crate) const EQ_TYPE_PEAK: i32 = 6;
 pub(crate) const EQ_TYPE_HIGH_SHELF: i32 = 7;
-/// FeatherDAW band type choices (low cut, low shelf, peak, high shelf, high
+/// Melorrhagia band type choices (low cut, low shelf, peak, high shelf, high
 /// cut, band-pass, notch), by FL type 1 to 7.
 pub(crate) const EQ_TYPE_CHOICES: [f64; 7] = [4.0, 5.0, 0.0, 6.0, 1.0, 2.0, 3.0];
-/// FeatherDAW band names, low to high, and the parameter suffixes.
+/// Melorrhagia band names, low to high, and the parameter suffixes.
 pub(crate) const EQ_BAND_NAMES: [&str; EQ_BANDS] = [
     "Low cut",
     "Low shelf",
@@ -149,7 +149,7 @@ pub(crate) const REVERB_PREDELAY_PER_SECOND: f64 = 384.0;
 pub(crate) const REVERB_DECAY_PER_SECOND: f64 = 10.0;
 pub(crate) const REVERB_ROOM_FULL: f64 = 100.0;
 pub(crate) const REVERB_DIFFUSION_FULL: f64 = 100.0;
-/// FeatherDAW's widest diffusion.
+/// Melorrhagia's widest diffusion.
 pub(crate) const REVERB_DIFFUSION_MAX: f64 = 0.8;
 /// High damping runs from this to "off" in 100 Hz steps.
 pub(crate) const REVERB_DAMPING_RANGE: (f64, f64) = (5.0, 221.0);
@@ -211,7 +211,7 @@ pub(crate) const FAST_DIST_FIELDS: usize = 5;
 pub(crate) const FAST_DIST_PRE_UNITY: f64 = 128.0;
 pub(crate) const FAST_DIST_THRESHOLD_FULL: f64 = 10.0;
 pub(crate) const FAST_DIST_LEVEL_FULL: f64 = 128.0;
-/// Type A clips hard, type B softly: FeatherDAW's shapes for each.
+/// Type A clips hard, type B softly: Melorrhagia's shapes for each.
 pub(crate) const FAST_DIST_SHAPES: [f64; 2] = [2.0, 1.0];
 pub(crate) const FAST_DIST_OUTPUT_FLOOR_DB: f64 = -24.0;
 
@@ -224,7 +224,7 @@ pub(crate) const SOUNDGOODIZER_AMOUNT_FULL: f64 = 1_000.0;
 /// Modes A to D, as Loudness Maximizer styles in the same order.
 pub(crate) const SOUNDGOODIZER_MODES: usize = 4;
 
-// FeatherDAW parameter names.
+// Melorrhagia parameter names.
 pub(crate) const OSC_WAVE: &str = "Wave";
 pub(crate) const OSC_COARSE: &str = "Coarse";
 pub(crate) const OSC_FINE: &str = "Fine (cents)";

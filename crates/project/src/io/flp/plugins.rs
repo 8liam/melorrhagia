@@ -1,4 +1,4 @@
-//! Reading the saved settings of the FL plugins that have a FeatherDAW
+//! Reading the saved settings of the FL plugins that have a Melorrhagia
 //! stand-in, as values of the stand-in's parameters.
 
 use super::config::{MS_PER_SECOND, SOUNDFONT_EXTENSION};
@@ -13,7 +13,7 @@ pub(crate) enum Decoded {
         /// What the state holds that the stand-in does not take.
         skipped: Option<&'static str>,
     },
-    /// A plugin FeatherDAW knows, but the state is not in a layout it reads.
+    /// A plugin Melorrhagia knows, but the state is not in a layout it reads.
     Unreadable,
     /// A plugin whose state layout is not known.
     Undocumented,

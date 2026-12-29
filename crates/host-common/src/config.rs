@@ -6,11 +6,11 @@ pub const PARAM_QUEUE_CAPACITY: usize = 1024;
 /// Editor window size when a plugin does not report one, in points.
 pub const DEFAULT_EDITOR_SIZE: (u32, u32) = (640, 480);
 /// Host name given to plugins.
-pub const HOST_NAME: &str = "FeatherDAW";
+pub const HOST_NAME: &str = "Melorrhagia";
 /// Host vendor given to plugins.
-pub const HOST_VENDOR: &str = "FeatherDAW";
+pub const HOST_VENDOR: &str = "Melorrhagia";
 /// Host URL given to plugins.
-pub const HOST_URL: &str = "https://github.com/8liam/featherdaw";
+pub const HOST_URL: &str = "https://github.com/8liam/melorrhagia";
 /// Host version given to plugins.
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How deep scans look below each search folder.

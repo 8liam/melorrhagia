@@ -1,4 +1,4 @@
-//! Launch hook: `FEATHERDAW_OPEN_PLUGIN=<processor id>` adds that plugin
+//! Launch hook: `MELORRHAGIA_OPEN_PLUGIN=<processor id>` adds that plugin
 //! once it is registered and opens its editor: the plugin's own window, or
 //! the parameter editor dialog for a plugin without one. For demos and
 //! screenshots.

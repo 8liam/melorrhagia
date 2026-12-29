@@ -122,7 +122,7 @@ pub(crate) const AUTOMATION_POINT_SIZE: usize = 24;
 pub(crate) const AUTOMATION_POINT_VALUE_OFFSET: usize = 8;
 pub(crate) const AUTOMATION_POINT_TENSION_OFFSET: usize = 16;
 pub(crate) const AUTOMATION_POINT_MODE_OFFSET: usize = 20;
-/// Automation curve modes FeatherDAW has a shape for. Others play as a
+/// Automation curve modes Melorrhagia has a shape for. Others play as a
 /// single curve.
 /// FL point modes: double curve and its two later variants.
 pub(crate) const CURVE_DOUBLE: [u8; 3] = [1, 8, 12];
@@ -187,7 +187,7 @@ pub(crate) const PARAM_ROUTE_LAST: u8 = 191;
 pub(crate) const PARAM_VOLUME: u8 = 192;
 pub(crate) const PARAM_PAN: u8 = 193;
 
-/// Channel volume FL saves for FeatherDAW's unity channel gain.
+/// Channel volume FL saves for Melorrhagia's unity channel gain.
 pub(crate) const CHANNEL_VOLUME_UNITY: f32 = 10_000.0;
 /// Centre of FL's channel pan, which runs 0 to twice this.
 pub(crate) const CHANNEL_PAN_CENTRE: f32 = 6_400.0;
@@ -225,7 +225,7 @@ pub(crate) const DELPHI_UNIX_EPOCH_DAYS: f64 = 25_569.0;
 /// Seconds in a day.
 pub(crate) const SECONDS_PER_DAY: f64 = 86_400.0;
 
-/// Prefix of the processor id kept for an FL plugin FeatherDAW cannot
+/// Prefix of the processor id kept for an FL plugin Melorrhagia cannot
 /// play. The host reports it as not installed and leaves it silent.
 pub const PLACEHOLDER_PREFIX: &str = "flp:";
 

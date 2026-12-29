@@ -1,10 +1,10 @@
-//! `featherdaw-mcp`: the FeatherDAW MCP server over stdio, or
-//! `featherdaw-mcp call <tool> '<json>'` to run one tool from a shell.
+//! `melorrhagia-mcp`: the Melorrhagia MCP server over stdio, or
+//! `melorrhagia-mcp call <tool> '<json>'` to run one tool from a shell.
 
 use std::process::ExitCode;
 
 use rmcp::ServiceExt;
-use studio_mcp::FeatherDawServer;
+use studio_mcp::MelorrhagiaServer;
 use studio_mcp::cli;
 use studio_mcp::config::{CALL_LOG_FILTER, DEFAULT_LOG_FILTER, LOG_ENV};
 use tracing_subscriber::EnvFilter;
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
     match serve() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("featherdaw-mcp: {error}");
+            eprintln!("melorrhagia-mcp: {error}");
             ExitCode::FAILURE
         }
     }
@@ -43,10 +43,10 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    let server = FeatherDawServer::new()?;
+    let server = MelorrhagiaServer::new()?;
     tracing::info!(
         tools = server.tools().names().len(),
-        "featherdaw-mcp ready on stdio"
+        "melorrhagia-mcp ready on stdio"
     );
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;

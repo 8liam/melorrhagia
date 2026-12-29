@@ -22,13 +22,13 @@ export const groups: readonly PluginGroup[] = [
 
 export const intro = {
   headline: "Every built-in plugin.",
-  description: `${ids.length} instruments and effects come with FeatherDAW. Click a picture to see it full size.`,
+  description: `${ids.length} instruments and effects come with Melorrhagia. Click a picture to see it full size.`,
 };
 
 export const page: PageSeo = {
   path: "/plugins/",
-  title: "Built-in plugins: FeatherDAW instruments and effects",
-  description: `Pictures of all ${ids.length} instruments and effects that come with FeatherDAW, the free, open-source DAW for Mac, Windows and Linux.`,
+  title: "Built-in plugins: Melorrhagia instruments and effects",
+  description: `Pictures of all ${ids.length} instruments and effects that come with Melorrhagia, the free, open-source DAW for Mac, Windows and Linux.`,
 };
 
 export const picture = {

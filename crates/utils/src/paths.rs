@@ -37,12 +37,12 @@ pub fn config_dir() -> Result<PathBuf, PathsError> {
     if let (None, Some(base)) = (&override_dir, &base)
         && let Err(error) = copy_old_config(base)
     {
-        tracing::warn!(%error, "could not copy the openstudio settings");
+        tracing::warn!(%error, "could not copy the FeatherDAW settings");
     }
     prepare(override_dir, base, CONFIG_DIR_ENV)
 }
 
-/// Copies the settings saved under the app's old name, once. The old folder
+/// Copies the settings of FeatherDAW, once. The old folder
 /// stays, since projects can hold absolute paths into it.
 fn copy_old_config(base: &Path) -> std::io::Result<()> {
     let (old, new) = (base.join(OLD_APP_DIR_NAME), base.join(APP_DIR_NAME));

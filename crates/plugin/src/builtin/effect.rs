@@ -13,7 +13,7 @@ use crate::state::ProcessorId;
 use crate::visual::{MeterBlock, MeterTap};
 
 /// Maker shown for built-ins.
-pub(super) const VENDOR: &str = "FeatherDAW";
+pub(super) const VENDOR: &str = "Melorrhagia";
 /// Rate assumed until `prepare` is called.
 pub(super) const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
 

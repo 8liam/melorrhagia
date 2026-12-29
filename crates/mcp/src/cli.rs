@@ -1,4 +1,4 @@
-//! `featherdaw-mcp call <tool> '<json>'`: runs one tool and prints its JSON
+//! `melorrhagia-mcp call <tool> '<json>'`: runs one tool and prints its JSON
 //! result, for shell scripts. Same tool table and backend as the MCP server.
 
 use std::process::ExitCode;

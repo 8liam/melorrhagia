@@ -491,7 +491,7 @@ Labels lose their section's prefix and are shown in sentence case, with acronyms
 
 An editor whose colours are part of its identity declares an accent: `LayoutSpec::accent(EditorAccent::Aqua)`, as Prism does. Every theme has its own version of that accent (`ThemeColors::aqua`), and `ThemeColors::with_accent` puts it in place of the theme's accent and gives the surfaces its hue at the theme's lightness. Text, meters and warnings stay the theme's. To add another accent, add a variant, an `AccentColors` token and its values for each theme; a test checks the contrast in all of them.
 
-`cargo test -p studio-panels measure` checks that every built-in page fills its rows and leaves no small section on its own. `FEATHERDAW_PRINT_PLANS=1` with `-- --nocapture` prints each packed page. `cargo run -p studio-panels --example plugin_gallery -- <folder> [--theme=light] [id words]` renders every tab of every built-in to a PNG without opening a window.
+`cargo test -p studio-panels measure` checks that every built-in page fills its rows and leaves no small section on its own. `MELORRHAGIA_PRINT_PLANS=1` with `-- --nocapture` prints each packed page. `cargo run -p studio-panels --example plugin_gallery -- <folder> [--theme=light] [id words]` renders every tab of every built-in to a PNG without opening a window.
 
 ## Wavetable
 
@@ -541,11 +541,11 @@ Hosted plugins: see the next section. A new format gets its own crate that turns
 
 ### Scanning
 
-Loading a plugin runs its code, so a broken one could crash the app. `studio_hosting::scan` therefore starts the app binary again as `featherdaw --scan-plugin <clap|vst3> <path> <result file>` for each plugin file. The child loads the file, writes the plugins it found as JSON and exits. A child that crashes or takes longer than 30 seconds is killed, and the file is listed as failed with the reason. Audio Units are listed in process, since listing asks the system without loading any unit.
+Loading a plugin runs its code, so a broken one could crash the app. `studio_hosting::scan` therefore starts the app binary again as `melorrhagia --scan-plugin <clap|vst3> <path> <result file>` for each plugin file. The child loads the file, writes the plugins it found as JSON and exits. A child that crashes or takes longer than 30 seconds is killed, and the file is listed as failed with the reason. Audio Units are listed in process, since listing asks the system without loading any unit.
 
 A file that failed to scan stays in the cache with its reason and is not loaded again, so a broken or crashing plugin is skipped on every later start. It is retried when its modification time changes (an update or reinstall) or when the user presses Rescan. This is the blocklist; there is no separate list to edit.
 
-Results go to `plugin-cache.json` in the config directory (`FEATHERDAW_CONFIG_DIR` overrides it), keyed by path and the newest modification time inside the file or bundle. At startup the app builds the registry from the cache alone, before the starter kit or a project from the command line loads, then scans in the background and swaps in the new registry with `EngineBridge::set_registry`. Only new or changed files are loaded. Instances that failed because their plugin was missing are retried after the swap. Options > Plugins lists what was found and what failed, and Rescan scans every file again.
+Results go to `plugin-cache.json` in the config directory (`MELORRHAGIA_CONFIG_DIR` overrides it), keyed by path and the newest modification time inside the file or bundle. At startup the app builds the registry from the cache alone, before the starter kit or a project from the command line loads, then scans in the background and swaps in the new registry with `EngineBridge::set_registry`. Only new or changed files are loaded. Instances that failed because their plugin was missing are retried after the swap. Options > Plugins lists what was found and what failed, and Rescan scans every file again.
 
 Each plugin also gets a category from what it reports: the first VST3 subcategory that is not a role or channel layout (`Fx|Delay` gives "Delay"), the first such CLAP feature (`pitch-shifter` gives "Pitch shifter"), and for Audio Units the component type (Instrument, Effect or Music effect), since the system has nothing finer. Options > Plugins lists plugins per format, sorted by vendor, then category, then name, with columns for vendor, category and kind. The add-instrument menu in the channel rack and the add-effect menu in the mixer list the built-ins first, then a submenu per format with a submenu per vendor.
 
@@ -583,7 +583,7 @@ While an editor is open, an idle timer runs every 16 ms (every 250 ms otherwise)
 
 A hosted plugin can run in a helper process on macOS and Linux, so its crash does not end the app. It is off by default. The slot menu of an effect and the channel menu of an instrument have a "Run sandboxed" submenu (default, on, off), saved as `sandbox` in the project's `ProcessorConfig` and left out when it follows the default. Options > Plugins sets the default for every plugin without a choice, saved as `sandbox_plugins` in `settings.json`.
 
-The helper is the app binary started again as `featherdaw --sandbox-plugin`, one process per plugin instance. `crates/hosting/src/sandbox` holds both ends:
+The helper is the app binary started again as `melorrhagia --sandbox-plugin`, one process per plugin instance. `crates/hosting/src/sandbox` holds both ends:
 
 - Audio goes through a ring of 8 blocks in POSIX shared memory. The audio thread writes the block's input, events and transport, raises a counter to publish it, and waits for the counter the helper raises when it is done. Either side spins for up to 30 microseconds, then sleeps on the counter: a futex on Linux, `__ulock_wait` on macOS, which is what the Rust standard library uses there. It takes no lock and allocates nothing. The reply is used in the same block, so the sandbox adds no latency.
 - The helper renders on a realtime thread: a time constraint policy on macOS, `SCHED_FIFO` on Linux. Linux grants that only to users with an `rtprio` limit; without it the thread runs at normal priority and more blocks can be late.
@@ -611,11 +611,11 @@ No block was late and the added latency was 0 samples, with other builds running
 
 `cargo test -p studio-hosting --test sandbox` runs a test plugin in a real helper process and makes it crash, panic, hang and fail to load.
 
-`cargo test -p studio-hosting --test export_render` renders projects through the WAV export path with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `FEATHERDAW_TEST_PLUGINS` at a folder with the plugin files; without it the test is skipped. The format crates have smoke tests gated the same way.
+`cargo test -p studio-hosting --test export_render` renders projects through the WAV export path with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `MELORRHAGIA_TEST_PLUGINS` at a folder with the plugin files; without it the test is skipped. The format crates have smoke tests gated the same way.
 
-`cargo test -p studio-host-au` runs Apple's AUDelay and DLSMusicDevice with no setup, on any Mac: rendering, notes to the instrument, state save and restore, and the host callbacks read back from a real unit. `cargo test -p studio-mcp --test hosted` drives the `featherdaw-mcp` binary in headless mode: it lists the Apple units, adds DLSMusicDevice as an instrument channel and AUDelay on the master, sets and reads back AUDelay's wet/dry mix, renders, saves, reopens and renders again.
+`cargo test -p studio-host-au` runs Apple's AUDelay and DLSMusicDevice with no setup, on any Mac: rendering, notes to the instrument, state save and restore, and the host callbacks read back from a real unit. `cargo test -p studio-mcp --test hosted` drives the `melorrhagia-mcp` binary in headless mode: it lists the Apple units, adds DLSMusicDevice as an instrument channel and AUDelay on the master, sets and reads back AUDelay's wet/dry mix, renders, saves, reopens and renders again.
 
-`FEATHERDAW_OPEN_PLUGIN=<processor id>` makes the app add that plugin on start, as an instrument channel or as the first effect on insert 1, and open its editor: the plugin's own window, or the parameter editor dialog for a built-in. It is for demos and screenshots.
+`MELORRHAGIA_OPEN_PLUGIN=<processor id>` makes the app add that plugin on start, as an instrument channel or as the first effect on insert 1, and open its editor: the plugin's own window, or the parameter editor dialog for a built-in. It is for demos and screenshots.
 
 ### Support matrix (macOS)
 
@@ -633,14 +633,14 @@ No block was late and the added latency was 0 samples, with other builds running
 | Plugin window | yes | yes | yes, Cocoa view or the generic view |
 | Sample rate or block size change | recreated with state kept | same | same |
 | Headless MCP renders | plugins in the app's scan cache | plugins in the app's scan cache | every unit |
-| Covered by tests | clack example plugins, when `FEATHERDAW_TEST_PLUGINS` is set | VST3 SDK examples, when `FEATHERDAW_TEST_PLUGINS` is set | Apple units, always |
+| Covered by tests | clack example plugins, when `MELORRHAGIA_TEST_PLUGINS` is set | VST3 SDK examples, when `MELORRHAGIA_TEST_PLUGINS` is set | Apple units, always |
 
 No commercial plugin has been tested in this repository, since none can be installed on the test machine. The paths commercial plugins rely on (scanning from the standard folders, path-free ids, state chunks, tempo, editor windows) are the ones the tests above cover with the SDK examples and Apple's units.
 
 ## Limits today
 
 - Stereo only. Hosted VST3, AU and CLAP plugins get no sidechain input: their extra input buses get silence, so a sidechain send keys built-ins only. Wiring it needs per-format bus activation and a second input buffer in each host wrapper.
-- A track has one sidechain key, the sum of its sidechain sends. FL lets each plugin pick which sidechain input it listens to; FeatherDAW feeds the same key to every keyed effect on the track.
+- A track has one sidechain key, the sum of its sidechain sends. FL lets each plugin pick which sidechain input it listens to; Melorrhagia feeds the same key to every keyed effect on the track.
 - Plugin windows open on macOS for every format, and on Windows and Linux only for CLAP plugins with a floating window. They float next to the main window instead of sitting inside it.
 - No MIDI CC is sent to plugins, Audio Units and MIDI-only CLAP plugins play notes without their fine pitch or expression curves, VST3 plugins bend only if they map MIDI pitch bend to a parameter, and plugin output events other than parameter changes are dropped.
 - Plugins are tested on macOS only. The Windows and Linux builds compile but have not loaded a plugin.

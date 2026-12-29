@@ -1,4 +1,4 @@
-# Building and releasing FeatherDAW
+# Building and releasing Melorrhagia
 
 CI runs on pushes to `main` and on pull requests. It checks formatting, then
 runs clippy with warnings denied and the whole test suite on Ubuntu 24.04,
@@ -28,8 +28,8 @@ a release. `install.sh` and `install.ps1` pick the newest release that has a
 build for the machine, prereleases included.
 
 All release builds require the icons in `assets/icons/`. The macOS bundle
-uses `featherdaw.icns`, Windows embeds `featherdaw.ico` in the executable,
-and the Linux archive installs `featherdaw-256.png` and `featherdaw-512.png`
+uses `melorrhagia.icns`, Windows embeds `melorrhagia.ico` in the executable,
+and the Linux archive installs `melorrhagia-256.png` and `melorrhagia-512.png`
 into the matching icon theme directories. Local Cargo builds and Unix
 packaging work with an incomplete icon checkout.
 
@@ -48,7 +48,7 @@ Rustup uses the version in `rust-toolchain.toml`.
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo build --locked --release -p featherdaw
+cargo build --locked --release -p melorrhagia
 ```
 
 Cmd on macOS maps to Ctrl on Windows and Linux. Stop All Sound uses Ctrl+Shift+H
@@ -57,26 +57,26 @@ Linux Browser shortcut uses F8 because desktop window managers can reserve
 Alt+F8. F1 shows the shortcuts for the running platform.
 
 Config and cache directories can be overridden with
-`FEATHERDAW_CONFIG_DIR` and `FEATHERDAW_CACHE_DIR`. Default locations follow
+`MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR`. Default locations follow
 the host conventions.
 
 | Platform | Config | Cache |
 | --- | --- | --- |
-| macOS | `~/Library/Application Support/featherdaw` | `~/Library/Caches/featherdaw` |
-| Windows | `%APPDATA%\featherdaw` | `%LOCALAPPDATA%\featherdaw` |
-| Linux | `$XDG_CONFIG_HOME/featherdaw` or `~/.config/featherdaw` | `$XDG_CACHE_HOME/featherdaw` or `~/.cache/featherdaw` |
+| macOS | `~/Library/Application Support/melorrhagia` | `~/Library/Caches/melorrhagia` |
+| Windows | `%APPDATA%\melorrhagia` | `%LOCALAPPDATA%\melorrhagia` |
+| Linux | `$XDG_CONFIG_HOME/melorrhagia` or `~/.config/melorrhagia` | `$XDG_CACHE_HOME/melorrhagia` or `~/.cache/melorrhagia` |
 
-On first launch without a `featherdaw` settings folder, the app and the MCP
-server copy the one named `openstudio`, the name up to 0.1.0-alpha.7. The old
-folder stays, and the cache is rebuilt.
+On first launch without a `melorrhagia` settings folder, the app and the MCP
+server copy the one named `featherdaw`, if FeatherDAW is installed. That folder
+stays as it is, and the cache is rebuilt.
 
 ## Release archives
 
-- **macOS**. Extract the ZIP and move `FeatherDAW.app` to Applications. The
+- **macOS**. Extract the ZIP and move `Melorrhagia.app` to Applications. The
   bundle is ad-hoc signed. Gatekeeper may require approval on first launch.
-- **Windows**. Extract the ZIP and start `featherdaw.exe`.
+- **Windows**. Extract the ZIP and start `melorrhagia.exe`.
 - **Linux**. Extract the tarball on Ubuntu 24.04 or a compatible distribution,
-  then run `bin/featherdaw`. For a desktop launcher, copy the extracted
+  then run `bin/melorrhagia`. For a desktop launcher, copy the extracted
   `bin` and `share` trees into `~/.local`. Run
   `mkdir -p ~/.local && cp -r bin share ~/.local/` from the archive's
   top-level directory. The session needs `~/.local/bin` on its PATH.

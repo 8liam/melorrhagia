@@ -6,7 +6,7 @@
     reason = "test helpers"
 )]
 
-//! A raw JSON-RPC client that drives the `featherdaw-mcp` binary over stdio.
+//! A raw JSON-RPC client that drives the `melorrhagia-mcp` binary over stdio.
 
 pub mod checks;
 pub mod chop;
@@ -223,10 +223,10 @@ pub struct Client {
 impl Client {
     /// Spawns the binary with config and cache pointed into `sandbox`.
     pub fn spawn(sandbox: &Sandbox) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_featherdaw-mcp"))
-            .env("FEATHERDAW_CONFIG_DIR", sandbox.config())
-            .env("FEATHERDAW_CACHE_DIR", sandbox.path("cache"))
-            .env("FEATHERDAW_MCP_LOG", "info")
+        let mut child = Command::new(env!("CARGO_BIN_EXE_melorrhagia-mcp"))
+            .env("MELORRHAGIA_CONFIG_DIR", sandbox.config())
+            .env("MELORRHAGIA_CACHE_DIR", sandbox.path("cache"))
+            .env("MELORRHAGIA_MCP_LOG", "info")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -290,7 +290,7 @@ impl Client {
                 "clientInfo": {"name": "studio-mcp-test", "version": "0.0.1"},
             }),
         );
-        assert_eq!(result["serverInfo"]["name"], "featherdaw-mcp");
+        assert_eq!(result["serverInfo"]["name"], "melorrhagia-mcp");
         self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     }
 

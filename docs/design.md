@@ -1,6 +1,6 @@
 # Layout specification
 
-Where things go in the FeatherDAW window and how large they are, for a window of 2000x1125 logical pixels. It covers position, size, order and density. It does not cover color or type: every theme, font and text size stays as it is, and so do the shapes of knobs, faders, steps, meters and glyphs.
+Where things go in the Melorrhagia window and how large they are, for a window of 2000x1125 logical pixels. It covers position, size, order and density. It does not cover color or type: every theme, font and text size stays as it is, and so do the shapes of knobs, faders, steps, meters and glyphs.
 
 The measurements come from a reference screenshot with a compact, dense arrangement. Only its layout is followed. No icon, name, logo or picture is taken from it.
 

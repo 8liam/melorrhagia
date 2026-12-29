@@ -1,4 +1,4 @@
-//! FL automation targets and values in FeatherDAW terms.
+//! FL automation targets and values in Melorrhagia terms.
 
 use studio_core::{
     ChannelAutomation, CurveShape, EFFECT_SWITCH_ON, MixerAutomation, SlotAutomation,
@@ -36,7 +36,7 @@ pub(crate) enum FlTarget {
         owner: FlPluginOwner,
         index: u16,
     },
-    /// Something FeatherDAW cannot automate, named for the warning.
+    /// Something Melorrhagia cannot automate, named for the warning.
     Unsupported(&'static str),
 }
 
@@ -120,7 +120,7 @@ pub(crate) fn control_param(setting: u16) -> Option<ChannelAutomation> {
     }
 }
 
-/// A channel setting's FeatherDAW value from FL's own unit: volume and pan
+/// A channel setting's Melorrhagia value from FL's own unit: volume and pan
 /// 0 to 12800, pitch in cents.
 pub(crate) fn channel_plain(param: ChannelAutomation, raw: f64) -> f64 {
     match param {
@@ -133,7 +133,7 @@ pub(crate) fn channel_plain(param: ChannelAutomation, raw: f64) -> f64 {
     }
 }
 
-/// The FeatherDAW value of an automation clip's level (0 to 1 over the
+/// The Melorrhagia value of an automation clip's level (0 to 1 over the
 /// target's FL range).
 pub(crate) fn clip_plain(target: FlTarget, level: f64) -> Option<f64> {
     let level = level.clamp(0.0, 1.0);
@@ -168,7 +168,7 @@ pub(crate) fn clip_plain(target: FlTarget, level: f64) -> Option<f64> {
     })
 }
 
-/// The FeatherDAW curve of an FL automation point's mode.
+/// The Melorrhagia curve of an FL automation point's mode.
 pub(crate) fn shape(mode: u8) -> CurveShape {
     match mode {
         CURVE_HOLD => CurveShape::Hold,

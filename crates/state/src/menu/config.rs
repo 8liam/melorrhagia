@@ -1,4 +1,4 @@
-//! The main menu in FL Studio's order, limited to what FeatherDAW can do.
+//! The main menu in FL Studio's order, limited to what Melorrhagia can do.
 
 use studio_project::BuiltinTemplate;
 

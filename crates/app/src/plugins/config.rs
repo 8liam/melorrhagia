@@ -11,7 +11,7 @@ pub(super) const BACKGROUND_IDLE_INTERVAL: Duration = Duration::from_millis(250)
 pub(super) const COALESCE: Duration = Duration::from_millis(300);
 /// Launch hook: a processor id whose editor opens on start, on a new
 /// instrument channel or as an effect on insert 1.
-pub(super) const OPEN_PLUGIN_ENV: &str = "FEATHERDAW_OPEN_PLUGIN";
+pub(super) const OPEN_PLUGIN_ENV: &str = "MELORRHAGIA_OPEN_PLUGIN";
 /// Name of a channel the launch hook adds.
 pub(super) const OPEN_PLUGIN_CHANNEL: &str = "Plugin";
 /// Hint when a sandboxed plugin crashes.

@@ -1,6 +1,6 @@
 # FL Studio project import
 
-FeatherDAW opens FL Studio `.flp` files as a new, untitled project. Double-click one in the browser or pick it in File > Open. Dropping it on the browser works too. Save the result as `.osp` to keep it. Over MCP the same step is `import_flp` (see [mcp.md](mcp.md)).
+Melorrhagia opens FL Studio `.flp` files as a new, untitled project. Double-click one in the browser or pick it in File > Open. Dropping it on the browser works too. Save the result as `.osp` to keep it. Over MCP the same step is `import_flp` (see [mcp.md](mcp.md)).
 
 After the import a notification lists what did not carry over, up to eight lines. `import_flp` returns the full list as `warnings`.
 
@@ -8,13 +8,13 @@ The reader lives in `crates/project/src/io/flp`. Event ids follow [PyFLP](https:
 
 ## What carries over
 
-| FL Studio | FeatherDAW |
+| FL Studio | Melorrhagia |
 |---|---|
 | Tempo (coarse and fine, or the FL 11+ tempo), time signature | Song tempo and time signature |
 | Title, genre, artists, comments, creation date | Project name and info; artists become the author |
 | Channel name, color, volume, pan, enabled, mixer insert | Channel settings. Volume 10000 (FL's 78%) is unity gain |
 | Sampler channel and its sample | Sampler channel. The sample is looked for beside the `.flp` (FL's folder structure first, then the file name), then, for FL's factory samples, in an FL Studio install on this computer, then, in the app, in the library folders |
-| FL factory drum samples that are not on this computer | A bundled FeatherDAW sample of the same kind (kick, snare, clap, hat, open hat, ride, crash, rim, tom, shaker, conga), picked by a word in the file name. The warning names it. Other missing factory samples stay missing |
+| FL factory drum samples that are not on this computer | A bundled Melorrhagia sample of the same kind (kick, snare, clap, hat, open hat, ride, crash, rim, tom, shaker, conga), picked by a word in the file name. The warning names it. Other missing factory samples stay missing |
 | Generator channels | The nearest built-in instrument. 3x Osc keeps its settings (below); others start at defaults |
 | Layer channels and their children | Layer channels |
 | Patterns with their names and colors | Patterns. Notes keep position, length, key, velocity, pan, release, mod X/Y, color group, slide and fine pitch |
@@ -88,7 +88,7 @@ Layouts come from PyFLP (Fast Dist, Soft Clipper), from notes in the GPL Lemon S
 
 FL names an automated plugin parameter by its number in the plugin. The reader maps a number only where the plugin saves its parameters in that order, so the saved state's field number is the parameter's number. Ranges come from PyFLP. A clip's level of 0 to 1 spans FL's range, then goes through the same conversion as the saved settings.
 
-| FL plugin | FL parameter | FeatherDAW parameter |
+| FL plugin | FL parameter | Melorrhagia parameter |
 |---|---|---|
 | Fruity Soft Clipper | 0 Threshold (1 to 127) | Threshold, in dB of 128 |
 | Fruity Soft Clipper | 1 Post gain (0 to 160) | Output, in dB of 128 |
@@ -96,16 +96,16 @@ FL names an automated plugin parameter by its number in the plugin. The reader m
 | Fruity Fast Dist | 3 Mix (0 to 128) | Mix |
 | Fruity Fast Dist | 4 Post (0 to 128) | Output, in dB of 128 |
 
-Fast Dist's pre and threshold set one FeatherDAW drive together, so automating either one alone does not map. Every other plugin parameter, VSTs included, is dropped, and the warning names the plugin and the parameter number.
+Fast Dist's pre and threshold set one Melorrhagia drive together, so automating either one alone does not map. Every other plugin parameter, VSTs included, is dropped, and the warning names the plugin and the parameter number.
 
 ## What does not carry over
 
 - Settings of plugins not in the table above, and of every VST.
-- Automation of plugin parameters not in the table above, of instrument (channel) plugins, and of the level of an insert's main output route, which becomes the track's output rather than a send. A send level of FL's full scale imports as unity gain, and a slot's on state switches at half way. An automation clip linked to more than one target follows the first one FeatherDAW can automate, and the warnings name the links it dropped.
-- Tempo automation outside 60 to 180 BPM, the range of FeatherDAW tempo envelopes: it is held at the nearest end.
+- Automation of plugin parameters not in the table above, of instrument (channel) plugins, and of the level of an insert's main output route, which becomes the track's output rather than a send. A send level of FL's full scale imports as unity gain, and a slot's on state switches at half way. An automation clip linked to more than one target follows the first one Melorrhagia can automate, and the warnings name the links it dropped.
+- Tempo automation outside 60 to 180 BPM, the range of Melorrhagia tempo envelopes: it is held at the nearest end.
 - Fine pitch: samplers and built-in instruments play it. Plugins with no built-in stand-in ignore it, and the warnings count those notes.
 - Sampler settings beyond the sample and root key: envelopes, filters, time stretch, loop points.
-- FL inserts above 32 when all 32 FeatherDAW tracks are taken, and more than 10 effects per insert.
+- FL inserts above 32 when all 32 Melorrhagia tracks are taken, and more than 10 effects per insert.
 - Arrangements after the first (FL 20+).
 - Audio clip offsets use the sample's own rate; a missing sample is assumed to be 44.1 kHz.
 - Insert mute and solo, channel swing, channel groups, display filters and window layout.

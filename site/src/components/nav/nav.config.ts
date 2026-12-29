@@ -1,7 +1,7 @@
 import type { Link } from "./nav.types";
 
-export const repo = "https://github.com/8liam/featherdaw";
-export const brand = "FeatherDAW";
+export const repo = "https://github.com/8liam/melorrhagia";
+export const brand = "Melorrhagia";
 export const icon = "/icon.svg";
 export const github = { label: "GitHub", href: repo };
 export const download = { label: "Download", href: "/#download" };

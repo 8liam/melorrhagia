@@ -2,7 +2,7 @@ import type { PageSeo } from "../seo/seo.types";
 
 export const page: PageSeo = {
   path: "/404/",
-  title: "Page not found | FeatherDAW",
+  title: "Page not found | Melorrhagia",
   description: "This page does not exist.",
   hidden: true,
 };

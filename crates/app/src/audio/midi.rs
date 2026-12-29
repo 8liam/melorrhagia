@@ -105,7 +105,7 @@ pub(crate) struct Midir;
 
 impl Backend for Midir {
     fn inputs(&self) -> Option<Vec<Port>> {
-        let input = MidiInput::new("FeatherDAW discovery").ok()?;
+        let input = MidiInput::new("Melorrhagia discovery").ok()?;
         Some(
             input
                 .ports()
@@ -119,22 +119,22 @@ impl Backend for Midir {
     }
 
     fn connect_input(&self, id: &str, mut on_message: OnMessage) -> Option<Box<dyn Any>> {
-        let mut input = MidiInput::new("FeatherDAW").ok()?;
+        let mut input = MidiInput::new("Melorrhagia").ok()?;
         input.ignore(Ignore::All);
         let port = input.ports().into_iter().find(|port| port.id() == id)?;
         let connection = input
-            .connect(&port, "FeatherDAW", move |_, data, _| on_message(data), ())
+            .connect(&port, "Melorrhagia", move |_, data, _| on_message(data), ())
             .ok()?;
         Some(Box::new(connection))
     }
 
     fn connect_output(&self, name: &str) -> Option<SendMessage> {
-        let output = MidiOutput::new("FeatherDAW").ok()?;
+        let output = MidiOutput::new("Melorrhagia").ok()?;
         let port = output
             .ports()
             .into_iter()
             .find(|port| output.port_name(port).is_ok_and(|found| found == name))?;
-        match output.connect(&port, "FeatherDAW feedback") {
+        match output.connect(&port, "Melorrhagia feedback") {
             Ok(mut connection) => Some(Box::new(move |message| connection.send(message).is_ok())),
             Err(error) => {
                 tracing::debug!(%error, "MIDI output not opened");

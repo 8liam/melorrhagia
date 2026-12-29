@@ -4,7 +4,7 @@ export const mcpSection = {
   id: "mcp",
   headline: "Your AI client can work in the project too.",
   intro:
-    "FeatherDAW has its own MCP server. Claude Code, Claude Desktop or another MCP client can write notes, add channels with your samples, arrange clips, mix, automate and render.",
+    "Melorrhagia has its own MCP server. Claude Code, Claude Desktop or another MCP client can write notes, add channels with your samples, arrange clips, mix, automate and render.",
 };
 
 export const setup = {
@@ -19,10 +19,10 @@ export const setup = {
       title: "Register it with Claude Code.",
       name: "register",
       command:
-        "claude mcp add featherdaw -- /path/to/featherdaw/target/release/featherdaw-mcp",
+        "claude mcp add melorrhagia -- /path/to/melorrhagia/target/release/melorrhagia-mcp",
     },
   ] satisfies SetupStep[],
-  note: "Add a sample folder in the FeatherDAW browser before the first session. Paths outside your library folders are refused.",
+  note: "Add a sample folder in the Melorrhagia browser before the first session. Paths outside your library folders are refused.",
   more: "Read the MCP guide",
 };
 

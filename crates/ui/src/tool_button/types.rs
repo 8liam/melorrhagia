@@ -15,7 +15,7 @@ pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub enum ToolGlyph {
     /// A Lucide icon from the asset bundle.
     Lucide(IconName),
-    /// A FeatherDAW glyph.
+    /// A Melorrhagia glyph.
     Fl(FlIcon),
 }
 

@@ -1,4 +1,4 @@
-//! Loads the clack example plugins when `FEATHERDAW_TEST_PLUGINS` points at
+//! Loads the clack example plugins when `MELORRHAGIA_TEST_PLUGINS` points at
 //! a folder holding them. Skipped otherwise.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test")]
@@ -16,14 +16,14 @@ const SETUP: ProcessSetup = ProcessSetup {
 };
 
 fn plugins() -> Option<Vec<PathBuf>> {
-    let dir = PathBuf::from(std::env::var_os("FEATHERDAW_TEST_PLUGINS")?);
+    let dir = PathBuf::from(std::env::var_os("MELORRHAGIA_TEST_PLUGINS")?);
     Some(find_plugins(&[dir]))
 }
 
 #[test]
 fn scans_and_renders() {
     let Some(files) = plugins() else {
-        eprintln!("FEATHERDAW_TEST_PLUGINS not set, skipped");
+        eprintln!("MELORRHAGIA_TEST_PLUGINS not set, skipped");
         return;
     };
     for file in files {

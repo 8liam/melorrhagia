@@ -1,4 +1,4 @@
-//! The scan child: `featherdaw --scan-plugin <format> <path> <out>`.
+//! The scan child: `melorrhagia --scan-plugin <format> <path> <out>`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

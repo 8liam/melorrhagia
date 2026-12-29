@@ -15,7 +15,7 @@
 //! reaches a GPU, so presenting is not counted.
 //!
 //! Run in release:
-//! `cargo test -p featherdaw --release frame_bench -- --ignored --nocapture`
+//! `cargo test -p melorrhagia --release frame_bench -- --ignored --nocapture`
 //! Set `FRAME_BENCH_PHASE=play` to run one phase.
 
 use std::path::PathBuf;

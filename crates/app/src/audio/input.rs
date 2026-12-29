@@ -179,7 +179,7 @@ impl InputCapture {
         let origin = Arc::new(OnceLock::new());
         let start = origin.clone();
         let writer = thread::Builder::new()
-            .name("FeatherDAW WAV capture".into())
+            .name("Melorrhagia WAV capture".into())
             .spawn(move || write_take(path, spec, consumer, &start, &failed))?;
         Ok(Self {
             stream: Some(attempted),
@@ -207,7 +207,7 @@ impl InputCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let writer = thread::Builder::new()
-            .name("FeatherDAW print capture".into())
+            .name("Melorrhagia print capture".into())
             .spawn(move || write_print(path, spec, reader, &stopped))?;
         Ok((
             Self {
