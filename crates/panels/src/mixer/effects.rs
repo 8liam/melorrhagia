@@ -407,7 +407,6 @@ impl Render for DraggedSlot {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme(cx).colors;
         div()
-            .font_family(studio_ui::HAND)
             .px_2()
             .py_1()
             .rounded(px(studio_ui::CONTROL_CORNER))

@@ -334,7 +334,6 @@ impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme(cx).colors;
         div()
-            .font_family(studio_ui::HAND)
             .text_size(px(12.))
             .px(px(PADDING))
             .bg(colors.panel_header)
