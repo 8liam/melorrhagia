@@ -40,7 +40,7 @@ It would also have to be downloaded, since only the sources of `std` come with t
 
 ## Differences from the Rust side
 
-- flacenc makes 24 bit files about 160 times too large: 475 MB for 20 seconds of music, where this package writes 3.0 MB. symphonia loses one frame of 4096 samples of that file. This package reads all of it.
+- At 24 bits flacenc can blow up a single frame to hundreds of megabytes. One second of the test music takes 471 MB, where this package writes 160 KB. symphonia loses that frame of 4096 samples. This package reads all of it.
 - symphonia gets stereo files of 32 bits wrong, where the difference of the channels needs 33 bits. ffmpeg and this package agree on them.
 
 ## Sources
