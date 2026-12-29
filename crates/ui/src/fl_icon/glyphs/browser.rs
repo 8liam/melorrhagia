@@ -42,32 +42,27 @@ pub(super) const FOLDER_OPEN: &[Shape] = &[
 
 pub(super) const FILE: &[Shape] = &[PAGE, PAGE_FOLD];
 
-pub(super) const PRESET: &[Shape] = &[
-    PAGE,
-    PAGE_FOLD,
-    Shape::Circle([8.0, 9.5], 2.25, Ink::Stroke),
-    Shape::Line(&[[8.0, 9.5], [8.0, 7.25]]),
-];
+pub(super) const PRESET: &[Shape] = &[PAGE, PAGE_FOLD, Shape::Circle([8.0, 9.75], 2.25, Ink::Fill)];
 
 pub(super) const PROJECT_FILE: &[Shape] = &[
     PAGE,
     PAGE_FOLD,
-    Shape::Rect([5.5, 7.0], [9.0, 8.5], Ink::Fill),
-    Shape::Rect([7.0, 10.5], [10.5, 12.0], Ink::Fill),
+    Shape::Line(&[[6.0, 7.75], [8.5, 7.75]]),
+    Shape::Line(&[[7.5, 11.0], [10.0, 11.0]]),
 ];
 
 pub(super) const FOLDER_PLUS: &[Shape] = &[
     Shape::Polygon(
         &[
-            [1., 13.],
-            [1., 3.],
-            [6., 3.],
-            [8., 5.],
-            [15., 5.],
-            [15., 13.],
+            [1.0, 13.75],
+            [1.0, 2.25],
+            [5.5, 2.25],
+            [7.0, 4.0],
+            [15.0, 4.0],
+            [15.0, 13.75],
         ],
         Ink::Stroke,
     ),
-    Shape::Line(&[[8., 7.], [8., 11.]]),
-    Shape::Line(&[[6., 9.], [10., 9.]]),
+    Shape::Line(&[[9.5, 6.25], [9.5, 11.75]]),
+    Shape::Line(&[[6.75, 9.0], [12.25, 9.0]]),
 ];
