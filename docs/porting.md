@@ -329,6 +329,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Processor | Rust, ns per frame | Blood | Blood / Rust | Slowest other settings |
 |---|---:|---:|---:|---|
 | Bass Drum, struck | 9.2 | 6.0 | 0.65 | 0.94, low |
+| Bellwood, four struck | 37.2 | 25.4 | 0.68 | 0.90, low |
 | Chorus | 12.4 | 11.3 | 0.91 | 1.00, low |
 | Compressor | 5.4 | 6.0 | 1.11 | 1.12, low |
 | Convolver | 48.9 | 52.3 | 1.07 | 1.26, low |
@@ -338,6 +339,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Descant | 228.5 | 223.3 | 0.98 | 1.01, high |
 | Distortion | 28.0 | 24.5 | 0.87 | 1.08, mixed |
 | Doubler | 11.3 | 10.5 | 0.94 | 0.93, low |
+| Drawbar, four notes | 63.1 | 41.8 | 0.66 | 0.66, mixed |
 | Drum Pads, four struck | 13.1 | 10.7 | 0.82 | 0.54, low |
 | Drum Synth, four struck | 22.9 | 21.0 | 0.92 | 0.93, low |
 | Ducker | 6.5 | 2.9 | 0.45 | 1.06, high |
@@ -368,6 +370,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Sampler, four struck | 12.1 | 13.2 | 1.09 | 1.00, high |
 | Shift | 9.3 | 10.0 | 1.07 | 0.98, mixed |
 | Shimmer | 66.8 | 66.4 | 0.99 | 0.92, high |
+| Slackline | 18.3 | 4.7 | 0.26 | 0.27, high |
 | Soft Clipper | 18.8 | 16.2 | 0.86 | 1.15, mixed |
 | Spectrum, Visualizer | 3.1 | 2.0 | 0.63 | 0.63, high |
 | Spring | 154.4 | 155.4 | 1.01 | 1.01, low |
@@ -378,6 +381,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Tape | 35.0 | 23.9 | 0.68 | 0.70, low |
 | Thump, struck | 12.7 | 10.2 | 0.80 | 1.14, low |
 | Tideline | 10.9 | 2.1 | 0.19 | 0.62, eight bands that all move |
+| Tines, four struck | 95.5 | 75.9 | 0.79 | 0.81, high |
 | Transient | 10.0 | 9.1 | 0.91 | 0.90, low |
 | Tremolo | 7.3 | 5.2 | 0.70 | 0.88, low |
 | Tri Osc, four notes | 57.2 | 60.8 | 1.06 | 0.88, low |
@@ -523,6 +527,7 @@ Results so far:
 | Processor | Null test, worst case |
 |---|---|
 | Chorus | -98.4 dBFS, from `sinf` in the low-frequency oscillator |
+| Bellwood | -216.7 dBFS, from `sin`, `cos` and `pow` in 64 bits |
 | Compressor | -144.5 dBFS, from `pow(10, x)` |
 | Convolver | -128.9 dBFS, from the `f32` transform of `realfft`; `dsp.Fft` counts in `f64` |
 | Crusher | bit equal |
@@ -531,6 +536,7 @@ Results so far:
 | Descant | -77.4 dBFS at a peak of 22, from the `f32` transform of `realfft` in the formant warp |
 | Distortion | -121.6 dBFS, from `tanh` |
 | Doubler | -96.4 dBFS, from `sinf` in the low-frequency oscillators |
+| Drawbar | bit equal, except one frame at -180.6 dBFS |
 | Ducker | -162.6 dBFS, from `powf` in the curve |
 | Dust Deck | -98.2 dBFS at a peak of 3.6, from `sinf` in the wow, which moves the read position, and `tanhf` |
 | Equalizer | bit equal |
@@ -562,6 +568,7 @@ Results so far:
 | Sampler | bit equal |
 | Shift | bit equal at rest, -77.4 dBFS with everything moving, 23 samples, from `powf`, `exp2f` and `cosf` |
 | Shimmer | -124.8 dBFS, from `tanh` |
+| Slackline | bit equal |
 | Soft Clipper | -126.4 dBFS, from `tanh` |
 | Spectrum, Visualizer | bit equal |
 | Spring | bit equal |
@@ -572,6 +579,7 @@ Results so far:
 | Tape | -102.4 dBFS at a peak of 25.2, from `tanh` and `sinf` |
 | Thump | bit equal |
 | Tideline | bit equal in natural phase, -162.6 dBFS while it moves, from `sin_cos` and `pow(10, x)`; in linear phase -79.5 dBFS at a peak of 48.8, from the `f32` transform of `realfft` |
+| Tines | -162.6 dBFS, from `kit.Fast.tanh`, a polynomial in Rust and a table in Blood |
 | Transient | -126.4 dBFS, from `pow(10, x)` |
 | Tremolo | bit equal |
 | Tri Osc | bit equal |
@@ -592,6 +600,8 @@ Five kinds of edit are not in the random list: the three of take groups, the pan
 Aim for bit equality. When a case is not equal, find the first frame that differs and the function behind it before you accept it. Accepted reasons are the maths functions above. A wrong order of operations, a missed `f32` rounding or an event one frame late are not.
 
 With `realfft` planned in `f64` in the Rust code Filament is bit equal, and so is the filter with its four functions rounded from 64 bits. The seven families of B13 are bit equal in every case with `sinf`, `cosf`, `tanhf`, `powf`, `exp2f` and `log10f` rounded that way.
+
+Bellwood, Drawbar and Tines call their functions in 64 bits, so a difference only shows where an `f32` rounds the other way. With Blood's answers for `sin`, `cos` and `pow` fed into the Rust program, Bellwood is bit equal in all but one frame of `mixed`, at -307.1 dBFS. With the library's `tanh` in Rust's `Fast`, Tines falls to -270.9 dBFS. Drawbar keeps its one frame in both tests. With its output magnified by 2^24, everything else agrees but for that sample and the one after it, and a drift of 1e-14 with faint settings: a sample rounds the other way on its way into a delay line of `f32`.
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
@@ -744,6 +754,16 @@ Grain Cloud starts with the sound of the sampler and takes it with `plugin.sampl
 
 Two things differ from Rust. The sampler's default sound is compiled into the Rust program. Blood has no way to embed a file, so an empty state names `pack:/Instruments/Synth/Lead - Soft [A3].wav`, and the sampler cannot be made without the packs. And pads that play the same file share one copy, where Rust decodes it for every layer. Two processors with the same file each hold a copy, as in Rust: `std.sync.Shared` is linear and would make every type around a processor linear too.
 
+### A curve drawn while the song plays
+
+Rust's Slackline shares its curves with the editor through a sequence lock for each slot. In Blood the processor owns them, and a change travels as a value:
+
+1. The editor keeps the `plugin.slackline.SlacklineBank` it draws in. After an edit, `old.changes_to(new)` returns one `CurveChange` for each slot that differs. This allocates, so it belongs on the UI thread.
+2. The host sends each `CurveChange` to the audio thread, which calls `Slackline.redraw(change)`. That does not touch the heap, keeps what was recorded and fades to the new curve.
+3. `SlacklineBank.blob()` is the state to save.
+
+No host does step 2 yet. Until one does, making the processor again also works, but it forgets what it recorded.
+
 ## Build time
 
 Measured on an Apple M6 with 12 cores that other builds were using too, `blood` 0.0.26, 50,642 lines of Blood and 505 tests (before the rest of the plugin kit was merged), with a new store (`--db`) for the cold runs.
@@ -847,6 +867,10 @@ The tests that touch files or devices run every time, which is most of the last 
 - A parameter that takes a closure with captures is written `f: T -> bool`. `f: fn(T) -> bool` takes only one that captures nothing.
 - The library for `DYLD_INSERT_LIBRARIES` also changes the input that the Rust program writes. Compare Blood with the goldens in that same folder, never with those of the plain run.
 - A processor with a transform is slow in a debug build. When a test over the whole catalog or a whole song nears the limit of 30 s, split its cases over more tests, which run side by side.
+- Work out a resting point with the function the loop uses. The Drawbar took `tanh(bias)` from the library and the curve from `kit.fast_tanh`, and silence came out as 2.8e-18 in place of 0.
+- Read which signal a loop over filter states takes. `for state in split { state += (x - state) * c }` in Rust runs two filters beside each other on the same `x`. Two poles in a row write `x = state` as well. The rotary speaker of the Drawbar was off by -24 dBFS over this.
+- A default case can hide a processor. Slackline's first slots change nothing, so its goldens `drawn` and `keys` in `players.rs` give it curves and keys of their own.
+- LLVM works out a function of a constant while it compiles, so a library that answers for `tanh` never sees `BIAS.tanh()`.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate
