@@ -1,0 +1,281 @@
+/// The carrier oscillators: one band-limited saw, pulse or supersaw, and
+/// the polyphonic pool that plays the notes routed to the vocoder in MIDI
+/// mode. Voices live in a fixed array, so no note allocates.
+namespace plugin.vocoder
+
+/// The pitched wave an oscillator plays.
+@derive(Copy, Eq)
+enum Wave {
+    Saw,
+    Pulse,
+    Supersaw,
+}
+
+/// Frequency ratio of each supersaw saw for `detune` (0 to 1).
+fn spread(detune: f64) -> [f64; 5] {
+    let ratios = [1.0f64; 5]
+    for saw in 0..SUPERSAW_SAWS {
+        let cents = SUPERSAW_SPREAD[saw] * detune * SUPERSAW_CENTS
+        ratios[saw] = dsp.exp2(cents / dsp.CENTS_PER_SEMITONE / dsp.SEMITONES_PER_OCTAVE)
+    }
+    ratios
+}
+
+/// Frequency of `pitch` in fractional MIDI keys.
+fn hertz(pitch: f64) -> f64 { A4_HZ * kit.ratio(pitch - A4_NOTE) }
+
+/// The polyBLEP correction for a step at phase 0, `dt` per frame.
+@inline(always)
+priv fn blep(phase: f64, dt: f64) -> f64 {
+    if phase < dt {
+        let t = phase / dt
+        2.0 * t - t * t - 1.0
+    } else if phase > 1.0 - dt {
+        let t = (phase - 1.0) / dt
+        t * t + 2.0 * t + 1.0
+    } else {
+        0.0
+    }
+}
+
+@inline(always)
+priv fn saw(phase: f64, dt: f64) -> f64 { 2.0 * phase - 1.0 - blep(phase, dt) }
+
+/// `phase` moved on by `dt`, back into 0 to 1. Both are positive and below 1.
+@inline(always)
+priv fn wrapped(phase: f64, dt: f64) -> f64 {
+    let next = phase + dt
+    if next >= 1.0 { next - 1.0 } else { next }
+}
+
+/// One oscillator. Saw and pulse use the first phase; the supersaw all.
+@derive(Copy)
+struct Osc {
+    phases: [f64; 5]
+    /// Cycles per frame of the centre saw.
+    step: f64
+}
+
+fn Osc.new() -> Osc { Osc { phases: SUPERSAW_PHASES, step: 0.0 } }
+
+/// Plays `hz` at `rate`, at most at Nyquist.
+fn Osc.tune(mut osc: Osc, hz: f64, rate: f64) { osc.step = (hz / rate).min(0.5) }
+
+/// Back to the start phases.
+fn Osc.restart(mut osc: Osc) { osc.phases = SUPERSAW_PHASES }
+
+@inline(always)
+fn Osc.next(mut osc: Osc, wave: Wave, ratios: [f64; 5]) -> f64 {
+    let dt = osc.step
+    let phase = osc.phases[0]
+    match wave {
+        .Saw => {
+            osc.phases[0] = wrapped(phase, dt)
+            saw(phase, dt)
+        }
+        .Pulse => {
+            osc.phases[0] = wrapped(phase, dt)
+            (if phase < 0.5 { 1.0 } else { -1.0 }) + blep(phase, dt) - blep(wrapped(phase, 0.5), dt)
+        }
+        .Supersaw => {
+            let sum = 0.0f64
+            for i in 0..SUPERSAW_SAWS {
+                let step = (dt * ratios[i]).min(0.5)
+                sum += saw(osc.phases[i], step)
+                osc.phases[i] = wrapped(osc.phases[i], step)
+            }
+            // Unrelated saws add by power: this keeps one saw's level.
+            sum / SUPERSAW_SAWS.to_f64().sqrt()
+        }
+    }
+}
+
+/// One MIDI voice.
+@derive(Copy)
+struct Voice {
+    osc: Osc
+    /// The key holding the voice, or `None` once released.
+    key: Option<u8> = .None
+    /// Semitones above the key, from the chord setting.
+    offset: f64 = 0.0
+    /// Pitch now and the pitch it glides to, in fractional MIDI keys.
+    pitch: f64 = 0.0
+    target: f64 = 0.0
+    /// Keys per frame while gliding, and frames of glide left.
+    glide_step: f64 = 0.0
+    glide_left: u32 = 0
+    /// Envelope level, 0 when the voice is free.
+    level: f32 = 0.0
+    /// When the voice started, for stealing and slides.
+    age: u64 = 0
+}
+
+@inline(always)
+priv fn Voice.is_held(voice: Voice) -> bool { !(voice.key is .None) }
+
+@inline(always)
+priv fn Voice.is_free(voice: Voice) -> bool { !voice.is_held() && voice.level == 0.0 }
+
+priv fn Voice.glide_to(mut voice: Voice, target: f64, frames: u32) {
+    voice.target = target
+    voice.glide_left = frames
+    if frames == 0 { voice.pitch = target } else { voice.glide_step = (target - voice.pitch) / frames.to_f64() }
+}
+
+/// Envelope and glide settings of the pool.
+@derive(Copy)
+struct PoolTiming {
+    rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    attack_coef: f32 = 0.0
+    release_coef: f32 = 0.0
+    /// Glide from the last note to a new one, in frames; 0 is off.
+    glide_frames: u32 = 0
+}
+
+/// The voices that play the notes routed to the vocoder.
+struct NotePool {
+    voices: [Voice; 8]
+    clock: u64 = 0
+    /// Pitch of the newest note on, where a glide starts.
+    last: Option<f64> = .None
+    /// Pitch bend in semitones.
+    bend: f64 = 0.0
+}
+
+fn NotePool.new() -> NotePool { NotePool { voices: [Voice { osc: Osc.new() }; 8] } }
+
+/// Silences every voice at once and forgets the last note.
+fn NotePool.clear(mut pool: NotePool) {
+    pool.voices = [Voice { osc: Osc.new() }; 8]
+    pool.last = .None
+    pool.bend = 0.0
+}
+
+/// Releases every voice.
+fn NotePool.release_all(mut pool: NotePool) {
+    for i in 0..MIDI_VOICES { pool.voices[i].key = .None }
+}
+
+fn NotePool.release(mut pool: NotePool, key: u8) {
+    for i in 0..MIDI_VOICES {
+        if pool.voices[i].key == .Some(key) { pool.voices[i].key = .None }
+    }
+}
+
+/// Bends every voice, `value` from -1 to 1.
+fn NotePool.set_bend(mut pool: NotePool, value: f32) {
+    pool.bend = value.clamp(-1.0, 1.0).to_f64() * BEND_SEMITONES
+}
+
+/// Starts `note`, one voice for each note of `chord`.
+fn NotePool.press(mut pool: NotePool, note: plugin.NoteEvent, chord: Chord, timing: PoolTiming) {
+    let base = note.pitch()
+    if note.glide is .Slide { frames } {
+        if pool.slide(base, frames) {
+            pool.last = .Some(base)
+            return
+        }
+    }
+    let age = pool.clock
+    pool.clock += 1
+    for i in 0..chord.notes {
+        let offset = chord.offsets[i]
+        let index = pool.pick(note.key, offset)
+        let voice = pool.voices[index]
+        let target = base + offset
+        let (start, frames) = (target, 0u32)
+        if note.glide is .Portamento { from, frames: length } {
+            start = from.to_f64() + offset
+            frames = length
+        } else if pool.last is .Some(last) {
+            if timing.glide_frames > 0 {
+                start = last + offset
+                frames = timing.glide_frames
+            }
+        }
+        if voice.is_free() { voice.osc.restart() }
+        voice.key = .Some(note.key)
+        voice.offset = offset
+        voice.age = age
+        voice.pitch = start
+        voice.glide_to(target, frames)
+        voice.osc.tune(hertz(voice.pitch + pool.bend), timing.rate)
+        pool.voices[index] = voice
+    }
+    pool.last = .Some(base)
+}
+
+/// Bends the newest held note's voices to `base`. False when nothing is
+/// held.
+priv fn NotePool.slide(mut pool: NotePool, base: f64, frames: u32) -> bool {
+    let newest: Option<u64> = .None
+    for voice in pool.voices {
+        if voice.is_held() && voice.age >= (newest ?? 0) { newest = .Some(voice.age) }
+    }
+    if newest is .None { return false }
+    for i in 0..MIDI_VOICES {
+        let voice = pool.voices[i]
+        if voice.is_held() && newest == .Some(voice.age) {
+            pool.voices[i].glide_to(base + voice.offset, frames)
+        }
+    }
+    true
+}
+
+/// The voice for `key` at `offset`: the one it already holds, a free
+/// one, the quietest released one, or else the oldest.
+priv fn NotePool.pick(pool: NotePool, key: u8, offset: f64) -> u64 {
+    for i in 0..MIDI_VOICES {
+        if pool.voices[i].key == .Some(key) && pool.voices[i].offset == offset { return i }
+    }
+    for i in 0..MIDI_VOICES {
+        if pool.voices[i].is_free() { return i }
+    }
+    let quietest: Option<u64> = .None
+    let oldest = 0u64
+    for i in 0..MIDI_VOICES {
+        let voice = pool.voices[i]
+        if voice.age < pool.voices[oldest].age { oldest = i }
+        if voice.is_held() { continue }
+        if quietest is .Some(at) {
+            if voice.level >= pool.voices[at].level { continue }
+        }
+        quietest = .Some(i)
+    }
+    quietest ?? oldest
+}
+
+/// Retunes every voice, after a rate or bend change.
+fn NotePool.retune(mut pool: NotePool, rate: f64) {
+    for i in 0..MIDI_VOICES { pool.voices[i].osc.tune(hertz(pool.voices[i].pitch + pool.bend), rate) }
+}
+
+/// The next frame of every sounding voice, and how open the voices are
+/// together (0 to 1), for gating noise.
+fn NotePool.next(mut pool: NotePool, wave: Wave, ratios: [f64; 5], timing: PoolTiming) -> (f64, f32) {
+    let (sum, open) = (0.0f64, 0.0f32)
+    for i in 0..MIDI_VOICES {
+        let held = pool.voices[i].is_held()
+        if pool.voices[i].is_free() { continue }
+        let (goal, coef): (f32, f32) = if held { (1.0, timing.attack_coef) } else { (0.0, timing.release_coef) }
+        let level = dsp.flush_denormal(goal + coef * (pool.voices[i].level - goal))
+        if !held && level < VOICE_SILENT {
+            pool.voices[i].level = 0.0
+            continue
+        }
+        pool.voices[i].level = level
+        if pool.voices[i].glide_left > 0 {
+            pool.voices[i].glide_left -= 1
+            pool.voices[i].pitch = if pool.voices[i].glide_left == 0 {
+                pool.voices[i].target
+            } else {
+                pool.voices[i].pitch + pool.voices[i].glide_step
+            }
+            pool.voices[i].osc.tune(hertz(pool.voices[i].pitch + pool.bend), timing.rate)
+        }
+        sum += pool.voices[i].osc.next(wave, ratios) * level.to_f64()
+        open += level
+    }
+    // Held notes add by power, like a chord on a synth.
+    (sum / open.max(1.0).to_f64().sqrt(), open.min(1.0))
+}

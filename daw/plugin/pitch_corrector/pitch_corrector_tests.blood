@@ -1,0 +1,283 @@
+/// Tests of the pitch corrector.
+namespace plugin.pitch_corrector
+
+const SECOND: u64 = 48_000
+/// Scale indices in `SCALES`.
+const CHROMATIC: f64 = 0.0
+const MAJOR: f64 = 1.0
+const DORIAN: u64 = 7
+const LOCRIAN: u64 = 11
+const CUSTOM: f64 = 12.0
+/// Key indices.
+const C: f64 = 0.0
+const D: f64 = 2.0
+const A: f64 = 9.0
+/// Range index of the soprano preset.
+const SOPRANO: f64 = 4.0
+/// Most frames low latency mode may delay the signal at 48 kHz: 10 ms.
+const LOW_LATENCY_BUDGET: u32 = 480
+/// How close a corrected tone must land, in cents.
+const TOLERANCE: f64 = 3.0
+
+/// `frequency` moved by `cents`.
+priv fn detune(frequency: f64, cents: f64) -> f64 { frequency * (cents / 1200.0).exp2() }
+
+/// The output of a fresh corrector set up by `saved`, fed a sine.
+priv fn corrected(saved: [(u32, f64)], frequency: f64, frames: u64) -> Vec<f32> {
+    let rig = testkit.Rig.with_state(new(), params(), saved)
+    rig.mono(testkit.sine(frequency.to_f32(), 0.5, frames))
+}
+
+priv fn upwards(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// The median pitch a YIN detector hears in `samples`. Between the shifter's crossfades the tone
+/// sits exactly on its pitch; the median skips the short crossfades.
+priv fn pitch_of(samples: [f32]) -> f64 {
+    let detector = dsp.PitchDetector.new()
+    detector.allocate(SECOND.to_f64(), DETECT_HOP)
+    let found: Vec<f64> = []
+    for sample in samples {
+        if detector.push(sample) {
+            if detector.latest() is .Some(pitch) { found.push(pitch.frequency) }
+        }
+    }
+    assert found.len() > 0
+    found.sort_by(upwards)
+    found[found.len() / 2]
+}
+
+/// The mean frequency of `samples` from its rising zero crossings.
+priv fn mean_frequency(samples: [f32]) -> f64 {
+    let (first, last, count) = (0.0f64, 0.0f64, 0u64)
+    for frame in 1..samples.len() {
+        let (a, b) = (samples[frame - 1], samples[frame])
+        if a < 0.0 && b >= 0.0 {
+            last = (frame - 1).to_f64() + (a / (a - b)).to_f64()
+            if count == 0 { first = last }
+            count += 1
+        }
+    }
+    assert count > 2
+    (count - 1).to_f64() * SECOND.to_f64() / (last - first)
+}
+
+/// Whether `samples` holds a tone within `TOLERANCE` of `want`.
+priv fn lands_on(samples: [f32], want: f64) -> bool { testkit.cents(pitch_of(samples), want).abs() < TOLERANCE }
+
+/// The largest difference between `input` and `output` read `latency` frames later.
+priv fn far_from(input: [f32], output: [f32], latency: u64) -> f32 {
+    let most = 0.0f32
+    for frame in 0..output.len() - latency { most = most.max((input[frame] - output[latency + frame]).abs()) }
+    most
+}
+
+test "snaps a detuned sine to the nearest note" {
+    for keep in [0.0f64, 1.0] {
+        let output = corrected([(SCALE, CHROMATIC), (SPEED, 0.0), (KEEP_FORMANTS, keep)], detune(440.0, 30.0), SECOND)
+        assert lands_on(output[SECOND / 2..], 440.0)
+    }
+}
+
+test "the scale picks the note" {
+    // C#4 + 10 cents is nearer D4 than C4 and C# is not in C major.
+    let input = detune(277.18, 10.0)
+    let output = corrected([(KEY, C), (SCALE, MAJOR), (SPEED, 0.0)], input, SECOND)
+    assert lands_on(output[SECOND / 2..], 293.66)
+    // In D major (C# allowed) the same input lands on C#4.
+    let allowed = corrected([(KEY, D), (SCALE, MAJOR), (SPEED, 0.0)], input, SECOND)
+    assert lands_on(allowed[SECOND / 2..], 277.18)
+}
+
+test "a slow speed takes time to arrive" {
+    let output = corrected([(SPEED, 400.0), (KEEP_FORMANTS, 0.0)], detune(440.0, 40.0), SECOND * 2)
+    assert testkit.cents(pitch_of(output[..SECOND / 4]), 440.0) > 15.0
+    assert lands_on(output[SECOND * 3 / 2..], 440.0)
+}
+
+test "zero mix passes the dry signal after the latency" {
+    let rig = testkit.Rig.with_state(new(), params(), [(MIX, 0.0)])
+    let input = testkit.sine(300.0, 0.5, SECOND / 2)
+    assert far_from(input, rig.mono(input), rig.latency().to_u64()) < 1.0e-6
+}
+
+test "the latency follows the formant switch" {
+    let rig = testkit.Rig.new(new(), params())
+    let with = rig.latency()
+    rig.change(KEEP_FORMANTS, 0.0)
+    assert rig.latency().to_u64() == SECOND * 40 / 1000 / 2
+    assert with > rig.latency()
+}
+
+test "live changes do not allocate and stay finite" {
+    let rig = testkit.Rig.new(new(), params())
+    assert testkit.is_finite(rig.mono(testkit.sweep(100.0, 800.0, 0.5, SECOND / 2)))
+    rig.change(KEY, 7.0)
+    rig.change(SCALE, 6.0)
+    rig.change(HUMANIZE, 1.0)
+    rig.change(KEEP_FORMANTS, 0.0)
+    rig.change(SPEED, 0.0)
+    rig.change(LOW_LATENCY, 1.0)
+    rig.change(RANGE, 3.0)
+    rig.change(SCALE, CUSTOM)
+    rig.change(NOTE_FIRST + 4, 0.0)
+    let second = rig.mono(testkit.sweep(800.0, 100.0, 0.5, SECOND / 2))
+    assert testkit.is_finite(second)
+    assert testkit.peak(second) < 1.5
+}
+
+test "pulls 450 Hz to A440 in A major" {
+    for low in [0.0f64, 1.0] {
+        for keep in [0.0f64, 1.0] {
+            let output = corrected(
+                [(KEY, A), (SCALE, MAJOR), (SPEED, 0.0), (LOW_LATENCY, low), (KEEP_FORMANTS, keep)],
+                450.0,
+                SECOND,
+            )
+            // The mean frequency counts any phase slip at the crossfades.
+            assert testkit.cents(mean_frequency(output[SECOND / 2..]), 440.0).abs() < TOLERANCE
+        }
+    }
+}
+
+test "modes and the custom scale choose the notes" {
+    let none = [false; 12]
+    let dorian = scale_mask(2, DORIAN, none)
+    // D dorian is the white keys.
+    let white = [true, false, true, false, true, true, false, true, false, true, false, true]
+    assert (dorian == white)
+    // B locrian is the white keys too.
+    assert (scale_mask(11, LOCRIAN, none) == white)
+    let notes = [false; 12]
+    notes[4] = true
+    assert (scale_mask(2, CUSTOM_SCALE, notes) == notes)
+    assert SCALES[CUSTOM_SCALE].label == "Custom"
+}
+
+/// The custom scale with only pitch class `class` on, or none past 11, and no glide.
+priv fn only(class: u64) -> Vec<(u32, f64)> {
+    let saved: Vec<(u32, f64)> = [(SCALE, CUSTOM), (SPEED, 0.0), (KEEP_FORMANTS, 0.0)]
+    for note in 0..dsp.PITCH_CLASSES {
+        saved.push((NOTE_FIRST + note.to_u32(), if note == class { 1.0 } else { 0.0 }))
+    }
+    saved
+}
+
+test "the custom scale snaps to the enabled notes only" {
+    // Only G is on: A4 + 30 cents lands on G4, two semitones down.
+    let output = corrected(only(7), detune(440.0, 30.0), SECOND)
+    assert lands_on(output[SECOND / 2..], 392.0)
+}
+
+test "no enabled note passes the pitch through" {
+    let input = detune(440.0, 30.0)
+    let output = corrected(only(dsp.PITCH_CLASSES), input, SECOND)
+    assert lands_on(output[SECOND / 2..], input)
+}
+
+test "low latency mode stays under ten milliseconds" {
+    let rig = testkit.Rig.new(new(), params())
+    assert rig.latency() == 3008
+    rig.change(LOW_LATENCY, 1.0)
+    // Half an 8 ms window plus a 256-frame formant frame, against 20 ms plus 2048 frames.
+    assert rig.latency() == 448
+    assert rig.latency() < LOW_LATENCY_BUDGET
+    rig.change(KEEP_FORMANTS, 0.0)
+    assert rig.latency() < 448
+    // The reported latency is the real one: a zero mix is the dry signal exactly that late.
+    rig.set(KEEP_FORMANTS, 1.0)
+    rig.set(MIX, 0.0)
+    assert rig.latency() == 448
+    let input = testkit.sine(300.0, 0.5, SECOND / 4)
+    assert far_from(input, rig.mono(input), 448) < 1.0e-6
+}
+
+test "a voice range ignores pitches below it" {
+    // A 110 Hz tone under the soprano range is not corrected toward A2.
+    let output = corrected([(RANGE, SOPRANO), (SPEED, 0.0), (KEEP_FORMANTS, 0.0)], detune(110.0, 30.0), SECOND)
+    assert testkit.cents(pitch_of(output[SECOND / 2..]), 110.0).abs() > 15.0
+}
+
+/// The readout after feeding `input` through a fresh corrector.
+priv fn reading_after(changes: [(u32, f64)], input: [f32]) -> Option<plugin.CorrectionReading> {
+    let rig = testkit.Rig.new(new(), params())
+    for (id, value) in changes { rig.change(id, value) }
+    let _ = rig.mono(input)
+    if rig.live().readout is .Some(.Correction(reading)) { return reading }
+    // A corrector always reports a correction.
+    assert false
+    .None
+}
+
+test "reports the heard pitch and the target note" {
+    let changes: Vec<(u32, f64)> = [(KEY, A), (SCALE, MAJOR), (SPEED, 0.0)]
+    let reading = reading_after(changes, testkit.sine(450.0, 0.5, SECOND / 2))
+    assert !(reading is .None)
+    if reading is .Some(found) {
+        assert found.input.key == 69
+        assert (found.input.cents - 38.9).abs() < 2.0
+        assert found.target == 69
+        assert (found.shift_cents + 38.9).abs() < 2.0
+    }
+    assert reading_after([], testkit.silence(SECOND / 2)) is .None
+}
+
+/// MIDI target mode and the pass-through fallback as parameter values.
+const MIDI: f64 = 1.0
+const PASS: f64 = 1.0
+/// MIDI keys of A4 and C5.
+const A4: u8 = 69
+const C5: u8 = 72
+/// The frequency of C5.
+const C5_HZ: f64 = 523.25
+
+/// A fresh corrector with no glide and no formant stage in MIDI mode, fed a 450 Hz sine with
+/// `events`.
+priv fn midi_corrected(fallback: f64, frames: u64, events: [plugin.Event]) -> Vec<f32> {
+    let saved: Vec<(u32, f64)> = [(TARGET, MIDI), (SPEED, 0.0), (KEEP_FORMANTS, 0.0), (FALLBACK, fallback)]
+    let rig = testkit.Rig.with_state(new(), params(), saved)
+    rig.mono_events(testkit.sine(450.0, 0.5, frames), events)
+}
+
+test "MIDI mode moves the input to the held note" {
+    let events = [testkit.on(A4, 0), testkit.off(A4, SECOND), testkit.on(C5, SECOND)]
+    let output = midi_corrected(0.0, SECOND * 2, events)
+    assert lands_on(output[SECOND / 2..SECOND], 440.0)
+    assert lands_on(output[SECOND * 3 / 2..], C5_HZ)
+}
+
+test "the newest held note wins and a release falls back to the older one" {
+    let events = [testkit.on(A4, 0), testkit.on(C5, SECOND / 2), testkit.off(C5, SECOND)]
+    let output = midi_corrected(0.0, SECOND * 3 / 2, events)
+    assert lands_on(output[SECOND * 3 / 4..SECOND], C5_HZ)
+    assert lands_on(output[SECOND * 5 / 4..], 440.0)
+}
+
+test "MIDI mode without a note falls back to the scale or passes through" {
+    // 450 Hz is nearest A4 in the chromatic scale.
+    assert lands_on(midi_corrected(0.0, SECOND, [])[SECOND / 2..], 440.0)
+    assert lands_on(midi_corrected(PASS, SECOND, [])[SECOND / 2..], 450.0)
+    // A released note goes back to passing through.
+    let released = midi_corrected(PASS, SECOND * 3 / 2, [testkit.on(C5, 0), testkit.off(C5, SECOND / 2)])
+    assert lands_on(released[SECOND..], 450.0)
+}
+
+test "scale mode ignores notes" {
+    let rig = testkit.Rig.with_state(new(), params(), [(SPEED, 0.0), (KEEP_FORMANTS, 0.0)])
+    let output = rig.mono_events(testkit.sine(450.0, 0.5, SECOND), [testkit.on(C5, 0)])
+    assert lands_on(output[SECOND / 2..], 440.0)
+}
+
+test "the corrector accepts notes and old states keep scale mode" {
+    assert plugin.Processor.accepts_notes(new())
+    let (target, fallback) = (false, false)
+    for param in params() {
+        if param.id.raw == TARGET { target = param.name == "Target" && param.default == TARGET_DEFAULT.to_f64() }
+        if param.id.raw == FALLBACK { fallback = param.name == "No note" }
+    }
+    assert target
+    assert fallback
+    // The new ids follow the note switches, so saved ids keep their meaning.
+    assert TARGET == NOTE_FIRST + 12
+}

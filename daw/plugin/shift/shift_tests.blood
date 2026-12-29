@@ -1,0 +1,314 @@
+/// Tests of Shift.
+namespace plugin.shift
+
+/// One beat at the fallback 120 BPM.
+const BEAT: u64 = 24_000
+/// Length index of a 1/4 (one beat) cycle.
+const QUARTER: f64 = 2.0
+/// Length index of a one bar cycle.
+const BAR: f64 = 4.0
+/// Frames per unit of `ramp`.
+const RAMP_SCALE: f32 = 100_000.0
+/// A whole-frame read is exact to well under one frame of the ramp.
+const RAMP_TOLERANCE: f32 = 0.05 / RAMP_SCALE
+/// Frames skipped on each side of a shape corner.
+const EDGE: u64 = 4
+/// No tempo change.
+const NEVER: u64 = std.u64.MAX
+
+/// The value of the preset called `name`.
+priv fn slot(envelope: Envelope, name: str) -> f64 {
+    let labels = preset_labels(envelope)
+    for i in 0..labels.len() { if labels[i] == name { return i.to_f64() } }
+    // Tests name presets that exist.
+    assert false
+    0.0
+}
+
+/// A rig with no smoothing, so reads and gates are exact.
+priv fn hard_rig() -> testkit.Rig<kit.EffectProcessor<Shift>> {
+    let rig = testkit.Rig.new(new(), params())
+    rig.set(ATTACK, 0.0)
+    rig.set(RELEASE, 0.0)
+    rig.set(CROSSFADE, 0.0)
+    rig
+}
+
+/// A held level of 1.
+priv fn held(frames: u64) -> Vec<f32> { Vec.filled(frames, 1.0) }
+
+/// Each sample names its frame.
+priv fn ramp(frames: u64) -> Vec<f32> { [n.to_f32() / RAMP_SCALE for n in 0..frames] }
+
+/// Largest step between neighbouring samples.
+priv fn max_step(samples: [f32]) -> f32 {
+    let most = 0.0f32
+    for i in 1..samples.len() { most = most.max((samples[i] - samples[i - 1]).abs()) }
+    most
+}
+
+/// Whether a shape runs from 0 to 1 in order with values in range.
+priv fn spans_the_cycle(shape: dsp.Shape) -> bool {
+    let points = shape.points()
+    // A dropped point past the capacity would cut the cycle short.
+    if points.len() < 2 || points[0].x != 0.0 || (points[points.len() - 1].x - 1.0).abs() >= 1.0e-5 { return false }
+    for i in 1..points.len() { if points[i - 1].x > points[i].x { return false } }
+    for step in 0u64..1_001 {
+        let value = shape.value(step.to_f32() / 1_000.0, 0.0)
+        if !(value >= 0.0 && value <= 1.0) { return false }
+    }
+    true
+}
+
+test "each envelope has at least 36 presets that span the cycle" {
+    assert TIME_PRESETS.len() >= 36
+    assert VOLUME_PRESETS.len() >= 36
+    assert preset_labels(.Time).len() == TIME_PRESETS.len() + 1
+    assert preset_labels(.Volume).len() == VOLUME_PRESETS.len() + 1
+    let shape = dsp.Shape.new()
+    for preset in TIME_PRESETS {
+        time_shape(preset.1, mut shape)
+        assert spans_the_cycle(shape)
+    }
+    for preset in VOLUME_PRESETS {
+        volume_shape(preset.1, mut shape)
+        assert spans_the_cycle(shape)
+    }
+}
+
+test "defaults pass the signal through" {
+    let rig = testkit.Rig.new(new(), params())
+    let input = testkit.noise(0.5, 4 * BEAT, 3)
+    let output = rig.mono(input)
+    for n in 0..input.len() { assert (input[n] - output[n]).abs() < 1.0e-6 }
+}
+
+test "stutter repeats the first slice of each cycle" {
+    let rig = hard_rig()
+    rig.set(TIME_LENGTH, QUARTER)
+    rig.set(TIME_PRESET, slot(.Time, "Stutter 4"))
+    let input = ramp(2 * BEAT)
+    let output = rig.mono(input)
+    let quarter = BEAT / 4
+    for n in 0..output.len() {
+        let into = n % quarter
+        if into < EDGE || into >= quarter - EDGE { continue }
+        let slice = n % BEAT / quarter
+        assert (output[n] - input[n - slice * quarter]).abs() < RAMP_TOLERANCE
+    }
+}
+
+test "backspin plays the first half backwards" {
+    let rig = hard_rig()
+    rig.set(TIME_LENGTH, QUARTER)
+    rig.set(TIME_PRESET, slot(.Time, "Backspin Half"))
+    let input = ramp(2 * BEAT)
+    let output = rig.mono(input)
+    for n in 0..output.len() {
+        let into = n % BEAT
+        if into < BEAT / 2 + EDGE || into >= BEAT - EDGE { continue }
+        // y = 1 - x: reading back from the middle of the cycle to its start.
+        assert (output[n] - input[n - into + BEAT - into]).abs() < RAMP_TOLERANCE
+        if into > BEAT / 2 + EDGE { assert output[n] < output[n - 1] }
+    }
+}
+
+test "custom points draw the volume shape" {
+    let rig = hard_rig()
+    rig.set(VOLUME_LENGTH, QUARTER)
+    rig.set(VOLUME_PRESET, CUSTOM_SLOT.to_f64())
+    rig.set(VOLUME_POINTS, 4.0)
+    let index = 0u64
+    for (x, y) in [(0.0f64, 1.0f64), (0.5, 1.0), (0.5, 0.0), (1.0, 0.0)] {
+        rig.set(point_id(.Volume, index, POINT_X), x)
+        rig.set(point_id(.Volume, index, POINT_Y), y)
+        index += 1
+    }
+    let output = rig.mono(held(2 * BEAT))
+    for sample in output[EDGE..BEAT / 2 - EDGE] { assert sample == 1.0 }
+    for sample in output[BEAT / 2 + EDGE..BEAT - EDGE] { assert sample == 0.0 }
+}
+
+/// Renders with a playing transport that starts at `tempo` and switches to `then` at frame
+/// `switch`, the start of a block. Returns the output and the song position of every frame.
+priv fn play_with_tempo_change(
+    mut rig: testkit.Rig<kit.EffectProcessor<Shift>>,
+    input: [f32],
+    tempo: f64,
+    then: f64,
+    switch: u64,
+) -> (Vec<f32>, Vec<f64>) {
+    let (output, beats): (Vec<f32>, Vec<f64>) = ([], [])
+    let position = 0.0f64
+    let start = 0u64
+    while start < input.len() {
+        let end = std.num.min(start + testkit.BLOCK, input.len())
+        let bpm = if start < switch { tempo } else { then }
+        rig.transport =
+            plugin.TransportInfo { playing: true, tempo: bpm, position_beats: position, beats_per_bar: 4 }
+        for sample in rig.mono(input[start..end]) { output.push(sample) }
+        let step = bpm / 60.0 / testkit.SAMPLE_RATE.to_f64()
+        for frame in 0..end - start { beats.push(position + frame.to_f64() * step) }
+        position += (end - start).to_f64() * step
+        start = end
+    }
+    (output, beats)
+}
+
+test "the gate follows the host through a tempo change" {
+    let frames = 4 * BEAT
+    let rig = hard_rig()
+    rig.set(VOLUME_LENGTH, BAR)
+    rig.set(VOLUME_PRESET, slot(.Volume, "Gate 4"))
+    let (output, beats) = play_with_tempo_change(mut rig, held(frames), 120.0, 150.0, 2 * BEAT)
+    let checked = 0u64
+    let margin = 2.0 / BEAT.to_f64()
+    for n in 0..frames {
+        let into = beats[n].fract()
+        if into < margin || (into - 0.5).abs() < margin || into > 1.0 - margin { continue }
+        assert output[n] == (if into < 0.5 { 1.0f32 } else { 0.0 })
+        checked += 1
+    }
+    assert checked > frames * 9 / 10
+}
+
+test "the buffer follows the host through a tempo change" {
+    let (frames, switch) = (4 * BEAT, 2 * BEAT)
+    let rig = hard_rig()
+    rig.set(TIME_LENGTH, QUARTER)
+    rig.set(TIME_PRESET, slot(.Time, "Stutter 4"))
+    let (output, beats) = play_with_tempo_change(mut rig, ramp(frames), 120.0, 150.0, switch)
+    for n in 0..frames {
+        let cycle = testkit.SAMPLE_RATE.to_f64() * 60.0 / (if n < switch { 120.0f64 } else { 150.0 })
+        let phase = beats[n].fract()
+        let into_slice = (phase * 4.0).fract()
+        if into_slice < 0.01 || into_slice >= 0.99 { continue }
+        let read = n.to_f64() - (phase * 4.0).floor() / 4.0 * cycle
+        assert (output[n] - read.to_f32() / RAMP_SCALE).abs() < RAMP_TOLERANCE * 4.0
+    }
+}
+
+/// The largest step `rig` makes of `input` with preset `name` over a beat.
+priv fn step_with(
+    mut rig: testkit.Rig<kit.EffectProcessor<Shift>>,
+    envelope: Envelope,
+    name: str,
+    input: [f32],
+) -> f32 {
+    rig.set(TIME_LENGTH, QUARTER)
+    rig.set(VOLUME_LENGTH, QUARTER)
+    rig.set(if envelope == .Time { TIME_PRESET } else { VOLUME_PRESET }, slot(envelope, name))
+    max_step(rig.mono(input))
+}
+
+test "smoothing keeps corners free of clicks" {
+    // Not a divisor of the step lengths, so corners land away from zero crossings.
+    let input = testkit.sine(233.0, 0.5, 4 * BEAT)
+    let limit = max_step(input) * 1.5
+    let presets: Vec<(Envelope, str)> =
+        [(.Volume, "Gate 16"), (.Volume, "Chop A"), (.Time, "Stutter 4"), (.Time, "Skip 8")]
+    for (envelope, name) in presets {
+        let smooth = testkit.Rig.new(new(), params())
+        assert step_with(mut smooth, envelope, name, input) < limit
+        let hard = hard_rig()
+        assert step_with(mut hard, envelope, name, input) > limit
+    }
+}
+
+/// Switches live through every preset of an envelope at every length.
+priv fn stays_finite(envelope: Envelope) -> bool {
+    let rig = testkit.Rig.new(new(), params())
+    let input = testkit.noise(1.0, BEAT / 4, 11)
+    for index in 0..preset_labels(envelope).len() {
+        rig.change(if envelope == .Time { TIME_PRESET } else { VOLUME_PRESET }, index.to_f64())
+        for length in 0..LENGTHS.len() {
+            rig.change(TIME_LENGTH, length.to_f64())
+            rig.change(VOLUME_LENGTH, length.to_f64())
+            let output = rig.run(plugin.Stereo { left: input, right: input }, [])
+            if !testkit.is_finite(output.left) || !testkit.is_finite(output.right) { return false }
+            if testkit.peak(output.left) > 1.0 + 1.0e-3 { return false }
+        }
+    }
+    true
+}
+
+test "every time preset switched live stays finite" { assert stays_finite(.Time) }
+test "every volume preset switched live stays finite" { assert stays_finite(.Volume) }
+
+/// A tempo that is not the fallback, so the gate must follow the host.
+const GATE_TEMPO: f64 = 100.0
+/// Frames in one 1/16 step at `GATE_TEMPO`.
+const SIXTEENTH: u64 = 7_200
+/// Index of the 1/16T rate.
+const SIXTEENTH_TRIPLET: f64 = 4.0
+
+/// What a hard rig with the gate on and `changes` makes of a held level of 1 at `GATE_TEMPO`.
+priv fn gated(changes: [(u32, f64)], frames: u64) -> Vec<f32> {
+    let rig = hard_rig()
+    rig.set(GATE, 1.0)
+    for (id, value) in changes { rig.set(id, value) }
+    play_with_tempo_change(mut rig, held(frames), GATE_TEMPO, GATE_TEMPO, NEVER).0
+}
+
+test "gate steps mute and pass at the right frames" {
+    let output = gated([], 17 * SIXTEENTH)
+    // The default pattern opens every other step, so step 16 wraps to 0.
+    for step in 0u64..17 {
+        let start = step * SIXTEENTH
+        let expected = if step % 2 == 0 { 1.0f32 } else { 0.0 }
+        for frame in [start + 2, start + SIXTEENTH / 2, start + SIXTEENTH - 2] {
+            assert (output[frame] - expected).abs() < 1.0e-6
+        }
+    }
+}
+
+test "gate levels, depth, rate and swing shape the steps" {
+    let changes: Vec<(u32, f64)> = [(step_id(1, STEP_ON), 1.0), (step_id(1, STEP_LEVEL), 0.25), (GATE_DEPTH, 0.5), (GATE_STEPS, 4.0)]
+    let levels = gated(changes, 4 * SIXTEENTH)
+    // Open at full level, open at a quarter, then closed at half depth.
+    for (step, expected) in [(0u64, 1.0f32), (1, 0.625), (2, 1.0), (3, 0.5)] {
+        assert (levels[step * SIXTEENTH + SIXTEENTH / 2] - expected).abs() < 1.0e-6
+    }
+
+    let triplets = gated([(GATE_RATE, SIXTEENTH_TRIPLET)], 4 * SIXTEENTH)
+    let step = SIXTEENTH * 2 / 3
+    assert triplets[step - 2] == 1.0
+    assert triplets[step + 2] == 0.0
+    assert triplets[2 * step + 2] == 1.0
+
+    let swung = gated([(GATE_SWING, 1.0)], 2 * SIXTEENTH)
+    // Full swing holds step 1 open for one and a half steps.
+    let late = SIXTEENTH * 3 / 2
+    assert swung[late - 2] == 1.0
+    assert swung[late + 2] == 0.0
+}
+
+test "gate edges do not click with the default smoothing" {
+    // 125 Hz puts the step edges on the sine peaks.
+    let input = testkit.sine(125.0, 0.5, 4 * SIXTEENTH)
+    let own = max_step(input)
+    let smooth = testkit.Rig.new(new(), params())
+    smooth.set(GATE, 1.0)
+    let soft = play_with_tempo_change(mut smooth, input, GATE_TEMPO, GATE_TEMPO, NEVER).0
+    assert testkit.is_finite(soft)
+    assert max_step(soft) < own * 2.5
+    let hard = hard_rig()
+    hard.set(GATE, 1.0)
+    // A hard gate clicks.
+    assert max_step(play_with_tempo_change(mut hard, input, GATE_TEMPO, GATE_TEMPO, NEVER).0) > own * 10.0
+}
+
+priv fn name_of(id: u32) -> str {
+    for param in params() { if param.id.raw == id { return param.name.clone() } }
+    ""
+}
+
+test "the gate is off by default and old ids keep their names" {
+    let rig = hard_rig()
+    let input = testkit.sine(300.0, 0.5, 2 * SIXTEENTH)
+    assert (play_with_tempo_change(mut rig, input, GATE_TEMPO, GATE_TEMPO, NEVER).0 == input)
+    assert name_of(71) == "Volume 8 Tension"
+    assert name_of(GATE) == "Gate"
+    assert name_of(step_id(0, STEP_ON)) == "Step 1 On"
+    assert name_of(step_id(31, STEP_LEVEL)) == "Step 32 Level"
+}
