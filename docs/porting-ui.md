@@ -254,6 +254,10 @@ for request in server.waiting() {
 
 It stands at the top of `turn` in `loop.blood`, before the first `a.settle()`, and nothing has to ask for a frame: the counts do. A command from outside is an undo step, raises the same counts and reaches the engine in the same turn. Nothing has a second path, so a feature that works by hand works over MCP once it has its line here.
 
+`control.apply.plan(mut model, command, files)` turns every command that edits the project into one labelled `core.Edit` and the answer to send. Give the edit to `s.apply`. `apply_batch` and `apply_recorded` change a project directly, for programs without a window.
+
+`files` is a `control.apply.Files`: the packs folder, and what is known of the files that commands name. Fill it off the main thread before the command runs, because a command that finds nothing there reads the file itself: `probe_audio_clips` for the length of audio clips, `pending_resynthesis` for the sounds that a Filament still has to analyze, which can take seconds.
+
 ### 8. A trap in the audio callback
 
 A trap ends a Blood program, and there is no unwinding to catch it with. In a dynamic library it does not: the call into the library returns with a status, and the process goes on. So the app ships as a dynamic library with a small program that opens it, [daw/app/launcher](../daw/app/launcher/main.blood). [daw/audio-io](../daw/audio-io/README.md) has the measurements. A library sees no arguments of the process, so the launcher hands them over.
