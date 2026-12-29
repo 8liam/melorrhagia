@@ -1,0 +1,198 @@
+/// Guests as nodes of a chain, played as the engine plays a slot.
+namespace engine
+
+const CHAIN_BLOCK: u64 = 256
+const GAIN: plugin.ParamId = plugin.ParamId { raw: 0 }
+
+/// A chain that runs its input through each mock in turn, with both of its halves.
+struct MockChain {
+    processor: EngineProcessor
+    controller: plugin.weave.ChainController<plugin.builtins.AnyProcessor>
+    chain: plugin.Chain
+    mocks: Vec<Installee>
+}
+
+priv fn MockChain.new(move mocks: Vec<Mock>) -> MockChain fails { plugin.PluginError, plugin.ChainError } {
+    let chain = plugin.Chain.empty()
+    let from = plugin.INPUT_NODE
+    for _ in mocks {
+        let node = chain.add_plugin(plugin.ProcessorConfig.new("clap:mock"), [0.0, 0.0])?
+        chain.connect(plugin.CableEnds.audio(from, node), 0.0)?
+        from = node
+    }
+    chain.connect(plugin.CableEnds.audio(from, plugin.OUTPUT_NODE), 0.0)?
+    let waiting = mocks
+    let made: Vec<Installee> = []
+    let id = plugin.ProcessorId.new(plugin.WEAVE_ID)
+    let pair = plugin.weave.create(id, state_with(chain), BUILTIN_SETUP, { order =>
+        node_of_mock(order.node, mut waiting, mut made)
+    })?
+    let plugin.weave.Pair { processor, controller } = move pair
+    MockChain { processor: .Builtin(.Weave(Box.new(processor))), controller, chain, mocks: made }
+}
+
+priv fn state_with(chain: plugin.Chain) -> plugin.ProcessorState {
+    plugin.ProcessorState { chain: .Some(Box.new(chain.clone())) }
+}
+
+/// The next mock as a node. Its `control` handle is the id of the node.
+priv fn node_of_mock(id: plugin.NodeId, mut waiting: Vec<Mock>, mut made: Vec<Installee>)
+    -> plugin.weave.Made<plugin.builtins.AnyProcessor> {
+    let mock = waiting.remove(0) ?? Mock.effect(1.0, 0.0)
+    let latency = mock.delay.to_u32()
+    let handle = std.hot.box_new_shared<Mock>(mock)
+    made.push(Installee { handle })
+    plugin.weave.Made {
+        processor: .Some(.Guest(Box.new(plugin.builtins.GuestNode.new(handle, latency, false, true)))),
+        params: [plugin.ParamDescriptor.continuous(GAIN.raw, "Gain", (0.0, 200.0), 1.0, .None, .Linear)],
+        instrument: false,
+        control: id.raw.to_u64(),
+    }
+}
+
+/// Plays one block of `input` without the heap. Returns the left channel and whether it came too late.
+priv fn MockChain.play(mut x: MockChain, input: [f32]) -> (Vec<f32>, bool) needs { Guests } {
+    let left = Vec.filled(input.len(), 0.0f32)
+    let right = Vec.filled(input.len(), 0.0f32)
+    let block = plugin.Block {
+        frames: input.len(),
+        input: plugin.Stereo { left: input, right: input },
+        events: [],
+        transport: plugin.TransportInfo {},
+    }
+    let before = std.perf.heap_allocs()
+    let late = x.processor.process(block, .Some(1), mut left[..], mut right[..])
+    assert std.perf.heap_allocs() == before
+    (left, late)
+}
+
+priv fn MockChain.update(mut x: MockChain, chain: plugin.Chain) -> plugin.weave.Update {
+    let none: Vec<Mock> = []
+    let made: Vec<Installee> = []
+    let update = x.controller.update(state_with(chain), { _ => false }, { _ => .None }, { order =>
+        node_of_mock(order.node, mut none, mut made)
+    })
+    assert made.is_empty()
+    update
+}
+
+priv fn MockChain.close(move x: MockChain) needs { Guests } {
+    let MockChain { processor, controller, mocks, .. } = move x
+    processor.close()
+    let _ = controller.close()
+    for mock in mocks { assert mock.is_closed() }
+}
+
+priv fn impulse(at: u64) -> Vec<f32> {
+    let signal = Vec.filled(CHAIN_BLOCK, 0.0f32)
+    signal[at] = 1.0
+    signal
+}
+
+test "guests in a chain play and report their latency" {
+    provide { Mocks } {
+        let playing = MockChain.new([Mock.effect(0.5, 0.0), Mock.latent(20)])?
+        defer playing.close()
+        assert playing.processor.facts().latency == 20
+        let (output, late) = playing.play(impulse(10))
+        assert !late
+        assert first_sound(output) == .Some(30) && output[30] == 0.5
+        // The engine's deadline reaches each of them.
+        assert playing.mocks[0].deadlines() == [1] && playing.mocks[1].deadlines() == [1]
+    }
+}
+
+test "a guest in a chain follows its parameters" {
+    provide { Mocks } {
+        let playing = MockChain.new([Mock.effect(0.5, 0.0), Mock.latent(20)])?
+        defer playing.close()
+        let _ = playing.play(impulse(0))
+        let ids = [node.id for node in playing.controller.nodes]
+        playing.controller.set_node_param(ids[0], GAIN, 2.0)
+        playing.controller.set_node_param(ids[1], GAIN, 40.0)
+        let _ = playing.play(Vec.filled(CHAIN_BLOCK, 0.0f32))
+        assert playing.processor.take_latency_change()
+        assert playing.processor.facts().latency == 40
+        let (output, _) = playing.play(impulse(10))
+        assert first_sound(output) == .Some(50) && output[50] == 2.0
+    }
+}
+
+test "a chain passes on that a guest came too late" {
+    provide { Mocks } {
+        let playing = MockChain.new([Mock.effect(1.0, 0.0), Mock.late()])?
+        defer playing.close()
+        let (_, late) = playing.play(impulse(0))
+        assert late
+    }
+}
+
+test "a guest that is switched off is cleared and keeps its parameters" {
+    provide { Mocks } {
+        let playing = MockChain.new([Mock.effect(0.5, 0.0)])?
+        defer playing.close()
+        let node = playing.controller.nodes[0].id
+        let chain = playing.chain.clone()
+        chain.set_plugin(node, .None, .Some(false))?
+        assert playing.update(chain).followed
+        for _ in 0..8u64 { let _ = playing.play(impulse(0)) }
+        playing.controller.set_node_param(node, GAIN, 3.0)
+        for _ in 0..2u64 { let _ = playing.play(impulse(0)) }
+        assert playing.mocks[0].resets() == 1
+        chain.set_plugin(node, .None, .Some(true))?
+        assert playing.update(chain).followed
+        for _ in 0..8u64 { let _ = playing.play(impulse(0)) }
+        let (output, _) = playing.play(impulse(10))
+        assert near(output[10], 3.0, 1e-4)
+    }
+}
+
+test "a guest that leaves a chain comes back to be closed" {
+    provide { Mocks } {
+        let playing = MockChain.new([Mock.effect(0.5, 0.0), Mock.effect(0.5, 0.0)])?
+        defer playing.close()
+        let gone = playing.controller.nodes[1].id
+        let chain = playing.chain.clone()
+        chain.remove(gone)?
+        let update = playing.update(chain)
+        assert update.followed && update.closed == [gone.raw.to_u64()]
+        assert playing.controller.idle().is_empty()
+        let _ = playing.play(impulse(0))
+        let back = playing.controller.idle()
+        assert back.len() == 1
+        let handles: Vec<u64> = []
+        for node in move back { node.close(mut handles) }
+        assert handles == [playing.mocks[1].handle]
+        Guests.close(handles[0])
+    }
+}
+
+test "a chain outlives its controller, and its controller outlives it" {
+    provide { Mocks } {
+        let playing = MockChain.new([Mock.effect(0.5, 0.0)])?
+        let MockChain { processor, controller, chain, mocks } = move playing
+        assert controller.close().is_empty()
+        let left = Vec.filled(CHAIN_BLOCK, 0.0f32)
+        let right = Vec.filled(CHAIN_BLOCK, 0.0f32)
+        let input = impulse(3)
+        let block = plugin.Block {
+            frames: CHAIN_BLOCK,
+            input: plugin.Stereo { left: input, right: input },
+            events: [],
+            transport: plugin.TransportInfo {},
+        }
+        let running = processor
+        let _ = running.process(block, .None, mut left[..], mut right[..])
+        assert left[3] == 0.5
+        running.close()
+        assert mocks[0].is_closed()
+
+        let again = MockChain.new([Mock.effect(0.5, 0.0)])?
+        let MockChain { processor: other, controller: editing, .. } = move again
+        other.close()
+        assert !editing.update(state_with(chain), { _ => false }, { _ => .None }, { _ =>
+            plugin.weave.Made { processor: .None, params: [], instrument: false }
+        }).followed
+        let _ = editing.close()
+    }
+}
