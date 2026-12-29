@@ -1,0 +1,149 @@
+/// The hall: input diffusers and an eight-line feedback delay network.
+namespace plugin.shimmer
+
+/// One line of the network.
+struct Line {
+    delay: dsp.DelayLine
+    length: f32 = 0.0
+    damped: f32 = 0.0
+    feedback: f32 = 0.0
+    gain: f32 = 0.0
+    phase: dsp.PhaseOffset
+}
+
+/// One all-pass of the input, and its delay in frames.
+struct Diffuser {
+    stage: dsp.Allpass
+    length: f32 = 0.0
+}
+
+struct Hall {
+    lines: Vec<Line>
+    left: Vec<Diffuser>
+    right: Vec<Diffuser>
+}
+
+/// What the lines of one frame share.
+@derive(Copy)
+struct HallFrame {
+    /// Line swing in frames.
+    swing: f32
+    /// Damping coefficient, zero when frozen.
+    damping: f32
+    /// Whether the lines hold what they have.
+    freeze: bool
+    /// LFO sine and cosine of the frame.
+    lfo: (f32, f32)
+}
+
+fn Hall.new() -> Hall {
+    Hall {
+        lines: [
+            Line { delay: .new(), phase: dsp.phase_offset(i.to_f32() / LINES.to_f32()) } for i in 0..LINES
+        ],
+        left: diffusers(),
+        right: diffusers(),
+    }
+}
+
+priv fn diffusers() -> Vec<Diffuser> {
+    [Diffuser { stage: dsp.Allpass.default() } for _ in 0..DIFFUSER_MS[0].len()]
+}
+
+/// Scale of the line lengths at `size`.
+fn size_scale(size: f64) -> f64 { SIZE_SCALE_MIN + (SIZE_SCALE_MAX - SIZE_SCALE_MIN) * size }
+
+priv fn allocate_side(mut side: Vec<Diffuser>, lengths: [f64], rate: f64) {
+    for i in 0..side.len() {
+        let frames = std.num.max(dsp.ms_to_frames(lengths[i], rate), 1)
+        side[i].stage.allocate(frames)
+        side[i].length = frames.to_f32()
+    }
+}
+
+/// Allocates every line for the largest size.
+fn Hall.allocate(mut hall: Hall, rate: f64) {
+    allocate_side(mut hall.left, DIFFUSER_MS[0], rate)
+    allocate_side(mut hall.right, DIFFUSER_MS[1], rate)
+    for i in 0..LINES {
+        hall.lines[i].delay.allocate(dsp.ms_to_frames(LINE_MS[i] * SIZE_SCALE_MAX + SWING_ROOM_MS, rate) + 2)
+    }
+}
+
+fn Hall.clear(mut hall: Hall) {
+    for i in 0..hall.left.len() {
+        hall.left[i].stage.clear()
+        hall.right[i].stage.clear()
+    }
+    for i in 0..LINES {
+        hall.lines[i].delay.clear()
+        hall.lines[i].damped = 0.0
+    }
+}
+
+/// Sets the line lengths for `size` and the loss per line for a tail of `seconds`. Frozen, the
+/// lines lose nothing and take nothing in.
+fn Hall.set(mut hall: Hall, size: f64, seconds: f64, rate: f64, freeze: bool) {
+    let scale = size_scale(size)
+    for i in 0..LINES {
+        let room = std.num.max(hall.lines[i].delay.capacity().saturating_sub(1), 1)
+        let frames = (LINE_MS[i] * scale / dsp.MS_PER_SECOND * rate).min(room.to_f64())
+        hall.lines[i].length = frames.to_f32().max(1.0)
+        let feedback = if freeze { 1.0 } else { (-display.LN_1000 * frames / (rate * seconds)).exp() }
+        hall.lines[i].feedback = feedback.to_f32()
+        hall.lines[i].gain = (1.0 - feedback * feedback).max(0.0).sqrt().to_f32()
+    }
+}
+
+/// An 8-point Hadamard mix, scaled to keep the energy.
+@inline
+priv fn hadamard(v: [f32; 8]) -> [f32; 8] {
+    let (a, b, c, d) = (v[0] + v[1], v[0] - v[1], v[2] + v[3], v[2] - v[3])
+    let (e, f, g, h) = (v[4] + v[5], v[4] - v[5], v[6] + v[7], v[6] - v[7])
+    let (i, j, k, l) = (a + c, b + d, a - c, b - d)
+    let (m, n, o, p) = (e + g, f + h, e - g, f - h)
+    [
+        (i + m) * MIX_SCALE,
+        (j + n) * MIX_SCALE,
+        (k + o) * MIX_SCALE,
+        (l + p) * MIX_SCALE,
+        (i - m) * MIX_SCALE,
+        (j - n) * MIX_SCALE,
+        (k - o) * MIX_SCALE,
+        (l - p) * MIX_SCALE,
+    ]
+}
+
+@inline
+priv fn smear(mut side: Vec<Diffuser>, input: f32) -> f32 {
+    let sample = input
+    for i in 0..side.len() { sample = side[i].stage.process(sample, DIFFUSER_GAIN, side[i].length) }
+    sample
+}
+
+/// One frame: the inputs of both sides in, the wet signal of both sides out. The left input feeds
+/// the even lines, the right one the odd ones.
+@inline
+fn Hall.process(mut hall: Hall, input: (f32, f32), frame: HallFrame) -> (f32, f32) {
+    let fed_left = smear(mut hall.left, input.0)
+    let fed_right = smear(mut hall.right, input.1)
+    let taps: [f32; 8] = [0.0; 8]
+    let lines = hall.lines.view_of_mut()
+    for i in 0..LINES {
+        let swung = lines[i].length + frame.swing * 0.5 * (1.0 + lines[i].phase.sine(frame.lfo))
+        // Whole frames while frozen: interpolation would dull the held tail.
+        let out = lines[i].delay.read_frac(if frame.freeze { swung.round() } else { swung })
+        let damped = dsp.flush_denormal(out * (1.0 - frame.damping) + lines[i].damped * frame.damping)
+        lines[i].damped = damped
+        taps[i] = damped
+    }
+    let left = (taps[0] - taps[2] + taps[4] - taps[6]) * OUTPUT_GAIN
+    let right = (taps[1] - taps[3] + taps[5] - taps[7]) * OUTPUT_GAIN
+    for i in 0..LINES { taps[i] *= lines[i].feedback }
+    let mixed = hadamard(taps)
+    for i in 0..LINES {
+        let entering = if i % 2 == 0 { fed_left } else { fed_right }
+        lines[i].delay.push(dsp.flush_denormal(mixed[i] + entering * lines[i].gain))
+    }
+    (left, right)
+}
