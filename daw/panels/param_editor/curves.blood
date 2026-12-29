@@ -1,0 +1,373 @@
+/// The rows of Slackline: the big curve of the picked slot with its playhead, and the bank of 36 slots
+/// under it.
+namespace param_editor
+
+/// Which envelope shows, the grid, and what the pointer does on the curve.
+struct CurveDesk {
+    lane: plugin.slackline.Lane = .Time
+    /// Place in `CURVE_GRIDS`.
+    grid: u64 = CURVE_GRID_DEFAULT
+    drag: Option<CurveDrag> = .None
+}
+
+/// A curve under drag, saved on release as one undo step.
+struct CurveDrag { slot: u64, grab: Grab, points: Vec<[f32; 3]> }
+
+/// What the pointer holds.
+@derive(Copy, Eq)
+enum Grab {
+    Point(u64),
+    /// The segment that ends at `index`, with its tension and the height of the pointer at the press.
+    Bend { index: u64, tension: f32, from: f32 },
+}
+
+/// Between the points of the plot and the axes of the curve, which go from 0 to 1.
+@derive(Copy)
+struct CurvePlot { x: f32, y: f32, w: f32, h: f32 }
+
+fn CurvePlot.new(area: ui.Rect, inset: f32) -> CurvePlot {
+    CurvePlot {
+        x: area.x + inset, y: area.y + inset, w: (area.w - 2.0 * inset).max(1.0), h: (area.h - 2.0 * inset).max(1.0),
+    }
+}
+
+fn CurvePlot.place(p: CurvePlot, at: [f32; 2]) -> [f32; 2] { [p.x + p.w * at[0], p.y + p.h * (1.0 - at[1])] }
+
+fn CurvePlot.value(p: CurvePlot, at: [f32; 2]) -> [f32; 2] { [(at[0] - p.x) / p.w, 1.0 - (at[1] - p.y) / p.h] }
+
+priv fn CurvePlot.distance(p: CurvePlot, at: [f32; 2], to: [f32; 2]) -> f32 {
+    let own = p.place(to)
+    let (x, y) = (at[0] - own[0], at[1] - own[1])
+    (x * x + y * y).sqrt()
+}
+
+/// The handle that bends the segment ending at `index`, if that is wide and steep enough.
+fn CurvePlot.bend_handle(p: CurvePlot, points: [[f32; 3]], index: u64) -> Option<[f32; 2]> {
+    if index == 0 || index >= points.len() { return .None }
+    let (from, to) = (points[index - 1], points[index])
+    if (to[0] - from[0]) * p.w < CURVE_BEND_SPAN || (to[1] - from[1]).abs() * p.h < CURVE_GRAB { return .None }
+    let middle = (from[0] + to[0]) * 0.5
+    .Some([middle, plugin.slackline.Curve.new(points).value(middle.to_f64()).to_f32()])
+}
+
+/// The point or the bend handle under `at`, points first.
+fn CurvePlot.grab(p: CurvePlot, points: [[f32; 3]], at: [f32; 2]) -> Option<Grab> {
+    let best: Option<Grab> = .None
+    let least = CURVE_GRAB
+    for i in 0..points.len() {
+        let off = p.distance(at, [points[i][0], points[i][1]])
+        if off < least || (off == least && best is .None) {
+            least = off
+            best = .Some(.Point(i))
+        }
+    }
+    if best is .Some(_) { return best }
+    for i in 1..points.len() {
+        let handle = p.bend_handle(points, i) ?? continue
+        let off = p.distance(at, handle)
+        if off < least || (off == least && best is .None) {
+            least = off
+            best = .Some(.Bend { index: i, tension: points[i][2], from: at[1] })
+        }
+    }
+    best
+}
+
+/// The places of a curve as a line. Bent segments are cut into straight pieces.
+priv fn trace_curve(mut b: bloodkit.Brush, p: CurvePlot, points: [[f32; 3]]) {
+    let curve = plugin.slackline.Curve.new(points)
+    b.line.clear()
+    for i in 0..points.len() {
+        if points[i][2] != 0.0 && i > 0 {
+            let from = points[i - 1][0]
+            for step in 1..CURVE_BEND_STEPS {
+                let at = from + (points[i][0] - from) * step.to_f32() / CURVE_BEND_STEPS.to_f32()
+                b.line.push(p.place([at, curve.value(at.to_f64()).to_f32()]))
+            }
+        }
+        b.line.push(p.place([points[i][0], points[i][1]]))
+    }
+}
+
+/// The curve over its area, which hangs from the top for time and stands on the ground for volume.
+priv fn paint_filled(
+    mut b: bloodkit.Brush, p: CurvePlot, points: [[f32; 3]], lane: plugin.slackline.Lane, ink: bloodkit.Ink,
+    paper: bloodkit.Ink, seed: bloodkit.Seed,
+) {
+    trace_curve(mut b, p, points)
+    let edge = p.place([0.0, if lane == .Time { 1.0 } else { 0.0 }])[1]
+    let area = ink.veil(CURVE_FILL_ALPHA, paper).matt()
+    for i in 1..b.line.len() {
+        let (from, to) = (b.line[i - 1], b.line[i])
+        b.slab(from[0], from[1].min(edge), from[1].max(edge), to[0], to[1].min(edge), to[1].max(edge), area)
+    }
+    b.trace(LINE_WIDTH, ink, seed)
+}
+
+priv fn paint_square(mut b: bloodkit.Brush, at: [f32; 2], side: f32, ink: bloodkit.Ink) {
+    b.fill(at[0] - side * 0.5, at[1] - side * 0.5, side, side, ink)
+}
+
+/// Lines of the grid. Every quarter is a stronger one.
+priv fn paint_guides(mut b: bloodkit.Brush, p: CurvePlot, count: u32, across: bool, theme: bloodkit.Theme) {
+    for i in 0..=count {
+        let ink = if (i * CURVE_GUIDES) % count == 0 { theme.grid_bar } else { theme.grid_beat }
+        let at = i.to_f32() / count.to_f32()
+        let from = p.place(if across { [at, 0.0] } else { [0.0, at] })
+        let to = p.place(if across { [at, 1.0] } else { [1.0, at] })
+        b.rule(from[0], from[1], to[0], to[1], LINE_WIDTH, ink)
+    }
+}
+
+priv fn bank_of(config: plugin.ProcessorConfig) -> plugin.slackline.SlacklineBank {
+    try { plugin.slackline.SlacklineBank.from_blob(config.state.blob)? } catch { _ => plugin.slackline.SlacklineBank.factory() }
+}
+
+priv fn CurveDesk.param(d: CurveDesk) -> plugin.ParamId {
+    plugin.ParamId { raw: if d.lane == .Time { plugin.slackline.TIME_SLOT_PARAM } else { plugin.slackline.VOLUME_SLOT_PARAM } }
+}
+
+/// The slot that shows, which follows a drag of its knob.
+fn ParamEditor.curve_slot(e: ParamEditor) -> u64 {
+    let id = e.desk.param()
+    for i in 0..e.own.params.len() {
+        if e.own.params[i].id == id {
+            return std.num.min(e.own.shown[i].max(0.0).round().to_u64(), plugin.slackline.SLOT_COUNT - 1)
+        }
+    }
+    0
+}
+
+/// The slot that a note or automation plays now.
+priv fn ParamEditor.slot_playing(e: ParamEditor) -> Option<plugin.SlotPlay> {
+    if e.live.readout is .Some(.Slots(plays)) {
+        .Some(if e.desk.lane == .Time { plays.time } else { plays.volume })
+    } else { .None }
+}
+
+/// The curve of the slot, or what a drag made of it.
+fn ParamEditor.curve_points(e: ParamEditor) -> Vec<[f32; 3]> {
+    let slot = e.curve_slot()
+    if e.desk.drag is .Some(drag) && drag.slot == slot { return drag.points.clone() }
+    bank_of(e.own.config).slots(e.desk.lane)[slot].clone()
+}
+
+/// Which envelope, which grid, and the way back to the factory curve.
+fn ParamEditor.curve_row(mut e: ParamEditor) {
+    let chips: Vec<Chip> = [
+        Chip { deed: .Lane(.Time), face: .Ghost, text: CURVE_TIME.clone(), picked: e.desk.lane == .Time },
+        Chip { deed: .Lane(.Volume), face: .Ghost, text: CURVE_VOLUME.clone(), picked: e.desk.lane == .Volume },
+        Chip { face: .Spring, width: GAP },
+        Chip { face: .Label, text: CURVE_SNAP.clone(), compact: true, width: CURVE_SNAP_WIDTH },
+    ]
+    for i in 0..CURVE_GRIDS.len() {
+        chips.push(Chip {
+            deed: .Grid(i), face: .Ghost, text: CURVE_GRIDS[i].0.clone(), compact: true, picked: i == e.desk.grid,
+        })
+    }
+    chips.push(Chip { face: .Spring })
+    chips.push(Chip { deed: .ResetSlot, face: .Button, text: CURVE_RESET.clone(), tip: CURVE_RESET_TOOLTIP.clone(), compact: true })
+    e.rows.push(Row { chips, gap: CONTROL_GAP })
+}
+
+fn ParamEditor.show_lane(mut e: ParamEditor, lane: plugin.slackline.Lane) {
+    e.desk.lane = lane
+    e.desk.drag = .None
+    e.stale = true
+}
+
+fn ParamEditor.pick_grid(mut e: ParamEditor, at: u64) {
+    e.desk.grid = at
+    e.stale = true
+}
+
+/// Saves the bank after `change`, as one undo step.
+priv fn ParamEditor.change_bank(
+    e: ParamEditor, mut s: state.Studio, change: |mut plugin.slackline.SlacklineBank| -> bool,
+) {
+    let config = s.project().processor(e.key) ?? return
+    let bank = bank_of(config)
+    if !change(mut bank) { return }
+    let blob = bank.blob()
+    if blob == config.state.blob { return }
+    config.state.blob = blob
+    applied(mut s, .SetProcessor { target: e.key, config })
+}
+
+fn ParamEditor.reset_slot(mut e: ParamEditor, mut s: state.Studio) {
+    let (lane, slot) = (e.desk.lane, e.curve_slot())
+    e.change_bank(mut s) { mut bank => bank.restore(lane, slot) }
+}
+
+priv fn ParamEditor.save_curve(e: ParamEditor, slot: u64, points: [[f32; 3]], mut s: state.Studio) {
+    let lane = e.desk.lane
+    e.change_bank(mut s) { mut bank => bank.set(lane, slot, points) }
+}
+
+fn ParamEditor.curves_view(e: ParamEditor, mut v: ui.View<Msg>, touch: bloodkit.Touch, theme: bloodkit.Theme) {
+    let plot = canvas(CURVE_PLOT)
+    let paper = v.style(ui.Style {
+        bg: .Some(theme.background.color()), border: .Some(theme.border.color()), border_w: SECTION_BORDER, radius: SECTION_CORNER,
+    })
+    let slot = e.curve_slot()
+    let rev = bloodkit.Rev {}.int(slot).int(e.desk.grid).flag(e.desk.lane == .Time)
+    for point in e.curve_points() { rev = rev.place([point[0], point[1]]).num(point[2]) }
+    let playing = e.slot_playing()
+    if playing is .Some(play) && play.slot == slot { rev = rev.num(play.phase) }
+    let count = rev.count()
+    v.stack("plot", ui.Box { style: paper, w: .Fill, h: pt(CURVE_HEIGHT) }) { mut v =>
+        v.painted_sized("face", .Fill, .Fill, plot, count)
+        bloodkit.listen(mut v, bloodkit.Control { id: plot, sense: .Drag, cursor: .Crosshair, tab: false }, touch, sent)
+        v.describe_image("Curve")
+    }
+    note_view(mut v, 0, if e.desk.lane == .Time { CURVE_TIME_HINT } else { CURVE_VOLUME_HINT }, NOTE_LINE)
+    note_view(mut v, 1, CURVE_HINT, NOTE_LINE)
+    let bank = bank_of(e.own.config)
+    let columns = SLOT_COLUMNS.to_u64()
+    v.col("bank", ui.Box { w: .Fill, h: .Hug, gap: METER_CELL_GAP }) { mut v =>
+        for row in 0..plugin.slackline.SLOT_COUNT / columns { e.bank_line(mut v, row * columns, bank, slot, touch, theme) }
+    }
+}
+
+priv fn ParamEditor.bank_line(
+    e: ParamEditor, mut v: ui.View<Msg>, first: u64, bank: plugin.slackline.SlacklineBank, picked: u64, touch: bloodkit.Touch,
+    theme: bloodkit.Theme,
+) {
+    let line = v.open_row_at("slots", first, ui.Box { w: .Fill, h: pt(SLOT_CELL_HEIGHT), gap: METER_CELL_GAP })
+    for i in first..first + SLOT_COLUMNS.to_u64() {
+        let id = canvas(CURVE_SLOT, i)
+        let ringed = if e.slot_playing() is .Some(play) { play.slot == i } else { false }
+        let rev = bloodkit.Rev {}.state(touch.state(id)).flag(i == picked).flag(ringed).flag(e.desk.lane == .Time)
+        for point in bank.slots(e.desk.lane)[i] { rev = rev.place([point[0], point[1]]).num(point[2]) }
+        let style = v.style(ui.Style {
+            bg: .Some((if i == picked { theme.step_off_alt } else { theme.background }).color()),
+            border: .Some((if ringed { theme.playhead } else { theme.border }).color()), border_w: SECTION_BORDER,
+            radius: SECTION_CORNER,
+        })
+        let count = rev.count()
+        let lane = if e.desk.lane == .Time { CURVE_TIME } else { CURVE_VOLUME }
+        v.stack_at("slot", i, ui.Box { style, w: .Fill, h: .Fill }) { mut v =>
+            v.painted_sized("face", .Fill, .Fill, id, count)
+            bloodkit.listen(mut v, bloodkit.Control { id, sense: .Press }, touch, sent)
+            v.describe(if i == picked { ui.CHECKED } else { 0 }, "")
+            v.describe_label("$lane slot ${i + 1}")
+        }
+    }
+    v.end(move line)
+}
+
+fn ParamEditor.paint_curves(
+    e: ParamEditor, mut b: bloodkit.Brush, spot: ui.CanvasSpot, now: bloodkit.State, window: bloodkit.Theme,
+    seed: bloodkit.Seed,
+) {
+    let theme = window.for_pictures()
+    let area = bloodkit.whole(spot)
+    let lane = e.desk.lane
+    if spot.id.family == CURVE_SLOT {
+        let at = spot.id.index.to_u64()
+        if at >= plugin.slackline.SLOT_COUNT { return }
+        let picked = at == e.curve_slot()
+        b.words("${at + 1}", SLOT_INSET + 1.0, 1.0, area.w, SLOT_NUMBER_LINE, small(.Left), theme.text_muted)
+        let top = SLOT_NUMBER_LINE + 1.0
+        let plot = CurvePlot.new(ui.Rect.new(1.0, top, area.w - 2.0, area.h - top - 1.0), SLOT_INSET)
+        let points = bank_of(e.own.config).slots(lane)[at].clone()
+        let paper = if picked { theme.step_off_alt } else { theme.background }
+        paint_filled(mut b, plot, points, lane, if picked { theme.accent } else { theme.text_muted }, paper, seed)
+        b.focus_line(area, theme, now, seed)
+        return
+    }
+    e.paint_plot(mut b, curve_plot(area), theme, seed)
+}
+
+/// The axes in the canvas of the big curve.
+fn curve_plot(area: ui.Rect) -> CurvePlot { CurvePlot.new(area, CURVE_INSET + SECTION_BORDER) }
+
+priv fn ParamEditor.paint_plot(e: ParamEditor, mut b: bloodkit.Brush, p: CurvePlot, theme: bloodkit.Theme, seed: bloodkit.Seed) {
+    let points = e.curve_points()
+    let columns = CURVE_GRIDS[e.desk.grid].1 ?? CURVE_GUIDES
+    paint_guides(mut b, p, columns, true, theme)
+    // Time snaps up and down too, so repeats line up with the grid.
+    paint_guides(mut b, p, if e.desk.lane == .Time { columns } else { CURVE_GUIDES }, false, theme)
+    paint_filled(mut b, p, points, e.desk.lane, theme.accent, theme.background, seed)
+    for i in 1..points.len() {
+        if p.bend_handle(points, i) is .Some(handle) { paint_square(mut b, p.place(handle), CURVE_BEND, theme.text_muted) }
+    }
+    for point in points {
+        let at = p.place([point[0], point[1]])
+        paint_square(mut b, at, CURVE_POINT, theme.background)
+        paint_square(mut b, at, CURVE_POINT - 2.0, theme.accent)
+    }
+    if e.slot_playing() is .Some(play) && play.slot == e.curve_slot() {
+        let value = plugin.slackline.Curve.new(points).value(play.phase.to_f64()).to_f32()
+        let (from, to) = (p.place([play.phase, 0.0]), p.place([play.phase, 1.0]))
+        b.rule(from[0], from[1], to[0], to[1], LINE_WIDTH, theme.playhead)
+        paint_square(mut b, p.place([play.phase, value]), CURVE_PLAYHEAD_DOT, theme.playhead)
+    }
+}
+
+/// `at` on the grid: across always, and up and down on the time envelope.
+priv fn CurveDesk.snapped(d: CurveDesk, at: [f32; 2]) -> [f32; 2] {
+    let divisions = CURVE_GRIDS[d.grid].1
+    let rows: Option<u32> = if d.lane == .Time { divisions } else { .None }
+    [plugin.slackline.snap(at[0], divisions), plugin.slackline.snap(at[1], rows)]
+}
+
+fn ParamEditor.curve_heard(mut e: ParamEditor, event: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch) {
+    if event.id.family == CURVE_SLOT {
+        if !touch.press(event) { return }
+        let id = e.desk.param()
+        applied(mut s, .SetProcessorParam { target: e.key, param: id, value: .Some(event.id.index.to_f64()) })
+        return
+    }
+    let _ = touch.press(event)
+    let plot = curve_plot(ui.Rect.new(0.0, 0.0, event.box.w, event.box.h))
+    match event.act {
+        .Down { .. } => e.curve_pressed(plot, event, mut s),
+        .Drag => e.curve_dragged(plot, event),
+        .Up => if std.mem.replace(mut e.desk.drag, .None) is .Some(drag) { e.save_curve(drag.slot, drag.points, mut s) },
+        .Cancel => e.desk.drag = .None,
+        _ => {}
+    }
+}
+
+/// Alt and a click remove the point or straighten the bend under the pointer. A plain press grabs it, or
+/// adds a point and grabs that.
+priv fn ParamEditor.curve_pressed(mut e: ParamEditor, plot: CurvePlot, event: bloodkit.Event, mut s: state.Studio) {
+    let slot = e.curve_slot()
+    let points = e.curve_points()
+    let at = [event.x, event.y]
+    let grab = plot.grab(points, at)
+    if event.mods.opt {
+        let edited = match grab {
+            .Some(.Point(index)) => plugin.slackline.remove_point(points, index),
+            .Some(.Bend { index, .. }) => plugin.slackline.bend_segment(points, index, 0.0),
+            .None => return,
+        }
+        e.save_curve(slot, edited, mut s)
+        return
+    }
+    if grab is .Some(held) {
+        e.desk.drag = .Some(CurveDrag { slot, grab: held, points })
+        return
+    }
+    let (more, index) = plugin.slackline.add_point(points, e.desk.snapped(plot.value(at))) ?? {
+        s.set_hint(EDITABLE_FULL)
+        return
+    }
+    e.desk.drag = .Some(CurveDrag { slot, grab: .Point(index), points: more })
+}
+
+priv fn ParamEditor.curve_dragged(mut e: ParamEditor, plot: CurvePlot, event: bloodkit.Event) {
+    let to = e.desk.snapped(plot.value([event.x, event.y]))
+    let .Some(drag) = e.desk.drag else { return }
+    let points = match drag.grab {
+        .Point(index) => plugin.slackline.move_point(drag.points, index, to),
+        .Bend { index, tension, from } => {
+            // The handle follows the pointer: up is a faster rise or a slower fall.
+            let up = (from - event.y) / CURVE_BEND_TRAVEL
+            let rising = drag.points[index][1] > drag.points[index - 1][1]
+            plugin.slackline.bend_segment(drag.points, index, if rising { tension - up } else { tension + up })
+        }
+    }
+    e.desk.drag = .Some(CurveDrag { slot: drag.slot, grab: drag.grab, points })
+}

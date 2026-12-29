@@ -1,0 +1,386 @@
+/// The rows of the Loop Slicer: its buttons, and the waveform with a marker for each slice.
+namespace param_editor
+
+/// A loop to cut in the background.
+pub struct SliceJob {
+    pub key: core.ProcessorKey
+    /// The audio file.
+    pub path: str
+    pub mode: analysis.slices.SliceMode
+    /// The reference of the loop that is cut again, or nothing for a new loop.
+    pub again: Option<str> = .None
+}
+
+/// A loop that was cut.
+pub struct Sliced {
+    pub job: SliceJob
+    pub points: Result<analysis.slices.SlicePoints, str>
+}
+
+/// A slice on its way to the playlist while its file is decoded.
+struct Placing { ticket: state.Ticket, path: str, first: u64, end: u64, frames: u64 }
+
+/// A marker under the pointer, saved on release.
+@derive(Copy, Eq)
+struct MarkerDrag { marker: u64, frame: u64 }
+
+/// Slicing settings and what the pointer does on the waveform.
+struct Cuts {
+    slicing: analysis.slices.OnsetSlicing = analysis.slices.OnsetSlicing {}
+    /// The loop the plugin plays.
+    cut: Option<plugin.slicer.SlicerLoop> = .None
+    /// The slice whose settings were opened last.
+    selected: u64 = 0
+    drag: Option<MarkerDrag> = .None
+    placing: Option<Placing> = .None
+}
+
+/// Cuts loops until the crew is stopped. One worker is enough for all editors.
+pub fn work(jobs: std.sync.Channel<SliceJob>, done: std.sync.Channel<Sliced>) needs { std.sys.Fs } {
+    while state.rig.next(jobs) is .Some(job) { let _ = done.send(cut_file(move job)) }
+}
+
+/// Decodes the file of a job and finds its slices.
+pub fn cut_file(move job: SliceJob) -> Sliced needs { std.sys.Fs } {
+    let audio = media.decode_file(job.path, 0) catch { why => return Sliced { job, points: .Err("$why") } }
+    let points = analysis.slices.slice_buffer(audio, job.mode) catch { why => return Sliced { job, points: .Err("$why") } }
+    Sliced { job, points: .Ok(points) }
+}
+
+/// Takes the loops to cut, for the crew of the app.
+pub fn ParamEditor.take_slices(mut e: ParamEditor) -> Vec<SliceJob> { std.mem.replace(mut e.slicing, []) }
+
+/// Hands a loop to the crew. One that is cut again names its file as the project does.
+fn ParamEditor.slice(mut e: ParamEditor, job: SliceJob, mut s: state.Studio, packs: Option<str>)
+    needs { std.sys.Fs } {
+    if e.channel(mut s) is .None { return }
+    let path = resolved(job.path, packs) ?? {
+        s.set_hint(MISSING_LOOP)
+        return
+    }
+    e.packs = packs.clone()
+    e.slicing.push(SliceJob { key: job.key, path, mode: job.mode, again: job.again.clone() })
+}
+
+/// A loop came back from the crew. It is dropped when the slicer plays another one by now.
+pub fn ParamEditor.sliced(mut e: ParamEditor, done: Sliced, mut s: state.Studio) needs { std.sys.Fs } {
+    let points = match done.points {
+        .Ok(found) => found,
+        .Err(why) => {
+            s.set_hint(why)
+            return
+        }
+    }
+    let channel = e.channel(mut s) ?? return
+    let (label, cut) = match done.job.again {
+        .None => {
+            let reference = plugin.files.reference(done.job.path, e.packs)
+            (LOAD_LOOP, plugin.slicer.SlicerLoop.new(reference, points.sample_rate, points.frames, points.starts))
+        }
+        .Some(reference) => {
+            let before = loop_on(s, e.key) ?? return
+            if before.path != reference { return }
+            // The file may have changed since it was loaded, so its length and rate are the new ones.
+            before.sample_rate = points.sample_rate
+            before.frames = points.frames
+            // Syllables leave out the pauses. Other cuts run into each other.
+            (SLICE_LOOP, if points.ends.is_empty() { before.with_starts(points.starts) } else {
+                before.with_spans([(points.starts[i], points.ends[i]) for i in 0..points.ends.len()])
+            })
+        }
+    }
+    let edit = core.load_slicer_loop(s.project(), channel, cut) catch { why => {
+        s.set_hint("$why")
+        return
+    } }
+    s.apply_all(label, [edit]) catch { why => s.set_hint("$why") }
+}
+
+priv fn loop_on(s: state.Studio, key: core.ProcessorKey) -> Option<plugin.slicer.SlicerLoop> {
+    let config = s.project().processor(key)?
+    if config.processor.text == plugin.SLICER_ID { plugin.slicer.SlicerLoop.from_blob(config.state.blob) } else { .None }
+}
+
+fn ParamEditor.slicer_row(mut e: ParamEditor) {
+    e.cuts.cut = plugin.slicer.SlicerLoop.from_blob(e.own.config.state.blob)
+    let chips: Vec<Chip> = [button(.LoadLoop, LOAD_LOOP, LOAD_LOOP_TOOLTIP)]
+    if e.cuts.cut is .Some(cut) {
+        chips.push(Chip { deed: .Cut, face: .Menu, text: CUT_LOOP.clone(), tip: CUT_LOOP_TOOLTIP.clone() })
+        chips.push(Chip { deed: .Sensitivity, face: .Dial, text: SENSITIVITY.clone() })
+        chips.push(Chip { deed: .Shortest, face: .Dial, text: SHORTEST.clone() })
+        chips.push(button(.DumpSlices, DUMP_SLICES, DUMP_SLICES_TOOLTIP))
+        chips.push(button(.ShuffleSlices, SHUFFLE_SLICES, SHUFFLE_SLICES_TOOLTIP))
+        chips.push(button(.PlaceSlice, PLACE_SLICE, PLACE_SLICE_TOOLTIP))
+        chips.push(label("${cut.file_name()} · ${cut.starts.len()} $SLICES_SUFFIX"))
+    } else { chips.push(label(NO_LOOP)) }
+    e.rows.push(Row { chips, wraps: true })
+}
+
+/// The knob of the cut that `deed` names.
+fn Cuts.dial(c: Cuts, deed: Deed) -> bloodkit.Knob {
+    if deed == .Sensitivity {
+        return bloodkit.Knob {
+            range: bloodkit.Range { value: c.slicing.sensitivity, default: analysis.slices.OnsetSlicing {}.sensitivity, page: true },
+            side: bloodkit.KNOB_COMPACT, label: SENSITIVITY.clone(), words: .Some(percent),
+        }
+    }
+    let value = ((c.slicing.min_length_secs - analysis.slices.MERGE_GAP_SECS) / shortest_span()).to_f32()
+    bloodkit.Knob {
+        range: bloodkit.Range { value, page: true }, side: bloodkit.KNOB_COMPACT, label: SHORTEST.clone(),
+        words: .Some(shortest_words),
+    }
+}
+
+priv fn percent(value: f32) -> str { "${(value * PERCENT).round().to_i32()}%" }
+
+priv fn shortest_span() -> f64 { SHORTEST_MAX_SECS - analysis.slices.MERGE_GAP_SECS }
+
+priv fn shortest_secs(value: f32) -> f64 { analysis.slices.MERGE_GAP_SECS + value.clamp(0.0, 1.0).to_f64() * shortest_span() }
+
+priv fn shortest_words(value: f32) -> str { "${(shortest_secs(value) * 1_000.0).round().to_i32()} ms" }
+
+/// A knob with its name beside it.
+fn ParamEditor.dial_view(e: ParamEditor, mut v: ui.View<Msg>, index: u64, c: Chip, touch: bloodkit.Touch) {
+    let id = canvas(ROW, index)
+    let word = canvas(CAPTION, index)
+    let width = v.measure_text(c.text, small_font()).ceil() + 1.0
+    let line = v.open_row_at("dial", index, ui.Box { w: .Hug, h: pt(ROW_HEIGHT), gap: CONTROL_GAP, align: .Center })
+    e.cuts.dial(c.deed).view(mut v, "knob", id, touch, sent)
+    v.painted("name", ui.Size { w: width, h: NAME_LINE }, word, bloodkit.Rev {}.text(c.text).count())
+    v.end(move line)
+}
+
+fn ParamEditor.dial_turned(mut e: ParamEditor, event: bloodkit.Event, deed: Deed, mut touch: bloodkit.Touch) {
+    let turn = touch.turn(event, e.cuts.dial(deed).range)
+    if !turn.changed && !turn.committed { return }
+    if deed == .Sensitivity { e.cuts.slicing.sensitivity = turn.value } else {
+        e.cuts.slicing.min_length_secs = shortest_secs(turn.value)
+    }
+    if turn.committed { e.cut_again(.Onsets(e.cuts.slicing)) }
+}
+
+/// Cuts the loop that is there in another way.
+fn ParamEditor.cut_again(mut e: ParamEditor, mode: analysis.slices.SliceMode) {
+    let path = if e.cuts.cut is .Some(cut) { cut.path.clone() } else { return }
+    e.jobs.push(.Slice(SliceJob { key: e.key, path: path.clone(), mode, again: .Some(path) }))
+}
+
+/// How the menu cuts a loop.
+@derive(Copy, Eq, Show)
+pub enum CutChoice { Transients, Syllables, Beats(f64), Parts(u32) }
+
+fn cut_menu(mut menu: ui.Menu<Msg>) {
+    menu.item(CUT_TRANSIENTS, .Cut(.Transients))
+    menu.item(CUT_SYLLABLES, .Cut(.Syllables))
+    menu.line()
+    for (words, beats) in CUT_BEATS { menu.item(words, .Cut(.Beats(beats))) }
+    menu.line()
+    for (words, parts) in CUT_PARTS { menu.item(words, .Cut(.Parts(parts))) }
+}
+
+fn ParamEditor.choose_cut(mut e: ParamEditor, choice: CutChoice, s: state.Studio) {
+    let song = s.project()
+    e.cut_again(match choice {
+        .Transients => .Onsets(e.cuts.slicing),
+        .Syllables => .Syllables(e.cuts.slicing),
+        // Beat grids follow the tempo of the loop, or that of the song if it has none.
+        .Beats(beats) => .Beats {
+            beats,
+            tempo: .Detect {
+                song_bpm: song.tempo.raw,
+                beats_per_bar: core.ticks_per_bar(song.time_signature).raw.to_f64() / core.PPQ.to_f64(),
+            },
+        },
+        .Parts(slices) => .Grid { slices },
+    })
+}
+
+/// Writes one note for each slice into the current pattern. `shuffle` seeds a random order.
+fn ParamEditor.dump_slices(e: ParamEditor, mut s: state.Studio, shuffle: Option<u64>) {
+    let channel = e.channel(mut s) ?? return
+    let pattern = s.workspace.current_pattern
+    let edits = s.plan_with({ mut model => try core.dump_slices(mut model, pattern, channel, shuffle) }) catch { why => {
+        s.set_hint("$why")
+        return
+    } }
+    s.apply_all(DUMP_LABEL, edits) catch { why => s.set_hint("$why") }
+}
+
+/// Asks for the audio of the selected slice, which `sample_ready` then puts at the playhead.
+fn ParamEditor.place_slice(mut e: ParamEditor, mut s: state.Studio, packs: Option<str>) needs { std.sys.Fs } {
+    if e.channel(mut s) is .None { return }
+    let cut = loop_on(s, e.key) ?? return
+    let path = resolved(cut.path, packs)
+    if e.cuts.selected >= cut.starts.len() || path is .None {
+        s.set_hint(MISSING_LOOP)
+        return
+    }
+    let file = path ?? return
+    e.cuts.placing = .Some(Placing {
+        ticket: s.load_sample(file), path: file, first: cut.starts[e.cuts.selected], end: cut.slice_end(e.cuts.selected),
+        frames: cut.frames,
+    })
+}
+
+fn ParamEditor.sample_ready(mut e: ParamEditor, ticket: state.Ticket, id: core.SampleId, mut s: state.Studio) {
+    let .Some(asked) = e.cuts.placing else { return }
+    if asked.ticket != ticket { return }
+    let (path, first, end, frames) = (asked.path.clone(), asked.first, asked.end, asked.frames)
+    e.cuts.placing = .None
+    let facts = s.samples.facts(id) ?? {
+        s.set_hint(MISSING_LOOP)
+        return
+    }
+    // Clips count frames at the rate of the loaded audio.
+    let scale = facts.frames.to_f64() / frames.to_f64()
+    let from = (first.to_f64() * scale).round().to_u64()
+    let to = (end.to_f64() * scale).round().to_u64()
+    let part = state.AudioPart { path, offset: from, frames: to - from, sample_rate: facts.sample_rate }
+    if s.place_audio(part, s.engine.state.playhead, SEND_SLICE) is .None { s.set_hint(NO_TRACK) }
+}
+
+// The waveform.
+
+/// The starts of the slices with the marker under drag in its place.
+priv fn Cuts.starts(c: Cuts) -> Vec<u64> {
+    let .Some(cut) = c.cut else { return [] }
+    let starts = cut.starts.clone()
+    if c.drag is .Some(drag) && drag.marker < starts.len() { starts[drag.marker] = drag.frame }
+    starts
+}
+
+priv fn share(frame: u64, frames: u64) -> f32 { (frame.to_f64() / std.num.max(frames, 1).to_f64()).to_f32() }
+
+/// What the waveform shows: the lit slice and the markers.
+priv struct WaveMarks { lit: Option<[f32; 2]>, markers: Vec<f32> }
+
+priv fn Cuts.marks(c: Cuts) -> WaveMarks {
+    let .Some(cut) = c.cut else { return WaveMarks { lit: .None, markers: [] } }
+    let starts = c.starts()
+    let at = std.num.min(c.selected, starts.len().saturating_sub(1))
+    // A dragged marker ends the slice before it early.
+    let next = if at + 1 < starts.len() { starts[at + 1] } else { cut.frames }
+    let end = std.num.min(cut.slice_end(at), next)
+    WaveMarks {
+        lit: if at < starts.len() { .Some([share(starts[at], cut.frames), share(end, cut.frames)]) } else { .None },
+        markers: [share(start, cut.frames) for start in starts],
+    }
+}
+
+/// The waveform and its help, once there is a loop.
+fn ParamEditor.wave_view(e: ParamEditor, mut v: ui.View<Msg>, touch: bloodkit.Touch) {
+    if e.cuts.cut is .None { return }
+    let id = canvas(WAVE)
+    let marks = e.cuts.marks()
+    let rev = bloodkit.Rev {}
+    if marks.lit is .Some(lit) { rev = rev.place(lit) }
+    for marker in marks.markers { rev = rev.num(marker) }
+    if e.files.overview is .Some(peaks) { for peak in peaks { rev = rev.num(peak) } }
+    let count = rev.count()
+    v.col("wave", ui.Box { w: .Fill, h: .Hug, gap: CONTROL_GAP }) { mut v =>
+        v.painted_sized("face", .Fill, pt(SLICER_WAVE_HEIGHT), id, count)
+        bloodkit.listen(mut v, bloodkit.Control { id, sense: .Drag, cursor: .Default, tab: false }, touch, sent)
+        v.describe_image("Sample")
+        note_view(mut v, 0, MARKER_HINT)
+    }
+}
+
+fn ParamEditor.paint_wave(e: ParamEditor, mut b: bloodkit.Brush, area: ui.Rect, theme: bloodkit.Theme, seed: bloodkit.Seed) {
+    let none: [f32; 0] = []
+    let marks = e.cuts.marks()
+    let peaks: [f32] = if e.files.overview is .Some(own) { own.view_of() } else { none }
+    bloodkit.SampleView { peaks, version: 0, lit: marks.lit, markers: marks.markers }.paint(mut b, area, theme, seed)
+}
+
+/// The frame under `x` of a waveform `width` points wide.
+priv fn frame_at(x: f32, width: f32, frames: u64) -> u64 {
+    let room = (width - 2.0 * bloodkit.STRIP_INSET).max(1.0)
+    let at = ((x - bloodkit.STRIP_INSET) / room).to_f64().clamp(0.0, 1.0)
+    std.num.min((at * frames.to_f64()).round().to_u64(), frames.saturating_sub(1))
+}
+
+/// The marker near enough to `x` to grab, the nearest first.
+priv fn marker_at(starts: [u64], x: f32, width: f32, frames: u64) -> Option<u64> {
+    let room = (width - 2.0 * bloodkit.STRIP_INSET).max(1.0)
+    let best: Option<u64> = .None
+    let least = MARKER_GRAB
+    for i in 0..starts.len() {
+        let off = (bloodkit.STRIP_INSET + room * share(starts[i], frames) - x).abs()
+        if off < least || (off == least && best is .None) {
+            least = off
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+fn ParamEditor.wave_heard(mut e: ParamEditor, event: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch) {
+    let _ = touch.press(event)
+    let (starts, frames) = if e.cuts.cut is .Some(cut) { (cut.starts.clone(), cut.frames) } else { return }
+    let frame = frame_at(event.x, event.box.w, frames)
+    match event.act {
+        .Down { clicks } => e.wave_pressed(event, clicks, starts, frames, mut s),
+        .Drag => if e.cuts.drag is .Some(drag) {
+            let low = if drag.marker > 0 { starts[drag.marker - 1] + 1 } else { 0 }
+            let high = if drag.marker + 1 < starts.len() { starts[drag.marker + 1] } else { frames }
+            let held = std.num.max(std.num.min(frame, high.saturating_sub(1)), low)
+            e.cuts.drag = .Some(MarkerDrag { marker: drag.marker, frame: held })
+        },
+        .Up => if e.cuts.drag is .Some(drag) {
+            e.cuts.drag = .None
+            if starts[drag.marker] != drag.frame {
+                starts[drag.marker] = drag.frame
+                e.set_markers(starts, mut s)
+            }
+        },
+        .Cancel => e.cuts.drag = .None,
+        _ => {}
+    }
+}
+
+/// Alt and a click remove the marker under the pointer, a press grabs it. Elsewhere a double click adds
+/// one and a click opens the settings of the slice.
+priv fn ParamEditor.wave_pressed(
+    mut e: ParamEditor, event: bloodkit.Event, clicks: u32, starts: Vec<u64>, frames: u64, mut s: state.Studio,
+) {
+    let frame = frame_at(event.x, event.box.w, frames)
+    if marker_at(starts, event.x, event.box.w, frames) is .Some(marker) {
+        if !event.mods.opt {
+            e.cuts.drag = .Some(MarkerDrag { marker, frame: starts[marker] })
+            e.select_slice(marker)
+            return
+        }
+        // The last marker stays: a loop has at least one slice.
+        if starts.len() > 1 { e.set_markers([starts[i] for i in 0..starts.len() if i != marker], mut s) }
+        return
+    }
+    if clicks == 2 {
+        if starts.len() >= plugin.slicer.MAX_SLICES {
+            s.set_hint(MARKERS_FULL)
+            return
+        }
+        let more = starts.clone()
+        more.push(frame)
+        e.set_markers(more, mut s)
+        return
+    }
+    let before: u64 = 0
+    for start in starts { if start <= frame { before += 1 } }
+    e.select_slice(before.saturating_sub(1))
+}
+
+/// Moves the markers. The settings of each slice stay with its audio.
+priv fn ParamEditor.set_markers(e: ParamEditor, starts: Vec<u64>, mut s: state.Studio) {
+    let channel = e.channel(mut s) ?? return
+    let edit = core.set_slice_starts(s.project(), channel, starts) catch { why => {
+        s.set_hint("$why")
+        return
+    } }
+    s.apply_all(EDIT_MARKERS, [edit]) catch { why => s.set_hint("$why") }
+}
+
+/// Lights a slice and opens the tab with its settings.
+priv fn ParamEditor.select_slice(mut e: ParamEditor, index: u64) {
+    e.cuts.selected = index
+    e.show_tab(1 + index / SLICES_PER_TAB)
+}

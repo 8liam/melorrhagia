@@ -1,0 +1,194 @@
+/// Work of an editor that reads files or asks the instance of a plugin. A message handler of a window can
+/// do neither, so it writes a job down and `work` carries it out in the same turn of the loop.
+namespace param_editor
+
+enum Job {
+    /// Reads the list of presets again.
+    ListPresets,
+    LoadPreset(str),
+    /// Loads the preset that many places after the current one.
+    Step(i64),
+    /// Makes the folder of the user's presets and asks for a file in it.
+    AskSave,
+    SaveFile(str),
+    SaveUser { name: str, tags: Vec<str> },
+    Rename { path: str, name: str },
+    Delete(str),
+    Star { path: str, on: bool },
+    Randomize(plugin.preset.RandomAmount),
+    Compare(Slot),
+    CopyCompare,
+    Sample(str),
+    /// A file for a Filament is analyzed.
+    Analyzed(str),
+    Wavetable { oscillator: u64, path: Option<str> },
+    /// Puts a patch on an Atlas layer, or takes it off.
+    Patch { layer: u64, patch: Option<plugin.atlas.AtlasPatch> },
+    Pad { pad: u64, path: str },
+    EditSample,
+    EditPitch,
+    PlaceSlice,
+    Slice(SliceJob),
+    /// Opens or closes the window of a hosted plugin.
+    ToggleWindow,
+}
+
+/// What a file dialog is for.
+@derive(Copy, Eq, Show)
+pub enum Picked { Preset, SavePreset, Sample, Wavetable(u64), Patch(u64), Pad(u64), Loop }
+
+/// What editors read from the disk of the app. The app has one for all of them.
+pub struct Shelf {
+    pub presets: project.presets.PresetLibrary
+    /// The folder of the installed packs.
+    pub packs: Option<str>
+}
+
+/// The shelf of the program at `program`.
+pub fn Shelf.new(program: str) -> Shelf needs { std.sys.Fs } {
+    Shelf {
+        presets: project.presets.PresetLibrary.new(library.presets.root(program)),
+        packs: library.packs.root(program),
+    }
+}
+
+/// Asks the app for a file.
+fn ParamEditor.ask_file(mut e: ParamEditor, prompt: str, then: Picked) {
+    e.asks.push(.PickFile { prompt: prompt.clone(), then })
+}
+
+/// The answer to `Ask.PickFile` and `Ask.PickSave`. Nothing has to be said when the user closed the
+/// dialog.
+pub fn ParamEditor.picked(mut e: ParamEditor, then: Picked, path: str) {
+    match then {
+        .Preset => e.jobs.push(.LoadPreset(path.clone())),
+        .SavePreset => e.jobs.push(.SaveFile(with_extension(path))),
+        .Sample => e.jobs.push(.Sample(path.clone())),
+        .Wavetable(oscillator) => e.jobs.push(.Wavetable { oscillator, path: .Some(path.clone()) }),
+        .Patch(layer) => e.jobs.push(.Patch { layer, patch: .Some(.File { path: path.clone() }) }),
+        .Pad(pad) => e.jobs.push(.Pad { pad, path: path.clone() }),
+        .Loop => e.jobs.push(.Slice(SliceJob { key: e.key, path: path.clone(), mode: .Onsets(analysis.slices.OnsetSlicing {}) })),
+    }
+}
+
+/// A sample was dropped on canvas `on` of the editor. A row that loads files takes it.
+pub fn ParamEditor.dropped(mut e: ParamEditor, on: ui.CanvasId, path: str) {
+    if on.family == WAVE {
+        e.picked(.Loop, path)
+        return
+    }
+    if on.family != ROW { return }
+    let row = on.index.to_u64() >> ROW_SHIFT
+    let own: Option<Deed> = if e.chip(on) is .Some(chip) { .Some(chip.deed) } else { .None }
+    if own is .Some(.LoadPad(pad)) {
+        e.picked(.Pad(pad), path)
+        return
+    }
+    if row >= e.rows.len() { return }
+    match e.rows[row].chips[0].deed {
+        .LoadSample => e.picked(.Sample, path),
+        .LoadWavetable(oscillator) => e.picked(.Wavetable(oscillator), path),
+        .LoadLoop => e.picked(.Loop, path),
+        _ => {}
+    }
+}
+
+priv fn with_extension(path: str) -> str {
+    if library.presets.is_preset(path) { path.clone() } else { "$path.${library.presets.EXTENSION}" }
+}
+
+/// Whether the browser knows the ending of `path` as audio.
+fn is_audio(path: str) -> bool {
+    let name = path.lower()
+    for known in library.AUDIO_EXTENSIONS { for each in known.extensions { if name.ends_with(".$each") { return true } } }
+    false
+}
+
+/// Carries out what the editor wrote down. Call it in each turn of the loop, after `attend`. `now` is the
+/// time in nanoseconds. Returns whether something was done, so that the view has to be built again.
+pub fn ParamEditor.work(
+    mut e: ParamEditor, mut s: state.Studio, host: project.processors.ProcessorHost, mut shelf: Shelf, now: u64,
+) -> bool needs { project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs } {
+    let moved = e.follow_guest(host)
+    if e.jobs.is_empty() { return moved }
+    let jobs = std.mem.replace(mut e.jobs, [])
+    for job in move jobs { e.do_job(job, mut s, host, mut shelf, now) }
+    e.stale = true
+    e.follow(s)
+    true
+}
+
+priv fn ParamEditor.do_job(
+    mut e: ParamEditor, job: Job, mut s: state.Studio, host: project.processors.ProcessorHost, mut shelf: Shelf, now: u64,
+) needs { project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs } {
+    match job {
+        .ListPresets => e.list_presets(mut shelf),
+        .LoadPreset(_) | .Step(_) | .SaveUser { .. } | .Rename { .. } | .Delete(_) | .Star { .. } => {
+            e.preset_job(job, mut s, host, mut shelf)
+        }
+        .AskSave => e.ask_save(mut s),
+        .SaveFile(path) => e.save_file(path, mut s, host),
+        .Randomize(amount) => e.randomize(amount, mut s, now),
+        .Compare(slot) => e.compare(slot, mut s),
+        .CopyCompare => if s.project().processor(e.key) is .Some(playing) { e.ab.copy_to_other(playing) },
+        .Sample(path) => e.load_sample(path, mut s, shelf.packs),
+        .Analyzed(path) => e.play_file(path, mut s, shelf.packs),
+        .Wavetable { oscillator, path } => e.load_wavetable(oscillator, path, mut s, shelf.packs),
+        .Patch { layer, patch } => e.load_patch(layer, patch, mut s),
+        .Pad { pad, path } => e.load_pad(pad, path, mut s, shelf.packs),
+        .EditSample => e.edit_sample(mut s, shelf.packs),
+        .EditPitch => e.edit_pitch(mut s, shelf.packs),
+        .PlaceSlice => e.place_slice(mut s, shelf.packs),
+        .Slice(own) => e.slice(own, mut s, shelf.packs),
+        .ToggleWindow => toggle_window(e.key, e.title, mut s, host),
+    }
+}
+
+/// Follows the instance of a hosted plugin: whether it has a window, and how it words its values.
+priv fn ParamEditor.follow_guest(mut e: ParamEditor, host: project.processors.ProcessorHost) -> bool
+    needs { project.processors.Plugins } {
+    let before = e.window
+    let .Some(guest) = host.guest(e.key) else {
+        e.window = .None
+        return before != e.window
+    }
+    e.window = if project.processors.Plugins.has_editor(guest) {
+        .Some(project.processors.Plugins.editor_open(guest))
+    } else { .None }
+    let changed = before != e.window
+    let count = e.own.params.len()
+    if e.words.len() != count { e.words = [(std.f64.NAN, "") for _ in 0..count] }
+    for i in 0..count {
+        let value = e.own.values[i]
+        if e.words[i].0 == value { continue }
+        let words = project.processors.Plugins.format_value(guest, e.own.params[i].id, value)
+            ?? e.own.params[i].format(value)
+        changed = changed || words != e.own.texts[i]
+        e.own.texts[i] = words.clone()
+        e.words[i] = (value, words)
+    }
+    changed
+}
+
+/// Opens or closes the window of the plugin itself. The controls stay.
+priv fn toggle_window(
+    key: core.ProcessorKey, title: str, mut s: state.Studio, host: project.processors.ProcessorHost,
+) needs { project.processors.Plugins } {
+    let guest = host.guest(key) ?? return
+    if project.processors.Plugins.editor_open(guest) {
+        project.processors.Plugins.close_editor(guest)
+        return
+    }
+    if project.processors.Plugins.open_editor(guest, title) is .Err(why) { s.set_hint("$why") }
+}
+
+/// Replaces the plugin of `key` by `config` as one step called `label`. Nothing happens when it plays that
+/// already.
+fn set_config(mut s: state.Studio, key: core.ProcessorKey, config: plugin.ProcessorConfig, label: str) {
+    let is_same = if s.project().processor(key) is .Some(now) { now == config } else {
+        s.set_hint(GONE)
+        return
+    }
+    if is_same { return }
+    s.apply_all(label, [.SetProcessor { target: key, config: config.clone() }]) catch { why => s.set_hint("$why") }
+}
