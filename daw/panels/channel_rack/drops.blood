@@ -1,0 +1,141 @@
+/// Files let go over the rack. Loading takes a while, so a drop is remembered until its news come.
+namespace channel_rack
+
+/// A file dropped on a row. A plugin that plays files loads it and keeps its settings, a kit asks for a pad,
+/// and any other channel plays the file from now on, as in FL.
+pub fn ChannelRack.drop_on(mut r: ChannelRack, mut s: state.Studio, id: core.ChannelId, path: str) {
+    let channel = s.project().channel(id) ?? return
+    let processor = if channel.processor() is .Some(config) { config.processor.text.clone() } else { "" }
+    let name = stem(path)
+    if processor == plugin.PADS_ID {
+        s.set_hint(DROP_ON_PAD)
+    } else if processor == plugin.SLICER_ID {
+        r.drops.push(Drop { ticket: s.slice_loop(path), path: path.clone(), name, way: .Slice(id) })
+    } else if processor == plugin.SAMPLER_ID || processor == plugin.FILAMENT_ID {
+        let picture = processor == plugin.FILAMENT_ID && plugin.filament.is_picture(path)
+        if !picture && !is_audio(path) {
+            s.set_hint(NOT_AUDIO)
+            return
+        }
+        r.drops.push(Drop { ticket: s.refer(path), path: path.clone(), name, way: .Load(id) })
+    } else {
+        r.drops.push(Drop { ticket: s.load_sample(path), path: path.clone(), name, way: .Replace(id) })
+    }
+}
+
+/// A file dropped where no channel is, or on a mixer track, which the new channel then feeds.
+pub fn ChannelRack.drop_new(
+    mut r: ChannelRack, mut s: state.Studio, path: str, track: Option<core.MixerTrackIndex> = .None,
+) {
+    r.drops.push(Drop { ticket: s.load_sample(path), path: path.clone(), name: stem(path), way: .Add(track) })
+}
+
+/// As in FL, a channel is named after its sample, without the extension.
+priv fn stem(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let name = std.path.file_name_in(flavor, path) ?? path.clone()
+    let bytes = std.bytes.of_str(name)
+    for back in 1..bytes.len() {
+        let at = bytes.len() - back
+        if bytes[at] == DOT { return name[..at].clone() }
+    }
+    name
+}
+
+priv fn is_audio(path: str) -> bool {
+    let name = path.lower()
+    library.AUDIO_EXTENSIONS.any({ format => format.extensions.any({ ending => name.ends_with(".$ending") }) })
+}
+
+/// The drop that waits for `ticket`, taken off the list.
+priv fn ChannelRack.arrived(mut r: ChannelRack, ticket: state.Ticket) -> Option<Drop> {
+    let at = r.drops.find_index({ each => each.ticket == ticket })?
+    let drop = r.drops.remove(at) catch { std.NotFound { .. } => return .None }
+    .Some(drop)
+}
+
+fn ChannelRack.dropped(mut r: ChannelRack, mut s: state.Studio, news: state.News) {
+    match news {
+        .SampleReady { ticket, id } => {
+            let drop = r.arrived(ticket) ?? return
+            match drop.way {
+                .Replace(channel) => replace_sample(mut s, channel, id, drop)
+                .Add(track) => add_sample(mut s, track, id, drop)
+                _ => {}
+            }
+        }
+        .Referred { ticket, reference } => {
+            let drop = r.arrived(ticket) ?? return
+            if drop.way is .Load(channel) { r.load_file(mut s, channel, reference, drop) }
+        }
+        .Sliced { ticket, layout } => {
+            let drop = r.arrived(ticket) ?? return
+            let channel: core.ChannelId = if drop.way is .Slice(own) { own } else { return }
+            let edit = core.load_slicer_loop(s.project(), channel, layout) catch { refused => {
+                s.set_hint("$refused")
+                return
+            } }
+            let _ = commit(mut s, LOAD_LOOP, [edit])
+        }
+        .Finished { ticket, failure } => {
+            let drop = r.arrived(ticket) ?? return
+            if failure is .Some(why) { s.set_hint("$why") } else if drop.way is .Load(channel) {
+                set_file(mut s, channel, drop.path)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Gives a Sampler its file. Filament has to analyze it first, and keeps the old sound until then.
+priv fn ChannelRack.load_file(
+    mut r: ChannelRack, mut s: state.Studio, channel: core.ChannelId, reference: str, move drop: Drop,
+) {
+    let own = s.project().channel(channel) ?? return
+    let config = own.processor() ?? return
+    if config.processor.text == plugin.FILAMENT_ID {
+        let ticket = s.analyze_for(.Channel(channel), reference)
+        r.drops.push(Drop { ticket, path: reference.clone(), name: drop.name, way: .Load(channel) })
+    } else { set_file(mut s, channel, reference) }
+}
+
+priv fn set_file(mut s: state.Studio, channel: core.ChannelId, reference: str) {
+    let own = s.project().channel(channel) ?? return
+    let known = own.processor() ?? return
+    let config: plugin.ProcessorConfig = known.to_owned()
+    if config.processor.text == plugin.FILAMENT_ID {
+        plugin.filament.set_resynthesis(mut config.state, reference)
+    } else { config.state.blob = plugin.StateBlob.of_reference(reference) }
+    let _ = commit(mut s, LOAD_SAMPLE, [.SetProcessor { target: .Channel(channel), config }])
+}
+
+/// The edit that puts the file into the project, unless it is there.
+priv fn pooled(s: state.Studio, id: core.SampleId, path: str) -> Vec<core.Edit> {
+    if s.project().sample(id) is .Some(_) { return [] }
+    [.AddSample { sample: core.SampleRef { id, path: path.clone(), relative_path: .None } }]
+}
+
+priv fn replace_sample(mut s: state.Studio, id: core.ChannelId, sample: core.SampleId, drop: Drop) {
+    let edits = pooled(s, sample, drop.path)
+    let channel = s.project().channel(id) ?? return
+    let kind: core.ChannelKind = match channel.kind {
+        .Sampler { root_key, .. } => .Sampler { sample: .Some(sample), root_key: std.num.min(root_key, MIDI_MAX) },
+        .AudioClip { .. } => .AudioClip { sample },
+        // As in FL, a sample dropped on a plugin or a layer takes its place.
+        .Instrument { .. } | .Layer { .. } => .Sampler { sample: .Some(sample), root_key: core.DEFAULT_ROOT_KEY },
+    }
+    if channel.kind == kind && edits.is_empty() { return }
+    if channel.name != drop.name { edits.push(.SetChannel { id, field: .Name(drop.name.clone()) }) }
+    edits.push(.SetChannel { id, field: .Kind(kind) })
+    let _ = commit(mut s, REPLACE_SAMPLE, edits)
+}
+
+priv fn add_sample(mut s: state.Studio, track: Option<core.MixerTrackIndex>, sample: core.SampleId, drop: Drop) {
+    let edits = pooled(s, sample, drop.path)
+    let id = s.allocate({ mut project => project.allocate_channel_id() })
+    let channel = core.Channel.sampler(id, drop.name)
+    if track is .Some(to) { channel.mixer_track = to }
+    channel.kind = .Sampler { sample: .Some(sample), root_key: core.DEFAULT_ROOT_KEY }
+    edits.push(.AddChannel { channel, index: s.project().channels.len() })
+    if commit(mut s, ADD_SAMPLE, edits) { s.select_channel(id) }
+}

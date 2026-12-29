@@ -84,7 +84,7 @@ daw/control/library   the library as the protocol shows it
 daw/control/apply     turns commands into edits and applies them
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
-daw/panels/*          one package for each panel: `toolbar`, `levels`
+daw/panels/*          one package for each panel: `browser`, `toolbar`, `performance`, `channel_rack`, `levels`, and `parts` for what they share
 daw/panels/param_editor  the window of a plugin: controls, pictures, presets
 daw/editors           the playlist and the piano roll, and the timeline they share
 daw/editors/bench     pictures of both, and what their frames cost in a long song

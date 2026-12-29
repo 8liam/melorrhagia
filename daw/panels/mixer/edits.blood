@@ -1,0 +1,137 @@
+/// Changes of the project the mixer makes.
+namespace mixer
+
+/// Applies an edit and says why when the project refuses it.
+fn apply(mut s: state.Studio, move edit: core.Edit) -> bool {
+    s.apply(move edit) catch { refused => {
+        refuse(mut s, refused)
+        return false
+    } }
+    true
+}
+
+fn batch(mut s: state.Studio, label: str, move edits: Vec<core.Edit>) -> bool {
+    if edits.is_empty() { return false }
+    apply(mut s, .Batch { label: core.EditLabel { raw: label.clone() }, edits })
+}
+
+/// Whether a field would change the track.
+priv fn differs(track: core.MixerTrack, field: core.MixerTrackField) -> bool {
+    match field {
+        .Name(value) => value != track.name
+        .Color(value) => value != track.color
+        .Volume(value) => value != track.volume
+        .Pan(value) => value != track.pan
+        .Muted(value) => value != track.muted
+        .Solo(value) => value != track.solo
+        .RouteTo(value) => value != track.route_to
+        .PhaseInverted(value) => value != track.phase_inverted
+        .SwapStereo(value) => value != track.swap_stereo
+        .StereoSeparation(value) => value != track.stereo_separation
+        .EffectsBypassed(value) => value != track.effects_bypassed
+        .Armed(value) => value != track.armed
+        .Input(value) => value != track.input
+        .Monitor(value) => value != track.monitor
+        .RecordWet(value) => value != track.record_wet
+        .Icon(value) => value != track.icon
+    }
+}
+
+/// Changes one field of a track. A value it has already is no undo step.
+fn apply_field(mut s: state.Studio, index: core.MixerTrackIndex, move field: core.MixerTrackField) -> bool {
+    let changes = if s.project().mixer_track(index) is .Some(track) { differs(track, field) } else { return false }
+    !changes || apply(mut s, .SetMixerTrack { index, field })
+}
+
+/// Unmutes every track and ends every solo, as one undo step.
+fn unmute_all(mut s: state.Studio) {
+    let edits = s.project().mixer.unmute_all_edits()
+    let _ = batch(mut s, UNMUTE_ALL, edits)
+}
+
+fn toggle_solo(mut s: state.Studio, index: core.MixerTrackIndex) {
+    let solo = if s.project().mixer_track(index) is .Some(track) { track.solo } else { return }
+    let _ = apply_field(mut s, index, .Solo(!solo))
+}
+
+/// Routes the selected channels to a track.
+fn link_channels(mut s: state.Studio, index: core.MixerTrackIndex) {
+    let edits: Vec<core.Edit> = []
+    for id in s.workspace.selected_channels {
+        if s.project().channel(id) is .Some(channel) && channel.mixer_track != index {
+            edits.push(.SetChannel { id, field: .MixerTrack(index) })
+        }
+    }
+    let _ = batch(mut s, LINK_CHANNELS, edits)
+}
+
+/// The next pair of inputs: none, then each pair up to the last, then none again.
+fn next_input(input: Option<u8>) -> Option<u8> {
+    match input {
+        .None => .Some(0)
+        .Some(pair) => if pair + 1 < INPUT_PAIRS { .Some(pair + 1) } else { .None }
+    }
+}
+
+fn next_monitor(mode: core.MonitorMode) -> core.MonitorMode {
+    match mode { .Off => .On, .On => .Auto, .Auto => .Off }
+}
+
+/// Swaps two inserts. Routes, sends and channels follow their strip to its new number. The effects stay
+/// where they are, and so does their switch. `.None` when one of them is the master.
+fn reorder(project: core.Project, from: core.MixerTrackIndex, to: core.MixerTrackIndex) -> Option<core.Edit> {
+    let master = core.MixerTrackIndex.MASTER
+    if from == master || to == master || from == to { return .None }
+    let first = project.mixer_track(from)?
+    let second = project.mixer_track(to)?
+    let edits: Vec<core.Edit> = strip_edits(to, first)
+    edits.append_move(strip_edits(from, second))
+    let mapped: fn(core.MixerTrackIndex, core.MixerTrackIndex, core.MixerTrackIndex) -> core.MixerTrackIndex = { at, from, to =>
+        if at == from { to } else if at == to { from } else { at }
+    }
+    for at in 0..project.mixer.tracks.len() {
+        let index = mapped(track_index(at), from, to)
+        let target = mapped(project.mixer.tracks[at].route_to, from, to)
+        let place = index.raw.to_u64()
+        if project.mixer.tracks[place].route_to != target { edits.push(.SetMixerTrack { index, field: .RouteTo(target) }) }
+        let sends = [core.MixerSend { to: mapped(send.to, from, to), ..send } for send in project.mixer.tracks[at].sends]
+        sends.sort_by({ a, b => a.to.raw.cmp(b.to.raw) })
+        if project.mixer.tracks[place].sends != sends { edits.push(.SetMixerSends { index, sends }) }
+    }
+    for channel in project.channels {
+        let target = mapped(channel.mixer_track, from, to)
+        if target != channel.mixer_track { edits.push(.SetChannel { id: channel.id, field: .MixerTrack(target) }) }
+    }
+    .Some(.Batch { label: core.EditLabel { raw: MOVE_TRACK.clone() }, edits })
+}
+
+/// What a strip takes along to another number.
+priv fn strip_edits(index: core.MixerTrackIndex, track: core.MixerTrack) -> Vec<core.Edit> {
+    let fields: Vec<core.MixerTrackField> = [
+        .Name(track.name.clone()), .Color(track.color), .Volume(track.volume), .Pan(track.pan), .Muted(track.muted)
+        .Solo(track.solo), .PhaseInverted(track.phase_inverted), .SwapStereo(track.swap_stereo)
+        .StereoSeparation(track.stereo_separation)
+    ]
+    [.SetMixerTrack { index, field: field.clone() } for field in fields]
+}
+
+/// Adds an effect after the last one of a track.
+fn add_effect(mut s: state.Studio, track: core.MixerTrackIndex, processor: str) {
+    let index = if s.project().mixer_track(track) is .Some(own) { own.effects.len() } else { return }
+    let id = s.allocate({ mut project => project.allocate_effect_slot_id() })
+    let config = plugin.ProcessorConfig.new(processor)
+    let _ = apply(mut s, .AddEffect { track, slot: core.EffectSlot.new(id, config), index })
+}
+
+/// Puts another processor with its defaults into a slot.
+fn replace_effect(mut s: state.Studio, id: core.EffectSlotId, processor: str) {
+    let config = plugin.ProcessorConfig.new(processor)
+    let _ = apply(mut s, .SetProcessor { target: .Effect(id), config })
+}
+
+/// Names a slot. An empty name brings back the one of its processor.
+fn rename_slot(mut s: state.Studio, id: core.EffectSlotId, typed: str) {
+    let name: Option<str> = if typed.trim().is_empty() { .None } else { .Some(typed.trim().clone()) }
+    let changes = if s.project().effect(id) is .Some(slot) { slot.name != name } else { false }
+    if changes { let _ = apply(mut s, .SetEffect { id, field: .Name(name) }) }
+}

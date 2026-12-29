@@ -1,0 +1,191 @@
+/// Steps: the drags that paint and erase them, the step cursor, and the edits of whole lanes.
+namespace channel_rack
+
+fn has_step(notes: [core.Note], step: u32) -> bool { notes.any({ note => core.step_cell(note) == .Some(step) }) }
+
+fn ChannelRack.start_step(mut r: ChannelRack, mut s: state.Studio, channel: core.ChannelId, step: u32, paint: bool) {
+    if !is_selected(s, channel) { s.select_channel(channel) }
+    // A step pressed elsewhere takes over from the keyboard.
+    if r.cursor != .Some(step) { r.cursor = .None }
+    r.gesture = .Some(StepGesture { pattern: s.workspace.current_pattern, channel, paint, first: step, last: step })
+}
+
+fn ChannelRack.extend_step(mut r: ChannelRack, channel: core.ChannelId, step: u32) {
+    let g = r.gesture ?? return
+    if g.channel != channel { return }
+    r.gesture = .Some(StepGesture { first: std.num.min(g.first, step), last: std.num.max(g.last, step), ..g })
+}
+
+/// Writes the steps of the drag as one undo step.
+fn ChannelRack.finish_step(mut r: ChannelRack, mut s: state.Studio) {
+    let g = std.mem.replace(mut r.gesture, .None) ?? return
+    if s.project().pattern(g.pattern) is .None || g.pattern != s.workspace.current_pattern { return }
+    let kind = if s.project().channel(g.channel) is .Some(channel) { channel.kind.clone() } else { return }
+    let notes = lane_of(s, g.channel)
+    if !core.plain_lane(notes) { return }
+    let end = std.num.min(g.last + 1, steps_of(s))
+    if g.paint {
+        let key = core.lane_key(notes, core.channel_root_key(kind))
+        let added: Vec<core.Note> = []
+        for step in g.first..end {
+            if has_step(notes, step) { continue }
+            let id = s.allocate({ mut project => project.allocate_note_id() })
+            added.push(core.Note {
+                id, start: core.step_to_tick(step.to_u64()), length: core.ticks_per_step(), key
+                velocity: STEP_VELOCITY, pan: 0.0, muted: false
+            })
+        }
+        if added.is_empty() { return }
+        let _ = commit(mut s, PAINT_STEPS, [.AddNotes { pattern: g.pattern, channel: g.channel, notes: added }])
+    } else {
+        let ids: Vec<core.NoteId> = []
+        for note in notes {
+            if core.step_cell(note) is .Some(step) && step >= g.first && step < end { ids.push(note.id) }
+        }
+        if ids.is_empty() { return }
+        let _ = commit(mut s, ERASE_STEPS, [.RemoveNotes { pattern: g.pattern, channel: g.channel, ids }])
+    }
+}
+
+/// The first selected channel and, for a lane of plain steps, whether the step is on.
+priv fn cursor_step(s: state.Studio, step: u32) -> Option<(core.ChannelId, Option<bool>)> {
+    let channel = s.first_selected()?
+    if s.project().pattern(s.workspace.current_pattern) is .None { return .None }
+    let notes = lane_of(s, channel)
+    let on: Option<bool> = if core.plain_lane(notes) { .Some(has_step(notes, step)) } else { .None }
+    .Some((channel, on))
+}
+
+/// Names the step under the cursor in the hint bar.
+priv fn hint_step(mut s: state.Studio, step: u32) {
+    if cursor_step(s, step) is .Some((_, .Some(on))) {
+        s.set_hint("$STEP_CURSOR_HINT ${step + 1}: ${if on { STEP_IS_ON } else { STEP_IS_OFF }}")
+    }
+}
+
+/// Shows the step cursor, then moves it. It selects a channel when none is.
+fn ChannelRack.move_step_cursor(mut r: ChannelRack, mut s: state.Studio, by: i32) {
+    if s.workspace.selected_channels.is_empty() { r.select_adjacent(mut s, 1) }
+    let last = steps_of(s).saturating_sub(1)
+    let step = if r.cursor is .Some(at) { std.num.clamp(at.to_i64() + by.to_i64(), 0, last.to_i64()).to_u32() } else { 0 }
+    r.cursor = .Some(step)
+    hint_step(mut s, step)
+}
+
+/// Turns the step under the cursor on or off. A lane with a melody opens in the piano roll, as a click on it
+/// does.
+fn ChannelRack.toggle_step(mut r: ChannelRack, mut s: state.Studio) {
+    let step = r.cursor ?? return
+    let (channel, on) = cursor_step(s, step) ?? return
+    if on is .Some(lit) {
+        r.start_step(mut s, channel, step, !lit)
+        r.finish_step(mut s)
+        hint_step(mut s, step)
+    } else { s.toggle_piano_roll(channel) }
+}
+
+/// The part of a lane that lies in the pattern.
+struct Lane { channel: core.ChannelId, key: u8, notes: Vec<core.Note> }
+
+/// The selected lanes of plain steps, in rack order.
+priv fn step_lanes(s: state.Studio) -> Vec<Lane> {
+    let length = steps_of(s).to_u64() * core.ticks_per_step().raw
+    let lanes: Vec<Lane> = []
+    for channel in s.project().channels {
+        if !is_selected(s, channel.id) { continue }
+        let notes = lane_of(s, channel.id)
+        if !core.plain_lane(notes) { continue }
+        let key = core.lane_key(notes, core.channel_root_key(channel.kind))
+        lanes.push(Lane { channel: channel.id, key, notes: [note.clone() for note in notes if note.start.raw < length] })
+    }
+    lanes
+}
+
+priv fn cleared(s: state.Studio, lane: Lane) -> core.Edit {
+    .RemoveNotes { pattern: s.workspace.current_pattern, channel: lane.channel, ids: [note.id for note in lane.notes] }
+}
+
+fn ChannelRack.copy_steps(mut r: ChannelRack, mut s: state.Studio, cuts: bool) {
+    let lanes = step_lanes(s)
+    if lanes.is_empty() { return }
+    r.clipboard = [lane.notes.clone() for lane in lanes]
+    if cuts { let _ = commit(mut s, CUT_STEPS, [cleared(s, lane) for lane in lanes if !lane.notes.is_empty()]) }
+}
+
+/// Replaces the selected lanes. One copied lane goes to all of them.
+fn ChannelRack.paste_steps(mut r: ChannelRack, mut s: state.Studio) {
+    if r.clipboard.is_empty() { return }
+    let length = steps_of(s).to_u64() * core.ticks_per_step().raw
+    let removed: Vec<core.Edit> = []
+    let added: Vec<core.Edit> = []
+    let lanes = step_lanes(s)
+    for i in 0..lanes.len() {
+        let source: u64 = if r.clipboard.len() == 1 { 0 } else { i }
+        if source >= r.clipboard.len() { break }
+        if !lanes[i].notes.is_empty() { removed.push(cleared(s, lanes[i])) }
+        let notes: Vec<core.Note> = []
+        for note in r.clipboard[source] {
+            if note.start.raw >= length { continue }
+            let id = s.allocate({ mut project => project.allocate_note_id() })
+            notes.push(clamped(core.Note { id, key: lanes[i].key, ..note.clone() }))
+        }
+        if !notes.is_empty() {
+            added.push(.AddNotes { pattern: s.workspace.current_pattern, channel: lanes[i].channel, notes })
+        }
+    }
+    removed.append_move(move added)
+    let _ = commit(mut s, PASTE_STEPS, removed)
+}
+
+/// A note with every value inside its range.
+fn clamped(note: core.Note) -> core.Note {
+    core.Note {
+        key: std.num.min(note.key, MIDI_MAX)
+        velocity: if std.f32.is_finite(note.velocity) { std.f32.clamp(note.velocity, 0.0, 1.0) } else { 0.0 }
+        pan: clean_pan(note.pan)
+        ..note.clone()
+    }
+}
+
+fn clean_pan(value: f32) -> f32 { if std.f32.is_finite(value) { std.f32.clamp(value, -1.0, 1.0) } else { 0.0 } }
+
+/// Moves the steps of the selected lanes around the length of the pattern.
+fn shift_steps(mut s: state.Studio, by: i64) {
+    let length = steps_of(s).to_i64()
+    if length <= 1 { return }
+    let edits: Vec<core.Edit> = []
+    for lane in step_lanes(s) {
+        if lane.notes.is_empty() { continue }
+        let notes: Vec<core.Note> = []
+        for note in lane.notes {
+            let step = core.step_cell(note) ?? continue
+            let at = ((step.to_i64() + by) % length + length) % length
+            let start = core.Tick { raw: core.step_to_tick(at.to_u64()).raw + core.step_shift(note) }
+            notes.push(clamped(core.Note { start, ..note.clone() }))
+        }
+        edits.push(.ReplaceNotes { pattern: s.workspace.current_pattern, channel: lane.channel, notes })
+    }
+    let _ = commit(mut s, SHIFT_STEPS, edits)
+}
+
+/// FL's "Fill each N steps" from step `offset` on every selected channel.
+fn fill_selected(mut s: state.Studio, every: u32, offset: u32) {
+    let pattern = s.workspace.current_pattern
+    let fill = core.StepFill { every, offset, velocity: STEP_VELOCITY }
+    plan_selected(mut s, FILL_STEPS, { mut project, channel => try core.fill_steps(mut project, pattern, channel, fill) })
+}
+
+/// Reverses or randomizes the steps of every selected channel, inside the loop of each.
+fn transform_selected(mut s: state.Studio, label: str, transform: core.StepTransform) {
+    let pattern = s.workspace.current_pattern
+    plan_selected(mut s, label, { mut project, channel =>
+        if !plain_in(project, pattern, channel) { .Ok([]) }
+        else { try core.transform_steps(mut project, pattern, channel, transform, .None) }
+    })
+}
+
+priv fn plain_in(project: core.Project, pattern: core.PatternId, channel: core.ChannelId) -> bool {
+    let own = project.pattern(pattern) ?? return true
+    let lane = own.lane(channel) ?? return true
+    core.plain_lane(lane.notes)
+}
