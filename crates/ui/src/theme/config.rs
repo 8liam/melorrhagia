@@ -1,6 +1,6 @@
 //! The palettes of every theme and the default sizes. The only place with hex colors.
 
-use super::types::{AccentPalette, Palette};
+use super::types::{AccentPalette, BloodLight, Palette};
 
 /// Corner radius of a small button, row or swatch.
 pub const CONTROL_CORNER: f32 = 3.0;
@@ -32,6 +32,7 @@ const MARROW_ON_LIGHT: AccentPalette = AccentPalette {
 /// Clot. A black room: everything dried except what is alive.
 pub(super) const CLOT: Palette = Palette {
     light: false,
+    blood: BLOOD_ON_DARK,
     background: 0x140c0d,
     panel: 0x1f1415,
     panel_header: 0x291b1c,
@@ -90,6 +91,12 @@ pub(super) const CLOT: Palette = Palette {
 /// Gauze. Blood on bandage: warm cloth and dark red ink.
 pub(super) const GAUZE: Palette = Palette {
     light: true,
+    blood: BloodLight {
+        clot: 0.20,
+        arterial: 0.50,
+        serum: 0.58,
+        floor: 0.12,
+    },
     background: 0xeee0db,
     panel: 0xfaf2ef,
     panel_header: 0xf3e7e3,
@@ -148,6 +155,7 @@ pub(super) const GAUZE: Palette = Palette {
 /// Flesh. Raw mid-tone meat, with marks lighter or darker than it.
 pub(super) const FLESH: Palette = Palette {
     light: false,
+    blood: BLOOD_ON_DARK,
     background: 0x552424,
     panel: 0x70322f,
     panel_header: 0x7a3935,
@@ -206,6 +214,7 @@ pub(super) const FLESH: Palette = Palette {
 /// Vein. Deoxygenated: deep wine and purple black.
 pub(super) const VEIN: Palette = Palette {
     light: false,
+    blood: BLOOD_ON_DARK,
     background: 0x1b080d,
     panel: 0x2a1017,
     panel_header: 0x36151e,
@@ -265,23 +274,47 @@ pub(super) const VEIN: Palette = Palette {
 pub(super) const FIRST_FOREIGN_HUE: f32 = 20.0;
 pub(super) const FOREIGN_HUES: f32 = 320.0;
 /// The path those hues take through blood, evenly spaced: hue in degrees, which
-/// may pass 360, and saturation. A search placed the points so that sixteen
-/// even hues of one lightness land as far apart as they can.
-pub(super) const AGES: [(f32, f32); 9] = [
-    (347.0, 0.08),
-    (343.0, 0.18),
-    (377.0, 1.0),
-    (366.0, 1.0),
-    (349.0, 0.47),
-    (343.0, 0.92),
-    (358.0, 1.0),
-    (377.0, 0.60),
-    (347.0, 0.80),
+/// may pass 360, saturation, and lightness from the darkest clot to the
+/// brightest arterial blood of the theme. A search placed the points so that
+/// sixteen even hues, and the colors of the demo projects, land as far apart as
+/// they can.
+pub(super) const AGES: [(f32, f32, f32); 11] = [
+    (372.7, 0.88, 1.00),
+    (355.4, 0.78, 0.03),
+    (372.6, 0.59, 0.88),
+    (368.5, 0.70, 0.76),
+    (360.9, 0.54, 0.54),
+    (345.0, 0.31, 0.51),
+    (359.6, 0.88, 0.96),
+    (373.5, 0.87, 0.01),
+    (365.4, 0.34, 1.00),
+    (350.6, 0.75, 0.59),
+    (354.0, 0.62, 0.02),
 ];
 /// Colors from this saturation up show at the full strength of their age.
 pub(super) const FULL_SATURATION: f32 = 0.4;
 /// Least saturation of a color on screen, so a gray leans red.
-pub(super) const NEUTRAL_SATURATION: f32 = 0.06;
+pub(super) const NEUTRAL_SATURATION: f32 = 0.14;
+/// Stored lightness between which most project colors lie, and how much of the
+/// range of a theme that span moves a color.
+pub(super) const STORED_LIGHTNESS: (f32, f32) = (0.3, 0.7);
+pub(super) const LIGHTNESS_SHARE: f32 = 0.55;
+/// Blood that leans to blue is venous and never bright: up to the first hue, in
+/// degrees, it reaches this share of the range. A light one would be pink. From
+/// the second hue on it may be as light as the theme allows.
+pub(super) const VENOUS_SHARE: f32 = 0.62;
+pub(super) const VENOUS_HUES: (f32, f32) = (350.0, 362.0);
+/// The same hues for a color stored as blood, which may be pale serum above
+/// them.
+pub(super) const SERUM_HUES: (f32, f32) = (360.0, 368.0);
+
+/// Lightness of project colors on dark surfaces.
+const BLOOD_ON_DARK: BloodLight = BloodLight {
+    clot: 0.23,
+    arterial: 0.53,
+    serum: 0.80,
+    floor: 0.17,
+};
 
 pub(crate) mod sizes {
     /// Two 32 px rows, a 10 px gap and 5 px padding above and below.

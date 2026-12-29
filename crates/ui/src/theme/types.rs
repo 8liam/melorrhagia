@@ -212,11 +212,25 @@ pub(super) struct AccentPalette {
     pub(super) tint: u32,
 }
 
+/// How light the blood of a project color is on the surfaces of a theme.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BloodLight {
+    /// The darkest shade a color that is not blood shows as.
+    pub(super) clot: f32,
+    /// The lightest one.
+    pub(super) arterial: f32,
+    /// The lightest a color stored as pale blood stays.
+    pub(super) serum: f32,
+    /// The darkest a color stored as blood stays.
+    pub(super) floor: f32,
+}
+
 /// The colors of one theme as `0xrrggbb`. Fields match `ThemeColors`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Palette {
     /// Dark text on light surfaces.
     pub(super) light: bool,
+    pub(super) blood: BloodLight,
     pub(super) background: u32,
     pub(super) panel: u32,
     pub(super) panel_header: u32,

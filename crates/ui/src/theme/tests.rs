@@ -8,7 +8,7 @@ use gpui::{
 };
 use studio_core::{Rgb, ThemeChoice};
 
-use super::age::aged;
+use super::age::aged_in;
 use super::contrast::contrast;
 use super::theme::{palette, resolve};
 use super::{Theme, ThemeColors, follow_appearance, init, set_theme, theme, theme_status};
@@ -384,24 +384,107 @@ fn lab(color: Hsla) -> [f32; 3] {
     [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
 }
 
+/// The two colors of `shown` that look most alike, and how far apart they are.
+fn closest(shown: &[Hsla]) -> (f32, usize, usize) {
+    let labs: Vec<_> = shown.iter().map(|color| lab(*color)).collect();
+    let mut least = (f32::INFINITY, 0, 0);
+    for (index, one) in labs.iter().enumerate() {
+        for (other, two) in labs.iter().enumerate().skip(index + 1) {
+            let apart = (0..3)
+                .map(|axis| (one[axis] - two[axis]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            if apart < least.0 {
+                least = (apart, index, other);
+            }
+        }
+    }
+    least
+}
+
+/// Least distance between two project colors that were stored apart.
+const CLOSEST: f32 = 4.0;
+
 #[test]
 fn sixteen_hues_stay_sixteen_colors() {
-    const CLOSEST: f32 = 4.0;
-    for (saturation, lightness) in [(0.45, 0.35), (0.45, 0.5), (0.7, 0.5), (0.7, 0.65)] {
-        let shown: Vec<Hsla> = (0..16)
-            .map(|step| aged(gpui::hsla(step as f32 / 16.0, saturation, lightness, 1.0)))
-            .collect();
-        for (index, color) in shown.iter().enumerate() {
-            assert_eq!(color.l, lightness, "the lightness stays");
-            for (other, against) in shown.iter().enumerate().skip(index + 1) {
-                let (one, two) = (lab(*color), lab(*against));
-                let apart = (0..3)
-                    .map(|axis| (one[axis] - two[axis]).powi(2))
-                    .sum::<f32>()
-                    .sqrt();
+    for choice in SHOWN {
+        let light = palette(choice).blood;
+        for (saturation, lightness) in [(0.45, 0.35), (0.45, 0.5), (0.7, 0.5), (0.7, 0.65)] {
+            let shown: Vec<Hsla> = (0..16)
+                .map(|step| gpui::hsla(step as f32 / 16.0, saturation, lightness, 1.0))
+                .map(|color| aged_in(color, light))
+                .collect();
+            let (apart, one, two) = closest(&shown);
+            assert!(
+                apart >= CLOSEST,
+                "{choice:?}: {one} and {two} at {saturation}, {lightness}: {apart:.1}"
+            );
+        }
+    }
+}
+
+/// Every color under `value`, each once.
+fn stored_colors(value: &serde_json::Value, found: &mut Vec<Rgb>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(color) = fields.get("color")
+                && let Ok(color) = serde_json::from_value::<Rgb>(color.clone())
+                && !found.contains(&color)
+            {
+                found.push(color);
+            }
+            fields
+                .values()
+                .for_each(|field| stored_colors(field, found));
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|item| stored_colors(item, found));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn the_tracks_of_the_demo_projects_stay_apart() {
+    let demos = [
+        include_str!("../../../../assets/demo/black-ice.osp"),
+        include_str!("../../../../assets/demo/night-drive.osp"),
+    ];
+    for choice in SHOWN {
+        let light = palette(choice).blood;
+        for demo in demos {
+            let mut stored = Vec::new();
+            stored_colors(&serde_json::from_str(demo).unwrap(), &mut stored);
+            assert!(stored.len() >= 11, "found {} colors", stored.len());
+            let shown: Vec<Hsla> = stored
+                .iter()
+                .map(|color| aged_in(gpui::rgb(color.0).into(), light))
+                .collect();
+            let (apart, one, two) = closest(&shown);
+            assert!(
+                apart >= CLOSEST,
+                "{choice:?}: {:?} and {:?} are {apart:.1} apart",
+                stored[one],
+                stored[two]
+            );
+        }
+    }
+}
+
+#[test]
+fn no_project_color_is_pink() {
+    for choice in SHOWN {
+        let light = palette(choice).blood;
+        for hue in 0..72 {
+            for lightness in [0.0, 0.3, 0.6, 0.75, 0.9, 1.0] {
+                let stored = gpui::hsla(hue as f32 / 72.0, 0.7, lightness, 1.0);
+                let shown = aged_in(stored, light);
+                let degrees = shown.h * 360.0;
+                let serum = (1.0..=20.5).contains(&degrees) && stored.h == shown.h;
+                let top = if serum { light.serum } else { light.arterial };
                 assert!(
-                    apart >= CLOSEST,
-                    "{index} and {other} at {saturation}, {lightness}: {apart:.1}"
+                    (light.floor - 1e-3..=top + 1e-3).contains(&shown.l),
+                    "{choice:?} {stored:?} shows as {shown:?}"
                 );
             }
         }
@@ -427,5 +510,12 @@ fn the_offered_swatches_show_as_themselves() {
     for (name, color) in crate::blood::BLOOD_SWATCHES {
         let own: Hsla = gpui::rgb(color.0).into();
         assert_eq!(Theme::project_color(color), own, "{name}");
+    }
+    for choice in SHOWN {
+        let light = palette(choice).blood;
+        let shown = crate::blood::BLOOD_SWATCHES
+            .map(|(_, color)| aged_in(gpui::rgb(color.0).into(), light));
+        let (apart, one, two) = closest(&shown);
+        assert!(apart >= CLOSEST, "{choice:?}: {one} and {two}: {apart:.1}");
     }
 }

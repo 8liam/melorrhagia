@@ -4,7 +4,7 @@ use gpui::component::theme::{Theme as ComponentTheme, ThemeMode};
 use gpui::{App, Hsla, WindowAppearance, px, rgb};
 use studio_core::{Rgb, ThemeChoice};
 
-use super::age::aged;
+use super::age::{aged, show_in};
 use super::component::apply;
 use super::config::{CLOT, FLESH, GAUZE, SELECTION_ALPHA, TIMELINE_SELECTION_ALPHA, VEIN, sizes};
 use super::contrast::legible_on;
@@ -68,6 +68,7 @@ pub(super) fn resolve(choice: ThemeChoice, appearance: WindowAppearance) -> Them
 fn show(choice: ThemeChoice, shown: ThemeChoice, cx: &mut App) {
     let palette = palette(shown);
     let theme = Theme::new(palette);
+    show_in(palette.blood);
     cx.set_global(theme);
     cx.set_global(ThemeStatus { choice, shown });
     let mode = if palette.light {
@@ -108,9 +109,10 @@ impl AccentColors {
 }
 
 impl Theme {
-    /// The blood a color stored in a project shows as. Its hue picks the age,
-    /// its lightness stays, and the stored value never changes. A color that
-    /// is blood already shows as it is.
+    /// The blood a color stored in a project shows as in the theme on screen.
+    /// Its hue picks the age, its lightness and saturation move it a little,
+    /// and the stored value never changes. A color that is blood already shows
+    /// as it is, unless it is too light for blood.
     pub fn project_color(color: Rgb) -> Hsla {
         aged(hex(color.0))
     }

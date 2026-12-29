@@ -28,7 +28,7 @@ Blood has an age. The shades, from fresh to old:
 | Clot | Near black, thick, glossy | Panels, raised controls, keys |
 | Dried | Brown, matt, cracked | Off states, grid, borders, muted items |
 
-A color stored in a project keeps its value in the file. On screen it is mapped to a blood shade: its hue picks the age and its lightness stays, so sixteen differently colored tracks remain sixteen tellable tracks. Files saved here open in FeatherDAW with their own colors.
+A color stored in a project keeps its value in the file. On screen it is mapped to a blood shade: its hue picks the age, and its lightness and saturation make that a little lighter, darker or browner. Each theme sets how dark and how light blood gets there, so a pale color shows as arterial, venous, clotted or dried blood and never as pink. Sixteen differently colored tracks remain sixteen tellable tracks. A color that is blood already stays as it is, down to pale serum on the dark themes. Files saved here open in FeatherDAW with their own colors.
 
 ## Themes
 
@@ -129,7 +129,7 @@ The end of a smear runs dry inside its last two thicknesses. Where the exact end
 
 ### Colors the user picks
 
-Offer `blood::BLOOD_SWATCHES`. Show stored colors with `Theme::project_color`, which keeps blood as it is and turns every other hue into blood that still differs from its neighbors. `studio_ui::aged` does the same for a color that is not stored, such as the bands of an equalizer.
+Offer `blood::BLOOD_SWATCHES`. Show stored colors with `Theme::project_color`, which keeps blood as it is, unless it is too light for the theme, and turns every other hue into blood that still differs from its neighbors. `studio_ui::aged` does the same for a color that is not stored, such as the bands of an equalizer.
 
 ### The pictures
 
