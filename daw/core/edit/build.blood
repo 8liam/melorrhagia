@@ -1,0 +1,244 @@
+/// Edit builders shared by the editors and the control API, so both make
+/// the same change for the same request.
+namespace core
+
+/// `base` followed by the first copy number no name in `taken` uses, as in
+/// "Pattern 1 #2".
+pub fn unique_name(base: str, taken: [str]) -> str {
+    let stem = name_stem(base)
+    let number = FIRST_UNIQUE_NUMBER
+    while taken.any({ used => used == "$stem$UNIQUE_NAME_SEPARATOR$number" }) { number += 1 }
+    "$stem$UNIQUE_NAME_SEPARATOR$number"
+}
+
+/// `name` without its copy number.
+priv fn name_stem(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let start = bytes.len()
+    while start > 0 && bytes[start - 1] >= '0' && bytes[start - 1] <= '9' { start -= 1 }
+    let marked = start >= UNIQUE_NAME_SEPARATOR.len() && start < bytes.len()
+    if marked && name[..start].ends_with(UNIQUE_NAME_SEPARATOR) {
+        name[..start - UNIQUE_NAME_SEPARATOR.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// What a clip plays, without the offset: clips with the same key share a
+/// copy.
+@derive(Copy, Eq, Hash)
+priv enum SourceKey {
+    Pattern(PatternId),
+    Audio(ChannelId),
+    Automation(AutomationId),
+}
+
+fn SourceKey.of(source: ClipSource) -> SourceKey {
+    match source {
+        .Pattern { pattern, .. } => .Pattern(pattern),
+        .Audio { channel, .. } => .Audio(channel),
+        .Automation { automation, .. } => .Automation(automation),
+    }
+}
+
+/// `source` with its pattern, channel or envelope swapped for this one,
+/// keeping the offset. Unchanged when the kinds differ.
+priv fn SourceKey.retarget(key: SourceKey, source: ClipSource) -> ClipSource {
+    match (source, key) {
+        (.Pattern { offset, .. }, .Pattern(pattern)) => .Pattern { pattern, offset },
+        (.Audio { offset_frames, audio, .. }, .Audio(channel)) => .Audio { channel, offset_frames, audio },
+        (.Automation { offset, .. }, .Automation(automation)) => .Automation { automation, offset },
+        _ => source,
+    }
+}
+
+/// FL Studio's "Make unique": copies each pattern, audio channel or
+/// automation envelope the clips use, once per source, and points the clips
+/// at the copies. Copies sit right after their original. Only ids are
+/// allocated; apply the returned edits as one batch.
+pub fn make_unique(mut project: Project, clips: [ClipId]) -> Vec<Edit> fails { EditError } {
+    let targets: Vec<Clip> = []
+    for id in clips {
+        let .Some(clip) = project.clip(id) else { fail .ClipNotFound(id) }
+        targets.push(clip.to_owned())
+    }
+    let copies: Map<SourceKey, SourceKey> = Map.new()
+    let edits: Vec<Edit> = []
+    for clip in targets {
+        let key = SourceKey.of(clip.source)
+        if copies.contains(key) { continue }
+        let copy: SourceKey = match key {
+            .Pattern(id) => SourceKey.Pattern(copy_pattern(mut project, id, mut edits)?),
+            .Audio(id) => .Audio(copy_audio_channel(mut project, id, mut edits)?),
+            .Automation(id) => .Automation(copy_automation(mut project, id, mut edits)?),
+        }
+        let _ = copies.insert(key, copy)
+    }
+    for i in 0..targets.len() {
+        if copies.lookup(SourceKey.of(targets[i].source)) is .Some(copy) {
+            targets[i].source = copy.retarget(targets[i].source)
+        }
+    }
+    if !targets.is_empty() { edits.push(.ReplaceClips { clips: targets }) }
+    edits
+}
+
+/// Adds a copy of a pattern right after it, with new note ids.
+priv fn copy_pattern(mut project: Project, id: PatternId, mut edits: Vec<Edit>) -> PatternId fails { EditError } {
+    let at = pattern_at(project, id)?
+    let pattern = project.patterns[at].clone()
+    pattern.name = unique_name(pattern.name, [other.name.clone() for other in project.patterns])
+    pattern.id = project.allocate_pattern_id()
+    for lane in 0..pattern.lanes.len() {
+        for note in 0..pattern.lanes[lane].notes.len() { pattern.lanes[lane].notes[note].id = project.allocate_note_id() }
+    }
+    let new = pattern.id
+    edits.push(.AddPattern { pattern, index: at + 1 })
+    new
+}
+
+/// Adds a copy of a channel right after it.
+priv fn copy_audio_channel(mut project: Project, id: ChannelId, mut edits: Vec<Edit>) -> ChannelId fails { EditError } {
+    let at = channel_at(project, id)?
+    let channel = project.channels[at].clone()
+    channel.name = unique_name(channel.name, channel_names(project))
+    channel.id = project.allocate_channel_id()
+    let new = channel.id
+    edits.push(.AddChannel { channel, index: at + 1 })
+    new
+}
+
+/// Adds a copy of an envelope right after it.
+priv fn copy_automation(mut project: Project, id: AutomationId, mut edits: Vec<Edit>) -> AutomationId fails { EditError } {
+    let at = automation_at(project, id)?
+    let automation = project.automation[at].clone()
+    automation.name = unique_name(automation.name, [other.name.clone() for other in project.automation])
+    automation.id = project.allocate_automation_id()
+    let new = automation.id
+    edits.push(.AddAutomation { automation, index: at + 1 })
+    new
+}
+
+/// The names of all channels, in rack order.
+priv fn channel_names(project: Project) -> Vec<str> { [channel.name.clone() for channel in project.channels] }
+
+/// FL Studio's solo on the playlist track `id`: every other track without
+/// a mute lock is muted and `id` is unmuted. When that is already the case
+/// the solo is undone and every unlocked track is unmuted. A locked `id`
+/// solos too, but only the others change.
+pub fn solo_playlist_track(project: Project, id: PlaylistTrackId) -> Vec<Edit> fails { EditError } {
+    solo_playlist_tracks(project, [id])?
+}
+
+/// `solo_playlist_track` for several tracks at once, such as a group.
+pub fn solo_playlist_tracks(project: Project, ids: [PlaylistTrackId]) -> Vec<Edit> fails { EditError } {
+    for id in ids { let _ = track_at(project, id)? }
+    let soloed = project.playlist.tracks.all { track => track.mute_locked || track.muted != has(ids, track.id) }
+    let edits: Vec<Edit> = []
+    for track in project.playlist.tracks {
+        let muted = !soloed && !has(ids, track.id)
+        if !track.mute_locked && track.muted != muted { edits.push(.SetPlaylistTrack { id: track.id, field: .Muted(muted) }) }
+    }
+    edits
+}
+
+/// The rows of the group that row `row` belongs to: the nearest track at
+/// or above it that is not grouped, and the grouped tracks right below.
+/// The first row and the row after the last.
+pub fn playlist_track_group(project: Project, row: u64) -> (u64, u64) {
+    let count = project.playlist.tracks.len()
+    if row >= count { return (row, row) }
+    let start = row
+    while start > 0 && project.playlist.tracks[start].grouped { start -= 1 }
+    let end = start + 1
+    while end < count && project.playlist.tracks[end].grouped { end += 1 }
+    (start, end)
+}
+
+/// FL Studio's picker "Transpose": every note of `pattern` moved by
+/// `semitones`, held inside the MIDI key range. No edits when nothing moves.
+pub fn transpose_pattern(project: Project, pattern: PatternId, semitones: i8) -> Vec<Edit> fails { EditError } {
+    let edits: Vec<Edit> = []
+    for lane in project.patterns[pattern_at(project, pattern)?].lanes {
+        let notes = lane.notes.clone()
+        for i in 0..notes.len() {
+            notes[i].key = std.num.clamp(notes[i].key.to_i32() + semitones.to_i32(), 0, MIDI_KEY_MAX.to_i32()).to_u8()
+        }
+        if notes != lane.notes { edits.push(.ReplaceNotes { pattern, channel: lane.channel, notes }) }
+    }
+    edits
+}
+
+/// FL Studio's "Auto name": names and colors track `id` after the first
+/// clip on it. No edits when the track has no clips.
+pub fn auto_name_playlist_track(project: Project, id: PlaylistTrackId) -> Vec<Edit> fails { EditError } {
+    let track = project.playlist.tracks[track_at(project, id)?].clone()
+    let first: Option<Clip> = .None
+    for clip in project.playlist.clips {
+        if clip.track != id { continue }
+        let earlier = first.map_or(true, { move best => (clip.start, clip.id) < (best.start, best.id) })
+        if earlier { first = .Some(clip) }
+    }
+    let .Some(clip) = first else { return [] }
+    let .Some((name, color)) = source_label(project, clip.source) else { return [] }
+    let edits: Vec<Edit> = []
+    if track.name != name { edits.push(.SetPlaylistTrack { id, field: .Name(name) }) }
+    if track.color != color { edits.push(.SetPlaylistTrack { id, field: .Color(color) }) }
+    edits
+}
+
+/// The name and color of what a clip plays.
+priv fn source_label(project: Project, source: ClipSource) -> Option<(str, Rgb)> {
+    match source {
+        .Pattern { pattern, .. } => {
+            let found = project.pattern(pattern)?
+            .Some((found.name.clone(), found.color))
+        }
+        .Audio { channel, .. } => {
+            let found = project.channel(channel)?
+            .Some((found.name.clone(), found.color))
+        }
+        .Automation { automation, .. } => {
+            let found = project.automation(automation)?
+            .Some((found.name.clone(), found.color))
+        }
+    }
+}
+
+/// A new playlist track inserted at row `index`, named `name` or numbered
+/// after its row.
+pub fn insert_playlist_track(mut project: Project, index: u64, name: Option<str>) -> (PlaylistTrackId, Edit) fails { EditError } {
+    check_insert_index(index, project.playlist.tracks.len())?
+    let id = project.allocate_playlist_track_id()
+    let track = PlaylistTrack.numbered(id, index + 1)
+    if name is .Some(wanted) { track.name = wanted.clone() }
+    (id, .AddPlaylistTrack { track, index })
+}
+
+/// A copy of track `id` inserted below it, as FL Studio's "Clone track":
+/// same name, color, height and mode, with copies of its clips. Returns the
+/// new track id and the edits to apply as one step.
+pub fn clone_playlist_track(mut project: Project, id: PlaylistTrackId) -> (PlaylistTrackId, Vec<Edit>) fails { EditError } {
+    let at = track_at(project, id)?
+    let copy = project.allocate_playlist_track_id()
+    let track = PlaylistTrack { id: copy, ..project.playlist.tracks[at].clone() }
+    let edits: Vec<Edit> = [Edit.AddPlaylistTrack { track, index: at + 1 }]
+    let clips = [clip for clip in project.playlist.clips if clip.track == id]
+    for i in 0..clips.len() {
+        clips[i].id = project.allocate_clip_id()
+        clips[i].track = copy
+    }
+    if !clips.is_empty() { edits.push(.AddClips { clips }) }
+    (copy, edits)
+}
+
+/// A new time marker at `at`, named `name` or numbered after the markers
+/// already there.
+pub fn new_marker(mut project: Project, at: Tick, name: Option<str>) -> (MarkerId, Edit) {
+    let id = project.allocate_marker_id()
+    let shown_name = match name {
+        .Some(wanted) => wanted.clone(),
+        .None => "$MARKER_NAME_PREFIX ${project.playlist.markers.len() + 1}",
+    }
+    (id, .AddMarker { marker: TimeMarker { id, at, name: shown_name, action: .None, signature: .None } })
+}

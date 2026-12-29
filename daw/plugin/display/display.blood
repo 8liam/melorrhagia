@@ -1,0 +1,177 @@
+/// Curves the built-in effects' editor pictures share. Rust's `read(value, ID)` is
+/// `layout.Values.of(ID)` here.
+namespace display
+
+/// Decibels of a linear gain, floored.
+pub fn to_db(gain: f64) -> f64 { DB_PER_DECADE * gain.max(FLOOR_GAIN).log10() }
+
+/// Output level of a soft-knee compressor for `level`, all in dB. A ratio
+/// below 1 expands.
+pub fn soft_knee(level: f64, threshold: f64, ratio: f64, knee: f64) -> f64 {
+    let over = level - threshold
+    let slope = 1.0 / ratio.max(std.f64.EPSILON) - 1.0
+    if 2.0 * over < -knee {
+        level
+    } else if knee > 0.0 && 2.0 * over.abs() <= knee {
+        let edge = over + knee / 2.0
+        level + slope * edge * edge / (2.0 * knee)
+    } else {
+        level + slope * over
+    }
+}
+
+/// Timing of a detector: attack, hold and release in milliseconds.
+@derive(Copy)
+pub struct Timing {
+    pub attack_ms: f64
+    pub hold_ms: f64 = 0.0
+    pub release_ms: f64
+}
+
+/// How a detector with `timing` follows a tone that starts and stops: 0 at
+/// rest, 1 fully engaged. The time axis grows with the timing so the
+/// shape stays readable.
+pub fn burst(timing: Timing) -> Vec<[f32; 2]> {
+    let span = (BURST_SPAN * (timing.attack_ms + timing.hold_ms + timing.release_ms)).max(BURST_MIN_MS)
+    let start = BURST_START * span
+    let stop = (BURST_STOP * span).max(start)
+    let peak = timing.rise(stop - start)
+    over_time({ x =>
+        let t = x * span
+        if t < start {
+            0.0
+        } else if t < stop {
+            timing.rise(t - start)
+        } else if t < stop + timing.hold_ms {
+            peak
+        } else {
+            let after = t - stop - timing.hold_ms
+            peak * (-LN_1000 * after / timing.release_ms.max(std.f64.EPSILON)).exp()
+        }
+    })
+}
+
+priv fn Timing.rise(timing: Timing, t: f64) -> f64 { 1.0 - (-t / timing.attack_ms.max(std.f64.EPSILON)).exp() }
+
+/// `y_at(x)` in `TIME_POINTS` steps, held to 0 to 1.
+priv fn over_time(y_at: f64 -> f64) -> Vec<[f32; 2]> {
+    let points: Vec<[f32; 2]> = []
+    for step in 0..TIME_POINTS + 1 {
+        let x = step.to_f64() / TIME_POINTS.to_f64()
+        points.push([x.to_f32(), y_at(x).clamp(0.0, 1.0).to_f32()])
+    }
+    points
+}
+
+/// The outputs of a state-variable filter.
+@derive(Copy, Eq, Show)
+pub enum SvfKind {
+    LowPass,
+    HighPass,
+    BandPass,
+    Notch,
+}
+
+/// Response in dB at `hz` of a second-order state-variable filter with
+/// `damping` (2 is flat, near 0 rings), after the bilinear transform.
+pub fn svf_db(kind: SvfKind, cutoff: f64, damping: f64, hz: f64) -> f64 {
+    let top = PREVIEW_RATE * PREVIEW_TOP
+    let g = (std.f64.PI * cutoff.min(top) / PREVIEW_RATE).tan()
+    let w = (std.f64.PI * hz.min(top) / PREVIEW_RATE).tan() / g.max(std.f64.EPSILON)
+    let denominator = std.f64.hypot(1.0 - w * w, damping * w).max(FLOOR_GAIN)
+    let numerator = match kind {
+        .LowPass => 1.0,
+        .HighPass => w * w,
+        .BandPass => damping * w,
+        .Notch => (1.0 - w * w).abs(),
+    }
+    to_db(numerator / denominator)
+}
+
+/// A response picture over `RESPONSE_RANGE_DB`.
+pub fn response(db_at: f64 -> f64) -> Vec<[f32; 2]> { layout.response_curve(RESPONSE_RANGE_DB / 2.0, db_at) }
+
+/// A crossover picture: each band's gain in dB as a level between its
+/// splits, with a divider dipping at each split. `crossovers` are in hertz,
+/// one fewer than `gains_db`, and may come in any order.
+pub fn band_split(crossovers: [f64], gains_db: [f64]) -> Vec<[f32; 2]> {
+    let splits: Vec<f64> = [layout.response_x(hz) for hz in crossovers]
+    splits.sort_by(ascending)
+    let points: Vec<[f32; 2]> = [[0.0, band_level(gains_db, 0)]]
+    for index in 0..splits.len() {
+        let x = splits[index].to_f32()
+        let (before, after) = (band_level(gains_db, index), band_level(gains_db, index + 1))
+        let dip = before.min(after) - SPLIT_MARK
+        points.push([x, before])
+        points.push([x, dip.max(0.0)])
+        points.push([x, after])
+    }
+    points.push([1.0, if gains_db.is_empty() { 0.5 } else { band_level(gains_db, gains_db.len() - 1) }])
+    points
+}
+
+/// Floats have no `cmp` in Blood. No caller passes NaN.
+priv fn ascending(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Height of band `index`, the middle when it has no gain.
+priv fn band_level(gains_db: [f64], index: u64) -> f32 {
+    let db = if index < gains_db.len() { gains_db[index] } else { 0.0 }
+    (0.5 + db / RESPONSE_RANGE_DB).clamp(0.0, 1.0).to_f32()
+}
+
+/// A decay picture: `level_db(seconds)` from 0 to `DECAY_SECONDS` on a
+/// square root time axis, from 0 dB at the top to `DECAY_FLOOR_DB` at
+/// the bottom. `spikes` are `(seconds, dB)` reflections drawn as stems on
+/// top.
+pub fn decay(level_db: f64 -> f64, spikes: [(f64, f64)]) -> Vec<[f32; 2]> {
+    let stems = spikes.to_vec()
+    stems.sort_by({ a, b => ascending(a.0, b.0) })
+    let points: Vec<[f32; 2]> = []
+    let next: u64 = 0
+    for step in 0..TIME_POINTS + 1 {
+        let x = step.to_f64() / TIME_POINTS.to_f64()
+        let seconds = x * x * DECAY_SECONDS
+        while next < stems.len() && stems[next].0 <= seconds {
+            let (at, db) = stems[next]
+            let base = decay_height(level_db(at))
+            let stem_x = (at.max(0.0) / DECAY_SECONDS).sqrt().min(1.0).to_f32()
+            points.push([stem_x, base])
+            points.push([stem_x, decay_height(db).max(base)])
+            points.push([stem_x, base])
+            next += 1
+        }
+        points.push([x.to_f32(), decay_height(level_db(seconds))])
+    }
+    points
+}
+
+priv fn decay_height(db: f64) -> f32 { (1.0 - db / DECAY_FLOOR_DB).clamp(0.0, 1.0).to_f32() }
+
+/// Echoes `time_ms` apart as stems over `ECHO_SPAN_MS`, the first at the
+/// `mix` level and each later one down by `feedback`.
+pub fn echoes(time_ms: f64, feedback: f64, mix: f64) -> Vec<[f32; 2]> {
+    let apart = time_ms.max(ECHO_SPAN_MS / ECHOES_MAX.to_f64())
+    let count = (ECHO_SPAN_MS / apart).to_u64()
+    let stems: Vec<(f64, f64)> = []
+    let height = mix
+    for echo in 1..count + 1 {
+        stems.push((echo.to_f64() * apart / ECHO_SPAN_MS, height))
+        height *= feedback
+    }
+    layout.tap_points(stems)
+}
+
+/// A reverb tail at the `mix` level falling 60 dB over `decay_ms`.
+pub fn tail(decay_ms: f64, mix: f64) -> Vec<[f32; 2]> {
+    let seconds = (decay_ms / MS_PER_SECOND).max(std.f64.EPSILON)
+    let start = to_db(mix)
+    decay({ t => start + DECAY_FLOOR_DB * t / seconds }, [])
+}
+
+/// A sweep picture: an LFO swinging `centre` by `swing` (same units)
+/// over `SWEEP_CYCLES` cycles, scaled so `top` is the top edge.
+pub fn sweep(centre: f64, swing: f64, top: f64) -> Vec<[f32; 2]> {
+    over_time({ x => (centre + swing * (std.f64.TAU * SWEEP_CYCLES * x).sin()) / top.max(std.f64.EPSILON) })
+}

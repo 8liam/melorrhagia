@@ -1,0 +1,125 @@
+/// Tests of the mastering building blocks.
+namespace dynamics
+
+const RATE: f64 = 48_000.0
+const FRAMES: u64 = 24_000
+const SETTLE: u64 = 12_000
+const CROSSOVERS: [f64; 4] = [120.0, 700.0, 3000.0, 9000.0]
+const TEST_FREQS: [f32; 12] = [
+    40.0, 100.0, 120.0, 150.0, 400.0, 700.0, 1000.0, 3000.0, 5000.0, 9000.0, 12_000.0, 18_000.0
+]
+
+priv fn split_sum(bands: u64, input: [f32]) -> Vec<f32> {
+    let splitter = BandSplitter.new()
+    splitter.configure(bands, CROSSOVERS, RATE)
+    let parts: [f32; 5] = [0.0; 5]
+    let out: Vec<f32> = []
+    for sample in input {
+        splitter.split(sample, mut parts)
+        let sum: f32 = 0.0
+        for band in 0..bands { sum += parts[band] }
+        out.push(sum)
+    }
+    out
+}
+
+/// Level change once the filters have settled, in dB.
+priv fn settled_gain(input: [f32], output: [f32]) -> f32 {
+    testkit.gain_db(input[SETTLE..FRAMES], output[SETTLE..FRAMES])
+}
+
+test "every band count sums back flat" {
+    for freq in TEST_FREQS {
+        let input = testkit.sine(freq, 0.5, FRAMES)
+        for bands in 1..MAX_BANDS + 1 { assert settled_gain(input, split_sum(bands, input)).abs() < 0.02 }
+    }
+}
+
+test "each band holds its own range" {
+    let splitter = BandSplitter.new()
+    splitter.configure(5, CROSSOVERS, RATE)
+    let input = testkit.sine(1500.0, 0.5, FRAMES)
+    let levels: [f32; 5] = [0.0; 5]
+    let parts: [f32; 5] = [0.0; 5]
+    for n in 0..FRAMES {
+        splitter.split(input[n], mut parts)
+        if n >= SETTLE {
+            for band in 0..MAX_BANDS { levels[band] = levels[band].max(parts[band].abs()) }
+        }
+    }
+    // 1.5 kHz lies between the 700 Hz and 3 kHz splits: band 2.
+    assert levels[2] > 0.4
+    assert levels[0] < 0.01 && levels[4] < 0.01
+}
+
+priv fn oversampled(factor: dsp.Factor, input: [f32]) -> Vec<f32> {
+    let oversampler = dsp.Oversampler.new()
+    [oversampler.process(factor, sample, { x => x }) for sample in input]
+}
+
+test "oversampling delays by its reported latency" {
+    for factor in [dsp.Factor.One, .Two, .Four] {
+        let output = oversampled(factor, testkit.impulse(10, 256))
+        assert testkit.loudest_frame(output) == 10 + factor.latency()
+    }
+    assert dsp.Factor.Two.latency() == dsp.HALFBAND_ROUND_TRIP
+}
+
+test "oversampling passes the audio band unchanged" {
+    for factor in [dsp.Factor.Two, .Four] {
+        let latency = factor.latency()
+        for freq in [100.0f32, 1000.0, 8000.0] {
+            let input = testkit.sine(freq, 0.5, FRAMES)
+            let output = oversampled(factor, input)
+            let drift: f32 = 0.0
+            for n in SETTLE..FRAMES { drift = drift.max((output[n] - input[n - latency]).abs()) }
+            assert drift < 2.0e-3
+        }
+    }
+}
+
+test "the peak limiter holds its ceiling" {
+    let limiter = PeakLimiter.new()
+    limiter.allocate(480)
+    limiter.set_lookahead(72)
+    limiter.set_ceiling(0.5)
+    limiter.set_release(0.999)
+    assert limiter.latency() == 72
+    let output = [limiter.process(sample, -sample).0 for sample in testkit.noise(4.0, FRAMES, 7)]
+    assert testkit.peak(output) <= 0.5
+    assert testkit.peak(output) > 0.45
+}
+
+test "a neutral band engine only delays and rotates phase" {
+    let engine = BandEngine.new()
+    engine.allocate(480, RATE)
+    engine.configure(4, CROSSOVERS, RATE)
+    engine.set_lookahead(96)
+    assert engine.latency() == 96
+    let input = testkit.sine(440.0, 0.5, FRAMES)
+    let output = [engine.process(sample, sample).0 for sample in input]
+    assert settled_gain(input, output).abs() < 0.02
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drive(mut engine: BandEngine, mut limiter: PeakLimiter, input: [f32]) -> f32 {
+    let last: f32 = 0.0
+    for sample in input {
+        let sums = engine.process_keyed(sample, sample, .Some((sample, -sample)), 0.5)
+        last = limiter.process(sums.wet.0, sums.wet.1).0
+    }
+    last
+}
+
+test "the audio path never allocates" {
+    let engine = BandEngine.new()
+    engine.allocate(480, RATE)
+    engine.configure(5, CROSSOVERS, RATE)
+    engine.set_band(1, BandSettings { threshold_db: -30.0, ratio: 4.0, audible: false, ..BandSettings.NEUTRAL })
+    let limiter = PeakLimiter.new()
+    limiter.allocate(480)
+    limiter.set_ceiling(0.5)
+    assert drive(mut engine, mut limiter, testkit.noise(0.9, 4800, 3)).is_finite()
+    assert limiter.take_reduction_db() >= 0.0
+    assert engine.take_reduction_db() > 0.0
+}

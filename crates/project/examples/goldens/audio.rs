@@ -8,7 +8,9 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
+use crate::legacy;
 use serde::Serialize;
+use studio_plugin::builtin::kit_goldens::PIECES;
 use studio_plugin::{
     Event, EventKind, ExpressionKind, NoteEvent, NoteExpressionEvent, NoteGlide, ParamDescriptor,
     ParamId, ParamKind, ProcessBlock, ProcessSetup, Processor, ProcessorConfig, ProcessorId,
@@ -18,13 +20,17 @@ use studio_plugin::{
 const SAMPLE_RATE: u32 = 48_000;
 /// Not a divisor of the event frames, so events land inside blocks.
 const BLOCK: usize = 480;
-const FRAMES: usize = 24_000;
+pub const FRAMES: usize = 24_000;
 const TEMPO: f64 = 128.0;
 /// The effects' input, shared by every case.
-const INPUT_FILE: &str = "input.f32";
+pub const INPUT_FILE: &str = "input.f32";
+/// Every built-in id starts with this.
+const PREFIX: &str = "openstudio.";
 /// Frames rendered for one speed measurement: ten seconds.
 const SPEED_FRAMES: usize = SAMPLE_RATE as usize * 10;
 const SPEED_RUNS: usize = 21;
+/// Marks a kit piece among the ids to measure.
+const KIT_PREFIX: &str = "kit.";
 
 type Audio = [Vec<f32>; 2];
 
@@ -37,6 +43,8 @@ struct Case {
     tempo: f64,
     /// Whether the processor hears `input.f32` or silence.
     has_input: bool,
+    /// Whether it gets `input.f32` with its channels swapped as sidechain.
+    has_sidechain: bool,
     params: Vec<Setting>,
     events: Vec<Timed>,
 }
@@ -143,8 +151,13 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
     let registry = Registry::with_builtins();
     let mut written = 0;
     for info in registry.list() {
-        let params = params_of(&registry, &info.id)?;
-        for (name, settings, moves) in variations(&params) {
+        let (params, listens) = facts_of(&registry, &info.id)?;
+        let mut cases = variations(&params);
+        cases.extend(saved_projects(info.id.as_str()));
+        if listens {
+            cases.extend(keyed(&params));
+        }
+        for (name, settings, moves) in cases {
             let case = Case {
                 processor: info.id.as_str().to_owned(),
                 sample_rate: SAMPLE_RATE,
@@ -152,6 +165,7 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
                 frames: FRAMES,
                 tempo: TEMPO,
                 has_input: info.kind == ProcessorKind::Effect,
+                has_sidechain: name.starts_with(KEYED),
                 params: settings,
                 events: merged(performance(), moves),
             };
@@ -170,25 +184,42 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 /// Prints the time each processor in `ids` takes per frame, with its default parameters: the
-/// fastest of several runs, which other work on the machine disturbs least. `daw/parity` measures the Blood code the same way.
+/// fastest of several runs, which other work on the machine disturbs least. `kit.voices` measures the
+/// kit piece of that name. `daw/parity` measures the Blood code the same way.
 pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
     let registry = Registry::with_builtins();
     let input = program(SPEED_FRAMES);
     for id in ids {
+        if let Some(name) = id.strip_prefix(KIT_PREFIX) {
+            let (_, piece) = PIECES
+                .iter()
+                .find(|(each, _)| *each == name)
+                .ok_or("no such kit piece")?;
+            print_fastest(id, || {
+                black_box(piece(&input));
+            });
+            continue;
+        }
         let config = ProcessorConfig::new(ProcessorId::new(id));
         let mut processor = registry.instantiate(&config, &setup(128))?.processor;
         let events: Vec<Event> = chord().iter().map(|timed| event(timed, 0)).collect();
-        let fastest = (0..SPEED_RUNS)
-            .map(|_| {
-                processor.reset();
-                let start = Instant::now();
-                black_box(play(processor.as_mut(), &input, 128, &events, 0.0));
-                start.elapsed().as_nanos() as f64 / SPEED_FRAMES as f64
-            })
-            .fold(f64::INFINITY, f64::min);
-        println!("{id} {fastest:.2} ns/frame");
+        print_fastest(id, || {
+            processor.reset();
+            black_box(play(processor.as_mut(), &input, false, 128, &events, 0.0));
+        });
     }
     Ok(())
+}
+
+fn print_fastest(id: &str, mut run: impl FnMut()) {
+    let fastest = (0..SPEED_RUNS)
+        .map(|_| {
+            let start = Instant::now();
+            run();
+            start.elapsed().as_nanos() as f64 / SPEED_FRAMES as f64
+        })
+        .fold(f64::INFINITY, f64::min);
+    println!("{id} {fastest:.2} ns/frame");
 }
 
 fn setup(max_block_frames: usize) -> ProcessSetup {
@@ -198,16 +229,62 @@ fn setup(max_block_frames: usize) -> ProcessSetup {
     }
 }
 
-fn params_of(
+/// The parameters of a processor and whether it has a sidechain input.
+fn facts_of(
     registry: &Registry,
     id: &ProcessorId,
-) -> Result<Vec<ParamDescriptor>, Box<dyn Error>> {
+) -> Result<(Vec<ParamDescriptor>, bool), Box<dyn Error>> {
     let instance = registry.instantiate(&ProcessorConfig::new(id.clone()), &setup(BLOCK))?;
-    Ok(instance.controller.params().to_vec())
+    let listens = instance.processor.sidechain_input();
+    Ok((instance.controller.params().to_vec(), listens))
+}
+
+/// A case: its name, the saved parameters, and the parameter moves while it plays.
+type Variation = (&'static str, Vec<Setting>, Vec<Timed>);
+
+/// The settings `legacy_tests.rs` keeps for a processor.
+fn saved_projects(id: &str) -> Vec<Variation> {
+    legacy::CASES
+        .iter()
+        .filter(|(family, ..)| id.strip_prefix(PREFIX) == Some(*family))
+        .map(|(_, name, values)| {
+            let settings = values.iter().map(|&(id, value)| Setting { id, value });
+            (*name, settings.collect(), Vec::new())
+        })
+        .collect()
+}
+
+/// Names of the cases with a sidechain signal start with this.
+const KEYED: &str = "keyed";
+/// What the choices call the sidechain.
+const SIDECHAIN_LABELS: [&str; 2] = ["External", "Sidechain"];
+
+/// The defaults with a sidechain signal, first as they are and then with every choice that picks
+/// where the detector listens set to the sidechain.
+fn keyed(params: &[ParamDescriptor]) -> Vec<Variation> {
+    let external = params
+        .iter()
+        .filter_map(|param| match &param.kind {
+            ParamKind::Choice { labels } => {
+                let at = labels
+                    .iter()
+                    .position(|label| SIDECHAIN_LABELS.contains(&&**label))?;
+                Some(Setting {
+                    id: param.id.0,
+                    value: param.min + at as f64,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    vec![
+        ("keyed", Vec::new(), Vec::new()),
+        ("keyed-external", external, Vec::new()),
+    ]
 }
 
 /// The parameter sets each processor is played with, and the parameter moves while it plays.
-fn variations(params: &[ParamDescriptor]) -> Vec<(&'static str, Vec<Setting>, Vec<Timed>)> {
+fn variations(params: &[ParamDescriptor]) -> Vec<Variation> {
     let all = |value: &dyn Fn(&ParamDescriptor) -> f64| {
         params
             .iter()
@@ -336,6 +413,7 @@ fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<
     Ok(play(
         instance.processor.as_mut(),
         input,
+        case.has_sidechain,
         case.block_frames,
         &events,
         case.tempo,
@@ -343,10 +421,12 @@ fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<
 }
 
 /// Renders `input` in blocks, with `events` at frames from its start. The song plays from the
-/// start when there is a tempo.
+/// start when there is a tempo. The sidechain, when there is one, is the input with its channels
+/// swapped.
 fn play(
     processor: &mut dyn Processor,
     input: &Audio,
+    has_sidechain: bool,
     block_frames: usize,
     events: &[Event],
     tempo: f64,
@@ -368,7 +448,7 @@ fn play(
             frames: end - start,
             inputs: [&input[0][start..end], &input[1][start..end]],
             outputs: [&mut out_left[start..end], &mut out_right[start..end]],
-            sidechain: None,
+            sidechain: has_sidechain.then(|| [&input[1][start..end], &input[0][start..end]]),
             events: &due,
             transport: TransportInfo {
                 playing: tempo > 0.0,
@@ -383,7 +463,7 @@ fn play(
 
 /// Tone bursts over a quiet noise floor on the left, a rising sine on the right, and a silent
 /// gap, so attacks, tails and stereo differences all show.
-fn program(frames: usize) -> Audio {
+pub fn program(frames: usize) -> Audio {
     let mut random = Random(5);
     let seconds = |n: usize| n as f32 / SAMPLE_RATE as f32;
     let left = (0..frames)
@@ -405,7 +485,7 @@ fn program(frames: usize) -> Audio {
     [left, right]
 }
 
-fn bytes(audio: &Audio) -> Vec<u8> {
+pub fn bytes(audio: &Audio) -> Vec<u8> {
     audio
         .iter()
         .flatten()

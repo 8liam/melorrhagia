@@ -1,0 +1,136 @@
+/// Finer measurements of rendered audio: single tones, decay times and the distance of two renders.
+namespace testkit
+
+/// Steps of the fine search in `peak_frequency`, in cents.
+const FINE_STEP: f64 = 0.5
+const FINEST_STEP: f64 = 0.1
+/// Most frames the peak of an impulse may trail the reported latency, for effects whose crossover
+/// all-passes smear it.
+const ALLPASS_SMEAR: u64 = 2
+/// Range of the energy decay that `decay_seconds` measures, in dB.
+const DECAY_FROM_DB: f64 = -5.0
+const DECAY_TO_DB: f64 = -35.0
+/// How far half a semitone may be off, in cents.
+const PITCH_TOLERANCE: f64 = 2.0
+
+/// Power of one frequency in `samples` under a Hann window (Goertzel).
+pub fn tone_power(samples: [f32], freq: f64) -> f64 {
+    let length = samples.len().to_f64()
+    let coeff = 2.0 * (std.f64.TAU * freq / SAMPLE_RATE.to_f64()).cos()
+    let (s1, s2) = (0.0f64, 0.0f64)
+    for i in 0..samples.len() {
+        let weight = 0.5 - 0.5 * (std.f64.TAU * i.to_f64() / length).cos()
+        let s0 = samples[i].to_f64() * weight + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    }
+    (s1 * s1 + s2 * s2 - coeff * s1 * s2) / length
+}
+
+/// The loudest frequency in `samples` within `range` cents of `around`, to a tenth of a cent.
+pub fn peak_frequency(samples: [f32], around: f64, range: i64) -> f64 {
+    let best = (-range).to_f64()
+    let loudest = tone_power(samples, detune(around, best))
+    for offset in -range + 1..range + 1 {
+        let power = tone_power(samples, detune(around, offset.to_f64()))
+        if power >= loudest {
+            best = offset.to_f64()
+            loudest = power
+        }
+    }
+    let step = FINE_STEP
+    while step >= FINEST_STEP {
+        let center = best
+        for offset in [center - step, center + step] {
+            let power = tone_power(samples, detune(around, offset))
+            if power > loudest {
+                best = offset
+                loudest = power
+            }
+        }
+        step /= 2.0
+    }
+    detune(around, best)
+}
+
+priv fn detune(freq: f64, cents: f64) -> f64 { freq * std.f64.pow(2.0, cents / 1200.0) }
+
+/// Seconds an impulse response takes to fall 60 dB: twice the time its Schroeder energy decay takes
+/// to fall from -5 to -35 dB.
+pub fn decay_seconds(response: [f32]) -> f64 {
+    let remaining: Vec<f64> = Vec.filled(response.len(), 0.0)
+    let sum = 0.0f64
+    for back in 0..response.len() {
+        let i = response.len() - 1 - back
+        sum += response[i].to_f64() * response[i].to_f64()
+        remaining[i] = sum
+    }
+    let total = sum.max(std.f64.MIN_POSITIVE)
+    let from = reach(remaining, total, DECAY_FROM_DB)
+    let to = reach(remaining, total, DECAY_TO_DB)
+    2.0 * (to - from).to_f64() / SAMPLE_RATE.to_f64()
+}
+
+/// The first frame whose energy is `db` below `total`.
+priv fn reach(remaining: [f64], total: f64, db: f64) -> u64 {
+    remaining.find_index({ energy => 10.0 * (energy / total).log10() <= db }) ?? remaining.len()
+}
+
+/// Whether no sample is subnormal, the range that slows a CPU down.
+pub fn has_no_subnormals(samples: [f32]) -> bool {
+    samples.all({ sample => sample == 0.0 || sample.abs() >= std.f32.MIN_POSITIVE })
+}
+
+/// The RMS of the difference of two renders over both channels, in dB against full scale. Equal
+/// renders give negative infinity.
+pub fn difference_db(old: Audio, new: Audio) -> f64 {
+    let sum = squared_distance(old.left, new.left) + squared_distance(old.right, new.right)
+    10.0 * (sum / std.num.max(old.left.len() + old.right.len(), 1).to_f64()).log10()
+}
+
+priv fn squared_distance(old: [f32], new: [f32]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..old.len() {
+        let gap = new[i].to_f64() - old[i].to_f64()
+        sum += gap * gap
+    }
+    sum
+}
+
+/// Level of the loud sections of `sections` over the quiet ones, in dB, from the middle half of each
+/// section so short latencies do not matter.
+pub fn contrast_db(samples: [f32]) -> f32 {
+    let (loud, quiet) = (0.0f32, 0.0f32)
+    let (louds, quiets) = (0u64, 0u64)
+    for index in 0..samples.len() / SECTION {
+        let start = index * SECTION + SECTION / 4
+        let level = rms(samples[start..start + SECTION / 2])
+        if index % 2 == 0 {
+            loud += level
+            louds += 1
+        } else {
+            quiet += level
+            quiets += 1
+        }
+    }
+    db(loud / std.num.max(louds, 1).to_f32()) - db(quiet / std.num.max(quiets, 1).to_f32())
+}
+
+/// Checks that an impulse at `at` comes out no earlier than `at + latency` and peaks within
+/// `ALLPASS_SMEAR` frames of it.
+pub fn assert_impulse_latency(output: [f32], at: u64, latency: u64) {
+    assert peak(output[..at + latency]) == 0.0
+    let loudest = loudest_frame(output)
+    assert loudest >= at + latency && loudest <= at + latency + ALLPASS_SMEAR
+}
+
+/// Cents from the pitch of `plain` to the pitch of `up`, both found near `expected` hertz.
+pub fn cents_between(plain: [f32], up: [f32], expected: f64) -> f64 {
+    let low = pitch(plain, expected)
+    cents(pitch(up, detune(low, 50.0)), low)
+}
+
+/// Checks that `up` sounds half a semitone (50 cents) above `plain`, to within two cents.
+pub fn assert_half_semitone_up(plain: [f32], up: [f32], expected: f64) {
+    assert (cents_between(plain, up, expected) - 50.0).abs() < PITCH_TOLERANCE
+}
