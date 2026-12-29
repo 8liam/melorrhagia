@@ -12,12 +12,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use studio_core::{CHANNEL_VOLUME_MAX, Edit, Project, apply, targets_valid};
+use studio_core::{
+    CHANNEL_VOLUME_MAX, ChannelField, Edit, EngineCommand, EngineControl, Project, SamplePool,
+    apply, targets_valid,
+};
+use studio_engine::Renderer;
+use studio_engine::config::MAX_BLOCK_FRAMES;
 use studio_library::packs;
 use studio_plugin::Registry;
 use studio_project::config::MIXER_VOLUME_MAX;
 use studio_project::{
-    ProcessorHost, compile_song, load_project, pending_stretches, run_stretches, save_project,
+    History, ProcessorHost, compile_song, load_project, pending_stretches, run_stretches,
+    save_project,
 };
 
 use crate::edits::{FRESH_IDS, random_edit};
@@ -41,6 +47,10 @@ const SPEED_POINTS: u64 = 1_000;
 
 /// Compiles in one run: one alone is too short to time.
 const COMPILES: usize = 50;
+/// The project whose edits are timed on their way to the engine, and the frames of the callback
+/// after each.
+const EDITED_PROJECT: &str = "5000-notes";
+const EDIT_BLOCK: usize = 64;
 
 /// A project and how much of its song is played, in seconds.
 struct Source {
@@ -184,8 +194,53 @@ pub fn print_speed(folder: &Path) -> Result<(), Box<dyn Error>> {
             }
         });
         drop(stretched);
+        if name == EDITED_PROJECT {
+            time_edits(name, project, &pool)?;
+        }
     }
     crate::files::print_speed(&load(SOURCES[0])?)
+}
+
+/// Times what happens between an edit and the engine that plays it: the edit and its undo step, the
+/// processors, the song, the queue, and a short callback that takes the song. It is what
+/// `ProjectStore` and `EngineBridge` do, without the cost of gpui.
+fn time_edits(name: &str, mut project: Project, pool: &SamplePool) -> Result<(), Box<dyn Error>> {
+    let setup = setup();
+    let (mut renderer, mut handle) = Renderer::new(setup.sample_rate, MAX_BLOCK_FRAMES);
+    let mut host = ProcessorHost::new(Arc::new(Registry::with_builtins()), setup);
+    let mut history = History::default();
+    let mut out = vec![0.0; EDIT_BLOCK * 2];
+    let id = project.channels.first().ok_or("no channel to edit")?.id;
+    let (mut quiet, mut missed) = (false, 0_usize);
+    time(&format!("edit {name} {COMPILES} times"), || {
+        for _ in 0..COMPILES {
+            quiet = !quiet;
+            let volume = if quiet { 0.5 } else { 0.6 };
+            let edit = Edit::SetChannel {
+                id,
+                field: ChannelField::Volume(volume),
+            };
+            let label = edit.label();
+            match apply(&mut project, edit) {
+                Ok(inverse) => history.record(label, inverse),
+                Err(_) => missed += 1,
+            }
+            for command in host.sync(&project) {
+                missed += usize::from(handle.send(command).is_err());
+            }
+            host.confirm_delivered();
+            let song =
+                EngineCommand::SwapSong(Box::new(compile_song(&project, pool, host.slots())));
+            missed += usize::from(handle.send(song).is_err());
+            renderer.render(&mut out);
+            handle.collect_garbage();
+        }
+        missed
+    });
+    if missed > 0 {
+        return Err("the engine missed an edit".into());
+    }
+    Ok(())
 }
 
 /// The project that `model` describes.

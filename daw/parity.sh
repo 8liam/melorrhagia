@@ -76,6 +76,7 @@ if [[ ${1:-} == speed ]]; then
 fi
 if [[ ${1:-} == media-speed || ${1:-} == analysis-speed || ${1:-} == compile-speed || ${1:-} == flp-speed ]]; then
     folder=$goldens/$1
+    mkdir -p "$goldens"
     # One after the other, so that they do not take each other's processor time.
     "$rust" "--$1" "$folder" > "$goldens/$1.rust"
     "$blood" "$1" "$folder" > "$goldens/$1.blood"

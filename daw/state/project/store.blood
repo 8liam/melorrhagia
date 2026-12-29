@@ -1,0 +1,190 @@
+/// The project, its history and its file. Every change goes through `Studio.apply`.
+namespace state
+
+struct ProjectStore {
+    model: core.Project
+    history: project.history.History
+    dirty: bool = false
+    path: Option<str> = .None
+    files: FileOperations = FileOperations {}
+    /// The controller target that moves now, when its last change was, and the undo depth right
+    /// after its first change, so that one movement is one undo step.
+    burst: Option<ControllerBurst> = .None
+}
+
+@derive(Copy, Eq)
+struct ControllerBurst {
+    target: core.LinkTarget
+    at_ns: u64
+    depth: u64
+}
+
+/// Counts that tell which answer of a file operation still matters.
+@derive(Copy, Eq)
+struct FileOperations {
+    /// Edits so far.
+    revision: u64 = 0
+    /// Projects opened so far.
+    document: u64 = 0
+    latest_open: Ticket = Ticket {}
+    /// Edits when the latest open was asked for.
+    open_revision: u64 = 0
+    latest_save: Ticket = Ticket {}
+}
+
+fn ProjectStore.new(created_unix_secs: u64) -> ProjectStore {
+    let model = core.Project.new_default()
+    model.meta.created_unix_secs = created_unix_secs
+    ProjectStore { model, history: project.history.History.new() }
+}
+
+/// Applies an edit, records its inverse as one undo step and announces the change. A refused edit
+/// leaves everything as it was.
+pub fn Studio.apply(mut s: Studio, move edit: core.Edit) fails { core.EditError } {
+    let label = edit.label()
+    let scope = change_scope(edit)
+    let inverse = core.apply(mut s.store.model, edit)?
+    s.store.history.record(label, inverse)
+    s.store.burst = .None
+    s.changed(scope)
+}
+
+/// Applies one edit for a panel that has nobody to tell when the project refuses it. A refusal goes to the
+/// log. Returns whether the edit was made.
+pub fn Studio.change(mut s: Studio, move edit: core.Edit) -> bool {
+    s.apply(move edit) catch { refused => {
+        s.warn("edit refused: $refused")
+        return false
+    } }
+    true
+}
+
+/// Applies several edits as one undo step called `label`.
+pub fn Studio.apply_all(mut s: Studio, label: str, move edits: Vec<core.Edit>) fails { core.EditError } {
+    s.apply(.Batch { label: core.EditLabel { raw: label.clone() }, edits })?
+}
+
+/// Plans edits with `plan`, which may only take ids from the project's counter. After a failure the
+/// counter is what it was. Apply the returned edits with `apply`.
+pub fn Studio.plan_with<T>(mut s: Studio, plan: |mut core.Project| -> Result<T, core.EditError>) -> T
+    fails { core.EditError } {
+    let ids = s.store.model.id_counter()
+    match move plan(mut s.store.model) {
+        .Ok(planned) => planned,
+        .Err(refused) => {
+            s.store.model.restore_id_counter(ids)
+            fail refused
+        }
+    }
+}
+
+/// What a change made with [[Studio.apply_with]] leaves behind.
+pub struct Undoable<T> {
+    pub value: T
+    /// The label and the edit that takes the change back. `.None` when nothing changed.
+    pub undo: Option<(core.EditLabel, core.Edit)> = .None
+}
+
+/// Runs `change` on the project for callers that build and apply edits themselves, such as the
+/// control server. The inverse it returns becomes one undo step, announced as `apply` does. After a
+/// failure the project must be unchanged.
+pub fn Studio.apply_with<T, E>(mut s: Studio, change: |mut core.Project| -> Result<Undoable<T>, E>) -> Result<T, E> {
+    let ids = s.store.model.id_counter()
+    let done = match move change(mut s.store.model) {
+        .Ok(done) => done,
+        .Err(refused) => {
+            s.store.model.restore_id_counter(ids)
+            return .Err(refused)
+        }
+    }
+    let Undoable { value, undo } = move done
+    if move undo is .Some((label, inverse)) {
+        let scope = change_scope(inverse)
+        s.store.history.record(label, inverse)
+        s.store.burst = .None
+        s.changed(scope)
+    }
+    .Ok(value)
+}
+
+/// Undoes one step and returns its label, `.None` when there was none.
+pub fn Studio.undo(mut s: Studio) -> Option<str> {
+    s.stepped(try s.store.history.undo(mut s.store.model), UNDO_HINT)
+}
+
+/// Redoes one step and returns its label, `.None` when there was none.
+pub fn Studio.redo(mut s: Studio) -> Option<str> {
+    s.stepped(try s.store.history.redo(mut s.store.model), REDO_HINT)
+}
+
+/// FL's Cmd+Z: redoes when the last step was an undo, otherwise undoes.
+pub fn Studio.undo_toggle(mut s: Studio) -> Option<str> {
+    if s.store.history.toggle_will_redo() { s.redo() } else { s.undo() }
+}
+
+priv fn Studio.stepped(mut s: Studio, step: Result<Option<core.EditLabel>, core.EditError>, hint: str) -> Option<str> {
+    s.store.burst = .None
+    match step {
+        .Ok(.Some(label)) => {
+            s.set_hint("$hint ${label.raw}")
+            s.changed(.All)
+            // Back at the saved depth, nothing is unsaved.
+            s.store.dirty = !s.store.history.is_clean()
+            .Some(label.raw.clone())
+        }
+        .Ok(.None) => .None,
+        .Err(refused) => {
+            s.warn("history step failed: $refused")
+            .None
+        }
+    }
+}
+
+/// Whether there are unsaved changes.
+pub fn Studio.is_dirty(s: Studio) -> bool { s.store.dirty }
+
+/// The file the project was loaded from or saved to.
+pub fn Studio.path(s: Studio) -> Option<str> { s.store.path.clone() }
+
+/// Forgets the file, so that Save asks for a new one. For projects that ship inside the installation
+/// and must not be overwritten.
+pub fn Studio.forget_path(mut s: Studio) {
+    s.store.path = .None
+    s.revs.project += 1
+}
+
+/// Folder for audio rendered from the project, next to its file. `.None` until the project is saved.
+pub fn Studio.rendered_dir(s: Studio) -> Option<str> {
+    let path = s.store.path.clone()?
+    let folder = std.path.parent(path) ?? return .None
+    .Some(std.path.join(folder, core.RENDERED_DIR))
+}
+
+/// Number of edits available to undo.
+pub fn Studio.history_len(s: Studio) -> u64 { s.store.history.undo_len() }
+
+/// Takes ids from the project's counter before building an edit that adds something. `take` gets the
+/// project and may do nothing else with it.
+///
+///     let id = s.allocate({ mut model => model.allocate_clip_id() })
+pub fn Studio.allocate<T>(mut s: Studio, take: |mut core.Project| -> T) -> T { take(mut s.store.model) }
+
+/// Seeds the empty drum channels of a fresh project with the installed starter kit. `packs` is the
+/// folder of the packs and `is_there` says whether a file of it exists.
+pub fn Studio.load_starter_kit(mut s: Studio, packs: str, is_there: str -> bool) {
+    if s.store.path.is_some() || s.store.dirty || !s.store.model.samples.is_empty() { return }
+    for (name, file) in STARTER_KIT {
+        let path = std.path.join(packs, file)
+        if !is_there(path) { continue }
+        for i in 0..s.store.model.channels.len() {
+            if s.store.model.channels[i].name != name { continue }
+            let .Sampler { sample: .None, root_key } = s.store.model.channels[i].kind else { continue }
+            let key = root_key
+            let id = s.store.model.allocate_sample_id()
+            s.store.model.channels[i].kind = .Sampler { sample: .Some(id), root_key: key }
+            s.store.model.samples.push(core.SampleRef { id, path: path.clone(), relative_path: .None })
+            break
+        }
+    }
+    if !s.store.model.samples.is_empty() { s.loaded() }
+}
