@@ -16,6 +16,8 @@ priv struct Synthesis {
     spectra: Vec<f32>
     block: Vec<f32>
     saved: Vec<f32>
+    /// Per channel: the samples of this packet.
+    sound: Vec<f32>
     /// Fine spectrum of the channels of one submap.
     lanes: Vec<f32>
     classes: Vec<u8>
@@ -36,6 +38,7 @@ priv fn build_synthesis(ident: Ident, move setup: Setup) -> Synthesis {
         spectra: Vec.filled(half, 0.0)
         block: Vec.filled(long, 0.0)
         saved: Vec.filled(half, 0.0)
+        sound: Vec.filled(half, 0.0)
         lanes: Vec.filled(half, 0.0)
         classes: []
     }
@@ -154,13 +157,26 @@ priv fn uncouple(mut s: Synthesis, mode: Mode, half: u64) {
         let pair = couplings[couplings.len() - 1 - step]
         let a_at = pair.angle * half
         let m_at = pair.magnitude * half
-        for i in 0..half {
-            let m = s.spectra[m_at + i]
-            let a = s.spectra[a_at + i]
-            let turned = if (m > 0.0) == (a > 0.0) { m - a } else { m + a }
-            s.spectra[m_at + i] = if a > 0.0 { m } else { turned }
-            s.spectra[a_at + i] = if a > 0.0 { turned } else { m }
-        }
+        uncouple_pair(mut s.spectra, m_at, a_at, half)
+    }
+}
+
+/// Values one vector holds. Half a block is at least eight times as long.
+priv const LANES: u64 = 4
+
+/// `half` magnitudes from `m_at` and as many angles from `a_at`.
+@overflow(wrap)
+priv fn uncouple_pair(mut spectra: [f32], m_at: u64, a_at: u64, half: u64) {
+    let zero = std.simd.f32x4.splat(0.0)
+    for k in 0..half / LANES {
+        let m = std.simd.f32x4.load_slice(spectra, m_at + k * LANES)
+        let a = std.simd.f32x4.load_slice(spectra, a_at + k * LANES)
+        let (sum, gap) = (m + a, m - a)
+        // The other channel is nearer to zero, on the side where the magnitude is.
+        let above = std.simd.f32x4.select(m > zero, gap, sum)
+        let below = std.simd.f32x4.select(m > zero, sum, gap)
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(a > zero, m, below), mut spectra, m_at + k * LANES)
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(a > zero, above, m), mut spectra, a_at + k * LANES)
     }
 }
 
@@ -171,8 +187,6 @@ priv fn overlap(mut s: Synthesis, long: bool, half: u64, heard: [bool], mut out:
     let before = s.before
     let before_half = half_block(s, before ?? long)
     let frames = if before is .None { 0u64 } else { (before_half + half) / 2 }
-    let base = out.len()
-    grow(mut out, frames * s.channels)
     for c in 0..s.channels {
         let at = c * half
         if heard[c] {
@@ -184,18 +198,26 @@ priv fn overlap(mut s: Synthesis, long: bool, half: u64, heard: [bool], mut out:
         let kept = c * half_block(s, true)
         if frames > 0 {
             let slope = s.slopes[(if long && (before ?? long) { 1u64 } else { 0u64 })]
-            let place = base + channel_place(s.channels, c)
             let saved = s.saved[kept..kept + before_half]
-            blend(saved, s.block[..half], slope, place, s.channels, mut out)
+            blend(saved, s.block[..half], slope, mut s.sound[c * frames..(c + 1) * frames])
         }
         std.slice.copy_from(mut s.saved[kept..kept + half], s.block[half..half * 2])
     }
+    let from = out.len()
+    codec.grow(mut out, frames * s.channels)
+    interleave(s.sound[..frames * s.channels], s.channels, mut out[from..])
     frames
 }
 
-priv fn grow(mut out: Vec<f32>, count: u64) {
-    out.reserve(count)
-    for _ in 0..count { out.push(0.0) }
+/// Channels that follow each other in `sound` take turns in `out`.
+@overflow(wrap)
+priv fn interleave(sound: [f32], channels: u64, mut out: [f32]) {
+    let frames = sound.len() / channels
+    if channels == 2 { return codec.weave(sound[..frames], sound[frames..], mut out) }
+    for c in 0..channels {
+        let place = channel_place(channels, c)
+        for i in 0..frames { out[i * channels + place] = sound[c * frames + i] }
+    }
 }
 
 @overflow(wrap)
@@ -204,29 +226,22 @@ priv fn multiply(mut a: [f32], b: [f32]) {
     for i in 0..a.len() { a[i] = a[i] * b[i] }
 }
 
-/// Crossfades from `old` to `new` over the length of `slope`, centered, and
-/// writes every `stride`th sample of `out` from `at`.
-@overflow(wrap)
-priv fn blend(old: [f32], new: [f32], slope: [f32], at: u64, stride: u64, mut out: [f32]) {
+/// Crossfades from `old` to `new` over the length of `slope`, centered.
+priv fn blend(old: [f32], new: [f32], slope: [f32], mut out: [f32]) {
     let lap = slope.len()
     // A long block meets a short one over the short slope only.
     let lead = (old.len() - lap) / 2
     let tail = (new.len() - lap) / 2
-    let to = at
-    for i in 0..lead {
-        out[to] = old[i]
-        to += stride
-    }
-    let falling = old[lead..lead + lap]
-    let rising = new[tail..tail + lap]
-    for i in 0..lap {
-        out[to] = falling[i] * slope[lap - 1 - i] + rising[i] * slope[i]
-        to += stride
-    }
-    for i in tail + lap..new.len() {
-        out[to] = new[i]
-        to += stride
-    }
+    let _ = std.slice.copy_from(mut out[..lead], old[..lead])
+    crossfade(old[lead..lead + lap], new[tail..tail + lap], slope, mut out[lead..lead + lap])
+    let _ = std.slice.copy_from(mut out[lead + lap..], new[tail + lap..])
+}
+
+@overflow(wrap)
+priv fn crossfade(falling: [f32], rising: [f32], slope: [f32], mut out: [f32]) {
+    let lap = slope.len()
+    assert falling.len() == lap && rising.len() == lap && out.len() == lap
+    for i in 0..lap { out[i] = falling[i] * slope[lap - 1 - i] + rising[i] * slope[i] }
 }
 
 /// For each channel count up to 8, where Vorbis's channels go in WAVE order

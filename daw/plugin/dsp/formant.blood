@@ -49,12 +49,14 @@ pub struct FormantWarp {
     /// Next queue position; frames run when it reaches `size`.
     priv rover: u64 = 0
     priv fft: Fft
+    /// Smooths the log spectrum, which is real and even.
+    priv cosine: Cosine
     priv window: Vec<f32> = []
     priv time: Vec<f64> = []
     priv re: Vec<f64> = []
     priv im: Vec<f64> = []
-    priv spare_re: Vec<f64> = []
-    priv spare_im: Vec<f64> = []
+    /// The log spectrum on its way to the cepstrum and back.
+    priv cepstrum: Vec<f64> = []
     priv envelope: Vec<f32> = []
     /// Log magnitude, raised towards the envelope while estimating it.
     priv log: Vec<f32> = []
@@ -63,7 +65,7 @@ pub struct FormantWarp {
 }
 
 /// A warp that passes its input until one of the `allocate` functions ran.
-pub fn FormantWarp.new() -> FormantWarp { FormantWarp { fft: Fft.new(4) } }
+pub fn FormantWarp.new() -> FormantWarp { FormantWarp { fft: Fft.new(4), cosine: Cosine.new(8) } }
 
 /// Sizes the transform for `sample_rate`. Allocates.
 pub fn FormantWarp.allocate(mut w: FormantWarp, sample_rate: f64) {
@@ -102,6 +104,7 @@ priv fn FormantWarp.allocate_with(mut w: FormantWarp, sample_rate: f64, frame_se
     w.frame_lifter = w.lifter
     w.pivot = (FORMANT_TILT_PIVOT_HZ * size.to_f64() / sample_rate).to_f32().max(1.0)
     w.fft = Fft.new(size)
+    w.cosine = Cosine.new(size)
     w.window = [
         (0.5 - 0.5 * (2.0 * std.f64.PI * n.to_f64() / size.to_f64()).cos()).to_f32() for n in 0..size
     ]
@@ -109,8 +112,7 @@ priv fn FormantWarp.allocate_with(mut w: FormantWarp, sample_rate: f64, frame_se
     w.time = Vec.filled(size, 0.0)
     w.re = Vec.filled(bins, 0.0)
     w.im = Vec.filled(bins, 0.0)
-    w.spare_re = Vec.filled(bins, 0.0)
-    w.spare_im = Vec.filled(bins, 0.0)
+    w.cepstrum = Vec.filled(bins, 0.0)
     w.envelope = Vec.filled(bins, 0.0)
     w.log = Vec.filled(bins, 0.0)
     w.left = Queues.new(size)
@@ -185,10 +187,10 @@ priv fn FormantWarp.step(
     w.rover += 1
     if w.rover >= w.size {
         w.rover = start
-        for n in 0..w.size { w.time[n] = (w.left.input[n] * w.window[n]).to_f64() }
+        put_windowed(mut w.time, w.left.input, w.window)
         w.warp_time(warps.0, tilt, keep_level)
         w.left.add(w.time, w.window, w.hop)
-        for n in 0..w.size { w.time[n] = (w.right.input[n] * w.window[n]).to_f64() }
+        put_windowed(mut w.time, w.right.input, w.window)
         w.warp_time(warps.1, tilt, keep_level)
         w.right.add(w.time, w.window, w.hop)
     }
@@ -200,11 +202,24 @@ priv fn Queues.add(mut queues: Queues, time: [f64], window: [f32], hop: u64) {
     let size = time.len()
     // Hann analysis and synthesis at a quarter hop sum to 3/2.
     let gain = 2.0 / (3.0 * size.to_f32())
-    for n in 0..size { queues.sum[n] += time[n].to_f32() * window[n] * gain }
-    for n in 0..hop { queues.output[n] = queues.sum[n] }
+    add_windowed(mut queues.sum, time, window, gain)
+    let _ = std.slice.copy_from(mut queues.output[..hop], queues.sum[..hop])
     queues.sum.copy_within(0, hop, size - hop)
-    for n in size - hop..size { queues.sum[n] = 0.0 }
+    std.slice.fill(mut queues.sum[size - hop..], 0.0)
     queues.input.copy_within(0, hop, size - hop)
+}
+
+priv fn add_windowed(mut sum: [f32], time: [f64], window: [f32], gain: f32)
+    requires time.len() == sum.len() && window.len() == sum.len()
+{
+    for n in 0..sum.len() { sum[n] += time[n].to_f32() * window[n] * gain }
+}
+
+/// Fills `time` with `input` times `window`.
+priv fn put_windowed(mut time: [f64], input: [f32], window: [f32])
+    requires input.len() == time.len() && window.len() == time.len()
+{
+    for n in 0..time.len() { time[n] = (input[n] * window[n]).to_f64() }
 }
 
 /// Transforms the windowed frame in `time`, warps it and turns it back.
@@ -212,15 +227,13 @@ priv fn FormantWarp.warp_time(mut w: FormantWarp, warp: f64, tilt: f32, keep_lev
     w.fft.forward(w.time, mut w.re, mut w.im)
     if (warp - 1.0).abs() > FORMANT_UNITY || tilt.abs().to_f64() > FORMANT_UNITY {
         w.estimate_envelope()
-        let before = if keep_level { w.energy() } else { 0.0 }
-        w.apply_warp(warp.to_f32(), tilt)
-        let after = if keep_level { w.energy() } else { 0.0 }
+        let before = if keep_level { energy(w.re, w.im) } else { 0.0 }
+        apply_warp(mut w.re, mut w.im, w.envelope, Bend { warp: warp.to_f32(), tilt, pivot: w.pivot })
+        let after = if keep_level { energy(w.re, w.im) } else { 0.0 }
         if after > 0.0 {
             let gain = (before / after).sqrt().min(FORMANT_MAX_LOG_GAIN.to_f64().exp())
-            for bin in 0..w.re.len() {
-                w.re[bin] *= gain
-                w.im[bin] *= gain
-            }
+            scale(mut w.re, gain)
+            scale(mut w.im, gain)
         }
     }
     w.im[0] = 0.0
@@ -228,75 +241,103 @@ priv fn FormantWarp.warp_time(mut w: FormantWarp, warp: f64, tilt: f32, keep_lev
     w.fft.inverse(w.re, w.im, mut w.time)
 }
 
+priv fn scale(mut values: [f64], gain: f64) {
+    for n in 0..values.len() { values[n] *= gain }
+}
+
 /// Fills `envelope` with the natural-log envelope of the spectrum.
 priv fn FormantWarp.estimate_envelope(mut w: FormantWarp) {
-    for bin in 0..w.log.len() {
-        let size = (w.re[bin] * w.re[bin] + w.im[bin] * w.im[bin]).sqrt().to_f32()
-        w.log[bin] = (size + FORMANT_LOG_FLOOR).ln()
-    }
+    log_magnitudes(w.re, w.im, mut w.log)
     w.frame_lifter = w.lifter
     for pass in 0..FORMANT_ENVELOPE_PASSES {
         w.smooth(pass == 0 && w.adaptive)
-        for bin in 0..w.log.len() { w.log[bin] = w.log[bin].max(w.envelope[bin]) }
+        raise(mut w.log, w.envelope)
     }
+}
+
+priv fn log_magnitudes(re: [f64], im: [f64], mut log: [f32]) requires re.len() == log.len() && im.len() == log.len() {
+    for bin in 0..log.len() {
+        let size = (re[bin] * re[bin] + im[bin] * im[bin]).sqrt().to_f32()
+        log[bin] = (log2((size + FORMANT_LOG_FLOOR).to_f64()) * LN_2).to_f32()
+    }
+}
+
+/// Lifts each value of `log` to the one of `envelope` where that is higher.
+priv fn raise(mut log: [f32], envelope: [f32]) requires envelope.len() == log.len() {
+    for bin in 0..log.len() { log[bin] = larger(log[bin], envelope[bin]) }
 }
 
 /// Fills `envelope` with `log` cepstrally smoothed. With `detect`, first
 /// sets the frame's lifter from its cepstral pitch peak.
 priv fn FormantWarp.smooth(mut w: FormantWarp, detect: bool) {
-    let size = w.size
-    for bin in 0..w.log.len() {
-        w.spare_re[bin] = w.log[bin].to_f64()
-        w.spare_im[bin] = 0.0
-    }
-    w.fft.inverse(w.spare_re, w.spare_im, mut w.time)
-    // Keep the low quefrencies (and their mirror), scaled back by 1/N.
-    let scale = 1.0 / size.to_f64()
-    if detect { w.frame_lifter = w.pitch_lifter(scale) }
+    widen(w.log, mut w.cepstrum)
+    w.cosine.run(mut w.cepstrum)
+    // Keep the low quefrencies, scaled back by 1/N. Their mirror goes with them.
+    let share = 1.0 / w.size.to_f64()
+    if detect { w.frame_lifter = w.pitch_lifter(share) }
     let lifter = w.frame_lifter
-    for n in 0..lifter { w.time[n] *= scale }
-    for n in lifter..size - lifter + 1 { w.time[n] = 0.0 }
-    for n in size - lifter + 1..size { w.time[n] *= scale }
-    w.fft.forward(w.time, mut w.spare_re, mut w.spare_im)
-    for bin in 0..w.envelope.len() { w.envelope[bin] = w.spare_re[bin].to_f32() }
+    scale(mut w.cepstrum[..lifter], share)
+    std.slice.fill(mut w.cepstrum[lifter..], 0.0)
+    w.cosine.run(mut w.cepstrum)
+    narrow(w.cepstrum, mut w.envelope)
 }
 
-/// The lifter for the cepstrum in `time` (unscaled by `scale`): a share
+priv fn widen(from: [f32], mut to: [f64]) requires from.len() == to.len() {
+    for n in 0..to.len() { to[n] = from[n].to_f64() }
+}
+
+priv fn narrow(from: [f64], mut to: [f32]) requires from.len() == to.len() {
+    for n in 0..to.len() { to[n] = from[n].to_f32() }
+}
+
+/// The lifter for the cepstrum (unscaled by `scale`): a share
 /// of its pitch period if it has a clear one, else the fixed lifter.
 priv fn FormantWarp.pitch_lifter(w: FormantWarp, scale: f64) -> u64 {
     if w.shortest > w.longest { return w.lifter }
     let period = w.shortest
     for n in w.shortest..w.longest + 1 {
-        if w.time[n] >= w.time[period] { period = n }
+        if w.cepstrum[n] >= w.cepstrum[period] { period = n }
     }
-    if (w.time[period] * scale).to_f32() < FORMANT_VOICED_CEPSTRUM { return w.lifter }
+    if (w.cepstrum[period] * scale).to_f32() < FORMANT_VOICED_CEPSTRUM { return w.lifter }
     std.num.clamp((period.to_f32() * FORMANT_ADAPTIVE_FRACTION).to_u64(), w.lifter, w.max_lifter)
 }
 
-priv fn FormantWarp.energy(w: FormantWarp) -> f64 {
+priv fn energy(re: [f64], im: [f64]) -> f64 {
     let sum = 0.0
-    for bin in 0..w.re.len() { sum += w.re[bin] * w.re[bin] + w.im[bin] * w.im[bin] }
+    for bin in 0..re.len() { sum += re[bin] * re[bin] + im[bin] * im[bin] }
     sum
+}
+
+/// Where a bin of the warped spectrum takes its envelope from.
+@derive(Copy)
+struct Bend {
+    warp: f32
+    tilt: f32
+    pivot: f32
 }
 
 /// Scales each bin by the envelope at `warp` times its frequency (bent
 /// by `tilt` below the pivot) over the envelope at its own.
-priv fn FormantWarp.apply_warp(mut w: FormantWarp, warp: f32, tilt: f32) {
-    let last = w.envelope.len() - 1
-    for bin in 0..w.re.len() {
-        let bend: f32 = if tilt == 0.0 {
+priv fn apply_warp(mut re: [f64], mut im: [f64], envelope: [f32], bend: Bend)
+    requires im.len() == re.len() && envelope.len() == re.len()
+{
+    let last = envelope.len() - 1
+    for bin in 0..re.len() {
+        let place = bin.to_f32()
+        let lean = if bend.tilt == 0.0 || place >= bend.pivot {
             1.0
         } else {
-            std.f32.pow((std.num.max(bin, 1).to_f32() / w.pivot).min(1.0), tilt)
+            pow((larger(place, 1.0) / bend.pivot).to_f64(), bend.tilt.to_f64()).to_f32()
         }
-        let source = (bin.to_f32() * warp * bend).min(last.to_f32())
-        let whole = source.to_u64()
-        let near = w.envelope[whole]
-        let far = w.envelope[std.num.min(whole + 1, last)]
+        let source = place * bend.warp * lean
+        let whole = std.num.min(source.to_u64(), last)
+        let near = envelope[whole]
+        let far = envelope[if whole < last { whole + 1 } else { last }]
         let target = near + (far - near) * (source - whole.to_f32())
-        let log_gain = (target - w.envelope[bin]).clamp(-FORMANT_MAX_LOG_GAIN, FORMANT_MAX_LOG_GAIN)
-        let gain = log_gain.exp().to_f64()
-        w.re[bin] *= gain
-        w.im[bin] *= gain
+        let log_gain = (target - envelope[bin]).clamp(-FORMANT_MAX_LOG_GAIN, FORMANT_MAX_LOG_GAIN)
+        // Through an f32, as Rust rounds it.
+        let gain = exp2(log_gain.to_f64() * LOG2_E).to_f32().to_f64()
+        re[bin] *= gain
+        im[bin] *= gain
     }
 }

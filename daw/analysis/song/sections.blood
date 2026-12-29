@@ -1,0 +1,186 @@
+/// The sections a song is made of.
+namespace analysis.song
+
+/// Bar feature vector for novelty and grouping: energy, active parts, bands over
+/// `BAND_FEATURE_SCALE_DB`, unit chroma times `CHROMA_FEATURE_WEIGHT`.
+priv fn bar_features(bar: BarInfo, chroma: [f32; 12]) -> [f32; 25] {
+    let (a, b) = (bar.active, bar.bands)
+    let head = [
+        bar.energy, a.kick, a.snare, a.hats, a.bass, a.harmony, a.lead,
+        scaled(b.sub), scaled(b.bass), scaled(b.low_mid), scaled(b.mid), scaled(b.high_mid), scaled(b.air),
+    ]
+    let out = [0.0f32; 25]
+    for i in 0..head.len() { out[i] = head[i] }
+    let classes = normalized(chroma)
+    for i in 0..12u64 { out[head.len() + i] = classes[i] * CHROMA_FEATURE_WEIGHT }
+    out
+}
+
+priv fn scaled(db: f32) -> f32 { (db / BAND_FEATURE_SCALE_DB).max(-1.0) }
+
+priv fn mean_vector(rows: [[f32; 25]]) -> [f32; 25] {
+    let out = [0.0f32; 25]
+    if rows.is_empty() { return out }
+    for row in rows {
+        for i in 0..25u64 { out[i] += row[i] }
+    }
+    for i in 0..25u64 { out[i] /= rows.len().to_f32() }
+    out
+}
+
+/// Sections from bar-feature novelty, snapped to phrases, grouped and labelled.
+///
+/// Novelty at bar `b` is the distance between the mean features of the `NOVELTY_WINDOW_BARS` bars
+/// before and after it. Local maxima over `NOVELTY_MIN` become boundaries, strongest first, at least
+/// `MIN_SECTION_BARS` apart. A boundary moves to the nearest `PHRASE_BARS` multiple one bar away when
+/// novelty there is at least `SNAP_KEEP` of its own. Sections whose mean features sit within
+/// `GROUP_MAX_DISTANCE` of an earlier group's first section share its letter. Roles come from energy,
+/// drums and position.
+fn sections(bars: Vec<BarInfo>, spans: [Bar], bar_chroma: [[f32; 12]], inputs: BarInputs) -> Vec<SectionInfo>
+    requires spans.len() == bars.len() && bar_chroma.len() == bars.len() {
+    let out: Vec<SectionInfo> = []
+    if bars.is_empty() { return out }
+    let rows: Vec<[f32; 25]> = [bar_features(bars[i], bar_chroma[i]) for i in 0..bars.len()]
+    let novelty = novelty_of(rows)
+    let starts = boundaries(novelty)
+    // The mean features of each group's first section. A group's letter is its index.
+    let groups: Vec<[f32; 25]> = []
+    for index in 0..starts.len() {
+        let start = starts[index]
+        let end = if index + 1 < starts.len() { starts[index + 1] } else { bars.len() }
+        let vector = mean_vector(rows[start..end])
+        let group = 0u64
+        while group < groups.len() && distance(groups[group], vector) > GROUP_MAX_DISTANCE { group += 1 }
+        if group == groups.len() { groups.push(vector) }
+        let (begin, finish) = (spans[start].start, spans[end - 1].end)
+        let heard = sample_range(inputs.left.len(), inputs.sample_rate, begin, finish)
+        let range = frame_range(inputs.long.bands.len(), inputs.long.hop_secs, begin, finish)
+        let energies: Vec<f32> = [bar.energy for bar in bars[start..end]]
+        out.push(SectionInfo {
+            start_bar: start.to_u32(),
+            bar_count: (end - start).to_u32(),
+            start_secs: begin,
+            role: .Verse,
+            group: group_letter(group),
+            energy: mean(energies),
+            active: mean_active(bars[start..end]),
+            loudness: loudness(
+                inputs.left[heard.start..heard.end],
+                inputs.right[heard.start..heard.end],
+                inputs.sample_rate,
+            ),
+            bands: band_levels(band_power(inputs.long, range)),
+            confidence: if index == 0 { 1.0 } else { unit(novelty[start] / NOVELTY_FULL) },
+        })
+    }
+    assign_roles(mut out, bars)
+    out
+}
+
+/// How much every bar differs from the bars before it.
+priv fn novelty_of(rows: [[f32; 25]]) -> Vec<f32> {
+    let novelty: Vec<f32> = [0.0f32].to_vec()
+    for bar in 1..rows.len() {
+        let before = mean_vector(rows[bar.saturating_sub(NOVELTY_WINDOW_BARS)..bar])
+        let after = mean_vector(rows[bar..std.num.min(bar + NOVELTY_WINDOW_BARS, rows.len())])
+        novelty.push(distance(before, after))
+    }
+    novelty
+}
+
+/// A bar where a section may start, with its novelty.
+@derive(Copy)
+struct Boundary {
+    bar: u64
+    novelty: f32
+}
+
+priv fn boundaries(novelty: [f32]) -> Vec<u64> {
+    let bars = novelty.len()
+    let candidates: Vec<Boundary> = []
+    for bar in 0..bars {
+        let value = novelty[bar]
+        if value < NOVELTY_MIN { continue }
+        let near = novelty[bar.saturating_sub(NOVELTY_PEAK_RADIUS)..std.num.min(bar + NOVELTY_PEAK_RADIUS + 1, bars)]
+        if (near.any { other => other > value }) { continue }
+        let phrase = (bar.to_f32() / PHRASE_BARS.to_f32()).round().to_u64() * PHRASE_BARS
+        let close = phrase != bar && std.num.max(phrase, bar) - std.num.min(phrase, bar) <= 1
+        let snaps = close && phrase < bars && novelty[phrase] >= SNAP_KEEP * value
+        candidates.push(Boundary { bar: if snaps { phrase } else { bar }, novelty: value })
+    }
+    candidates.sort_by { a, b => analysis.features.by_value(b.novelty, a.novelty) }
+    let chosen: Vec<u64> = [0u64].to_vec()
+    for candidate in candidates {
+        let bar = candidate.bar
+        if bar < MIN_SECTION_BARS || bar + MIN_SECTION_BARS > bars { continue }
+        let crowded = chosen.any { other => std.num.max(other, bar) - std.num.min(other, bar) < MIN_SECTION_BARS }
+        if !crowded { chosen.push(bar) }
+    }
+    chosen.sort()
+    chosen
+}
+
+/// Letters a group can have before a number follows.
+priv const LETTERS: u64 = 26
+
+/// A to Z, then A1 to Z1 and so on.
+priv fn group_letter(index: u64) -> str {
+    let letter = ""
+    letter.push_scalar(65 + (index % LETTERS).to_u32())
+    if index < LETTERS { return letter }
+    let round = index / LETTERS
+    "$letter$round"
+}
+
+priv fn mean_active(bars: [BarInfo]) -> ActiveParts {
+    ActiveParts {
+        kick: mean([bar.active.kick for bar in bars]),
+        snare: mean([bar.active.snare for bar in bars]),
+        hats: mean([bar.active.hats for bar in bars]),
+        bass: mean([bar.active.bass for bar in bars]),
+        harmony: mean([bar.active.harmony for bar in bars]),
+        lead: mean([bar.active.lead for bar in bars]),
+    }
+}
+
+priv fn assign_roles(mut sections: Vec<SectionInfo>, bars: Vec<BarInfo>) {
+    let count = sections.len()
+    let energies: Vec<f32> = [section.energy for section in sections]
+    let loudest = analysis.features.largest32(energies)
+    for index in 0..count {
+        let (energy, active) = (energies[index], sections[index].active)
+        let playing = active.kick.max(active.snare).max(active.hats) >= DRUMS_PLAYING
+        let opens = count > 1 && index == 0
+        let closes = count > 1 && index + 1 == count
+        sections[index].role = if opens && (energy < INTRO_ENERGY_SHARE * loudest || !playing) {
+            .Intro
+        } else if closes && energy < OUTRO_ENERGY_DROP * energies[index - 1] {
+            .Outro
+        } else if playing && energy >= DROP_ENERGY_SHARE * loudest {
+            .Drop
+        } else if !playing {
+            .Breakdown
+        } else {
+            .Verse
+        }
+    }
+    for index in 1..count {
+        let role = sections[index - 1].role
+        if sections[index].role != .Drop || role is .Intro | .Drop { continue }
+        let start = sections[index - 1].start_bar.to_u64()
+        let length = sections[index - 1].bar_count.to_u64()
+        let half = length / 2
+        let first = mean([bar.energy for bar in bars[start..start + half]])
+        let last = mean([bar.energy for bar in bars[start + half..start + length]])
+        if half > 0 && last > first * BUILD_RISE { sections[index - 1].role = .Build }
+    }
+    if count < BRIDGE_MIN_SECTIONS { return }
+    for index in 1..count - 1 {
+        if sections[index].role != .Verse { continue }
+        let alike = 0u64
+        for section in sections {
+            if section.group == sections[index].group { alike += 1 }
+        }
+        if alike == 1 { sections[index].role = .Bridge }
+    }
+}

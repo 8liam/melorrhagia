@@ -1,0 +1,233 @@
+/// Tempo, beat tracking and the downbeat phase.
+namespace analysis.song
+
+/// Beats found by the tracker, before the downbeat is chosen.
+struct BeatTrack {
+    /// Tempo, refined on the tracked beats.
+    bpm: f32
+    /// 0 to 1.
+    confidence: f32
+    /// Beat times in seconds.
+    beats: Vec<f64>
+}
+
+/// Seconds per beat.
+fn BeatTrack.period_secs(track: BeatTrack) -> f64 {
+    analysis.features.SECS_PER_MINUTE.to_f64() / track.bpm.max(analysis.features.EPSILON).to_f64()
+}
+
+/// Per-beat evidence for where bars start.
+struct BeatCues {
+    /// Low-band onset at the beat.
+    low: Vec<f32>
+    /// Noisy mid-band onset at the beat.
+    snare: Vec<f32>
+    /// Chroma change from the previous beat, 0 to 1.
+    chroma_change: Vec<f32>
+}
+
+/// Onset envelope for tempo and beats: each band's flux over its own mean, weighted so hats cannot
+/// outvote kick and snare.
+fn onset_envelope(short: ShortFrames) -> Vec<f32> {
+    let low = weight_over_mean(short.low, ENVELOPE_BAND_WEIGHTS[0])
+    let mid = weight_over_mean(short.mid, ENVELOPE_BAND_WEIGHTS[1])
+    let high = weight_over_mean(short.high, ENVELOPE_BAND_WEIGHTS[2])
+    [short.low[i] * low + short.mid[i] * mid + short.high[i] * high for i in 0..short.low.len()]
+}
+
+priv fn weight_over_mean(band: [f32], weight: f32) -> f32 {
+    let level = mean(band)
+    if level > analysis.features.EPSILON { weight / level } else { 0.0 }
+}
+
+/// Tempo by autocorrelation, then beats by dynamic programming (Ellis 2007).
+///
+/// Each frame's score is its onset strength plus the best predecessor score between half and twice a
+/// period back, minus `BEAT_TIGHTNESS` times the squared log ratio of the gap to the period. The best
+/// chain ending in the last period is the beat sequence, trimmed to the span where the envelope shows
+/// activity. The tempo is then refit to the beats by least squares, which pins it far finer than the
+/// envelope hop.
+fn track_beats(envelope: [f32], hop_secs: f32) -> BeatTrack {
+    let (bpm, confidence) = (DEFAULT_BPM, 0.0f32)
+    if analysis.features.estimate_tempo(envelope, hop_secs) is .Some(tempo) {
+        bpm = tempo.bpm
+        confidence = tempo.confidence
+    }
+    let period = analysis.features.SECS_PER_MINUTE / (bpm * hop_secs)
+    let hop = hop_secs.to_f64()
+    let frames = dynamic_beats(beat_strength(envelope, hop_secs), period)
+    let tracked: Vec<f64> = [frame.to_f64() * hop for frame in frames]
+    let beats = trim_to_activity(tracked, envelope, hop, period.to_f64() * hop)
+    BeatTrack { bpm: refit_bpm(beats, bpm), confidence, beats }
+}
+
+/// Envelope minus its local mean, half-wave rectified, over its deviation.
+priv fn beat_strength(envelope: [f32], hop_secs: f32) -> Vec<f32> {
+    let radius = (ENVELOPE_MEAN_SECS / hop_secs).round().max(1.0).to_u64()
+    let sums: Vec<f64> = Vec.with_capacity(envelope.len() + 1)
+    let sum = 0.0f64
+    sums.push(sum)
+    for value in envelope {
+        sum += value.to_f64()
+        sums.push(sum)
+    }
+    let strength: Vec<f32> = Vec.with_capacity(envelope.len())
+    let squares = 0.0f32
+    for index in 0..envelope.len() {
+        let start = index.saturating_sub(radius)
+        let end = std.num.min(index + radius + 1, envelope.len())
+        let local = ((sums[end] - sums[start]) / (end - start).to_f64()).to_f32()
+        let above = (envelope[index] - local).max(0.0)
+        squares += above * above
+        strength.push(above)
+    }
+    let spread = (squares / std.num.max(envelope.len(), 1).to_f32()).sqrt()
+    if spread <= analysis.features.EPSILON { return strength }
+    for i in 0..strength.len() { strength[i] /= spread }
+    strength
+}
+
+priv fn dynamic_beats(strength: [f32], period: f32) -> Vec<u64> {
+    let beats: Vec<u64> = []
+    let length = strength.len()
+    if length == 0 || !period.is_finite() || period < 1.0 { return beats }
+    let min_lag = (period * BEAT_MIN_PERIODS).round().max(1.0).to_u64()
+    let max_lag = (period * BEAT_MAX_PERIODS).round().max(min_lag.to_f32()).to_u64()
+    let penalty: Vec<f32> = [gap_penalty(lag, period) for lag in 0..max_lag + 1]
+    let score: Vec<f32> = Vec.filled(length, 0.0)
+    // The frame of the beat before, or the frame itself for a first beat.
+    let back: Vec<u64> = [frame for frame in 0..length]
+    for frame in 0..length {
+        let longest = std.num.min(max_lag, frame)
+        if min_lag > longest {
+            score[frame] = strength[frame]
+            continue
+        }
+        let (from, best) = (frame - min_lag, score[frame - min_lag] - penalty[min_lag])
+        for lag in min_lag..longest + 1 {
+            let candidate = score[frame - lag] - penalty[lag]
+            if candidate > best {
+                best = candidate
+                from = frame - lag
+            }
+        }
+        score[frame] = strength[frame] + best
+        back[frame] = from
+    }
+    let last = length.saturating_sub(period.ceil().to_u64())
+    for frame in last..length {
+        if score[frame] >= score[last] { last = frame }
+    }
+    beats.push(last)
+    while back[last] != last {
+        last = back[last]
+        beats.push(last)
+    }
+    beats.reverse()
+    beats
+}
+
+/// What a gap of `lag` frames between beats costs.
+priv fn gap_penalty(lag: u64, period: f32) -> f32 {
+    let ratio = (std.num.max(lag, 1).to_f32() / period).to_f64().ln().to_f32()
+    BEAT_TIGHTNESS * (ratio * ratio)
+}
+
+/// Drops beats in leading and trailing silence.
+priv fn trim_to_activity(beats: [f64], envelope: [f32], hop: f64, period_secs: f64) -> Vec<f64> {
+    let kept: Vec<f64> = []
+    let threshold = BEAT_ACTIVE_FRACTION * quantile(envelope, PEAK_QUANTILE)
+    if threshold <= analysis.features.EPSILON { return kept }
+    let (first, last) = (envelope.len(), 0u64)
+    for frame in 0..envelope.len() {
+        if envelope[frame] <= threshold { continue }
+        first = std.num.min(first, frame)
+        last = frame
+    }
+    if first == envelope.len() { return kept }
+    let start = first.to_f64() * hop - 0.5 * period_secs
+    let end = last.to_f64() * hop + 0.5 * period_secs
+    for time in beats {
+        if time >= start && time <= end { kept.push(time) }
+    }
+    kept
+}
+
+/// Least-squares beat period, kept only when close to the first estimate.
+priv fn refit_bpm(beats: [f64], bpm: f32) -> f32 {
+    if beats.len() < MIN_FIT_BEATS { return bpm }
+    let count = beats.len().to_f64()
+    let mean_index = (count - 1.0) / 2.0
+    let sum = 0.0f64
+    for time in beats { sum += time }
+    let mean_time = sum / count
+    let (covariance, variance) = (0.0f64, 0.0f64)
+    for index in 0..beats.len() {
+        let dx = index.to_f64() - mean_index
+        covariance += dx * (beats[index] - mean_time)
+        variance += dx * dx
+    }
+    if variance <= 0.0 || covariance <= 0.0 { return bpm }
+    let fitted = (analysis.features.SECS_PER_MINUTE.to_f64() * variance / covariance).to_f32()
+    if (fitted / bpm - 1.0).abs() <= BPM_FIT_MAX_CHANGE { fitted } else { bpm }
+}
+
+/// Onset and chroma evidence at every beat.
+fn beat_cues(short: ShortFrames, beats: [f64], chroma: [[f32; 12]], period: f64) -> BeatCues {
+    let tolerance = BEAT_CUE_TOLERANCE * period
+    let hop = short.hop_secs
+    let cues = BeatCues { low: [], snare: [], chroma_change: [] }
+    for time in beats {
+        cues.low.push(peak_value(short.low, hop, time - tolerance, time + tolerance))
+        cues.snare.push(peak_value(short.noisy, hop, time - tolerance, time + tolerance))
+    }
+    for index in 0..chroma.len() {
+        cues.chroma_change.push(if index == 0 { 0.0 } else { unit(1.0 - cosine(chroma[index - 1], chroma[index])) })
+    }
+    cues
+}
+
+/// Which beat index (0 to `beats_per_bar - 1`) starts the first bar, with a 0 to 1 confidence.
+///
+/// Each phase scores chord changes and low hits on its bar starts, plus noisy hits on its back beats
+/// (2 and 4) minus noisy hits on 1 and 3. Four-on-the-floor kicks carry no phase, so snares settle 1
+/// against 2 and chord changes settle 1 against 3.
+fn downbeat_phase(cues: BeatCues, beats_per_bar: u64) -> (u64, f32) {
+    let beats = cues.low.len()
+    if beats < beats_per_bar || beats_per_bar == 0 { return (0, 0.0) }
+    let low = over_mean(cues.low)
+    let snare = over_mean(cues.snare)
+    let change = over_mean(cues.chroma_change)
+    let scores: Vec<f32> = []
+    for phase in 0..beats_per_bar {
+        let sum = 0.0f32
+        for beat in 0..beats {
+            let position = (beat + beats_per_bar - phase) % beats_per_bar
+            let back_beat = if position % 2 == 1 { 1.0f32 } else { -1.0 }
+            let downbeat = if position == 0 {
+                DOWNBEAT_CHROMA_WEIGHT * change[beat] + DOWNBEAT_LOW_WEIGHT * low[beat]
+            } else {
+                0.0
+            }
+            sum += downbeat + DOWNBEAT_SNARE_WEIGHT * back_beat * snare[beat]
+        }
+        scores.push(sum / beats.to_f32())
+    }
+    let best = 0u64
+    for phase in 0..beats_per_bar {
+        if scores[phase] > scores[best] { best = phase }
+    }
+    let top = scores[best]
+    let second: Option<f32> = .None
+    for phase in 0..beats_per_bar {
+        if phase == best { continue }
+        second = .Some(if second is .Some(other) { scores[phase].max(other) } else { scores[phase] })
+    }
+    if top.abs() <= analysis.features.EPSILON { return (best, 0.0) }
+    (best, unit((top - (second ?? 0.0)) / top.abs()))
+}
+
+priv fn over_mean(values: [f32]) -> Vec<f32> {
+    let level = mean(values)
+    [if level > analysis.features.EPSILON { value / level } else { 0.0 } for value in values]
+}

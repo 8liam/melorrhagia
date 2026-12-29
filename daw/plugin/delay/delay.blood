@@ -103,37 +103,45 @@ priv fn Delay.update(mut p: Delay) {
     }
 }
 
-/// Diffusion, smear and drive on the feedback path. Smear also soft-clips, so a dense loop
-/// cannot build up.
-priv fn Channel.color(mut channel: Channel, color: Color, input: f32) -> f32 {
-    let signal = input
-    if color.diffusion > 0.0 { signal = channel.diffuser.process(signal, color.diffusion * DIFFUSION_MAX_GAIN) }
-    if color.smear > 0.0 { signal = channel.smearer.process(signal, color.smear * SMEAR_MAX_GAIN).tanh() }
-    if color.drive_db > 0.0 { signal = driven(signal, color) }
-    signal
+/// Turns echoes into what goes back into the lines: filters, diffusion, smear and drive, in place.
+/// Smear also soft-clips, so a dense loop cannot build up.
+priv fn Channel.color(mut channel: Channel, filters: FilterSettings, color: Color, mut signal: [f32]) {
+    channel.filter.run(filters, mut signal)
+    if color.diffusion > 0.0 { channel.diffuser.run(mut signal, color.diffusion * DIFFUSION_MAX_GAIN) }
+    if color.smear > 0.0 {
+        channel.smearer.run(mut signal, color.smear * SMEAR_MAX_GAIN)
+        for i in 0..signal.len() { signal[i] = dsp.tanh_near(signal[i]) }
+    }
+    if color.drive_db > 0.0 {
+        let amount = color.drive_db / DRIVE_FADE_DB
+        for i in 0..signal.len() { signal[i] = dsp.saturate(signal[i], color.drive, amount) }
+    }
 }
 
-/// The drive on the feedback path. A call on purpose: inlined, it takes registers from the loop
-/// around it, which made the delay 15% slower with the drive off.
-@inline(never)
-priv fn driven(signal: f32, color: Color) -> f32 {
-    dsp.saturate(signal, color.drive, color.drive_db / DRIVE_FADE_DB)
+/// Replaces each of `swings` by the echo that many frames before the channel's delay, with linear
+/// interpolation. The first is for the frame to be written at `write`.
+priv fn Channel.read_swung(channel: Channel, write: u64, mut swings: [f32]) {
+    let line = channel.line.view_of()
+    let length = line.len()
+    let middle = channel.delay.to_f32()
+    for i in 0..swings.len() {
+        let delay = middle + swings[i]
+        let whole = delay.to_u64()
+        let near = line[(write + i + length - whole) % length]
+        let far = line[(write + i + length - whole - 1) % length]
+        swings[i] = near + (far - near) * (delay - whole.to_f32())
+    }
 }
 
-/// The echo `swing` frames before the channel's delay, with linear interpolation.
-priv fn Channel.read_frac(channel: Channel, write: u64, swing: f32) -> f32 {
-    let length = channel.line.len()
-    let delay = channel.delay.to_f32() + swing
-    let whole = delay.to_u64()
-    let near = channel.line[(write + length - whole) % length]
-    let far = channel.line[(write + length - whole - 1) % length]
-    near + (far - near) * (delay - whole.to_f32())
-}
-
-/// The echo at the channel's delay.
-priv fn Channel.read(channel: Channel, write: u64) -> f32 {
-    let length = channel.line.len()
-    channel.line[(write + length - channel.delay) % length]
+/// The echoes at the channel's delay, the first for the frame to be written at `write`.
+priv fn Channel.read(channel: Channel, write: u64, mut echoes: [f32]) {
+    let line = channel.line.view_of()
+    let length = line.len()
+    let at = (write + length - channel.delay) % length
+    for i in 0..echoes.len() {
+        echoes[i] = line[at]
+        at = if at + 1 == length { 0 } else { at + 1 }
+    }
 }
 
 /// Sizes the buffers for `sample_rate`. Allocates.
@@ -152,6 +160,85 @@ priv fn Channel.clear(mut channel: Channel) {
     channel.smearer.clear()
 }
 
+/// The echoes of the next frames of both channels.
+priv fn Delay.echoes(mut p: Delay, mut left: [f32], mut right: [f32]) {
+    if p.mod_depth <= 0.0 {
+        p.left.read(p.write, mut left)
+        p.right.read(p.write, mut right)
+        return
+    }
+    let lfo = p.lfo
+    let step = (p.mod_rate / p.sample_rate).to_f32()
+    for i in 0..std.num.min(left.len(), right.len()) {
+        left[i] = lfo.phase()
+        right[i] = lfo.phase() + MOD_STEREO_PHASE
+        lfo.advance(step)
+    }
+    p.lfo = lfo
+    dsp.sines(mut left)
+    dsp.sines(mut right)
+    let half = p.mod_depth * 0.5
+    for i in 0..left.len() { left[i] = half * (1.0 + left[i]) }
+    for i in 0..right.len() { right[i] = half * (1.0 + right[i]) }
+    p.left.read_swung(p.write, mut left)
+    p.right.read_swung(p.write, mut right)
+}
+
+/// Renders the frames from `start` to `end`, at most `CHUNK` and no more than the shorter delay.
+/// One step at a time for all of them: it leaves each step a small loop.
+priv fn Delay.render_chunk(
+    mut p: Delay,
+    input: plugin.Stereo,
+    mut left: [f32],
+    mut right: [f32],
+    start: u64,
+    end: u64,
+) {
+    let count = end - start
+    let echo_left: [f32; 32] = [0.0; 32]
+    let echo_right: [f32; 32] = [0.0; 32]
+    p.echoes(mut echo_left[0..count], mut echo_right[0..count])
+    let (fed_left, fed_right) = (echo_left, echo_right)
+    p.left.color(p.filters, p.color, mut fed_left[0..count])
+    p.right.color(p.filters, p.color, mut fed_right[0..count])
+
+    let (feedback, ping_pong, length) = (p.feedback, p.ping_pong, p.left.line.len())
+    let line_left = p.left.line.view_of_mut()
+    let line_right = p.right.line.view_of_mut()
+    let write = p.write
+    for i in 0..count {
+        let (in_left, in_right) = (input.left[start + i], input.right[start + i])
+        if ping_pong {
+            // The input enters on the left; each side feeds the other.
+            line_left[write] = (in_left + in_right) * 0.5 + fed_right[i] * feedback
+            line_right[write] = fed_left[i] * feedback
+        } else {
+            line_left[write] = in_left + fed_left[i] * feedback
+            line_right[write] = in_right + fed_right[i] * feedback
+        }
+        write = if write + 1 == length { 0 } else { write + 1 }
+    }
+    p.write = write
+
+    if p.ducking > 0.0 {
+        let (duck, ducking) = (p.duck, p.ducking)
+        for i in 0..count {
+            let level = duck.follow(dsp.louder(input.left[start + i], input.right[start + i]))
+            let wet = 1.0 - ducking * (level / DUCK_FULL_LEVEL).min(1.0)
+            echo_left[i] *= wet
+            echo_right[i] *= wet
+        }
+        p.duck = duck
+    }
+    let mix = p.mix
+    for i in 0..count {
+        let frame = start + i
+        let share = mix.peek(frame)
+        left[frame] = input.left[frame] * (1.0 - share) + echo_left[i] * share
+        right[frame] = input.right[frame] * (1.0 - share) + echo_right[i] * share
+    }
+}
+
 impl kit.Segmented for Delay {
     fn event(mut p: Self, kind: plugin.EventKind) {
         if kind is .Param { id, value } { plugin.Processor.set_param(mut p, id, value) }
@@ -164,42 +251,14 @@ impl kit.Segmented for Delay {
             kit.pass_through(block.input, mut left, mut right)
             return
         }
-        let write = p.write
-        let mod_step = (p.mod_rate / p.sample_rate).to_f32()
-        for frame in 0..block.frames {
-            let in_left = block.input.left[frame]
-            let in_right = block.input.right[frame]
-            let (echo_left, echo_right) = if p.mod_depth > 0.0 {
-                let left_swing = p.mod_depth * 0.5 * (1.0 + p.lfo.sine(0.0))
-                let right_swing = p.mod_depth * 0.5 * (1.0 + p.lfo.sine(MOD_STEREO_PHASE))
-                p.lfo.advance(mod_step)
-                (p.left.read_frac(write, left_swing), p.right.read_frac(write, right_swing))
-            } else {
-                (p.left.read(write), p.right.read(write))
-            }
-            let filtered_left = p.left.filter.process(p.filters, echo_left)
-            let filtered_right = p.right.filter.process(p.filters, echo_right)
-            let fed_left = p.left.color(p.color, filtered_left)
-            let fed_right = p.right.color(p.color, filtered_right)
-            let wet: f32 = 1.0
-            if p.ducking > 0.0 {
-                let level = p.duck.follow(dsp.louder(in_left, in_right))
-                wet = 1.0 - p.ducking * (level / DUCK_FULL_LEVEL).min(1.0)
-            }
-            if p.ping_pong {
-                // The input enters on the left; each side feeds the other.
-                p.left.line[write] = (in_left + in_right) * 0.5 + fed_right * p.feedback
-                p.right.line[write] = fed_left * p.feedback
-            } else {
-                p.left.line[write] = in_left + fed_left * p.feedback
-                p.right.line[write] = in_right + fed_right * p.feedback
-            }
-            let mix = p.mix.peek(frame)
-            left[frame] = in_left * (1.0 - mix) + echo_left * wet * mix
-            right[frame] = in_right * (1.0 - mix) + echo_right * wet * mix
-            write = (write + 1) % length
+        // An echo is at least this old, so as many frames can be worked out before one is needed.
+        let nearest = std.num.min(std.num.min(p.left.delay, p.right.delay), CHUNK)
+        let start: u64 = 0
+        while start < block.frames {
+            let end = std.num.min(start + nearest, block.frames)
+            p.render_chunk(block.input, mut left, mut right, start, end)
+            start = end
         }
-        p.write = write
         p.mix.advance(block.frames)
         p.meter.record(visual.MeterBlock {
             input_left: block.input.left,

@@ -7,8 +7,10 @@
 namespace dsp
 
 const HALF: u64 = HALFBAND_ODD_TAPS / 2
-/// Centre taps a decimator keeps.
-const EVEN_TAPS: u64 = HALF + 1
+/// Values the vectors of `History.dot` hold.
+const SUM_LANES: u64 = 4
+/// Values a history holds: the odd taps, and one more for the sum one push earlier.
+const HELD: u64 = HALFBAND_ODD_TAPS + 1
 
 /// The odd taps `h[2j + 1]` of a Blackman-windowed halfband, scaled so they
 /// add up to one half (unity gain on both polyphase branches).
@@ -29,54 +31,59 @@ priv fn odd_taps() -> [f32; 24] {
     scaled
 }
 
-/// The last `size` values pushed, newest first, readable as one slice.
+/// The last `size` values pushed, newest first, readable as one slice. Each function takes the size
+/// as a constant: read from a field it would hide the length of the loops from the compiler.
 struct History {
-    /// Two copies of the values, `size` apart, with room for the longest history: twice
-    /// `HALFBAND_ODD_TAPS`. Array lengths have to be written out.
-    values: [f32; 48] = [0.0; 48]
-    size: u64
+    /// Two copies of the values, `size` apart, with room for the longest history, `HELD`. Array
+    /// lengths have to be written out.
+    values: [f32; 50] = [0.0; 50]
     newest: u64 = 0
 }
 
-priv fn History.push(mut history: History, value: f32) {
-    history.newest = if history.newest == 0 { history.size - 1 } else { history.newest - 1 }
-    history.values[history.newest] = value
-    history.values[history.newest + history.size] = value
+@inline(always)
+priv fn History.push(mut history: History, size: u64, value: f32) {
+    let newest = if history.newest == 0 { size - 1 } else { history.newest - 1 }
+    history.values[newest] = value
+    history.values[newest + size] = value
+    history.newest = newest
 }
 
-/// `window()[j]` is the value pushed `j` pushes ago.
-priv fn History.window(history: History) -> [f32] from { history } {
-    history.values[history.newest..history.newest + history.size]
+/// The value pushed `back` pushes ago.
+@inline(always)
+priv fn History.back(history: History, back: u64) -> f32 { history.values[history.newest + back] }
+
+/// The four values pushed last, of which the first may be a moment old. The processor hands
+/// a value that is still on its way to the cache to a read of that value alone, not to a vector
+/// around it: that one waits, for a time that depends on where the history lies in memory.
+@inline(always)
+priv fn newest_four(values: [f32]) -> simd<f32, 4> {
+    let older = std.simd.f32x4.load_slice(values, 1)
+    std.simd.f32x4.from_array([values[0], older.lane(0), older.lane(1), older.lane(2)])
 }
 
-priv fn dot(taps: [f32], values: [f32]) -> f32 {
+/// The sum of each tap times the value pushed as many pushes ago.
+@inline(always)
+priv fn History.dot(history: History, taps: [f32; 24]) -> f32 {
+    let values = history.values[history.newest..history.newest + HALFBAND_ODD_TAPS]
     let sum: f32 = 0.0
-    for i in 0..taps.len() { sum += taps[i] * values[i] }
+    for n in 0..HALFBAND_ODD_TAPS / SUM_LANES {
+        let four = if n == 0 { newest_four(values) } else { std.simd.f32x4.load_slice(values, 4 * n) }
+        let products = std.simd.f32x4.load_slice(taps, 4 * n) * four
+        sum = sum + products.lane(0) + products.lane(1) + products.lane(2) + products.lane(3)
+    }
     sum
 }
 
-/// One channel of a 2x interpolator.
-struct Up2 { input: History = History { size: HALFBAND_ODD_TAPS } }
-
-/// Two output samples for one input sample.
-priv fn Up2.process(mut up: Up2, taps: [f32], input: f32) -> (f32, f32) {
-    up.input.push(input)
-    let window = up.input.window()
-    (window[HALF], 2.0 * dot(taps, window))
-}
-
-/// One channel of a 2x decimator.
-struct Down2 {
-    even: History = History { size: EVEN_TAPS }
-    odd: History = History { size: HALFBAND_ODD_TAPS }
-}
-
-/// One output sample for two input samples.
-priv fn Down2.process(mut down: Down2, taps: [f32], first: f32, second: f32) -> f32 {
-    down.even.push(first)
-    let output = 0.5 * down.even.window()[HALF] + dot(taps, down.odd.window())
-    down.odd.push(second)
-    output
+/// `dot`, and what it was one push earlier. Neighbours in memory belong to the two sums, so one
+/// vector carries both: half the work of one after the other, and the same additions in the same
+/// order.
+@inline(always)
+priv fn History.dots(history: History, taps: [f32; 24]) -> (f32, f32) {
+    let values = history.values[history.newest..history.newest + HELD]
+    let sums = std.simd.f32x2.splat(0.0)
+    // No wider vector: it would read the second copy of the newest value, see `newest_four`.
+    for i in 0..HALFBAND_ODD_TAPS { sums += std.simd.f32x2.from_array([values[i], values[i + 1]]) * taps[i] }
+    (sums.lane(0), sums.lane(1))
 }
 
 /// How many times the rate goes up.
@@ -92,45 +99,93 @@ pub fn Factor.latency(factor: Factor) -> u64 {
     }
 }
 
-/// Both filters of one doubling of the rate.
-struct Stage {
-    up: Up2 = Up2 {}
-    down: Down2 = Down2 {}
+/// The filters of the first doubling of the rate. One frame gives each of them one value.
+///
+/// Their two sums stay apart. In one vector the way up would wait for the way down of the frame
+/// before, and no two frames could overlap in the processor: twice as slow.
+struct Outer {
+    up: History = History {}
+    odd: History = History {}
+    even: History = History {}
+}
+
+/// The filters of the second doubling. One frame gives each of them two values.
+struct Inner {
+    up: History = History {}
+    odd: History = History {}
+    even: History = History {}
 }
 
 /// One channel of oversampled processing.
 pub struct Oversampler {
     priv taps: [f32; 24]
-    priv outer: Stage = Stage {}
-    priv inner: Stage = Stage {}
+    priv outer: Outer = Outer {}
+    priv inner: Inner = Inner {}
 }
 
 pub fn Oversampler.new() -> Oversampler { Oversampler { taps: odd_taps() } }
 
 pub fn Oversampler.reset(mut x: Oversampler) {
-    x.outer = Stage {}
-    x.inner = Stage {}
+    x.outer = Outer {}
+    x.inner = Inner {}
 }
 
 /// Runs `shape` on `input` at `factor` times the rate.
+///
+/// `shape` is called in one place only. The compiler puts a closure in place of its calls when an
+/// inlined function has a single one, and calls it through a pointer otherwise.
+@inline(always)
 pub fn Oversampler.process(mut x: Oversampler, factor: Factor, input: f32, shape: f32 -> f32) -> f32 {
+    let raised = x.rise(factor, input)
+    for i in 0..raised.count { raised.samples[i] = shape(raised.samples[i]) }
+    x.fall(factor, raised)
+}
+
+/// One input sample at the higher rate.
+@derive(Copy)
+struct Raised {
+    samples: [f32; 4]
+    count: u64
+}
+
+@inline(always)
+priv fn Oversampler.rise(mut x: Oversampler, factor: Factor, input: f32) -> Raised {
+    if factor == .One { return Raised { samples: [input, 0.0, 0.0, 0.0], count: 1 } }
+    x.outer.up.push(HELD, input)
+    let (a, b) = (x.outer.up.back(HALF), 2.0 * x.outer.up.dot(x.taps))
+    if factor == .Two { return Raised { samples: [a, b, 0.0, 0.0], count: 2 } }
+    x.inner.up.push(HELD, a)
+    x.inner.up.push(HELD, b)
+    let (late, early) = x.inner.up.dots(x.taps)
+    let samples = [x.inner.up.back(HALF + 1), 2.0 * early, x.inner.up.back(HALF), 2.0 * late]
+    Raised { samples, count: 4 }
+}
+
+/// One output sample for the samples of `rise`.
+@inline(always)
+priv fn Oversampler.fall(mut x: Oversampler, factor: Factor, raised: Raised) -> f32 {
+    let samples = raised.samples
     match factor {
-        .One => shape(input),
-        .Two => {
-            let (a, b) = x.outer.up.process(x.taps, input)
-            x.outer.down.process(x.taps, shape(a), shape(b))
-        }
+        .One => samples[0],
+        .Two => x.outer.fall(x.taps, samples[0], samples[1]),
         .Four => {
-            let (a, b) = x.outer.up.process(x.taps, input)
-            let first = x.inner.round_trip(x.taps, a, shape)
-            let second = x.inner.round_trip(x.taps, b, shape)
-            x.outer.down.process(x.taps, first, second)
+            x.inner.even.push(HELD, samples[0])
+            x.inner.even.push(HELD, samples[2])
+            x.inner.odd.push(HELD, samples[1])
+            let (late, early) = x.inner.odd.dots(x.taps)
+            x.inner.odd.push(HELD, samples[3])
+            let first = 0.5 * x.inner.even.back(HALF + 1) + early
+            let second = 0.5 * x.inner.even.back(HALF) + late
+            x.outer.fall(x.taps, first, second)
         }
     }
 }
 
-/// One sample up, shaped and back down.
-priv fn Stage.round_trip(mut stage: Stage, taps: [f32], input: f32, shape: f32 -> f32) -> f32 {
-    let (a, b) = stage.up.process(taps, input)
-    stage.down.process(taps, shape(a), shape(b))
+/// One output sample for two at twice the rate.
+@inline(always)
+priv fn Outer.fall(mut outer: Outer, taps: [f32; 24], first: f32, second: f32) -> f32 {
+    outer.even.push(HELD, first)
+    let output = 0.5 * outer.even.back(HALF) + outer.odd.dot(taps)
+    outer.odd.push(HELD, second)
+    output
 }
