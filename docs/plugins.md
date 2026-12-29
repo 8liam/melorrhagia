@@ -100,7 +100,7 @@ A preset is a `ProcessorConfig` plus a name, saved as a small JSON file with the
 | Factory | `assets/presets/<group>/<processor>/<name>.ospreset`, found next to the executable like `packs` (`studio_library::presets::root`) |
 | User | `<config dir>/presets/<processor id>/<name>.ospreset`, with `:` and other odd characters in the id replaced by `_` |
 
-The factory presets are authored by parameter name in `crates/plugin/src/preset/factory.rs`. A misspelled name or an out-of-range value fails the tests. Regenerate the files with `cargo run -p studio-plugin --example gen_presets -- assets/presets`. A test fails when the files are stale.
+The factory presets are authored by parameter name in `crates/plugin/src/preset/factory.rs`. A misspelled name or an out-of-range value fails the tests. Regenerate the files with `cargo run -p studio-plugin --example gen_presets -- assets/presets`. A test fails when the files are stale. The Blood port has the same tables in `daw/plugin/preset/factory/packs` and the same command, `blood run plugin.preset.files.main -- assets/presets`. Change a preset in both until the Rust code is gone, see [porting.md](porting.md#factory-presets).
 
 The Sampler's blob is a UTF-8 path. A file inside the packs folder is stored as `pack:/<relative path>` (`builtin::sample_blob`) and resolved when the processor is created, so presets and projects survive moving the install. Decoding happens in `create`, on the UI thread, never on the audio thread. A long file blocks the UI for the time it takes to decode.
 

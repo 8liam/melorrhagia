@@ -49,6 +49,9 @@ daw/plugin/display    curves the effect pictures share (package display)
 daw/plugin/<family>   one processor (package plugin.<family>)
 daw/plugin/builtins   every processor in one enum, and the catalog
 daw/plugin/files      reads the audio files processors play and makes them (package plugin.files)
+daw/plugin/preset     the preset format, randomizing, the words of a search
+daw/plugin/preset/factory  the factory presets as tables, their tags, genres and sound roles
+daw/plugin/preset/files  writes the factory presets to assets/presets
 daw/core              the project model, every edit with its inverse, musical time
 daw/compose           chords, melodies, bass lines, grooves, song plans, and what reads them back
 daw/analysis          tempo, key and class of audio files, the cache of results, folder batches
@@ -552,6 +555,8 @@ test "output never passes the threshold" {
 | `files` | 400 settings files, six templates, 543 factory presets and 600 damaged copies, the preset lists of 71 processors with favourites, 59 exported MIDI files, 600 random and 1,500 damaged ones read, 200 score logs, 2,000 turns of a linked knob, and two packages. Each side unpacks the packages of the other | the same bytes and messages. Only the compressed size of the project in a package may differ |
 | `media` | decoding ten files at 44.1 and 48 kHz, four stretches, 17 edits, loudness, the pitch of a voice with its notes, edits and rendering, a search in 10,000 files, a peak file and the library lists | see below |
 | `flp` | 26 FL Studio projects that the goldens build after the Rust tests, and 7,384 damaged copies of them: cut short, bytes changed, pieces taken from elsewhere, extreme numbers. Each is imported and saved | the same `.osp` bytes, warnings and missing samples, and the same files refused |
+| `presets` | 543 factory presets with name, folder, tags, every parameter and the state blob, the browser list of 71 processors, 200 searches, 1,350 rankings of sounds, 255 effect chains, and 568 randomized states | the same bits. Randomized values may differ by 1e-15 |
+| `preset-sound` | every factory preset played for half a second | finite, not silent, no clipping that Rust does not have, peak and loudness within 0.1 dB |
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
 | `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
 
@@ -720,6 +725,8 @@ Rust picks any of several chord loops that cover a song equally well, so its ans
 
 Decoding belongs to `media` and is 5 % of the time a song takes, so it is left as it is.
 
+`presets` finds no difference in 55,367 parameter values, 71 browser lists, 8,393 search hits, 1,350 rankings and 255 chains. Of the 568 randomized states, 16 differ from Rust by at most 4.74e-16, from `ln` and `pow` in logarithmic knobs. In `preset-sound`, 346 of 543 sounds are bit equal, and the levels of the others are within 0.094 dB. There are no exceptions.
+
 The next section says how to add a processor.
 
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
@@ -766,9 +773,34 @@ While you work, `blood build parity.main --release -o target/parity` and `target
 
 Several families are ported at once, and all of them touch the three files of step 6 and the lists of step 7. Keep both sides when you merge. The enum is in alphabetical order, the catalog in menu order.
 
-Not there yet:
+### Factory presets
 
-- Presets, task B14. Leave out the tests that count them and say so in the test file.
+The factory presets are tables in [packs](../daw/plugin/preset/factory/packs), one file or more for each family. A preset names only the parameters it changes:
+
+```blood
+atlas("Frost Music Box", ["Music Box"], [("Level", 0.6), ("Layer 1 Transpose", 12.0), ("Reverb Mix", 0.3)])
+```
+
+`plugin.preset.factory` turns a row into a `Preset`. A misspelled parameter or a value out of range is an error with the name in it. The name of an Atlas patch is checked when the preset is played: an unknown one is refused, where Rust falls back to its default patch.
+
+To add or change a preset:
+
+1. Edit the row in `packs`. A new preset of an instrument also needs a row in `palette/tags.blood`.
+2. Run `blood run plugin.preset.files.main -- assets/presets`. The app and the packages use those 543 `.ospreset` files, so commit them too.
+3. Run `blood test plugin.preset.factory plugin.preset.files`. One test compares the files with the tables byte for byte, others play the presets of a family.
+4. Change the Rust table too while the Rust code exists. `daw/parity.sh presets preset-sound` compares both.
+
+Tables in the source won over text files in `assets`. Measured with a small program, `blood` 0.0.26 on an Apple M6 that other builds were using too:
+
+| | Without presets | Tables in the source | Text files |
+|---|---:|---:|---:|
+| Release build, cold, wall time | 0.50 s | 1.03 s | 1.07 s |
+| Release build, cold, processor time | 0.57 s | 3.18 s | 1.17 s |
+| Program | 203 KB | 484 KB | 319 KB, and 177 KB of files |
+| Make or read all 543 | | 0.11 to 0.25 ms | 0.9 to 1.7 ms |
+| Build again after one value changed | | 1.5 to 1.8 s | none |
+
+Tables cost 2 s more processor time in a cold build. In return the compiler checks their shape, no caller needs a folder or handles a read error, and nothing new has to be packaged.
 
 ### Processors that play files
 
@@ -826,6 +858,10 @@ The tests that touch files or devices run every time, which is most of the last 
 
 ## Traps
 
+- `find` and `contains` with a closure exist on `Vec<T>`, not on `[T]`. Let a helper that needs them take a `Vec<T>`.
+- `let (a, b) = (xs[i], ys[i])` is refused for borrowed elements. Use two `let`s.
+- `assert (try f(x)) is .Err(..)` needs the parentheses.
+- A test that plays many presets can pass the time limit of one test. Split it by family or folder.
 - Literals without a place that gives them a type are refused or become `i64`. Write `0u64`, `[0.0f64, 1.0]`, `(0.0f64, 0u64)`.
 - The words `test`, `region`, `scope`, `recur` and `const` are reserved. A field called `region` needs another name, or `r#region`.
 - `x?` on an option works only in a function that returns an option. In a test or a function with `fails`, write `x.get()?`.
