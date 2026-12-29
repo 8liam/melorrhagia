@@ -1,13 +1,15 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the playlist, the piano roll and the channel rack. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll and the channel rack. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
 | `desk.blood` | the playlist and the piano roll side by side, their menus, and what is dragged between panels |
 | `app.blood` | the state of the window, its messages, opening and saving |
-| `desk.blood` | the docked editors, the open menu and what is dragged between panels |
+| `layout.blood` | the browser beside the desk, and what is dragged between panels |
+| `menus.blood` | the open menu |
+| `desk.blood` | the playlist behind the others, and the messages of the editors and the rack |
 | `floating.blood` | the panels that float, their order and who has the keyboard |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
