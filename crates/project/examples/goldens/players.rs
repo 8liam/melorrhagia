@@ -7,9 +7,9 @@ use std::path::Path;
 use studio_media::decode_file;
 use studio_plugin::builtin::{
     ATLAS_BUILTIN_PATCHES, ATLAS_ID, AtlasPatch, AtlasState, BELLWOOD_ID, DRAWBAR_ID, DRUMS_ID,
-    FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLACKLINE_ID, SLICER_ID,
-    STACK_ID, STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TINES_ID, TRIOSC_ID,
-    WAVETABLE_ID, XENOLOGY_ID,
+    FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, PRISM_ID, SAMPLER_ID, SLACKLINE_ID,
+    SLICER_ID, STACK_ID, STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TINES_ID,
+    TRIOSC_ID, WAVETABLE_ID, XENOLOGY_ID, set_wavetable,
 };
 use studio_plugin::{ParamDescriptor, ParamKind, ProcessorState};
 
@@ -61,6 +61,12 @@ const TURN_AMOUNT: f64 = 0.3;
 
 /// The sampled patch of an Atlas case.
 const ATLAS_SFZ: &str = "examples/goldens/atlas.sfz";
+
+/// The wavetable file of Prism and Wavetable: frames, and channels that differ.
+const TABLE_FILE: &str = "../../target/goldens";
+const TABLE_NAME: &str = "four-channels.wav";
+const TABLE_CHANNELS: u16 = 4;
+const TABLE_SAMPLES: u32 = 3 * 2_048;
 
 /// Curves drawn into the first and eighth slot of Slackline's two envelopes, with bends, a jump and
 /// a hold. The first plays before any key, the eighth on the second key of the performance.
@@ -159,11 +165,49 @@ fn atlas_cases(params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Box<dyn Er
     Ok(cases)
 }
 
+/// Prism or Wavetable with a file of more than two channels on both oscillators.
+fn imported_case(id: &str) -> Result<PlayerCase, Box<dyn Error>> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(TABLE_FILE);
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.canonicalize()?.join(TABLE_NAME);
+    let mut file = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: TABLE_CHANNELS,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for n in 0..TABLE_SAMPLES {
+        // Ramps of 1 to 4 teeth a frame, each frame quieter in one channel and louder in another.
+        let frame = (n / 2_048) as i32;
+        for channel in 0..i32::from(TABLE_CHANNELS) {
+            let tooth = (n as i32 % 2_048) * 32 * (channel + 1) % 65_536 - 32_768;
+            file.write_sample((tooth / (1 + (channel + frame) % 4)) as i16)?;
+        }
+    }
+    file.finalize()?;
+    let mut state = ProcessorState::default();
+    set_wavetable(
+        id,
+        &mut state,
+        None,
+        Some(path.to_string_lossy().into_owned()),
+    )?;
+    let values = state.params.iter().map(|param| (param.id.0, param.value));
+    let blob = String::from_utf8_lossy(&state.blob.0).into_owned();
+    Ok(("imported", values.collect(), blob))
+}
+
 /// Cases besides the usual ones, whose lowest and highest settings leave most of these processors
 /// silent.
 pub fn cases(id: &str, params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Box<dyn Error>> {
     if id == ATLAS_ID {
         return atlas_cases(params);
+    }
+    if id == PRISM_ID {
+        return Ok(vec![imported_case(id)?]);
     }
     if id == SLACKLINE_ID {
         let set = |fields: &[(&str, f64)]| -> Vec<(u32, f64)> {
@@ -204,6 +248,9 @@ pub fn cases(id: &str, params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Bo
             let settings = params.iter().filter_map(|param| turned(param, turn));
             (*name, settings.collect(), String::new())
         }));
+    }
+    if id == WAVETABLE_ID {
+        cases.push(imported_case(id)?);
     }
     if id == SLICER_ID {
         let base = params
