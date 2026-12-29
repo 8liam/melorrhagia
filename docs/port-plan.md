@@ -25,6 +25,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
+| `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
 | `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. The case of `hosting.Processor` in the enum of processors belongs to C2 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
@@ -65,6 +66,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | The device driver for C2 | `port/audio-io` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
 | B4 | `port/reverbs` |
+| B16, C4 | `port/analysis` |
 
 ## Order
 
