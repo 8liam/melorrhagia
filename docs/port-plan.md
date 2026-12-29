@@ -64,6 +64,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 |---|---|
 | The device driver for C2 | `port/audio-io` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
+| The rest of B1, and B12 | `port/effects-a` |
 | B4 | `port/reverbs` |
 
 ## Order
@@ -126,7 +127,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 
 | Task | Families | Lines | Tests |
 |---|---|---:|---:|
-| B1 | multiband, limiter, maximizer, compressor (done), deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
+| B1, done | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
 | B2 | filter, eq, filament | 5,874 | 45 |
 | B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
@@ -137,7 +138,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
-| B12 | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
+| B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
 | B13 | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
 | B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
 

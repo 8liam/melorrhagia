@@ -1,0 +1,199 @@
+/// The tremolo.
+///
+/// With Sync on a note length, the LFO follows the host's beat: at each
+/// block start where the song moved (or playback started) the beat counter
+/// jumps to the song position, so a cycle always starts on the grid, and
+/// between blocks or while stopped it runs on at the tempo. With Sync off
+/// it runs free at Rate. The right channel reads the LFO `Stereo phase`
+/// of a cycle ahead. Every gain glides over `DECLICK_MS` so hard shapes do
+/// not click.
+namespace plugin.tremolo
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.TREMOLO_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        .choice(MODE, MODE_NAME, MODE_LABELS, MODE_DEFAULT),
+        .choice(SYNC, SYNC_NAME, dsp.NOTE_LABELS, SYNC_DEFAULT),
+        kit.hz_param(RATE, RATE_NAME, RATE_RANGE, RATE_DEFAULT),
+        .choice(SHAPE, SHAPE_NAME, SHAPE_LABELS, SHAPE_SINE),
+        kit.percent_param(SMOOTH, SMOOTH_NAME, SMOOTH_RANGE, SMOOTH_DEFAULT),
+        kit.percent_param(DEPTH, DEPTH_NAME, DEPTH_RANGE, DEPTH_DEFAULT),
+        kit.percent_param(PHASE, PHASE_NAME, PHASE_RANGE, PHASE_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+    ]
+}
+
+/// The tremolo as a processor.
+pub fn new() -> kit.EffectProcessor<Tremolo> { kit.EffectProcessor.metered(Tremolo.new()) }
+
+/// One channel's sample-and-hold and gain glide.
+@derive(Copy)
+struct Channel {
+    /// Cycle the held value was drawn in.
+    cycle: i64 = std.i64.MIN
+    /// Held value and where the glide toward it has got.
+    held: f64 = 0.0
+    glided: f64 = 0.0
+    gain: f64 = 1.0
+}
+
+pub struct Tremolo {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv pan: bool = false
+    priv sync: u64 = SYNC_DEFAULT
+    priv rate_hz: f64 = RATE_DEFAULT
+    priv shape: u64 = SHAPE_SINE
+    priv smooth: f64 = SMOOTH_DEFAULT
+    priv depth: f64 = DEPTH_DEFAULT
+    priv phase: f64 = PHASE_DEFAULT
+    priv output: dsp.SmoothedParam
+    priv declick: f64 = 0.0
+    /// Beat counter of synced mode, and LFO cycles of free mode.
+    priv beat: f64 = 0.0
+    priv free: f64 = 0.0
+    priv last_position: f64 = 0.0
+    priv was_playing: bool = false
+    priv seed: u32 = HOLD_SEED
+    /// The gains start at their first target after a reset, not glide to it.
+    priv settled: bool = false
+    priv left: Channel = Channel {}
+    priv right: Channel = Channel {}
+}
+
+priv fn Tremolo.new() -> Tremolo { Tremolo { output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())) } }
+
+/// Follows the host clock at block starts and runs free otherwise.
+priv fn Tremolo.follow(mut e: Tremolo, transport: plugin.TransportInfo) {
+    let moved = transport.position_beats != e.last_position
+    if transport.playing && (moved || !e.was_playing) { e.beat = transport.position_beats }
+    e.last_position = transport.position_beats
+    e.was_playing = transport.playing
+}
+
+/// A random value in -1 to 1. Moves `seed` on.
+priv fn draw(mut seed: u32) -> f64 {
+    seed ^= seed << 13
+    seed ^= seed >> 17
+    seed ^= seed << 5
+    seed.to_f64() / std.u32.MAX.to_f64() * 2.0 - 1.0
+}
+
+/// The sample-and-hold LFO at `cycles` (whole cycles run so far), -1 to 1. `glide` is its glide
+/// coefficient.
+@inline(always)
+priv fn Channel.hold(mut channel: Channel, cycles: f64, glide: f64, mut seed: u32) -> f64 {
+    let cycle = cycles.floor().to_i64()
+    if channel.cycle != cycle {
+        let held = draw(mut seed)
+        if channel.cycle == std.i64.MIN { channel.glided = held }
+        channel.cycle = cycle
+        channel.held = held
+    }
+    channel.glided += (channel.held - channel.glided) * glide
+    channel.glided
+}
+
+/// Zeroes what has decayed to nothing.
+priv fn Channel.flush(mut channel: Channel) {
+    if channel.gain.abs() < GAIN_FLOOR { channel.gain = 0.0 }
+    if channel.glided.abs() < GAIN_FLOOR { channel.glided = 0.0 }
+}
+
+impl kit.Effect for Tremolo {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        let frames = (DECLICK_MS * sample_rate / dsp.MS_PER_SECOND).max(1.0)
+        e.declick = 1.0 - (-1.0 / frames).exp()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.free = 0.0
+        e.seed = HOLD_SEED
+        e.settled = false
+        e.left = Channel {}
+        e.right = Channel {}
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            MODE => e.pan = kit.choice_of(value, MODE_LABELS.len()) == MODE_PAN,
+            SYNC => e.sync = dsp.note_index(value),
+            RATE => e.rate_hz = kit.within(value, RATE_RANGE),
+            SHAPE => e.shape = kit.choice_of(value, SHAPE_LABELS.len()),
+            SMOOTH => e.smooth = kit.within(value, SMOOTH_RANGE),
+            DEPTH => e.depth = kit.within(value, DEPTH_RANGE),
+            PHASE => e.phase = kit.within(value, PHASE_RANGE),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        e.follow(block.transport)
+        let tempo = if block.transport.tempo > 0.0 { block.transport.tempo } else { FALLBACK_TEMPO }
+        let beats_per_frame = tempo / dsp.SECONDS_PER_MINUTE / e.rate
+        // Length of a synced cycle in beats, 0 when Sync is off.
+        let synced = dsp.NOTE_BEATS[e.sync]
+        let cycle_frames = if synced > 0.0 { synced / beats_per_frame } else { e.rate / e.rate_hz }
+        let glide_frames = (e.smooth * HOLD_GLIDE * cycle_frames).max(1.0)
+        let glide = if glide_frames > 1.0 { 1.0 - (-1.0 / glide_frames).exp() } else { 1.0 }
+        let (pan, shape, smooth, depth, phase) = (e.pan, e.shape, e.smooth, e.depth, e.phase)
+        let (channel_left, channel_right, seed, output) = (e.left, e.right, e.seed, e.output)
+        let (beat, free, free_step) = (e.beat, e.free, 1.0 / cycle_frames)
+        // The first frame jumps to its target.
+        let declick = if e.settled { e.declick } else { 1.0 }
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        // The targets come first, a chunk at a time. Each smoothed gain waits for the one before,
+        // the shapes do not: apart, the processor works on several frames of them at once.
+        let targets: [(f64, f64); 32] = [(0.0, 0.0); 32]
+        let start: u64 = 0
+        while start < block.frames {
+            let count = std.num.min(block.frames - start, TARGET_CHUNK)
+            for i in 0..count {
+                let cycles = if synced > 0.0 { beat / synced } else { free }
+                beat += beats_per_frame
+                free += free_step
+                let first = if shape == SHAPE_HOLD {
+                    channel_left.hold(cycles, glide, mut seed)
+                } else {
+                    wave(shape, phase_of(cycles), smooth)
+                }
+                if pan {
+                    targets[i] = pan_gains(first, depth)
+                    continue
+                }
+                let ahead = cycles + phase
+                let second = if shape == SHAPE_HOLD {
+                    channel_right.hold(ahead, glide, mut seed)
+                } else {
+                    wave(shape, phase_of(ahead), smooth)
+                }
+                targets[i] = (tremolo_gain(first, depth), tremolo_gain(second, depth))
+            }
+            for i in 0..count {
+                let frame = start + i
+                channel_left.gain += (targets[i].0 - channel_left.gain) * declick
+                channel_right.gain += (targets[i].1 - channel_right.gain) * declick
+                declick = e.declick
+                let level = output.peek(frame).to_f64()
+                left[frame] = (in_left[frame].to_f64() * channel_left.gain * level).to_f32()
+                right[frame] = (in_right[frame].to_f64() * channel_right.gain * level).to_f32()
+            }
+            start += count
+        }
+        if block.frames > 0 { e.settled = true }
+        channel_left.flush()
+        channel_right.flush()
+        e.left = channel_left
+        e.right = channel_right
+        e.seed = seed
+        e.beat = beat
+        e.free = free
+        e.output.advance(block.frames)
+    }
+}

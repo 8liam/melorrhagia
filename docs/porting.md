@@ -223,11 +223,20 @@ Tests that compared with a literal within a tolerance keep the tolerance. Do not
 
 Speed comes close to Rust when the loop is written with care. The synth took 23.8 ns per frame at first and 15.1 ns after one change: state that moves with every frame is copied to locals before the loop and written back after it. Behind a `mut` parameter it is stored and loaded each time. Slices whose length the compiler can see (`let out = left[0..frames]`) also help.
 
-The compressor went from 24 to 10 ns with three more changes, and the metered delay from 7.4 to 5.8:
+The compressor went from 24 to 7 ns with more changes:
 
 - `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches. In a loop over frames use `dsp.larger(a, b)`, and `dsp.louder(left, right)` for the level of a frame.
-- `dsp.db_to_lin` and `dsp.lin_to_db` skip most of the work of `std.f32.pow` and `log10`, and round to the same `f32` for all but a few of 200,000 inputs.
-- Mark small functions that run per frame `@inline`. Without the mark the compiler decides by the number of callers: the synth lost a third of its speed when other packages began to use the same helpers.
+- `dsp.db_to_lin` and `dsp.lin_to_db` skip most of the work of `std.f32.pow` and `log10`, and round to the same `f32` for all but a few of 200,000 inputs. `dsp.sine_near` gives the `f32` of `std.f32.sin`, and `sine_near64`, `exp2_near` and `tan_near` are 1e-16 to 3e-14 off.
+- Mark small functions that run per frame `@inline(always)`. Plain `@inline` is a hint: with many callers the function stays a call, and the synth lost a third of its speed that way. Even `always` stops after three or four levels, so keep the chain short. `otool -tV target/parity` shows each call that is left, if the binary is built with `--symbols`.
+- `std.num.clamp` and `std.f32.sin` are always calls. For whole numbers write the two compares. `f32.clamp` is fine.
+- A `Vec` checks its length and whether it is shared on every access. Take `view_of_mut()` before the loop, or use `line.delayed(sample, frames)` of the delay line for a push and a read in one.
+- `std.f64.fma` is one instruction, a multiplication and an addition are two that wait for each other. It rounds once, so use it only where the result is rounded to an `f32` anyway.
+- A smoothed value or an all-pass stage waits for the frame before. Sines and decibels do not. Work those out for 32 frames first, then run the loop that has to wait: the phaser went from 34 to 25 ns.
+- A slow path that calls a function makes the loop around it give up its registers, even when it never runs. A long inlined path does the same: keep a stage that is mostly off, such as the drive of the delay, a call with `@inline(never)`.
+- `std.f32.tanh` stays a call. `dsp.tanh_near` gives the same `f32` and is inlined.
+- With several pieces of maths in one loop the compiler builds their 64-bit factors again in every frame. Give each piece its own loop over the 32 frames: `dsp.levels_to_db`, `dsp.gains_to_lin` and `dsp.sines` do that for an array. Trisquash went from 35% behind Rust to 5%.
+- Step the phases of all low-frequency oscillators in one loop, since each waits only for its own last value, and take the sines in a second loop.
+- Run a stage that can be off over the whole block and ask once whether it is on, as `stereo` does. A question in every frame costs more than the stage.
 
 The reverbs added these:
 
@@ -235,21 +244,41 @@ The reverbs added these:
 - Mark a function that only moves an index in a ring `@overflow(wrap)`. The bounds check of the slice stays.
 - A `sin` in `f32` costs about 9 ns. The undertow skips its two when the swing is zero, so it is level with Rust at its defaults and about a third slower with wow or flutter on.
 
-Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the fastest of 21 runs for both languages. Keep the binary from before your change and run the two in turn, because other work on the machine moves the numbers by a fifth.
+Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the fastest of 21 runs for both languages. Repeat it a few times and take the lowest number of each. Keep the binary from before your change and run the two in turn, because other work on the machine moves the numbers by a fifth.
 
 | Processor, defaults | Rust, ns per frame | Blood |
 |---|---:|---:|
-| Compressor | 6.1 | 10.5 |
+| Chorus | 12.6 | 12.2 |
+| Compressor | 5.4 | 6.1 |
 | Convolver | 64.7 | 74.0 |
-| Delay | 5.8 | 5.3 |
+| Crusher | 3.6 | 2.3 |
+| De-esser | 11.3 | 12.1 |
+| Delay | 5.7 | 5.2 |
+| Distortion | 31.1 | 25.6 |
+| Doubler | 11.3 | 11.3 |
+| Flanger | 7.3 | 7.4 |
+| Gate | 3.6 | 3.5 |
+| Grit | 26.3 | 23.6 |
+| Limiter | 6.8 | 7.5 |
+| Maximizer | 52.3 | 57.9 |
+| Multiband | 50.0 | 56.0 |
+| Phaser | 26.0 | 27.1 |
 | Plate | 36.3 | 35.4 |
 | Reverb | 34.5 | 30.4 |
 | Shimmer | 92.7 | 97.1 |
-| Synth, four notes | 13.9 | 14.7 |
 | Soft Clipper | 21.1 | 25.8 |
 | Spring | 159.9 | 165.0 |
+| Stereo | 1.7 | 1.4 |
+| Synth, four notes | 13.6 | 14.2 |
+| Tape | 42.5 | 30.6 |
+| Transient | 10.1 | 9.7 |
+| Tremolo | 8.3 | 8.0 |
+| Trisquash | 31.9 | 33.5 |
 | Undertow | 47.1 | 45.0 |
+| Waveshaper | 26.5 | 27.9 |
 | `kit.voices` | 13.0 | 15.8 |
+
+What the compressor is behind has no single cause. Taking out one part at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
 
 ## Tests
 
@@ -283,16 +312,34 @@ Results so far:
 
 | Processor | Null test, worst case |
 |---|---|
+| Chorus | -98.4 dBFS, from `sinf` in the low-frequency oscillator |
 | Compressor | -144.5 dBFS, from `pow(10, x)` |
 | Convolver | -128.9 dBFS, from the `f32` transform of `realfft`; `dsp.Fft` counts in `f64` |
+| Crusher | bit equal |
+| De-esser | -144.5 dBFS, from `pow(10, x)` |
 | Delay | bit equal, except one old project at -93.7 dBFS |
+| Distortion | -121.6 dBFS, from `tanh` |
+| Doubler | -96.4 dBFS, from `sinf` in the low-frequency oscillators |
+| Flanger | -86.5 dBFS, from `sinf`, repeated by the feedback |
+| Gate | bit equal |
+| Grit | -115.6 dBFS, from `tanh` |
+| Limiter | bit equal |
+| Maximizer | -135.0 dBFS, from `pow(10, x)` |
+| Multiband | -138.5 dBFS, from `pow(10, x)` |
+| Phaser | -102.5 dBFS, from `sinf`, repeated by the feedback |
 | Plate | bit equal |
 | Reverb | -134.3 dBFS, from `sin_cos` and `tanh` |
 | Shimmer | -124.8 dBFS, from `tanh` |
 | Soft Clipper | -126.4 dBFS, from `tanh` |
 | Spring | bit equal |
+| Stereo | -114.4 dBFS at a peak of 24.3, one step of an `f32` there, from `sinf` and `pow(10, x)` |
 | Synth | bit equal |
+| Tape | -102.4 dBFS at a peak of 25.2, from `tanh` and `sinf` |
+| Transient | -126.4 dBFS, from `pow(10, x)` |
+| Tremolo | bit equal |
+| Trisquash | -72.2 dBFS at a peak of 3266, one step of an `f32` there, from `log10` and `pow(10, x)` |
 | Undertow | bit equal at rest, -105.3 dBFS with everything moving, from `sin` and `tanh` |
+| Waveshaper | bit equal |
 
 All five project files come out byte for byte equal, and all 4,500 edits agree. Of the damaged copies 20 differ on purpose: a number too large for an `f32` field, such as a panel 1e300 wide. Rust reads it as infinity and saves `null`. The Blood code refuses the file. The report counts them apart.
 
@@ -302,9 +349,11 @@ Aim for bit equality. When a case is not equal, find the first frame that differ
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Six cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves.
+Twenty-five cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
+- Ten cases of the chorus, the flanger and the phaser follow the sine of `dsp.Lfo`. Apple's `sinf` does not return the nearest `f32` for one input in 75, and is up to 0.56 ULP off. Blood's stays within 0.51. The sine moves the read position or the notches by a step, and feedback repeats it. With Blood's sine written into Rust's `Lfo::sine`, all 15 cases of the three are bit equal.
+- Nine cases of the doubler, grit, stereo, tape and trisquash miss it through `sinf`, `cosf`, `tanhf`, `powf` and `log10f`. With each of them worked out in 64 bits and rounded to `f32` in the Rust code, every case of the nine effects of B12 is bit equal. Several of these cases are loud besides: the limit is absolute, and one step of an `f32` at 3266 is already -72 dBFS.
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
 
@@ -357,6 +406,8 @@ daw/parity.sh audio                          # the first run builds Rust and wri
 daw/parity.sh speed openstudio.compressor
 blood lint
 ```
+
+When a difference comes from the maths functions, prove it for the whole family at once: change `x.tanh()` to `(x as f64).tanh() as f32` in the Rust code, and the other functions likewise, write the goldens to a second folder and compare with that. What is left is a mistake in the port. Then undo the change to the Rust code.
 
 While you work, `blood build parity.main --release -o target/parity` and `target/parity audio target/goldens` skip the Rust half. A line that is not equal names the first frame that differs.
 
@@ -457,3 +508,6 @@ Then check by hand:
 - `caps` is as small as before, or the pull request says why it grew.
 - The state table in [port-plan.md](port-plan.md) is up to date, and so is the table of null tests above.
 - A trap that cost you time is in the list above.
+- A list of numbers in a `for` needs a type as well: `for x in [0.0f64, 0.5]`.
+- `mut` slices cannot be bound with `let`. Take them as parameters.
+- `Vec.filled(count, 0.5)` passed straight to a `[f32]` parameter has no element type. Bind it to a typed `let` first.

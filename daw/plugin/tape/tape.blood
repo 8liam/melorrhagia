@@ -1,0 +1,262 @@
+/// The tape processor.
+///
+/// Each channel runs: a delay line read at a moving point (wow and flutter),
+/// a biased tanh (saturation), hiss, a head-bump shelf, a roll-off low-pass
+/// and a DC blocker. The dry path reads the same line at the center delay,
+/// so the mix stays phase-aligned, and the center delay is the latency.
+namespace plugin.tape
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.TAPE_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+        kit.number_param(BIAS, BIAS_NAME, BIAS_RANGE, BIAS_DEFAULT),
+        kit.percent_param(WOW, WOW_NAME, WOW_RANGE, WOW_DEFAULT),
+        kit.percent_param(FLUTTER, FLUTTER_NAME, FLUTTER_RANGE, FLUTTER_DEFAULT),
+        kit.percent_param(HISS, HISS_NAME, HISS_RANGE, HISS_DEFAULT),
+        kit.db_param(BUMP, BUMP_NAME, BUMP_RANGE, BUMP_DEFAULT),
+        kit.hz_param(BUMP_FREQ, BUMP_FREQ_NAME, BUMP_FREQ_RANGE, BUMP_FREQ_DEFAULT),
+        kit.hz_param(ROLL_OFF, ROLL_OFF_NAME, ROLL_OFF_RANGE, ROLL_OFF_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+    ]
+}
+
+/// The tape as a processor.
+pub fn new() -> kit.EffectProcessor<Tape> { kit.EffectProcessor.metered(Tape.new()) }
+
+/// The saturation curve at one bias (-1 to 1): a tanh offset by it. The
+/// offset is taken back out, so silence stays silent, and the slope at zero
+/// equals the drive gain whatever the bias.
+@derive(Copy)
+struct Saturation {
+    offset: f32
+    rest: f32
+    slope: f32
+}
+
+fn Saturation.new(bias: f32) -> Saturation {
+    let offset = bias.clamp(-1.0, 1.0) * BIAS_SCALE
+    let rest = offset.tanh()
+    Saturation { offset, rest, slope: 1.0 - rest * rest }
+}
+
+/// `input` driven by `gain` into the curve.
+@inline(always)
+fn Saturation.at(s: Saturation, input: f32, gain: f32) -> f32 {
+    (dsp.tanh_near(input * gain + s.offset) - s.rest) / s.slope
+}
+
+/// One channel's filters and hiss source.
+struct Channel {
+    line: dsp.DelayLine
+    bump: dsp.Biquad
+    roll_off: dsp.Biquad
+    dc: dsp.DcBlocker
+    noise: dsp.WhiteNoise
+    last_hiss: f32 = 0.0
+}
+
+priv fn Channel.new(seed: u32) -> Channel {
+    Channel {
+        line: .new(),
+        bump: .new(),
+        roll_off: .new(),
+        dc: dsp.DcBlocker.default(),
+        noise: .new(seed),
+    }
+}
+
+/// White noise in -1 to 1, tilted up like tape hiss.
+@inline(always)
+priv fn Channel.hiss(mut c: Channel) -> f32 {
+    let white = c.noise.next()
+    let tilted = white - HISS_TILT * c.last_hiss
+    c.last_hiss = white
+    tilted
+}
+
+priv fn Channel.reset(mut c: Channel) {
+    c.line.clear()
+    c.bump.reset()
+    c.roll_off.reset()
+    c.dc.reset()
+    c.last_hiss = 0.0
+}
+
+/// What both channels share in one frame.
+@derive(Copy)
+struct Frame {
+    /// The centre delay and the moving one, in frames.
+    center: u64
+    delay: f32
+    gain: f32
+    hiss: f32
+    mix: f32
+    output: f32
+}
+
+@inline(always)
+priv fn Channel.process(mut c: Channel, curve: Saturation, now: Frame, input: f32) -> f32 {
+    c.line.push(input)
+    // A read of 1 is the sample just pushed, so add one.
+    let dry = c.line.read(now.center + 1)
+    let moved = c.line.read_frac(now.delay + 1.0)
+    let wet = c.dc.process(curve.at(moved, now.gain))
+    if now.hiss > 0.0 { wet += now.hiss * c.hiss() }
+    let toned = c.roll_off.process(c.bump.process(wet))
+    (dry + (toned - dry) * now.mix) * now.output
+}
+
+pub struct Tape {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv drive: dsp.SmoothedParam
+    priv bias: f32
+    priv wow: f64 = WOW_DEFAULT
+    priv flutter: f64 = FLUTTER_DEFAULT
+    priv hiss: dsp.SmoothedParam
+    priv bump_db: f64 = BUMP_DEFAULT
+    priv bump_freq: f64 = BUMP_FREQ_DEFAULT
+    priv roll_off: f64 = ROLL_OFF_DEFAULT
+    priv mix: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    /// Center delay in frames.
+    priv center: u64
+    /// Phases of the wow, flutter and scrape oscillators, 0 to 1.
+    priv wow_phase: f64 = 0.0
+    priv flutter_phase: f64 = 0.0
+    priv scrape_phase: f64 = 0.0
+    priv left: Channel
+    priv right: Channel
+}
+
+priv fn Tape.new() -> Tape {
+    Tape {
+        drive: .new(DRIVE_DEFAULT.to_f32()),
+        bias: BIAS_DEFAULT.to_f32(),
+        hiss: .new(HISS_DEFAULT.to_f32()),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+        center: dsp.ms_to_frames(CENTER_MS, kit.DEFAULT_RATE),
+        left: Channel.new(LEFT_SEED),
+        right: Channel.new(RIGHT_SEED),
+    }
+}
+
+priv fn Tape.update_filters(mut e: Tape) {
+    let bump = dsp.Coeffs.low_shelf(e.bump_freq, BUMP_Q, e.bump_db, e.rate)
+    e.left.bump.set(bump)
+    e.right.bump.set(bump)
+    let roll_off = dsp.Coeffs.butterworth_low_pass(e.roll_off, e.rate)
+    e.left.roll_off.set(roll_off)
+    e.right.roll_off.set(roll_off)
+}
+
+/// The sine of `phase` cycles.
+@inline(always)
+priv fn wave(phase: f64) -> f64 { dsp.sine_near64(2.0 * std.f64.PI * phase) }
+
+/// `phase` moved on by `step` cycles, which is under one.
+@inline(always)
+priv fn moved_on(phase: f64, step: f64) -> f64 {
+    let next = phase + step
+    if next >= 1.0 { next - 1.0 } else { next }
+}
+
+impl kit.Effect for Tape {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.drive.set_rate(sample_rate)
+        e.drive.snap()
+        e.hiss.set_rate(sample_rate)
+        e.hiss.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        let longest = dsp.ms_to_frames(CENTER_MS + WOW_DEPTH_MS + FLUTTER_DEPTH_MS, sample_rate) + 4
+        e.left.line.allocate(longest)
+        e.right.line.allocate(longest)
+        e.left.dc.set_rate(sample_rate)
+        e.right.dc.set_rate(sample_rate)
+        e.center = dsp.ms_to_frames(CENTER_MS, sample_rate)
+        e.update_filters()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.wow_phase = 0.0
+        e.flutter_phase = 0.0
+        e.scrape_phase = 0.0
+        e.left.reset()
+        e.right.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            DRIVE => e.drive.set(kit.within(value, DRIVE_RANGE).to_f32()),
+            BIAS => e.bias = kit.within(value, BIAS_RANGE).to_f32(),
+            WOW => e.wow = kit.within(value, WOW_RANGE),
+            FLUTTER => e.flutter = kit.within(value, FLUTTER_RANGE),
+            HISS => e.hiss.set(kit.within(value, HISS_RANGE).to_f32()),
+            BUMP => {
+                e.bump_db = kit.within(value, BUMP_RANGE)
+                e.update_filters()
+            }
+            BUMP_FREQ => {
+                e.bump_freq = kit.within(value, BUMP_FREQ_RANGE)
+                e.update_filters()
+            }
+            ROLL_OFF => {
+                e.roll_off = kit.within(value, ROLL_OFF_RANGE)
+                e.update_filters()
+            }
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (drive, hiss, mix, output) = (e.drive, e.hiss, e.mix, e.output)
+        let hiss_peak = dsp.db_to_lin(HISS_MAX_DB)
+        let curve = Saturation.new(e.bias)
+        let frames_per_ms = e.rate / dsp.MS_PER_SECOND
+        let (center, wow_depth, flutter_depth) = (e.center, e.wow * WOW_DEPTH_MS, e.flutter * FLUTTER_DEPTH_MS)
+        let step = 1.0 / e.rate
+        let (wow_phase, flutter_phase, scrape_phase) = (e.wow_phase, e.flutter_phase, e.scrape_phase)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        for frame in 0..block.frames {
+            let flutter = wave(flutter_phase) + FLUTTER_SCRAPE * wave(scrape_phase)
+            let swing = wow_depth * wave(wow_phase) + flutter_depth * flutter / (1.0 + FLUTTER_SCRAPE)
+            wow_phase = moved_on(wow_phase, WOW_HZ * step)
+            flutter_phase = moved_on(flutter_phase, FLUTTER_HZ * step)
+            scrape_phase = moved_on(scrape_phase, FLUTTER_SCRAPE_HZ * step)
+            let now = Frame {
+                center,
+                delay: (center.to_f64() + swing * frames_per_ms).to_f32(),
+                gain: dsp.db_to_lin(drive.peek(frame)),
+                hiss: hiss.peek(frame) * hiss_peak,
+                mix: mix.peek(frame),
+                output: output.peek(frame),
+            }
+            left[frame] = e.left.process(curve, now, in_left[frame])
+            right[frame] = e.right.process(curve, now, in_right[frame])
+        }
+        e.wow_phase = wow_phase
+        e.flutter_phase = flutter_phase
+        e.scrape_phase = scrape_phase
+        e.drive.advance(block.frames)
+        e.hiss.advance(block.frames)
+        e.mix.advance(block.frames)
+        e.output.advance(block.frames)
+        e.left.bump.flush(FILTER_FLOOR)
+        e.left.roll_off.flush(FILTER_FLOOR)
+        e.right.bump.flush(FILTER_FLOOR)
+        e.right.roll_off.flush(FILTER_FLOOR)
+    }
+
+    fn latency(e: Self) -> u32 { e.center.to_u32() }
+}

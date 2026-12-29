@@ -1,0 +1,329 @@
+/// The Tri-Squash processor: an input gain, a 3-band Linkwitz-Riley split,
+/// then per band an RMS detector feeding a downward stage above one threshold
+/// and an upward stage below another. Depth scales every band's gain change
+/// in dB, so Depth 0 leaves the bands untouched. The dry signal for Mix is the
+/// sum of the unprocessed bands, so blending never comb filters at the
+/// crossovers.
+namespace plugin.trisquash
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.TRISQUASH_ID, NAME, .Effect) }
+
+/// Id of parameter `param` of band `band`.
+priv fn band_id(band: u64, param: u32) -> u32 { BAND_BASE + band.to_u32() * BAND_STRIDE + param }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let all = [
+        kit.db_param(INPUT, INPUT_NAME, GAIN_RANGE, IO_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, GAIN_RANGE, IO_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.percent_param(DEPTH, DEPTH_NAME, DEPTH_RANGE, DEPTH_DEFAULT),
+        kit.percent_param(TIME, TIME_NAME, TIME_RANGE, TIME_DEFAULT),
+        kit.hz_param(CROSSOVER_LOW, CROSSOVER_LOW_NAME, CROSSOVER_LOW_RANGE, CROSSOVER_LOW_DEFAULT),
+        kit.hz_param(CROSSOVER_HIGH, CROSSOVER_HIGH_NAME, CROSSOVER_HIGH_RANGE, CROSSOVER_HIGH_DEFAULT),
+    ]
+    for band in 0..BANDS {
+        let names = BAND_NAMES[band]
+        all.push(kit.db_param(band_id(band, BAND_DOWN_THRESHOLD), names[0], THRESHOLD_RANGE, DOWN_THRESHOLD_DEFAULT))
+        all.push(kit.number_param(band_id(band, BAND_DOWN_RATIO), names[1], RATIO_RANGE, DOWN_RATIO_DEFAULT))
+        all.push(kit.db_param(band_id(band, BAND_UP_THRESHOLD), names[2], THRESHOLD_RANGE, UP_THRESHOLD_DEFAULT))
+        all.push(kit.number_param(band_id(band, BAND_UP_RATIO), names[3], RATIO_RANGE, UP_RATIO_DEFAULT))
+        all.push(kit.db_param(band_id(band, BAND_GAIN), names[4], GAIN_RANGE, BAND_GAIN_DEFAULT))
+    }
+    all
+}
+
+/// Tri-Squash as a processor.
+pub fn new() -> kit.EffectProcessor<TriSquash> { kit.EffectProcessor.metered(TriSquash.new()) }
+
+/// One band's gain computer, in plain units.
+@derive(Copy)
+struct Band {
+    down_threshold: f32
+    /// Decibels of cut for each one over the threshold: 1 - 1 / ratio.
+    down_slope: f32
+    up_threshold: f32
+    /// Decibels of lift for each one under the threshold: 1 - 1 / ratio.
+    up_slope: f32
+}
+
+priv fn slope_of(ratio: f64) -> f32 { 1.0 - 1.0 / kit.within(ratio, RATIO_RANGE).to_f32() }
+
+fn Band.new() -> Band {
+    Band {
+        down_threshold: DOWN_THRESHOLD_DEFAULT.to_f32(),
+        down_slope: slope_of(DOWN_RATIO_DEFAULT),
+        up_threshold: UP_THRESHOLD_DEFAULT.to_f32(),
+        up_slope: slope_of(UP_RATIO_DEFAULT),
+    }
+}
+
+/// Gain change in dB for a detector level in dBFS: a cut above the down
+/// threshold, a lift below the up threshold, nothing between.
+@inline(always)
+fn Band.gain_db(band: Band, level: f32) -> f32 {
+    let cut = (band.down_threshold - level) * band.down_slope
+    // An up threshold above the down threshold would contradict it.
+    let up_threshold = if band.up_threshold < band.down_threshold { band.up_threshold } else { band.down_threshold }
+    let lift = dynamics.limit_lift((up_threshold - level) * band.up_slope, level)
+    if level > band.down_threshold { cut } else if level >= up_threshold { 0.0 } else { lift }
+}
+
+/// Sets parameter `param`, unless there is no such one.
+fn Band.set(mut band: Band, param: u32, value: f64) {
+    match param {
+        BAND_DOWN_THRESHOLD => band.down_threshold = kit.within(value, THRESHOLD_RANGE).to_f32(),
+        BAND_DOWN_RATIO => band.down_slope = slope_of(value),
+        BAND_UP_THRESHOLD => band.up_threshold = kit.within(value, THRESHOLD_RANGE).to_f32(),
+        BAND_UP_RATIO => band.up_slope = slope_of(value),
+        _ => {}
+    }
+}
+
+/// A band's gain computer with its detector and its smoothed makeup.
+@derive(Copy)
+struct Squash {
+    band: Band
+    /// Band makeup in dB, scaled by Depth like the dynamics.
+    makeup: dsp.SmoothedParam
+    attack: f32 = 0.0
+    release: f32 = 0.0
+    /// Mean square of the band, stereo linked.
+    power: f32 = 0.0
+    /// Smoothed gain change, in dB.
+    gain_db: f32 = 0.0
+}
+
+priv fn Squash.new() -> Squash { Squash { band: Band.new(), makeup: .new(BAND_GAIN_DEFAULT.to_f32()) } }
+
+/// What every band reads during a block.
+@derive(Copy)
+struct Shared {
+    depth: dsp.SmoothedParam
+    /// One-pole coefficient of the mean-square detector.
+    rms_coef: f32
+}
+
+/// The band's gain for each of the frames in `left` and `right`, which come
+/// `start` frames into the block, from its level. Returns the most it turned
+/// down, in dB, or `deepest` when that is more.
+priv fn Squash.gains(
+    mut s: Squash,
+    shared: Shared,
+    start: u64,
+    left: [f32],
+    right: [f32],
+    mut gains: [f32],
+    deepest: f32,
+) -> f32 {
+    let (band, makeup, attack, release) = (s.band, s.makeup, s.attack, s.release)
+    let (power, gain_db, most) = (s.power, s.gain_db, deepest)
+    for n in 0..left.len() {
+        let square = 0.5 * (left[n] * left[n] + right[n] * right[n])
+        power = square + (power - square) * shared.rms_coef
+        gains[n] = power.sqrt()
+    }
+    dsp.levels_to_db(mut gains)
+    for n in 0..gains.len() {
+        let target = band.gain_db(gains[n])
+        gain_db = target + (gain_db - target) * (if target < gain_db { attack } else { release })
+        let depth = shared.depth.peek(start + n)
+        most = dsp.larger(most, -depth * gain_db)
+        gains[n] = depth * (gain_db + makeup.peek(start + n))
+    }
+    dsp.gains_to_lin(mut gains)
+    s.power = power
+    s.gain_db = gain_db
+    most
+}
+
+pub struct TriSquash {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv input: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    priv depth: dsp.SmoothedParam
+    priv time: f64 = TIME_DEFAULT
+    priv crossovers: [f64; 4]
+    /// `BANDS` of them.
+    priv squash: [Squash; 3]
+    priv left: dynamics.BandSplitter
+    priv right: dynamics.BandSplitter
+    priv rms_coef: f32 = 0.0
+    /// Most downward gain change since the meter last read it, in dB.
+    priv deepest_db: f32 = 0.0
+}
+
+priv fn TriSquash.new() -> TriSquash {
+    TriSquash {
+        input: .new(dsp.db_to_lin(IO_DEFAULT.to_f32())),
+        output: .new(dsp.db_to_lin(IO_DEFAULT.to_f32())),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        depth: .new(DEPTH_DEFAULT.to_f32()),
+        crossovers: [
+            CROSSOVER_LOW_DEFAULT,
+            CROSSOVER_HIGH_DEFAULT,
+            CROSSOVER_HIGH_RANGE.1,
+            CROSSOVER_HIGH_RANGE.1,
+        ],
+        squash: [Squash.new(), Squash.new(), Squash.new()],
+        left: .new(),
+        right: .new(),
+    }
+}
+
+priv fn TriSquash.update_crossovers(mut e: TriSquash) {
+    e.left.configure(BANDS, e.crossovers, e.rate)
+    e.right.configure(BANDS, e.crossovers, e.rate)
+}
+
+priv fn TriSquash.update_times(mut e: TriSquash) {
+    let scale = TIME_SCALE_MIN * std.f64.pow(TIME_SCALE_SPAN, e.time)
+    for band in 0..BANDS {
+        e.squash[band].attack = dsp.time_coef(ATTACK_MS[band] * scale, e.rate)
+        e.squash[band].release = dsp.time_coef(RELEASE_MS[band] * scale, e.rate)
+    }
+    e.rms_coef = dsp.time_coef(RMS_WINDOW_MS, e.rate)
+}
+
+impl kit.Effect for TriSquash {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.input.set_rate(sample_rate)
+        e.input.snap()
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.depth.set_rate(sample_rate)
+        e.depth.snap()
+        for band in 0..BANDS {
+            e.squash[band].makeup.set_rate(sample_rate)
+            e.squash[band].makeup.snap()
+        }
+        e.update_crossovers()
+        e.update_times()
+        kit.Effect.reset(mut e)
+    }
+
+    fn take_reduction_db(mut e: Self) -> f32 {
+        let deepest = e.deepest_db
+        e.deepest_db = 0.0
+        deepest
+    }
+
+    fn reset(mut e: Self) {
+        e.left.reset()
+        e.right.reset()
+        for band in 0..BANDS {
+            e.squash[band].power = 0.0
+            e.squash[band].gain_db = 0.0
+        }
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            INPUT => e.input.set(dsp.db_to_lin(kit.within(value, GAIN_RANGE).to_f32())),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, GAIN_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            DEPTH => e.depth.set(kit.within(value, DEPTH_RANGE).to_f32()),
+            TIME => {
+                e.time = kit.within(value, TIME_RANGE)
+                e.update_times()
+            }
+            CROSSOVER_LOW => {
+                e.crossovers[0] = kit.within(value, CROSSOVER_LOW_RANGE)
+                e.update_crossovers()
+            }
+            CROSSOVER_HIGH => {
+                e.crossovers[1] = kit.within(value, CROSSOVER_HIGH_RANGE)
+                e.update_crossovers()
+            }
+            _ => {
+                if id < BAND_BASE || id >= band_id(BANDS, 0) { return }
+                let (band, param) = (((id - BAND_BASE) / BAND_STRIDE).to_u64(), (id - BAND_BASE) % BAND_STRIDE)
+                if param == BAND_GAIN {
+                    e.squash[band].makeup.set(kit.within(value, GAIN_RANGE).to_f32())
+                } else {
+                    e.squash[band].band.set(param, value)
+                }
+            }
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let start: u64 = 0
+        while start < block.frames {
+            let end = std.num.min(start + CHUNK, block.frames)
+            e.render_chunk(block, start, end, mut left, mut right)
+            start = end
+        }
+        e.input.advance(block.frames)
+        e.output.advance(block.frames)
+        e.mix.advance(block.frames)
+        e.depth.advance(block.frames)
+        for band in 0..BANDS { e.squash[band].makeup.advance(block.frames) }
+    }
+}
+
+/// Splits and squashes the frames from `start` to `end`, at most `CHUNK`.
+/// Each band has a loop of its own, so its followers stay in registers.
+priv fn TriSquash.render_chunk(
+    mut e: TriSquash,
+    block: plugin.Block,
+    start: u64,
+    end: u64,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    // The bands one after another, `CHUNK` places apart.
+    let bands_left: [f32; 96] = [0.0; 96]
+    let bands_right: [f32; 96] = [0.0; 96]
+    e.split_chunk(block.input.left[start..end], block.input.right[start..end], start, mut bands_left, mut bands_right)
+    let count = end - start
+    // The unprocessed band sum (the dry signal) and the processed one.
+    let (dry_left, dry_right): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+    let (wet_left, wet_right): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+    let gains: [f32; 32] = [0.0; 32]
+    let shared = Shared { depth: e.depth, rms_coef: e.rms_coef }
+    for band in 0..BANDS {
+        let from = band * CHUNK
+        let (band_left, band_right) = (bands_left[from..from + count], bands_right[from..from + count])
+        e.deepest_db = e.squash[band].gains(shared, start, band_left, band_right, mut gains[0..count], e.deepest_db)
+        for n in 0..count {
+            dry_left[n] += band_left[n]
+            dry_right[n] += band_right[n]
+            wet_left[n] += band_left[n] * gains[n]
+            wet_right[n] += band_right[n] * gains[n]
+        }
+    }
+    let (mixes, outputs) = (e.mix, e.output)
+    for n in 0..count {
+        let (mix, output) = (mixes.peek(start + n), outputs.peek(start + n))
+        left[start + n] = (dry_left[n] + mix * (wet_left[n] - dry_left[n])) * output
+        right[start + n] = (dry_right[n] + mix * (wet_right[n] - dry_right[n])) * output
+    }
+}
+
+/// The bands of the input after its gain. Frame `n` of band `band` goes to
+/// `band * CHUNK + n`.
+priv fn TriSquash.split_chunk(
+    mut e: TriSquash,
+    in_left: [f32],
+    in_right: [f32],
+    start: u64,
+    mut out_left: [f32; 96],
+    mut out_right: [f32; 96],
+) {
+    let inputs = e.input
+    let (left, right): ([f32; 5], [f32; 5]) = ([0.0; 5], [0.0; 5])
+    for n in 0..in_left.len() {
+        let input = inputs.peek(start + n)
+        e.left.split(in_left[n] * input, mut left)
+        e.right.split(in_right[n] * input, mut right)
+        for band in 0..BANDS {
+            out_left[band * CHUNK + n] = left[band]
+            out_right[band * CHUNK + n] = right[band]
+        }
+    }
+}

@@ -1,0 +1,193 @@
+/// The Grit processor.
+///
+/// A stereo-linked fast and slow follower of the input level measure how
+/// far a hit stands out. That gap, scaled by Sensitivity, adds Punch dB to
+/// the drive for the length of the hit. The driven signal is clipped at the
+/// ceiling, DC from the Warm curve is removed, Tone low-passes the result,
+/// and it is mixed with the dry input.
+namespace plugin.grit
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.GRIT_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+        kit.db_param(PUNCH, PUNCH_NAME, PUNCH_RANGE, PUNCH_DEFAULT),
+        kit.percent_param(SENSITIVITY, SENSITIVITY_NAME, SENSITIVITY_RANGE, SENSITIVITY_DEFAULT),
+        .choice(SHAPE, SHAPE_NAME, SHAPE_LABELS, SHAPE_SOFT),
+        kit.db_param(CEILING, CEILING_NAME, CEILING_RANGE, CEILING_DEFAULT),
+        kit.hz_param(TONE, TONE_NAME, TONE_RANGE, TONE_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+    ]
+}
+
+/// Grit as a processor.
+pub fn new() -> kit.EffectProcessor<Grit> { kit.EffectProcessor.metered(Grit.new()) }
+
+/// `driven` clipped at `ceiling` (linear) by `shape`. Slope 1 at zero.
+@inline(always)
+priv fn clip(shape: u64, driven: f32, ceiling: f32) -> f32 {
+    if shape == SHAPE_HARD { return driven.clamp(-ceiling, ceiling) }
+    let limit = if shape == SHAPE_WARM && driven < 0.0 { ceiling * WARM_NEGATIVE } else { ceiling }
+    limit * dsp.tanh_near(driven / limit)
+}
+
+struct Channel {
+    dc: dsp.DcBlocker
+    tone: dsp.Biquad
+}
+
+priv fn Channel.new() -> Channel { Channel { dc: dsp.DcBlocker.default(), tone: .new() } }
+
+pub struct Grit {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv drive: dsp.SmoothedParam
+    priv punch: f32
+    priv sensitivity: f32
+    priv shape: u64 = SHAPE_SOFT
+    priv ceiling: dsp.SmoothedParam
+    priv tone: f64 = TONE_DEFAULT
+    priv mix: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    priv fast: dsp.Follower
+    priv slow: dsp.Follower
+    priv left: Channel
+    priv right: Channel
+    /// What the editor's Clip and Punch meters show.
+    priv gains: kit.GainMeters
+}
+
+priv fn Grit.new() -> Grit {
+    Grit {
+        drive: .new(DRIVE_DEFAULT.to_f32()),
+        punch: PUNCH_DEFAULT.to_f32(),
+        sensitivity: SENSITIVITY_DEFAULT.to_f32(),
+        ceiling: .new(dsp.db_to_lin(CEILING_DEFAULT.to_f32())),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+        fast: dsp.Follower.default(),
+        slow: dsp.Follower.default(),
+        left: Channel.new(),
+        right: Channel.new(),
+        gains: .new(),
+    }
+}
+
+priv fn Grit.update_tone(mut e: Grit) {
+    // Fully open, Tone leaves the signal alone.
+    let tone = if e.tone >= TONE_RANGE.1 {
+        dsp.Coeffs.IDENTITY
+    } else {
+        dsp.Coeffs.butterworth_low_pass(e.tone, e.rate)
+    }
+    e.left.tone.set(tone)
+    e.right.tone.set(tone)
+}
+
+/// Share of a full transient, 0 to 1, for the two follower levels.
+@inline(always)
+priv fn transient(fast: f32, slow: f32, sensitivity: f32) -> f32 {
+    let gap = dsp.larger(0.0, dsp.lin_to_db(fast) - dsp.lin_to_db(slow) - TRANSIENT_FLOOR_DB)
+    if fast <= QUIET { 0.0 } else { (gap * sensitivity / TRANSIENT_SPAN_DB).clamp(0.0, 1.0) }
+}
+
+/// `lowest`, or how far `clipped` lies under `driven` when that is less.
+@inline(always)
+priv fn lowest_gain(lowest: f32, driven: f32, clipped: f32) -> f32 {
+    if driven.abs() <= QUIET { return lowest }
+    let gain = clipped.abs() / driven.abs()
+    if gain < lowest { gain } else { lowest }
+}
+
+impl kit.Effect for Grit {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.drive.set_rate(sample_rate)
+        e.drive.snap()
+        e.ceiling.set_rate(sample_rate)
+        e.ceiling.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.left.dc.set_rate(sample_rate)
+        e.right.dc.set_rate(sample_rate)
+        e.fast.set(FAST_ATTACK_MS, FAST_RELEASE_MS, sample_rate)
+        e.slow.set(SLOW_ATTACK_MS, SLOW_RELEASE_MS, sample_rate)
+        e.update_tone()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.fast.reset()
+        e.slow.reset()
+        e.left.dc.reset()
+        e.left.tone.reset()
+        e.right.dc.reset()
+        e.right.tone.reset()
+        e.gains.set(METER_CLIP, 0.0)
+        e.gains.set(METER_PUNCH, 0.0)
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            DRIVE => e.drive.set(kit.within(value, DRIVE_RANGE).to_f32()),
+            PUNCH => e.punch = kit.within(value, PUNCH_RANGE).to_f32(),
+            SENSITIVITY => e.sensitivity = kit.within(value, SENSITIVITY_RANGE).to_f32(),
+            SHAPE => e.shape = kit.choice_of(value, SHAPE_LABELS.len()),
+            CEILING => e.ceiling.set(dsp.db_to_lin(kit.within(value, CEILING_RANGE).to_f32())),
+            TONE => {
+                e.tone = kit.within(value, TONE_RANGE)
+                e.update_tone()
+            }
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (drive, ceilings, mixes, outputs) = (e.drive, e.ceiling, e.mix, e.output)
+        let (shape, most, sensitivity) = (e.shape, e.punch, e.sensitivity)
+        let (fast, slow) = (e.fast, e.slow)
+        let (clip_low, punch_most) = (1.0f32, 0.0f32)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        for frame in 0..block.frames {
+            let (dry_left, dry_right) = (in_left[frame], in_right[frame])
+            let level = dsp.louder(dry_left, dry_right)
+            let punch = most * transient(fast.follow(level), slow.follow(level), sensitivity)
+            if punch.abs() > punch_most.abs() { punch_most = punch }
+            let gain = dsp.db_to_lin(drive.peek(frame) + punch)
+            let ceiling = ceilings.peek(frame)
+            let mix = mixes.peek(frame)
+            let output = outputs.peek(frame)
+            let (driven_left, driven_right) = (dry_left * gain, dry_right * gain)
+            let wet_left = clip(shape, driven_left, ceiling)
+            let wet_right = clip(shape, driven_right, ceiling)
+            clip_low = lowest_gain(lowest_gain(clip_low, driven_left, wet_left), driven_right, wet_right)
+            // Only the uneven Warm curve makes DC; the others keep their exact ceiling.
+            if shape == SHAPE_WARM {
+                wet_left = e.left.dc.process(wet_left)
+                wet_right = e.right.dc.process(wet_right)
+            }
+            left[frame] = (dry_left + (e.left.tone.process(wet_left) - dry_left) * mix) * output
+            right[frame] = (dry_right + (e.right.tone.process(wet_right) - dry_right) * mix) * output
+        }
+        e.fast = fast
+        e.slow = slow
+        e.drive.advance(block.frames)
+        e.ceiling.advance(block.frames)
+        e.mix.advance(block.frames)
+        e.output.advance(block.frames)
+        e.left.tone.flush(FILTER_FLOOR)
+        e.right.tone.flush(FILTER_FLOOR)
+        e.gains.set(METER_CLIP, dsp.lin_to_db(clip_low))
+        e.gains.set(METER_PUNCH, punch_most)
+    }
+
+    fn take_reduction_db(mut e: Self) -> f32 { -e.gains.meter(METER_CLIP) }
+
+    fn report(e: Self, mut live: plugin.Live) { live.readout = .Some(e.gains.readout(METER_LABELS)) }
+}
