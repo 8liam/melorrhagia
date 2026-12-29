@@ -7,6 +7,7 @@
 //!     cargo run --release -p studio-project --example goldens -- --analysis-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --compile-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --flp-speed target/goldens/speed
+//!     cargo run --release -p studio-project --example goldens -- --session-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --instances target/goldens/instances openstudio.prism
 
 mod analysis;
@@ -30,6 +31,7 @@ mod players;
 mod presets;
 mod project;
 mod random;
+mod session;
 
 use std::error::Error;
 use std::path::Path;
@@ -37,7 +39,7 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 17] = [
+const PARTS: [(&str, Part); 18] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
@@ -53,6 +55,7 @@ const PARTS: [(&str, Part); 17] = [
     ("presets", presets::write),
     ("preset-sound", presets::write_sounds),
     ("control", control::write),
+    ("session", session::write),
     ("flp", flp::write),
     ("instances", instances::write),
 ];
@@ -69,6 +72,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [flag, folder, name] if flag == "--instances" => {
             instances::print(Path::new(folder), name)
         }
+        [flag, folder] if flag == "--session-speed" => session::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--flp-speed" => flp::print_speed(Path::new(folder)),
         [folder, parts @ ..] => {
             let folder = Path::new(folder);
@@ -82,7 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => Err(
             "usage: goldens FOLDER [PART...] | goldens --speed ID... | goldens --media-speed FOLDER | \
              goldens --analysis-speed FOLDER | goldens --compile-speed FOLDER | \
-             goldens --flp-speed FOLDER | goldens --engine-speed | goldens --instances FOLDER NAME | \
+             goldens --flp-speed FOLDER | goldens --session-speed FOLDER | goldens --engine-speed | goldens --instances FOLDER NAME | \
              goldens --read-packages FOLDER"
                 .into(),
         ),

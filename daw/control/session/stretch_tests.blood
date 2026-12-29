@@ -1,0 +1,152 @@
+/// Audio clips that play backwards, at another speed or pitch, softer, or not at all.
+namespace control.session
+
+/// A session at 120 BPM with the file at `path`, one second long, at the start of the first track.
+priv fn one_clip(path: str) -> (Session, core.ClipId) needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError } {
+    let session = session_at_120()?
+    let track = session.model.playlist.tracks[0].id.raw
+    let audio = "'op':'place_audio_clip','track':$track,'sample':'$path','start':0"
+    let answer = ask(mut session, "{'command':{$audio}}")?
+    let .AudioClipPlaced { clip, length, .. } = answer else { fail control.ControlError.LiveOnly }
+    assert length.raw == 2 * 96
+    (session, clip)
+}
+
+/// Sends a stretch and returns the length of the clip after it.
+priv fn stretch_clip(mut session: Session, clip: core.ClipId, fields: str) -> u64
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError } {
+    let _ = ask(mut session, "{'command':{'op':'set_audio_clip_stretch','clip':${clip.raw},$fields}}")?
+    let .Some(now) = session.model.clip(clip) else { fail control.ControlError.LiveOnly }
+    now.length.raw
+}
+
+/// Upward zero crossings per second.
+priv fn crossings(samples: [f32]) -> f64 {
+    let ups: u64 = 0
+    for n in 1..samples.len() { if samples[n - 1] < 0.0 && samples[n] >= 0.0 { ups += 1 } }
+    ups.to_f64() * TEST_RATE.to_f64() / samples.len().to_f64()
+}
+
+/// Seconds up to the last frame louder than -60 dBFS.
+priv fn audible_seconds(samples: [f32]) -> f64 {
+    let last: u64 = 0
+    for n in 0..samples.len() { if samples[n].abs() > 1e-3 { last = n + 1 } }
+    last.to_f64() / TEST_RATE.to_f64()
+}
+
+test "a reversed clip renders its sample backwards" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        // A ramp from 0 to 0.5.
+        let rate = TEST_RATE.to_u64()
+        write_sound("/work/ramp.wav", [n.to_f64() / rate.to_f64() for n in 0..rate], 16_384.0)?
+        let (session, clip) = one_clip("/work/ramp.wav")?
+        let forward = render_left(mut session, 2 * 96)?
+        let _ = stretch_clip(mut session, clip, "'semitones':0,'reverse':true,'varispeed':false")?
+        let backward = render_left(mut session, 2 * 96)?
+        assert forward.len() >= rate && backward.len() >= rate && forward[rate - 10] > forward[10]
+        // Leave the clip edges out, where a declick may shape the level.
+        for n in 0..484u64 {
+            let frame = rate / 100 + n * 97
+            assert (backward[frame] - forward[rate - 1 - frame]).abs() < 1e-4
+        }
+    }
+}
+
+test "varispeed up an octave halves the length and doubles the pitch" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/tone.wav", 1.0, 440.0)?
+        let (session, clip) = one_clip("/work/tone.wav")?
+        assert stretch_clip(mut session, clip, "'semitones':12,'reverse':false,'varispeed':true")? == 96
+        let left = render_left(mut session, 2 * 96)?
+        assert (crossings(left[2_400..21_600]) - 880.0).abs() < 5.0
+        assert peak_of(left[26_400..]) < 1e-4
+    }
+}
+
+test "a pitch shift keeps the length and moves the pitch by the interval" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/tone.wav", 1.0, 440.0)?
+        let (session, clip) = one_clip("/work/tone.wav")?
+        let fifth = "'stretch':{'mode':'off'},'semitones':7,'cents':0,'varispeed':false,'stretch_mode':'keep_pitch'"
+        assert stretch_clip(mut session, clip, fifth)? == 2 * 96
+        let left = render_left(mut session, 4 * 96)?
+        assert (audible_seconds(left) - 1.0).abs() < 0.01
+        let wanted = 440.0 * std.f64.pow(2.0, 7.0 / 12.0)
+        assert (crossings(left[4_800..43_200]) / wanted - 1.0).abs() < 0.01
+    }
+}
+
+test "a time stretch reaches the length and keeps the pitch" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/tone.wav", 1.0, 440.0)?
+        let (session, clip) = one_clip("/work/tone.wav")?
+        let longer = "'stretch':{'mode':'ratio','ratio':1.5},'semitones':0,'cents':0,'varispeed':false"
+        assert stretch_clip(mut session, clip, "$longer,'stretch_mode':'keep_pitch'")? == 3 * 96
+        let left = render_left(mut session, 6 * 96)?
+        assert (audible_seconds(left) / 1.5 - 1.0).abs() < 0.01
+        assert (crossings(left[4_800..67_200]) / 440.0 - 1.0).abs() < 0.01
+    }
+}
+
+test "a resampled stretch plays slower and lower" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/tone.wav", 1.0, 440.0)?
+        let (session, clip) = one_clip("/work/tone.wav")?
+        let tape = "'stretch':{'mode':'ratio','ratio':2.0},'semitones':0,'cents':0,'varispeed':false"
+        assert stretch_clip(mut session, clip, "$tape,'stretch_mode':'resample'")? == 4 * 96
+        let left = render_left(mut session, 6 * 96)?
+        assert (audible_seconds(left) / 2.0 - 1.0).abs() < 0.01
+        assert (crossings(left[4_800..91_200]) / 220.0 - 1.0).abs() < 0.01
+    }
+}
+
+test "clip gain scales the render, and a muted clip is silent" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/tone.wav", 1.0, 440.0)?
+        let (session, clip) = one_clip("/work/tone.wav")?
+        let full = peak_of(render_left(mut session, 2 * 96)?)
+        let gain = "'op':'set_audio_clip_gain','clip':${clip.raw}"
+        let _ = ask(mut session, "{'command':{$gain,'gain_db':-6.02}}")?
+        let quiet = peak_of(render_left(mut session, 2 * 96)?)
+        assert (quiet / full - 0.5).abs() < 0.01
+        // The most is +24 dB.
+        assert refusal(mut session, "{'command':{$gain,'gain_db':30}}").code() == .InvalidArgument
+        let mute = "'op':'set_clips_muted','clips':[${clip.raw}],'muted':true"
+        let _ = ask(mut session, "{'command':{$mute}}")?
+        assert peak_of(render_left(mut session, 2 * 96)?) == 0.0
+    }
+}

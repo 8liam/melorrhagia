@@ -140,7 +140,7 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
 
-An editor window counts on its own, because it is a window of its own.
+An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
 
 A message that holds typed text is not `Copy`, and `cmds.scope` refuses it. `pass_on` in [desk.blood](../daw/app/desk.blood) hands the commands of such a panel on instead. [daw/editors/README.md](../daw/editors/README.md) tells what an editor has beside the functions above.
 
@@ -440,9 +440,11 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 
 `Control.every_button` lets the right and the middle button press too. `Event.button` says which one went down, and `touch.held_button()` which one a drag is held with. With `menu: true` the right one still opens the menu.
 
-`touch.drop_down(e)` opens a menu on any event it is given, so write `if touch.press(e) { touch.drop_down(e) }`. Menus hang from menus up to four deep, and one that is taller than the window scrolls.
+`touch.drop_down(e)` opens a menu on any event it is given, so write `if touch.press(e) { touch.drop_down(e) }`. Menus hang from menus up to four deep, and one that is taller than the window scrolls. The last argument of `menu_view` sets a smaller limit, as the mixer does for its lists of tracks.
 
 A list that keeps its own scroll offset uses `v.open_list` with a `ui.ListAt`, and lays only the rows that show. See `list_view` in the rack.
+
+To scroll sideways, or both ways, use a row as `open_page` does in [the mixer](../daw/panels/mixer/view.blood). A negative `pad` does not work: the layout takes it as zero, without a word.
 
 Always call `touch.hear(e, ..)` first. It keeps hover, focus, cursor, tooltip and the open menu. Then hand the event to the one reader for its family: `turn`, `press`, `steps`, `pulled`, `panel`, `pick` or `menu_bar`. The reader is also what ends a drag, so an editor that reads `Act.Up` by itself calls `touch.press(e)` there.
 
@@ -541,6 +543,8 @@ Things that cost us time.
 17. **Tooltips and timers wait for `.Tick`.** In a capture send `.Tick { now_ns }` past the 400 ms first.
 18. **A function that calls itself inside a block for a generic** makes the compiler run forever or say `bad_callback`. A menu in a menu in a menu is such a case. Write the levels out.
 19. **`v.key` below a dialog that blocks input is not heard.** The keys of a dialog belong inside its own stack.
+20. **Padding cannot be negative.** `pad: ui.Insets { left: -8.0, .. }` lays the content at 0.
+21. **A box in a row is as wide as it can be** unless you say `w: .Hug`. Small columns side by side spread over the whole row.
 
 ## Accessibility
 

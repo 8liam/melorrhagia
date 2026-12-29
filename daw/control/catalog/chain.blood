@@ -1,0 +1,138 @@
+/// Reading a chain, and checking edits of one against the known processors.
+namespace control.catalog
+
+/// The chain of an owner with the names and values of what is set in it.
+fn chain_view(model: core.Project, owner: control.ProcessorOwner, files: control.apply.Files) -> control.ChainView
+    needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    let chain = control.apply.owner_chain(model, owner)?
+    let nodes: Vec<control.ChainNodeView> = Vec.with_capacity(chain.nodes.len())
+    for node in chain.nodes {
+        nodes.push(control.ChainNodeView { id: node.id.raw, at: node.at, kind: node_kind(chain, node, files) })
+    }
+    control.ChainView {
+        nodes,
+        cables: [
+            control.ChainCableView {
+                from: cable.ends.from.raw,
+                from_port: control.PortSpec.of(cable.ends.from_port),
+                to: cable.ends.to.raw,
+                to_port: control.PortSpec.of(cable.ends.to_port),
+                gain_db: cable.gain_db,
+            }
+            for cable in chain.cables
+        ],
+        macros: macros(chain, model.processor(owner.key())),
+    }
+}
+
+/// The macros of a chain. Their values are parameters of its host.
+priv fn macros(chain: plugin.Chain, host: Option<plugin.ProcessorConfig>) -> Vec<control.ChainMacroView> {
+    let names = chain.macro_names.names
+    let all: Vec<control.ChainMacroView> = Vec.with_capacity(names.len())
+    for knob in 0..names.len() {
+        let value: Option<f64> = .None
+        if host is .Some(config) { value = config.state.param(plugin.ParamId { raw: knob.to_u32() }) }
+        all.push(control.ChainMacroView {
+            number: knob.to_u8() + 1,
+            name: names[knob].clone(),
+            value: value ?? 0.0,
+            links: [
+                control.ChainLinkView {
+                    node: link.node.raw,
+                    param: link.param.raw,
+                    min: link.min,
+                    max: link.max,
+                    curve: control.MacroCurveSpec.of(link.curve),
+                }
+                for link in chain.links if link.knob.to_u64() == knob
+            ],
+        })
+    }
+    all
+}
+
+priv fn node_kind(chain: plugin.Chain, node: plugin.ChainNode, files: control.apply.Files) -> control.ChainNodeKind
+    needs { project.processors.Plugins, std.sys.Fs } {
+    match node.kind {
+        .Input => .Input,
+        .Output => .Output,
+        .Keys(keys) => .Keys { low: keys.low, high: keys.high, transpose: keys.transpose },
+        .Plugin(held) => {
+            let list = readable_params(held.config, files)
+            let params: Vec<control.ChainParamView> = []
+            for param in list ?? [] {
+                let saved = held.config.state.param(param.id)
+                if saved.is_none() && chain.link(node.id, param.id).is_none() { continue }
+                params.push(control.ChainParamView {
+                    id: param.id.raw,
+                    name: param.name.clone(),
+                    value: saved ?? param.default,
+                })
+            }
+            .Plugin {
+                processor: held.config.processor.text.clone(),
+                missing: list.is_none(),
+                enabled: held.enabled,
+                mix: held.mix,
+                params,
+            }
+        }
+    }
+}
+
+/// The parameters of a node, `.None` when its plugin cannot be created.
+priv fn readable_params(config: plugin.ProcessorConfig, files: control.apply.Files)
+    -> Option<Vec<plugin.ParamDescriptor>> needs { project.processors.Plugins, std.sys.Fs } {
+    match try params_of(config, files) { .Ok(params) => .Some(params.clone()), .Err(_) => .None }
+}
+
+/// Checks what `control.apply` cannot see: that every plugin added exists, that parameters exist and
+/// take their value, and that audio does not run into an instrument. Each op is checked against the
+/// chain the earlier ones leave.
+fn check_chain(
+    known: [plugin.ProcessorInfo],
+    model: core.Project,
+    owner: control.ProcessorOwner,
+    ops: [control.ChainOp],
+    files: control.apply.Files,
+) needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    let chain = control.apply.owner_chain(model, owner)?
+    for i in 0..ops.len() {
+        let added = control.apply.chain_step(mut chain, ops[i], i) catch { error => fail .Invalid(error.clone()) }
+        if added is .Some(id) && chain.processor(id) is .Some(config) {
+            if kind_of(known, config.processor).is_none() { fail .UnknownProcessor(config.processor.text.clone()) }
+        }
+        match ops[i] {
+            .Param { node, param, value: .Some(value) } => {
+                if chain.processor(plugin.NodeId { raw: node }) is .Some(config) {
+                    check_param(config, param, value, files)?
+                }
+            }
+            .Map { node, param, .. } => {
+                if chain.processor(plugin.NodeId { raw: node }) is .Some(config) {
+                    check_param_id(config, param, files)?
+                }
+            }
+            .Connect { to, .. } => check_audio_into(known, chain, plugin.NodeId { raw: to })?,
+            _ => {}
+        }
+    }
+}
+
+/// Checks that a linked parameter exists. Any value that a macro gives it is in its range.
+priv fn check_param_id(config: plugin.ProcessorConfig, param: u32, files: control.apply.Files)
+    needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    let value = std.f64.NAN
+    for each in readable_params(config, files) ?? [] { if each.id.raw == param { value = each.default } }
+    check_param(config, param, value, files)?
+}
+
+/// Refuses an audio cable into the node `to` when that is an instrument.
+priv fn check_audio_into(known: [plugin.ProcessorInfo], chain: plugin.Chain, to: plugin.NodeId)
+    fails { control.ControlError } {
+    let .Some(config) = chain.processor(to) else { return }
+    if kind_of(known, config.processor) != .Some(.Instrument) { return }
+    if chain.cables.any({ cable => cable.ends.to == to && cable.ends.to_port == .Audio }) {
+        fail .Invalid(.AudioIntoInstrument { node: to.raw, processor: config.processor.text.clone() })
+    }
+}
