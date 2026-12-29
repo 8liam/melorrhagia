@@ -18,6 +18,9 @@ Left out of the copy: `android/`, `app/`, `examples/`, `terminal/`, `web/` and `
 | Focus of canvases | `routing/projection.blood`, `routing/routes.blood` | A canvas that hears the pointer and no keys was a stop of Tab, and a focused one got a ring over its own focus line |
 | Menu bar, dropped files, plugin views | `native.blood`, `native.h`, `mac/native_mac.m`, `linux/native_linux.c`, `win/native_win.c`, `package.blood` | `ui` builds menus and encodes them, but no host shows them. The other two do not exist |
 
+| Four tests end early on Windows | `win_shell_tests.blood`, `gpu/rounded_clip_tests.blood` | The two smoke programs and the drawn part of the rounded clip fail on GitHub's machines, which have no display, with Blood's own files too. A Windows PC still runs them. The fourth checks a build script of the Mac |
+| Tints in the snapping test | `win/smoke_win.c` | It used the flag bits 6 and 7 as "reserved". They are marks now |
+
 New tests are in `painting_tests.blood`, `native_tests.blood` and `host/pointer_cursor_tests.blood`. `mac/smoke_mac.m` checks the new cursors as well.
 
 ## What each system has

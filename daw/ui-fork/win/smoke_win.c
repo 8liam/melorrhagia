@@ -1139,11 +1139,14 @@ static bool test_fractional_dpi_snap_and_mica_sidebar(bool prefer_warp) {
         imgs[4] = make_img(100.5f / kx, 4.5f / ky, 24.0f / kx, 24.0f / ky, id24);
         imgs[5] = make_img(132.25f / kx, 4.75f / ky, 24.0f / kx, 24.0f / ky, id24);
         imgs[6] = make_img(164.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, UI_IMAGE_EXTERNAL | 1u);
-        // Reserved flag bits 6 and 7, non-full UV, and > 0.2 px size delta must stay unsnapped.
+        // Wet and dried marks (flag bits 6 and 7), non-full UV, and > 0.2 px size delta must stay
+        // unsnapped. The tints keep a blended texel inside the range below, a snapped one outside.
         imgs[7] = make_img(188.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, id16);
         imgs[7].flags = 0x40u;
+        imgs[7].tint = ui_f16x4(0.5f, 0.5f, 0.5f, 1.0f);
         imgs[8] = make_img(212.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, id16);
         imgs[8].flags = 0x80u;
+        imgs[8].tint = ui_f16x4(0.8f, 0.8f, 0.8f, 1.0f);
         imgs[9] = make_img(188.5f / kx, 28.5f / ky, 16.0f / kx, 16.0f / ky, id16);
         imgs[9].uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 0.999f };
         imgs[10] = make_img(212.5f / kx, 28.5f / ky, 16.5f / kx, 16.5f / ky, id16);
