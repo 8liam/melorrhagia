@@ -1,0 +1,171 @@
+/// Building and reading the index.
+namespace library
+
+/// Every scanned entry.
+@derive(Default)
+pub struct LibraryIndex {
+    entries: Vec<LibraryEntry> = []
+    /// For each scanned folder, the entry of every id its scan gave out.
+    scan_ids: Map<LibraryFolderId, Map<EntryId, EntryId>>
+    roots: Vec<EntryId> = []
+    root_folders: Map<EntryId, LibraryFolderId>
+    children: Map<EntryId, std.BTreeSet<Child>>
+    /// What the search reads: every file by its lowercase path from its root.
+    files: Vec<SearchEntry> = []
+    /// The lowercase path of each folder from its root.
+    folder_keys: Map<EntryId, str>
+    paths: Map<str, EntryId>
+    folder_paths: Map<str, EntryId>
+}
+
+/// A file as the search sees it. The lowercase name is the end of `path`, from `name_at`: the
+/// Rust version shares the two texts instead.
+struct SearchEntry {
+    id: EntryId
+    path: str
+    name_at: u64
+}
+
+/// An entry below its folder, in browser order.
+struct Child {
+    id: EntryId
+    folder: bool
+    name: str
+}
+
+impl Ord for Child {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+        let order = natural_cmp(a.name, b.name)
+        if order is .Equal { a.id.cmp(b.id) } else { order }
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl Eq for Child {
+    fn eq(a: Self, b: Self) -> bool { a.cmp(b) is .Equal }
+}
+
+/// Where the run of digits that starts at `at` ends.
+priv fn digits_end(text: [u8], at: u64) -> u64 {
+    let end = at
+    while end < text.len() && std.text.is_ascii_digit(text[end]) { end += 1 }
+    end
+}
+
+/// `text[at..end]` without zeros in front.
+priv fn significant(text: [u8], at: u64, end: u64) -> [u8] {
+    let first = at
+    while first < end && text[first] == '0' { first += 1 }
+    text[first..end]
+}
+
+/// Orders names as people do: a run of digits counts as one number.
+priv fn natural_cmp(left: [u8], right: [u8]) -> Ordering {
+    let (l, r) = (0u64, 0u64)
+    while l < left.len() && r < right.len() {
+        if std.text.is_ascii_digit(left[l]) && std.text.is_ascii_digit(right[r]) {
+            let (l_end, r_end) = (digits_end(left, l), digits_end(right, r))
+            let a = significant(left, l, l_end)
+            let b = significant(right, r, r_end)
+            let order = a.len().cmp(b.len())
+            if order is .Equal { order = std.bytes.cmp(a, b) }
+            if order is .Equal { order = (l_end - l).cmp(r_end - r) }
+            if !(order is .Equal) { return order }
+            l = l_end
+            r = r_end
+        } else {
+            let order = left[l].cmp(right[r])
+            if !(order is .Equal) { return order }
+            l += 1
+            r += 1
+        }
+    }
+    (left.len() - l).cmp(right.len() - r)
+}
+
+pub fn LibraryIndex.new() -> LibraryIndex { LibraryIndex.default() }
+
+/// Merges one parent-first batch. Scan-local ids are translated to arena ids.
+pub fn LibraryIndex.apply_batch(mut index: LibraryIndex, move batch: ScanBatch) {
+    let folder = batch.folder
+    let ids: Map<EntryId, EntryId> = index.scan_ids.take_or_default(folder)
+    for entry in move batch.entries { index.add(mut ids, folder, move entry) }
+    index.scan_ids.insert(folder, ids)
+}
+
+priv fn LibraryIndex.add(
+    mut index: LibraryIndex,
+    mut ids: Map<EntryId, EntryId>,
+    scan: LibraryFolderId,
+    move entry: LibraryEntry,
+) {
+    if ids.contains(entry.id) || index.entries.len() > std.u32.MAX.to_u64() { return }
+    let parent: Option<EntryId> = .None
+    if entry.parent is .Some(local) {
+        parent = ids.lookup(local)
+        if parent is .None { return }
+    }
+    let id = EntryId { raw: index.entries.len().to_u32() }
+    ids.insert(entry.id, id)
+    entry.id = id
+    entry.parent = parent
+    let is_folder = entry.kind == EntryKind.Folder
+    let name = std.text.lower(entry.name)
+    let key = ""
+    if parent is .Some(above) {
+        let at = index.children.ensure(above, std.BTreeSet.new())
+        index.children.with_value_mut(at) { mut children =>
+            let _ = children.insert(Child { id, folder: is_folder, name: name.clone() })
+        }
+        if index.folder_keys.get_view(above) is .Some(prefix) {
+            key.push(prefix)
+            key.push(PATH_SEPARATOR)
+        }
+    } else {
+        index.roots.push(id)
+        index.root_folders.insert(id, scan)
+    }
+    let name_at = key.len()
+    key.push(name)
+    if is_folder {
+        index.folder_keys.insert(id, key)
+        index.folder_paths.insert(entry.path.clone(), id)
+    } else {
+        index.paths.insert(entry.path.clone(), id)
+        index.files.push(SearchEntry { id, path: key, name_at })
+    }
+    index.entries.push(entry)
+}
+
+/// An entry by id.
+pub fn LibraryIndex.entry(index: LibraryIndex, id: EntryId) -> Option<view LibraryEntry> {
+    index.entries.get_view(id.raw.to_u64())
+}
+
+/// The file at `path`, if it was scanned.
+pub fn LibraryIndex.find_path(index: LibraryIndex, path: str) -> Option<EntryId> { index.paths.lookup_str(path) }
+
+/// The file or folder at `path`, if it was scanned.
+pub fn LibraryIndex.find_entry(index: LibraryIndex, path: str) -> Option<EntryId> {
+    let file = index.find_path(path)
+    if file is .Some(_) { file } else { index.folder_paths.lookup_str(path) }
+}
+
+/// Folders containing `id`, nearest first. Empty for a root or an unknown id.
+pub fn LibraryIndex.ancestors(index: LibraryIndex, id: EntryId) -> Vec<EntryId> {
+    let above: Vec<EntryId> = []
+    let next = index.parent(id)
+    while next is .Some(folder) {
+        above.push(folder)
+        next = index.parent(folder)
+    }
+    above
+}
+
+priv fn LibraryIndex.parent(index: LibraryIndex, id: EntryId) -> Option<EntryId> { index.entry(id)?.parent }
+
+/// The configuration id for a root row.
+pub fn LibraryIndex.root_folder(index: LibraryIndex, id: EntryId) -> Option<LibraryFolderId> {
+    index.root_folders.lookup(id)
+}
