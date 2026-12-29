@@ -1,0 +1,289 @@
+/// The comparison of `analysis`: files, tempo, slices, notes, loudness maps, songs, pictures, names and
+/// the cache on disk.
+namespace parity
+
+/// Largest difference a number may have against the larger of both and 1. Both versions take sines and
+/// logarithms from other maths libraries, which round a few of them the other way.
+priv const NUMBER_LIMIT: f64 = 1e-4
+/// The same for the bends of a melody, in semitones. `media.pitch` correlates in `f32` and Rust in `f64`,
+/// so where a sound is no voice and two lags fit as well, the other one can win.
+priv const BENDS_PART: str = "melody with bends"
+priv const BEND_LIMIT: f64 = 0.03
+/// Decimals of a tempo on the screen, which have to be equal.
+priv const TEMPO_DECIMALS: u64 = 2
+priv const SHOWN_TEMPO_PART: str = "song tempo as shown"
+priv const SONG_BPM: f32 = 120.0
+priv const BAR_BEATS: f64 = 4.0
+/// Bands and moments of the loudness map that the Rust side reads back.
+priv const MAP_BANDS: [(f32, f32); 4] = [(20.0, 20_000.0), (20.0, 120.0), (250.0, 2_000.0), (6_000.0, 16_000.0)]
+priv const MAP_SPANS: [(f64, f64); 3] = [(0.0, 1e6), (0.0, 0.3), (0.5, 1.5)]
+/// Differences that are printed for each part.
+priv const SHOWN_CASES: u64 = 3
+
+/// The part and the subject of a result.
+@derive(serde.Json)
+priv struct HeardName {
+    part: str
+    /// An audio file, or the text that was read.
+    of: str
+}
+
+/// A song with whether its chord loop is the only one that covers as much. The Rust version takes any
+/// of several.
+@derive(serde.Json)
+priv struct SongLine { result: (bool, analysis.song.SongAnalysis) }
+
+@derive(serde.Json)
+priv struct SliceList {
+    starts: Vec<u64>
+    ends: Vec<u64>
+    bpm: Option<f64>
+}
+
+@derive(serde.Json)
+priv struct SegmentRow {
+    start: u64
+    end: u64
+    rms_dbfs: f32
+    peak_dbfs: f32
+    pitch: Option<analysis.features.RootPitch>
+}
+
+@derive(serde.Json)
+priv struct NoteRow {
+    start: u64
+    end: u64
+    key: u8
+    velocity: f32
+    bend: Vec<(u64, f32)>
+}
+
+@derive(serde.Json)
+priv struct HitRow {
+    start: u64
+    part: str
+    velocity: f32
+}
+
+@derive(serde.Json)
+priv struct MapRow {
+    frames: u64
+    level_db: Vec<f32>
+    width_db: Vec<f32>
+    presence: Option<(f32, f32)>
+    dips: Option<(f32, f32)>
+}
+
+/// What became of the results of one part.
+@derive(Copy)
+priv struct PartCount {
+    total: u64 = 0
+    wrong: u64 = 0
+    fractions: u64 = 0
+    different: u64 = 0
+    largest: f64 = 0.0
+}
+
+/// Repeats what Rust did with the audio in `folder` and returns the number of results that differ.
+fn check_analysis(folder: str) -> u64
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails {
+        std.sys.IoError, serde.Error, media.MediaError, analysis.AnalysisError, analysis.features.SoundError,
+        analysis.picture.PictureError,
+    } {
+    let audio = std.path.join(folder, "audio")
+    let counts: Map<str, PartCount> = Map.new()
+    let loaded = ""
+    let buffer = core.SampleBuffer { sample_rate: 0, channels: 1, frames: 0, data: [] }
+    for line in lines_of(std.sys.Fs.read(std.path.join(folder, "cases.jsonl"))?) {
+        if line.is_empty() { continue }
+        let name: HeardName = serde.decode(line)?
+        let path = std.path.join(audio, name.of)
+        let result: Vec<u8> = match name.part {
+            "file" => serde.encode(analyzed(path)),
+            "song" => serde.encode(heard_song(path, line, mut counts)?),
+            "class of a path" => serde.encode(analysis.features.class_from_path(name.of)),
+            "class of a name" => serde.encode(analysis.features.class_from_name(name.of)),
+            "note name" => {
+                let midi: u8 = serde.decode(std.bytes.of_str(name.of))?
+                serde.encode(analysis.features.note_name(midi))
+            }
+            _ => {
+                if name.of != loaded {
+                    buffer = media.decode_file(path, 0)?
+                    loaded = name.of.clone()
+                }
+                result_of(name.part, buffer)?
+            }
+        }
+        let ours = line_with(name, result)
+        let gap = compare_json(ours, line)
+        let count = counts.get_cloned(name.part) ?? PartCount {}
+        count.total += 1
+        count.fractions += gap.fractions
+        count.different += gap.different
+        count.largest = count.largest.max(gap.largest)
+        let limit = if name.part == BENDS_PART { BEND_LIMIT } else { NUMBER_LIMIT }
+        if !gap.alike || gap.largest > limit {
+            count.wrong += 1
+            if count.wrong <= SHOWN_CASES { show_gap(name, gap, ours, line)? }
+        }
+        counts.insert(name.part.clone(), count)
+    }
+    std.sys.Stdio.write_out("part, results, wrong, fractions that differ, largest difference\n")?
+    let failed = 0u64
+    for (part, count) in counts.entries() {
+        failed += count.wrong
+        let largest = std.text.fmt_f64_fixed_ties_even(count.largest, 9)
+        std.sys.Stdio.write_out(
+            "$part, ${count.total}, ${count.wrong}, ${count.different} of ${count.fractions}, $largest\n",
+        )?
+    }
+    if counts.is_empty() { return 1 }
+    failed + check_pictures(folder)? + check_entries(audio)?
+}
+
+/// A line as the Rust side writes it.
+priv fn line_with(name: HeardName, result: [u8]) -> Vec<u8> {
+    let line = serde.encode(name)
+    line.truncate(line.len() - 1)
+    line.push_str(",\"result\":")
+    line.append_copy(result.to_vec())
+    line.push('}')
+    line
+}
+
+/// Prints where both lines part.
+priv fn show_gap(name: HeardName, gap: JsonGap, ours: [u8], golden: [u8])
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let from = gap.at.saturating_sub(60)
+    let mine = std.text.from_utf8_lossy(ours[std.num.min(from, ours.len())..std.num.min(gap.at + 60, ours.len())])
+    let rust = std.text.from_utf8_lossy(golden[from..std.num.min(gap.at + 60, golden.len())])
+    std.sys.Stdio.write_out("  ${name.part} of ${name.of}: ${gap.largest}\n    $mine\n    Rust: $rust\n")?
+}
+
+/// Whether the file can be analyzed, and what comes out.
+priv fn analyzed(path: str) -> (bool, Option<analysis.features.Analysis>) needs { std.sys.Fs } {
+    match try analysis.analyze_file(path) {
+        .Ok(found) => (true, .Some(found)),
+        .Err(_) => (false, .None),
+    }
+}
+
+/// Analyzes a song and counts whether its tempo reads the same.
+priv fn heard_song(path: str, line: [u8], mut counts: Map<str, PartCount>) -> (bool, analysis.song.SongAnalysis)
+    needs { std.sys.Fs } fails { serde.Error, analysis.AnalysisError } {
+    let song = analysis.analyze_song(path)?
+    let golden: SongLine = serde.decode(line)?
+    let stable = golden.result.0
+    let tempo = counts.get_cloned(SHOWN_TEMPO_PART) ?? PartCount {}
+    tempo.total += 1
+    if shown_tempo(song) != shown_tempo(golden.result.1) { tempo.wrong += 1 }
+    counts.insert(SHOWN_TEMPO_PART.clone(), tempo)
+    if !stable { song.progression = golden.result.1.progression.clone() }
+    (stable, song)
+}
+
+priv fn shown_tempo(song: analysis.song.SongAnalysis) -> str {
+    std.text.fmt_f64_fixed_ties_even(song.tempo.bpm.to_f64(), TEMPO_DECIMALS)
+}
+
+/// What one function makes of a sound, as JSON.
+priv fn result_of(part: str, buffer: core.SampleBuffer) -> Vec<u8> fails { analysis.features.SoundError } {
+    let samples = analysis.features.mono(buffer)
+    let rate = buffer.sample_rate
+    let plain = analysis.slices.OnsetSlicing {}
+    let detect = analysis.slices.BeatTempo.Detect { song_bpm: SONG_BPM.to_f64(), beats_per_bar: BAR_BEATS }
+    match part {
+        "loop tempo" => serde.encode(analysis.features.loop_tempo(buffer, BAR_BEATS, SONG_BPM)),
+        "root pitch" => serde.encode(analysis.features.root_pitch(samples, rate)),
+        "onset slices" => sliced(buffer, .Onsets(plain))?,
+        "fine onset slices" => {
+            sliced(buffer, .Onsets(analysis.slices.OnsetSlicing { sensitivity: 0.9, ..plain }))?
+        }
+        "syllables" => sliced(buffer, .Syllables(plain))?,
+        "grid slices" => sliced(buffer, .Grid { slices: 7 })?,
+        "beat slices" => sliced(buffer, .Beats { beats: 0.5, tempo: detect })?,
+        "fixed beat slices" => sliced(buffer, .Beats { beats: 1.0, tempo: .Fixed(97.3) })?,
+        "segments" => {
+            let spans = analysis.slices.slice_buffer(buffer, .Onsets(plain))?.spans()
+            let rows: Vec<SegmentRow> = [
+                SegmentRow {
+                    start: segment.span.start,
+                    end: segment.span.end,
+                    rms_dbfs: segment.rms_dbfs,
+                    peak_dbfs: segment.peak_dbfs,
+                    pitch: segment.pitch.clone(),
+                }
+                for segment in analysis.slices.describe_segments(samples, rate, spans)
+            ]
+            serde.encode(rows)
+        }
+        "melody" => note_rows(analysis.notes.melodic_notes(samples, rate, analysis.notes.MelodicOptions {})?),
+        "melody with bends" => {
+            note_rows(analysis.notes.melodic_notes(samples, rate, analysis.notes.MelodicOptions { bends: true })?)
+        }
+        "chord notes" => note_rows(analysis.notes.chord_notes(samples, rate, analysis.notes.ChordOptions {})?),
+        "drum hits" => {
+            let hits = analysis.notes.drum_hits(samples, rate, analysis.notes.DrumOptions {})?
+            let rows: Vec<HitRow> = [
+                HitRow { start: hit.start, part: part_name(hit.part), velocity: hit.velocity } for hit in hits
+            ]
+            serde.encode(rows)
+        }
+        "loudness map" => serde.encode(map_row(buffer)),
+        _ => [],
+    }
+}
+
+/// The name Rust prints for the part.
+priv fn part_name(part: analysis.notes.DrumPart) -> str {
+    match part {
+        .Kick => "Kick",
+        .Snare => "Snare",
+        .Hat => "Hat",
+    }
+}
+
+priv fn sliced(buffer: core.SampleBuffer, mode: analysis.slices.SliceMode) -> Vec<u8>
+    fails { analysis.features.SoundError } {
+    let points = analysis.slices.slice_buffer(buffer, mode)?
+    serde.encode(SliceList { starts: points.starts, ends: points.ends, bpm: points.bpm })
+}
+
+priv fn note_rows(notes: Vec<core.HeardNote>) -> Vec<u8> {
+    let rows: Vec<NoteRow> = []
+    for note in notes {
+        rows.push(NoteRow {
+            start: note.start,
+            end: note.end,
+            key: note.key,
+            velocity: note.velocity,
+            bend: [(point.frame, point.semitones) for point in note.bend],
+        })
+    }
+    serde.encode(rows)
+}
+
+/// The first channel against the last, and what a gate does to the first.
+priv fn map_row(buffer: core.SampleBuffer) -> MapRow {
+    let first = buffer.data[..buffer.frames]
+    let last = buffer.data[buffer.data.len() - buffer.frames..]
+    let gated: Vec<f32> = [first[i] * (if i / 5_000 % 3 == 1 { 0.25 } else { 0.9 }) for i in 0..first.len()]
+    let map = analysis.scan.scan(first, last, buffer.sample_rate)
+    let rest = analysis.scan.scan(gated, last, buffer.sample_rate)
+    let row = MapRow { frames: map.len(), level_db: [], width_db: [], presence: .None, dips: .None }
+    if analysis.scan.presence(map, rest, map.all(), 100.0, 6.0) is .Some(found) {
+        row.presence = .Some((found.heard, found.over_rest_db))
+    }
+    if analysis.scan.gain_dips(first, gated, buffer.sample_rate) is .Some(found) {
+        row.dips = .Some((found.usual_db, found.dip_db))
+    }
+    for (start, end) in MAP_SPANS {
+        for (low, high) in MAP_BANDS {
+            row.level_db.push(map.level_db(map.frames(start, end), low, high))
+            row.width_db.push(map.width_db(map.frames(start, end), low, high))
+        }
+    }
+    row
+}

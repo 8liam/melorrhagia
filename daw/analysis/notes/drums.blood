@@ -1,0 +1,193 @@
+/// Drum loops to kick, snare and hat hits, by spectral band.
+namespace analysis.notes
+
+/// Energy a hit adds in each band.
+@derive(Copy)
+struct Bands {
+    /// Under 150 Hz.
+    low: f32
+    /// 150 to 500 Hz.
+    body: f32
+    /// 500 Hz to 5 kHz.
+    middle: f32
+    /// Over 5 kHz.
+    high: f32
+}
+
+priv fn Bands.total(bands: Bands) -> f32 { bands.low + bands.body + bands.middle + bands.high }
+
+/// What `bands` has over `before`, nowhere less than nothing.
+priv fn Bands.over(bands: Bands, before: Bands) -> Bands {
+    Bands {
+        low: (bands.low - before.low).max(0.0),
+        body: (bands.body - before.body).max(0.0),
+        middle: (bands.middle - before.middle).max(0.0),
+        high: (bands.high - before.high).max(0.0),
+    }
+}
+
+priv fn Bands.part(bands: Bands) -> DrumPart {
+    let total = bands.total().max(analysis.features.EPSILON)
+    let (low, body, high) = (bands.low / total, bands.body / total, bands.high / total)
+    let sweep = low >= KICK_SWEEP_LOW_RATIO && low + body >= KICK_SWEEP_LOW_BODY_RATIO
+    if low >= analysis.features.KICK_MIN_LOW_RATIO || sweep { return .Kick }
+    let bright = high >= analysis.features.HAT_MIN_HIGH_RATIO
+    if bright && low + body <= analysis.features.HAT_MAX_LOW_BODY_RATIO { .Hat } else { .Snare }
+}
+
+/// A hit before its velocity is known.
+@derive(Copy)
+struct FoundHit {
+    start: u64
+    part: DrumPart
+    energy: f32
+}
+
+/// The hits of a drum loop, in order of start.
+///
+/// Method: each transient is measured over the 90 ms after it, or up to the next one, less what was
+/// already sounding before it. Mostly low energy is a kick, nearly only high energy a hat, and
+/// anything else a snare. A kick with about as much high energy as the loop's own hats gets a hat
+/// too. Toms read as kicks or snares, and a hat under a snare is not heard.
+pub fn drum_hits(samples: [f32], sample_rate: u32, options: DrumOptions) -> Vec<DrumHit>
+    fails { analysis.features.SoundError } {
+    check(samples, sample_rate)?
+    if (samples.all { sample => sample == 0.0 }) { return [] }
+    let rate = sample_rate.to_f64()
+    let longest = (HIT_WINDOW_SECS * rate).round().to_u64()
+    let shortest = (HIT_MIN_WINDOW_SECS * rate).round().to_u64()
+    let slicing = analysis.slices.OnsetSlicing { sensitivity: options.sensitivity }
+    let starts = hit_starts(samples, sample_rate, slicing)
+    let meter = BandMeter.new(sample_rate)
+    let hits: Vec<FoundHit> = Vec.with_capacity(starts.len())
+    // The high energy of every kick, and of every hat.
+    let kicks: Vec<FoundHit> = []
+    let hats: Vec<f32> = []
+    for i in 0..starts.len() {
+        let start = starts[i]
+        let next = if i + 1 < starts.len() { starts[i + 1] } else { samples.len() }
+        let window = std.num.clamp(next - start, shortest, std.num.max(longest, shortest))
+        let after = meter.measure(samples, start, start + window)
+        // Only the tail of the hit before, not its attack.
+        let gap = (start - (if i > 0 { starts[i - 1] } else { 0 })) / 2
+        // What was ringing already is no louder during the hit.
+        let added = after.over(meter.measure(samples, start - std.num.min(window, gap), start))
+        if added.total() < after.total() * HIT_MIN_ADDED { added = after }
+        if added.total() <= analysis.features.EPSILON { continue }
+        let part = added.part()
+        match part {
+            .Kick => kicks.push(FoundHit { start, part: .Hat, energy: added.high }),
+            .Hat => hats.push(added.high),
+            .Snare => {}
+        }
+        hits.push(FoundHit { start, part, energy: added.total() })
+    }
+    if !hats.is_empty() {
+        hats.sort_by(analysis.features.by_value)
+        let usual = hats[hats.len() / 2]
+        for kick in kicks { if kick.energy >= usual * HAT_LAYER_LEVEL { hits.push(kick) } }
+        hits.sort_by_key { hit => hit.start }
+    }
+    let loudest = [0.0f32; 3]
+    for hit in hits {
+        let at = slot(hit.part)
+        loudest[at] = analysis.features.larger(loudest[at], hit.energy.sqrt())
+    }
+    [DrumHit { start: hit.start, part: hit.part, velocity: velocity(hit.energy.sqrt(), loudest[slot(hit.part)]) }
+        for hit in hits]
+}
+
+/// The place of a part in `DrumPart.ALL`.
+priv fn slot(part: DrumPart) -> u64 {
+    match part {
+        .Kick => 0,
+        .Snare => 1,
+        .Hat => 2,
+    }
+}
+
+/// Transients of the whole loop, and those of its low end that no other one is near: a kick changes
+/// few frequencies, so under brighter drums it hardly shows in the whole.
+priv fn hit_starts(samples: [f32], sample_rate: u32, slicing: analysis.slices.OnsetSlicing) -> Vec<u64> {
+    let starts = analysis.slices.transient_frames(samples, sample_rate, slicing)
+    let reach = (HIT_MERGE_SECS * sample_rate.to_f64()).to_u64()
+    let all = starts.clone()
+    for at in analysis.slices.transient_frames(low_passed(samples, sample_rate), sample_rate, slicing) {
+        if (starts.all { start => apart(start, at) > reach }) { all.push(at) }
+    }
+    all.sort()
+    all
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// `samples` through two one-pole low-passes at the top of the low band.
+priv fn low_passed(samples: [f32], sample_rate: u32) -> Vec<f32> {
+    let share = 1.0 - analysis.features.exp32(-std.f32.TAU * analysis.features.LOW_BAND_HZ / sample_rate.to_f32())
+    let (first, second) = (0.0f32, 0.0f32)
+    let out: Vec<f32> = Vec.with_capacity(samples.len())
+    for sample in samples {
+        first += share * (sample - first)
+        second += share * (first - second)
+        out.push(second)
+    }
+    out
+}
+
+/// Measures the energy in each band.
+struct BandMeter {
+    layout: analysis.features.FrameLayout
+    analyzer: analysis.features.FrameAnalyzer
+    magnitudes: Vec<f32>
+    /// The first bin of the body, of the middle and of the high band.
+    edges: [u64; 3]
+}
+
+priv fn BandMeter.new(sample_rate: u32) -> BandMeter {
+    let layout = analysis.features.FrameLayout.for_duration(
+        sample_rate,
+        analysis.features.ONSET_FRAME_SECS,
+        analysis.features.ONSET_HOP_FRACTION,
+    )
+    let edges = [layout.bins(); 3]
+    let tops = [analysis.features.LOW_BAND_HZ, analysis.features.BODY_BAND_HZ, analysis.features.HIGH_BAND_HZ]
+    for i in 0..3u64 {
+        for bin in 0..layout.bins() {
+            if layout.bin_hz(bin, sample_rate) >= tops[i] {
+                edges[i] = bin
+                break
+            }
+        }
+    }
+    BandMeter {
+        layout,
+        analyzer: analysis.features.FrameAnalyzer.new(layout),
+        magnitudes: Vec.filled(layout.bins(), 0.0),
+        edges,
+    }
+}
+
+/// Mean energy per frame in each band of `samples[from..to]`.
+priv fn BandMeter.measure(mut meter: BandMeter, samples: [f32], from: u64, to: u64) -> Bands {
+    let part = samples[from..std.num.min(to, samples.len())]
+    let (low, body, middle, high) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if part.is_empty() { return Bands { low, body, middle, high } }
+    let frames = meter.layout.frames(part.len())
+    let (first, second, third) = (meter.edges[0], meter.edges[1], meter.edges[2])
+    for index in 0..frames {
+        meter.analyzer.magnitudes(part, index, mut meter.magnitudes)
+        low = add_squares(low, meter.magnitudes[..first])
+        body = add_squares(body, meter.magnitudes[first..second])
+        middle = add_squares(middle, meter.magnitudes[second..third])
+        high = add_squares(high, meter.magnitudes[third..])
+    }
+    let mean = 1.0 / frames.to_f32()
+    Bands { low: low * mean, body: body * mean, middle: middle * mean, high: high * mean }
+}
+
+/// `sum` plus the squares, in order.
+priv fn add_squares(sum: f32, magnitudes: [f32]) -> f32 {
+    let total = sum
+    for magnitude in magnitudes { total += magnitude * magnitude }
+    total
+}

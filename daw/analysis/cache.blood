@@ -1,0 +1,120 @@
+/// Analysis results on disk, one JSON file per audio file. Both versions of the app read and write the
+/// same entries.
+namespace analysis
+
+/// Analysis results keyed by canonical path, size and modification time.
+@derive(Show, Eq)
+pub struct AnalysisCache { priv dir: str }
+
+/// What a cache file holds. The key fields are checked on every read.
+@derive(serde.Json)
+struct Entry {
+    version: u32
+    path: str
+    size: u64
+    modified_nanos: u64
+    analysis: analysis.features.Analysis
+}
+
+/// Identity of a file on disk at one moment.
+struct FileKey {
+    path: str
+    size: u64
+    modified_nanos: u64
+}
+
+/// An analysis and whether it came from the cache.
+@derive(Show, Eq)
+pub struct CachedAnalysis {
+    pub analysis: analysis.features.Analysis
+    pub hit: bool
+}
+
+/// Uses `analysis/` inside the app cache directory.
+pub fn AnalysisCache.open() -> AnalysisCache needs { std.sys.Env, std.sys.Fs } fails { AnalysisError } {
+    let folder = utils.paths.cache_dir() catch { e => fail .Paths(e) }
+    AnalysisCache.in_dir(std.path.join(folder, ANALYSIS_CACHE_DIR))?
+}
+
+/// Uses `dir`, creating it if missing.
+pub fn AnalysisCache.in_dir(dir: str) -> AnalysisCache needs { std.sys.Fs } fails { AnalysisError } {
+    std.sys.Fs.make_dir_all(dir) catch { e => fail .Io { path: dir.clone(), source: e } }
+    AnalysisCache { dir: dir.clone() }
+}
+
+/// Directory holding the entries.
+pub fn AnalysisCache.dir(cache: AnalysisCache) -> str { cache.dir.clone() }
+
+/// The cached analysis when `path` is unchanged since it was stored.
+pub fn AnalysisCache.get(cache: AnalysisCache, path: str) -> Option<analysis.features.Analysis>
+    needs { std.Log, std.sys.Fs } fails { AnalysisError } {
+    cache.read(file_key(path)?)
+}
+
+/// Stores `found` for the current state of `path`.
+pub fn AnalysisCache.insert(cache: AnalysisCache, path: str, found: analysis.features.Analysis)
+    needs { std.sys.Fs } fails { AnalysisError } {
+    cache.write(file_key(path)?, found)?
+}
+
+/// Cached analysis, or a fresh one that is then stored.
+pub fn AnalysisCache.get_or_analyze(cache: AnalysisCache, path: str) -> CachedAnalysis
+    needs { std.Log, std.sys.Fs } fails { AnalysisError } {
+    let key = file_key(path)?
+    if cache.read(key) is .Some(found) { return CachedAnalysis { analysis: found, hit: true } }
+    let fresh = analyze_file(key.path)?
+    // The result is still good when the cache cannot be written.
+    cache.write(key, fresh) catch { e => std.Log.warn("could not write the analysis cache: $e") }
+    CachedAnalysis { analysis: fresh, hit: false }
+}
+
+priv fn AnalysisCache.entry_file(cache: AnalysisCache, path: str) -> str {
+    let name = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(path)))
+    std.path.join(cache.dir, "$name.$CACHE_FILE_EXTENSION")
+}
+
+/// A stale or corrupt entry reads as a miss.
+priv fn AnalysisCache.read(cache: AnalysisCache, key: FileKey) -> Option<analysis.features.Analysis>
+    needs { std.Log, std.sys.Fs } {
+    let file = cache.entry_file(key.path)
+    let bytes = std.sys.Fs.read(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        e => {
+            std.Log.warn("could not read an analysis entry: $e", [.Str("path", file)])
+            return .None
+        }
+    }
+    let entry = serde.decode<Entry>(bytes) catch {
+        e => {
+            std.Log.warn("ignoring a corrupt analysis entry: $e", [.Str("path", file)])
+            return .None
+        }
+    }
+    let current = entry.version == ANALYSIS_VERSION
+        && entry.path == key.path
+        && entry.size == key.size
+        && entry.modified_nanos == key.modified_nanos
+    if current { .Some(entry.analysis) } else { .None }
+}
+
+/// Writes through a temporary file, so readers never see half an entry.
+priv fn AnalysisCache.write(cache: AnalysisCache, key: FileKey, found: analysis.features.Analysis)
+    needs { std.sys.Fs } fails { AnalysisError } {
+    let file = cache.entry_file(key.path)
+    let entry = Entry {
+        version: ANALYSIS_VERSION,
+        path: key.path.clone(),
+        size: key.size,
+        modified_nanos: key.modified_nanos,
+        analysis: found.clone(),
+    }
+    std.sys.Fs.write_atomic(file, serde.encode(entry, .Pretty)) catch { e => fail .Io { path: file, source: e } }
+}
+
+priv fn file_key(path: str) -> FileKey needs { std.sys.Fs } fails { AnalysisError } {
+    try {
+        let canonical = std.sys.Fs.resolve(path)?
+        let stat = std.sys.Fs.stat(canonical)?
+        FileKey { path: canonical, size: stat.len, modified_nanos: std.num.max(stat.modified.ns, 0).to_u64() }
+    } catch { e => fail .Io { path: path.clone(), source: e } }
+}
