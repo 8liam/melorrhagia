@@ -28,4 +28,9 @@ if [[ $actual != "$sum" ]]; then
     exit 1
 fi
 mkdir -p "$target"
-if [[ $file == *.zip ]]; then unzip -q "$work/$file" -d "$target"; else tar -xzf "$work/$file" -C "$target"; fi
+if [[ $file == *.zip ]]; then
+    # Git's bash has no unzip, and its tar cannot read zip files. Windows' own can.
+    "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$work/$file")" -C "$(cygpath -w "$target")"
+else
+    tar -xzf "$work/$file" -C "$target"
+fi

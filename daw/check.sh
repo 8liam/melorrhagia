@@ -21,9 +21,11 @@ fi
 echo "== packages"
 find daw -name package.blood | sort
 failed=()
-for step in check lint test; do
+# The output of the tests says which device was missing where a test ended early.
+for step in check lint "test --show-output"; do
     echo "== blood $step"
-    blood "$step" || failed+=("$step")
+    # shellcheck disable=SC2086 # The step holds a flag.
+    blood $step || failed+=("$step")
 done
 if ((${#failed[@]})); then
     echo "failed: ${failed[*]}" >&2
