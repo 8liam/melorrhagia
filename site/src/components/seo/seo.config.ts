@@ -13,8 +13,9 @@ export const seo: SeoContent = {
     path: "/og.png",
     width: 1200,
     height: 630,
-    alt: "Melorrhagia. From patterns to songs. The free, open-source DAW for macOS, Windows and Linux. A song arranged in the playlist.",
+    alt: "Melorrhagia, written in blood. Five wet piano roll notes step out an M and run down the picture. The free, open-source DAW for macOS, Windows and Linux.",
   },
+  themeColors: { dark: "#110406", light: "#f5e9e6" },
   touchIcon: "/apple-touch-icon.png",
 };
 
