@@ -1,0 +1,197 @@
+// What a canvas paints with. It writes the instances the graphics card reads,
+// so a mark costs a few 64 byte records and nothing else.
+namespace kit
+
+/// Where on the window a canvas lies and how `ui` stacked it.
+@derive(Copy)
+pub struct Spot { id: u32, at: ui.Rect, clip: ui.Rect, band: u32, overlay: bool }
+
+/// The sizes of all lists, to go back to.
+@derive(Copy)
+pub struct Mark { images: u64 = 0, strokes: u64 = 0, runs: u64 = 0, text: u64 = 0, clips: u64 = 0 }
+
+pub struct Brush {
+    pub images: Vec<ui.engine.ImageInst> = []
+    pub strokes: Vec<ui.engine.StrokeInst> = []
+    pub runs: Vec<ui.engine.TextRun> = []
+    pub text: Vec<u8> = []
+    pub clips: Vec<ui.engine.ClipRect> = []
+    atlas: ui.ImageId = ui.ImageId.none()
+    sheets: Vec<Place> = []
+    glyphs: Vec<Place> = []
+    solid: Place = Place {}
+    /// Top left corner of the canvas. Marks are placed from it.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// What shows, in window coordinates.
+    shown: ui.Rect = ui.Rect.zero()
+    priv flags: u32 = 0
+    priv band: u32 = 0
+    priv overlay: bool = false
+    priv clip: u32 = 0
+}
+
+pub fn Brush.new(atlas: Atlas) -> Brush {
+    Brush { atlas: atlas.image, sheets: atlas.sheets.clone(), glyphs: atlas.glyphs.clone(), solid: atlas.solid }
+}
+
+pub fn Brush.mark(b: Brush) -> Mark {
+    Mark { images: b.images.len(), strokes: b.strokes.len(), runs: b.runs.len(), text: b.text.len(), clips: b.clips.len() }
+}
+
+/// Forgets everything painted after `mark`.
+pub fn Brush.back_to(mut b: Brush, mark: Mark) {
+    b.images.truncate(mark.images)
+    b.strokes.truncate(mark.strokes)
+    b.runs.truncate(mark.runs)
+    b.text.truncate(mark.text)
+    b.clips.truncate(mark.clips)
+}
+
+/// Moves to a canvas.
+pub fn Brush.enter(mut b: Brush, spot: Spot) {
+    b.x = spot.at.x
+    b.y = spot.at.y
+    b.band = spot.band
+    b.overlay = spot.overlay
+    b.clip_window(spot.clip)
+}
+
+/// Shows only what lies in `area`, in canvas coordinates. Gives the area to go back to.
+pub fn Brush.clip_to(mut b: Brush, area: ui.Rect) -> ui.Rect {
+    let before = b.shown
+    b.clip_window(meet(ui.Rect.new(area.x + b.x, area.y + b.y, area.w, area.h), before))
+    before
+}
+
+/// Shows only what lies in `area`, in window coordinates.
+pub fn Brush.clip_window(mut b: Brush, area: ui.Rect) {
+    b.shown = area
+    b.clip = b.clips.len().to_u32()
+    b.clips.push(ui.engine.clip_rect(area))
+    b.flags = ui.engine.IMAGE_CLIP_INDEX | (b.band << ui.engine.IMAGE_DRAW_BAND_SHIFT) | (b.clip << 16)
+        | (if b.overlay { ui.engine.QUAD_OVERLAY } else { 0 })
+}
+
+/// Whether any of a rectangle in canvas coordinates shows.
+@inline
+pub fn Brush.shows(b: Brush, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let left = x + b.x
+    let top = y + b.y
+    left < b.shown.x + b.shown.w && left + w > b.shown.x && top < b.shown.y + b.shown.h && top + h > b.shown.y
+}
+
+/// The part two rectangles share.
+pub fn meet(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    let right = std.f32.min(a.x + a.w, b.x + b.w)
+    let bottom = std.f32.min(a.y + a.h, b.y + b.h)
+    ui.Rect.new(x, y, std.f32.max(right - x, 0.0), std.f32.max(bottom - y, 0.0))
+}
+
+@inline
+priv fn tint(ink: Ink) -> simd<f16, 4> {
+    std.simd.f16x4.from_array([ink.r.to_f16(), ink.g.to_f16(), ink.b.to_f16(), ink.a.to_f16()])
+}
+
+/// Stretches the part `cell` of a picture of the atlas over a rectangle.
+@inline
+priv fn Brush.put(mut b: Brush, place: Place, cell: Cell, x: f32, y: f32, w: f32, h: f32, kind: u32, color: simd<f16, 4>) {
+    if !b.shows(x, y, w, h) { return }
+    let scale: f32 = 1.0 / ATLAS_SIDE.to_f32()
+    let u = (place.x + cell.x) * scale
+    let v = (place.y + cell.y) * scale
+    b.images.push(ui.engine.ImageInst {
+        rect: std.simd.f32x4.from_array([x + b.x, y + b.y, w, h])
+        clip: std.simd.f32x4.from_array([1.0, 0.0, 0.0, 0.0])
+        uv: std.simd.f32x4.from_array([u, v, u + cell.w * scale, v + cell.h * scale])
+        tint: color, image: b.atlas.raw, flags: b.flags | kind
+    })
+}
+
+@inline
+priv fn state_flag(ink: Ink) -> u32 { if ink.state is .Wet { FLAG_WET } else { FLAG_DRY } }
+
+/// Paints a piece of a sheet.
+@inline
+pub fn Brush.piece(mut b: Brush, sheet: Sheet, cell: Cell, x: f32, y: f32, w: f32, h: f32, ink: Ink) {
+    b.put(b.sheets[sheet_index(sheet)], cell, x, y, w, h, state_flag(ink), tint(ink))
+}
+
+/// A plain rectangle.
+@inline
+pub fn Brush.fill(mut b: Brush, x: f32, y: f32, w: f32, h: f32, ink: Ink) {
+    let place = b.solid
+    b.put(place, Cell { x: 0.0, y: 0.0, w: place.w, h: place.h }, x, y, w, h, FLAG_MASK, tint(ink))
+}
+
+/// Glyph number `index` in a square of `side` points.
+pub fn Brush.glyph(mut b: Brush, index: u64, x: f32, y: f32, side: f32, ink: Ink) {
+    let place = b.glyphs[index]
+    // On whole pixels of a double density screen, or the edges blur.
+    let snap: fn(f32) -> f32 = { v => std.f32.round(v * 2.0) * 0.5 }
+    b.put(place, Cell { x: 0.0, y: 0.0, w: place.w, h: place.h }, snap(x), snap(y), side, side, FLAG_MASK, tint(ink))
+}
+
+/// Turns the pieces painted since `from` about the point `x`, `y`.
+pub fn Brush.turn(mut b: Brush, from: u64, x: f32, y: f32, angle: f32) {
+    let (sine, cosine) = std.f32.sin_cos(angle)
+    let cx = x + b.x
+    let cy = y + b.y
+    for i in from..b.images.len() {
+        let old = b.images[i]
+        let r = std.simd.f32x4.to_array(old.rect)
+        let ax = r[0] + r[2] * 0.5 - cx
+        let ay = r[1] + r[3] * 0.5 - cy
+        let mx = cx + ax * cosine - ay * sine
+        let my = cy + ax * sine + ay * cosine
+        b.images[i] = ui.engine.ImageInst {
+            rect: std.simd.f32x4.from_array([mx - r[2] * 0.5, my - r[3] * 0.5, r[2], r[3]])
+            clip: std.simd.f32x4.from_array([cosine, sine, 0.0, 0.0])
+            flags: old.flags | FLAG_TURNED, ..old
+        }
+    }
+}
+
+/// Part of a circle, from `start` to `end` radians clockwise from the right.
+/// `ui` draws it over the sprites of its canvas.
+pub fn Brush.arc(mut b: Brush, cx: f32, cy: f32, radius: f32, start: f32, end: f32, width: f32, ink: Ink) {
+    let sweep = end - start
+    if sweep <= 0.001 { return }
+    // An arc keeps its angles where a curve has its control point.
+    b.strokes.push(ui.engine.stroke_inst(
+        cx + b.x, cy + b.y, start, end, radius, 0.0, width * 0.5, radius * sweep, 0.0, 1.0, 0.0, 0.0, 0,
+        ui.engine.STROKE_ARC, b.stroke_flags(), ink.color(), 1.0, b.clip,
+    ))
+}
+
+@inline
+priv fn Brush.stroke_flags(b: Brush) -> u32 {
+    3 | (if b.overlay { ui.canvas.STROKE_OVERLAY } else { 0 }) | (b.band << ui.engine.STROKE_BAND_SHIFT)
+}
+
+/// One line of text in a box, centered from top to bottom.
+pub fn Brush.words(mut b: Brush, words: str, x: f32, y: f32, w: f32, h: f32, font: Type, ink: Ink) {
+    if words.is_empty() || !b.shows(x, y, w, h) { return }
+    let from = b.text.len()
+    for i in 0..words.len() { b.text.push(words.byte(i)) }
+    let align = ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_TRIM_CAP | font.align
+        | (if b.overlay { RUN_OVERLAY } else { 0 })
+    let part: fn(f32) -> u8 = { v => (v * 255.0 + 0.5).to_u8() }
+    let run = ui.engine.text_run(
+        ui.Rect.new(x + b.x, y + b.y, w, h), ui.Rect.zero(), from.to_u32(), words.len().to_u32(),
+        font.size, font.face, align, part(ink.r), part(ink.g), part(ink.b), part(ink.a),
+    )
+    b.runs.push(ui.engine.TextRun {
+        clip: std.simd.f32x4.from_array([std.f32.from_bits(b.clip), std.f32.from_bits(b.band), 0.0, 0.0]), ..run
+    })
+}
+
+/// Face, size and side of a line of text.
+@derive(Copy)
+pub struct Type { size: f32 = 12.0, face: u8 = ui.FACE_REGULAR, align: u8 = 0 }
+
+pub const ALIGN_LEFT: u8 = 0
+pub const ALIGN_CENTER: u8 = 1
+pub const ALIGN_RIGHT: u8 = 2
