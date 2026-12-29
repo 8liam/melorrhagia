@@ -6,6 +6,7 @@
 //!     cargo run --release -p studio-project --example goldens -- --media-speed target/goldens/speed
 
 mod audio;
+mod compose;
 mod edits;
 mod kit;
 mod legacy;
@@ -20,13 +21,14 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 6] = [
+const PARTS: [(&str, Part); 7] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
     ("project", project::write),
     ("edits", edits::write),
     ("media", media::write),
+    ("compose", compose::write),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
