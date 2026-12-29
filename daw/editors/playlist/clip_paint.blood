@@ -1,0 +1,337 @@
+/// How a clip looks: a thin pool with a thick smear for its caption, and in it the notes, the envelope or
+/// the waveform.
+namespace editors
+
+/// The colors of a clip. Clips of one color, selected and muted alike, share them.
+@derive(Copy)
+struct ClipLook {
+    face: bloodkit.Ink
+    body: bloodkit.Ink
+    /// The name and the icon, readable on the caption.
+    name: bloodkit.Ink
+    /// What the body shows.
+    content: bloodkit.Ink
+}
+
+priv fn ClipLook.new(base: bloodkit.Ink, muted: bool, selected: bool, theme: bloodkit.Theme) -> ClipLook {
+    let caption = if selected { theme.note_selected } else {
+        let color = base.hsl()
+        bloodkit.Hsl { l: std.f32.clamp(color.l, CAPTION_LIGHTNESS.0, CAPTION_LIGHTNESS.1), ..color }.ink()
+    }
+    let shown = if muted { MUTED_ALPHA } else { 1.0 }
+    let strength = if muted { MUTED_INK_ALPHA } else { INK_ALPHA }
+    let face = caption.fade(shown)
+    let body = bloodkit.Ink { a: 1.0, ..theme.background.mix(caption, shown * OVERVIEW_ALPHA) }
+    let under = bloodkit.Ink { a: 1.0, ..theme.background.mix(caption, shown) }
+    ClipLook {
+        face: if muted { face.matt() } else { face }, body: if muted { body.matt() } else { body }
+        name: theme.ink_on(under).veil(strength, under), content: theme.text.veil(strength, body)
+    }
+}
+
+/// The looks made so far in one paint.
+struct ClipLooks { priv made: Map<u64, ClipLook> = Map.new() }
+
+priv fn ClipLooks.of(mut looks: ClipLooks, key: u64, base: bloodkit.Ink, muted: bool, selected: bool, theme: bloodkit.Theme) -> ClipLook {
+    let own = key << 2 | (if muted { 1u64 } else { 0 }) | (if selected { 2u64 } else { 0 })
+    if looks.made.lookup(own) is .Some(look) { return look }
+    let look = ClipLook.new(base, muted, selected, theme)
+    looks.made.insert(own, look)
+    look
+}
+
+/// What every clip of one paint needs.
+priv struct ClipPass {
+    looks: ClipLooks = ClipLooks {}
+    grid: ui.Rect
+    /// Frames of audio that the engine plays in a tick.
+    frames: f64
+}
+
+/// The clips in view, with the ones under a drag in their new places.
+fn Editor.paint_clips(e: Editor, mut b: bloodkit.Brush, s: state.Studio, theme: bloodkit.Theme, layout: Layout) {
+    let grid = layout.grid()
+    let ticks = e.viewport.visible(grid.w)
+    let rows = e.model.visible_rows(e.viewport, grid.h)
+    let pass = ClipPass { grid, frames: core.frames_per_tick(s.engine.sample_rate, s.project().tempo) }
+    let shown = e.model.spans.candidates(e.model.items, ticks)
+    let moving = !e.preview.hidden.is_empty()
+    for i in shown.start..shown.end {
+        let item = e.model.items[i]
+        if item.end() <= ticks.start || !rows.holds(item.row()) || (moving && e.preview.hidden.contains(item.id())) { continue }
+        if item is .Clip(clip, row) { e.paint_clip(mut b, s, theme, mut pass, clip, row, e.model.item_bounds(item, layout, e.viewport)) }
+    }
+    for item in e.preview.items {
+        if item.end() <= ticks.start || item.start() >= ticks.end || !rows.holds(item.row()) { continue }
+        if item is .Clip(clip, row) { e.paint_clip(mut b, s, theme, mut pass, clip, row, e.model.item_bounds(item, layout, e.viewport)) }
+    }
+}
+
+/// The fallback colors of clips whose source is gone, as keys that no project color has.
+priv const NO_PATTERN: u64 = 1 << 32
+priv const NO_AUDIO: u64 = 1 << 33
+
+priv fn Editor.paint_clip(
+    e: Editor, mut b: bloodkit.Brush, s: state.Studio, theme: bloodkit.Theme, mut pass: ClipPass, clip: core.Clip, row: u64, bounds: ui.Rect,
+) {
+    let project = s.project()
+    let muted = clip.muted || project.playlist.tracks[row].muted
+    let selected = !e.selection.is_empty() && e.selection.contains(clip.id.raw)
+    let visible = bloodkit.meet(bounds, pass.grid)
+    let title = title_place(clip.source, bounds, visible)
+    let body = clip_body(bounds)
+    let inside = bloodkit.meet(body, pass.grid)
+    match clip.source {
+        .Pattern { pattern, offset } => {
+            let .Some(place) = e.previews.place(pattern) else {
+                let look = pass.looks.of(NO_PATTERN, theme.clip_pattern, muted, selected, theme)
+                return clip_surface(mut b, clip, bounds, look)
+            }
+            let color = project.patterns[place].color.raw
+            let look = pass.looks.of(color.to_u64(), theme.project_color(color), muted, selected, theme)
+            clip_surface(mut b, clip, bounds, look)
+            clip_title(mut b, project.patterns[place].name, title, look)
+            miniature(mut b, e.previews.at(place), offset, clip.length, body, inside, look.content)
+        }
+        .Automation { automation, offset } => {
+            let .Some(found) = project.automation(automation) else {
+                let look = pass.looks.of(NO_PATTERN, theme.clip_pattern, muted, selected, theme)
+                return clip_surface(mut b, clip, bounds, look)
+            }
+            let look = pass.looks.of(found.color.raw.to_u64(), theme.project_color(found.color.raw), muted, selected, theme)
+            clip_surface(mut b, clip, bounds, look)
+            clip_title(mut b, found.name, title, look)
+            envelope_line(mut b, found.points, offset, clip.length, body, inside, look.content)
+        }
+        .Audio { channel, .. } => {
+            let .Some(found) = project.channel(channel) else {
+                let look = pass.looks.of(NO_AUDIO, theme.clip_audio, muted, selected, theme)
+                return clip_surface(mut b, clip, bounds, look)
+            }
+            let look = pass.looks.of(found.color.raw.to_u64(), theme.project_color(found.color.raw), muted, selected, theme)
+            clip_surface(mut b, clip, bounds, look)
+            clip_title(mut b, found.name, title, look)
+            if found.kind is .AudioClip { sample } && s.samples.peaks(sample) is .Some(peaks) {
+                audio_wave(mut b, clip, peaks, pass.frames, project.tempo, body, inside, look.content)
+            }
+            if e.model.neighbors.fades(clip) is .Some(fades) { paint_fades(mut b, clip, fades, bounds, body, inside, look) }
+        }
+    }
+}
+
+/// The pool of the body is full to every edge, so that the length of the clip reads. Muted clips have
+/// dried.
+priv fn clip_surface(mut b: bloodkit.Brush, clip: core.Clip, bounds: ui.Rect, look: ClipLook) {
+    if bounds.w <= 0.0 || bounds.h <= 0.0 { return }
+    let w = std.f32.max(bounds.w - CLIP_SEAM, LINE)
+    let seed = bloodkit.Seed.of("clip", clip.id.raw)
+    b.pool(bounds.x, bounds.y, w, bounds.h, look.body, seed)
+    let caption = ui.Rect.new(bounds.x, bounds.y, w, std.f32.min(bounds.h, CAPTION_HEIGHT))
+    // The smear runs on past the clip, so its dry end leaves room for the name.
+    let all = b.clip_to(caption)
+    b.smear(caption.x, caption.y, caption.w + caption.h * CAPTION_OVERRUN, caption.h, .Right, look.face, seed.part(CAPTION_PART))
+    b.unclip(all)
+    if bounds.w >= CLIP_MENU_MIN_WIDTH { type_icon(mut b, clip.source, bounds, look.name) }
+}
+
+/// The icon of the kind of clip at the left of its caption.
+priv fn type_icon(mut b: bloodkit.Brush, source: core.ClipSource, bounds: ui.Rect, ink: bloodkit.Ink) {
+    let left = bounds.x + CLIP_ICON_INSET
+    let top = bounds.y + (CAPTION_HEIGHT - CLIP_ICON_SIZE) / 2.0
+    if !b.shows(left, top, CLIP_ICON_SIZE, CLIP_ICON_SIZE) { return }
+    let half = CLIP_ICON_SIZE / 2.0
+    match source {
+        .Pattern { .. } => pattern_icon(mut b, left, top, ink)
+        .Audio { .. } => b.glyph(.Sample, left + half, top + half, CLIP_ICON_SIZE, ink)
+        .Automation { .. } => b.glyph(.GraphEditor, left + half, top + half, CLIP_ICON_SIZE, ink)
+    }
+}
+
+/// The glyph of a pattern clip out of plain boxes.
+fn pattern_icon(mut b: bloodkit.Brush, left: f32, top: f32, ink: bloodkit.Ink) {
+    let scale = CLIP_ICON_SIZE / PATTERN_ICON_GRID
+    let frame = PATTERN_ICON_FRAME
+    let (x, y) = (left + frame[0] * scale, top + frame[1] * scale)
+    let (w, h) = ((frame[2] - frame[0]) * scale, (frame[3] - frame[1]) * scale)
+    let bar = PATTERN_ICON_BAR * scale
+    b.fill(x, y, w, bar, ink)
+    b.fill(x, y + bar, LINE, h - bar, ink)
+    b.fill(x + w - LINE, y + bar, LINE, h - bar, ink)
+    b.fill(x + LINE, y + h - LINE, w - LINE * 2.0, LINE, ink)
+    for step in PATTERN_ICON_STEPS {
+        b.fill(left + step[0] * scale, top + step[1] * scale, (step[2] - step[0]) * scale, (step[3] - step[1]) * scale, ink)
+    }
+}
+
+/// Where the name goes: right of the icon, or at the left edge of the part in view when the icon is
+/// scrolled away.
+fn title_place(source: core.ClipSource, bounds: ui.Rect, visible: ui.Rect) -> ui.Rect {
+    // The handle of the fade in sits between the icon and the name.
+    let start = if bounds.w < CLIP_MENU_MIN_WIDTH { CLIP_ICON_INSET }
+        else if source.is_audio() { CLIP_ICON_ZONE + FADE_HANDLE_SIZE + FADE_HANDLE_SLOP }
+        else { CLIP_ICON_ZONE }
+    let left = std.f32.max(bounds.x + start, visible.x + CLIP_ICON_INSET)
+    let right = visible.right() - CLIP_SEAM
+    ui.Rect.new(left, visible.y, std.f32.max(right - left, 0.0), std.f32.min(visible.h, CAPTION_HEIGHT))
+}
+
+priv fn clip_title(mut b: bloodkit.Brush, name: str, place: ui.Rect, look: ClipLook) {
+    if place.w > MIN_TITLE_WIDTH { label(mut b, name, place, 0.0, look.name) }
+}
+
+/// The part of a clip under its caption.
+fn clip_body(bounds: ui.Rect) -> ui.Rect {
+    let top = CAPTION_HEIGHT + CLIP_BODY_GAP
+    ui.Rect.new(
+        bounds.x + CLIP_INSET, bounds.y + top, std.f32.max(bounds.w - CLIP_INSET * 2.0, 0.0), std.f32.max(bounds.h - top - CLIP_INSET, 0.0)
+    )
+}
+
+/// The notes of a pattern with one band for each channel. In a band the notes spread over the keys that
+/// the channel uses, so drums on one key draw a line in the middle and a melody keeps its shape.
+fn miniature(
+    mut b: bloodkit.Brush, preview: PatternPreview, offset: core.Tick, length: core.Tick, body: ui.Rect, visible: ui.Rect,
+    ink: bloodkit.Ink,
+) {
+    let bands = preview.lanes.len()
+    if length == core.Tick.ZERO || bands == 0 || body.w <= 0.0 || body.h <= 0.0 || visible.w <= 0.0 { return }
+    let band = body.h / bands.to_f32()
+    let scale = body.w.to_f64() / length.raw.to_f64()
+    let left = offset.saturating_add(core.Tick { raw: ((visible.x - body.x).to_f64() / scale).to_u64() })
+    let right = offset.saturating_add(core.Tick { raw: std.f64.ceil((visible.right() - body.x).to_f64() / scale).to_u64() })
+    let all = b.clip_to(visible)
+    let count: u64 = 0
+    for i in 0..bands {
+        let lane = preview.lanes[i]
+        let top = body.y + band * i.to_f32()
+        let thinnest = std.f32.max(std.f32.min(MINI_NOTE_MIN_HEIGHT, band * MINI_NOTE_MIN_SHARE), LINE)
+        let height = std.f32.min(std.f32.clamp(band / (lane.span + 1.0), thinnest, MINI_NOTE_MAX_HEIGHT), band)
+        // Notes on one level that touch become one box.
+        let run = ui.Rect.zero()
+        preview.looped(lane, left, right) { note =>
+            let start = std.num.max(note.start, left)
+            let x = body.x + ((start.raw - offset.raw).to_f64() * scale).to_f32()
+            let y = top + (band - height) * note.level
+            let width = std.f32.max(((std.num.min(note.end, right).raw - start.raw).to_f64() * scale).to_f32(), MINI_NOTE_MIN_WIDTH)
+            if run.w > 0.0 && run.y == y && x <= run.right() + MINI_MERGE_GAP {
+                run.w = std.f32.max(run.w, x + width - run.x)
+                return true
+            }
+            if run.w > 0.0 {
+                quad(mut b, run, ink)
+                count += 1
+            }
+            run = ui.Rect.new(x, y, width, height)
+            count < MAX_MINI_NOTES
+        }
+        if run.w > 0.0 && count < MAX_MINI_NOTES {
+            quad(mut b, run, ink)
+            count += 1
+        }
+        if count >= MAX_MINI_NOTES { break }
+    }
+    b.unclip(all)
+}
+
+/// The envelope as a line over the body. The top is 1 and the bottom 0.
+priv fn envelope_line(
+    mut b: bloodkit.Brush, points: [core.AutomationPoint], offset: core.Tick, length: core.Tick, body: ui.Rect, visible: ui.Rect,
+    ink: bloodkit.Ink,
+) {
+    if points.is_empty() || length == core.Tick.ZERO || visible.w <= 0.0 || body.h <= 0.0 { return }
+    let ticks = length.raw.to_f64() / body.w.to_f64()
+    let all = b.clip_to(visible)
+    // Sampled at the same places however the clip is scrolled, so the line does not shimmer.
+    let first = std.f32.floor((visible.x - body.x) / ENVELOPE_STEP) * ENVELOPE_STEP
+    trace(mut b, body, body.x, first, std.f32.min(visible.right() - body.x + ENVELOPE_STEP, body.w), ENVELOPE_WIDTH, ink) { x =>
+        core.value_at(points, offset.raw.to_f64() + x.to_f64() * ticks) ?? 0.0
+    }
+    b.unclip(all)
+}
+
+/// Draws the values of `height`, from 0 to 1, over the points `first` to `last` right of `left`. Straight
+/// parts take one line.
+fn trace(
+    mut b: bloodkit.Brush, body: ui.Rect, left: f32, first: f32, last: f32, width: f32, ink: bloodkit.Ink, height: |f32| -> f32,
+) {
+    let from: [f32; 2] = [left + first, body.bottom() - body.h * height(first)]
+    let to = from
+    let x = first
+    while x < last {
+        x = std.f32.min(x + ENVELOPE_STEP, last)
+        let next: [f32; 2] = [left + x, body.bottom() - body.h * height(x)]
+        if to[0] > from[0] {
+            let slope = (to[1] - from[1]) / (to[0] - from[0])
+            if std.f32.abs(from[1] + slope * (next[0] - from[0]) - next[1]) > STRAIGHT {
+                b.rule(from[0], from[1], to[0], to[1], width, ink)
+                from = to
+            }
+        }
+        to = next
+    }
+    b.rule(from[0], from[1], to[0], to[1], width, ink)
+}
+
+/// The audio of a clip. A stretched clip covers fewer frames of the sample in a tick, and a reversed one
+/// counts them from its end.
+priv fn audio_wave(
+    mut b: bloodkit.Brush, clip: core.Clip, peaks: core.WaveformPeaks, engine_frames: f64, tempo: core.Bpm, body: ui.Rect,
+    visible: ui.Rect, ink: bloodkit.Ink,
+) {
+    let .Audio { offset_frames, audio, .. } = clip.source else { return }
+    if body.w <= 0.0 || body.h <= 0.0 || visible.w <= 0.0 { return }
+    let end = offset_frames.saturating_add(std.f64.ceil(clip.length.raw.to_f64() * engine_frames / audio.time_ratio(tempo)).to_u64())
+    let drawn = std.num.min(end, peaks.frames)
+    if drawn <= offset_frames { return }
+    // A clip longer than its sample shows it over a part of its width.
+    let share = (drawn - offset_frames).to_f64() / (end - offset_frames).to_f64()
+    let area = ui.Rect.new(body.x, body.y, body.w * share.to_f32(), body.h)
+    let gain = core.clip_gain(audio.gain_millibels)
+    let turned = audio.reverse
+    let span = bloodkit.WaveSpan {
+        from: offset_frames, to: drawn, frames: peaks.frames, channels: peaks.channels.to_u32(), levels: peaks.levels.len()
+    }
+    let all = b.clip_to(visible)
+    b.wave(area, span, ink, { level => peaks.levels[level].frames_per_bin }, { level => peaks.levels[level].bins.len() }
+        { level, bin, channel =>
+            let bins = peaks.levels[level].bins.view_of()
+            let peak = bins[if turned { bins.len - 1 - bin } else { bin }][channel]
+            [std.f32.clamp(peak.min * gain, -1.0, 1.0), std.f32.clamp(peak.max * gain, -1.0, 1.0)]
+        })
+    b.unclip(all)
+}
+
+/// Shades what the fades take, with the curve under it, and draws the handles of the fades and the gain.
+priv fn paint_fades(
+    mut b: bloodkit.Brush, clip: core.Clip, fades: core.ClipFades, bounds: ui.Rect, body: ui.Rect, visible: ui.Rect, look: ClipLook,
+) {
+    if body.w <= 0.0 || body.h <= 0.0 { return }
+    let ink = look.content
+    let all = b.clip_to(visible)
+    let first = fade_width(fades.fade_in, clip, body.w)
+    if first > 0.0 { fade_curve(mut b, body, body.x, first, look) { t => core.fade_gain(fades.fade_in_curve, t) } }
+    let last = fade_width(fades.fade_out, clip, body.w)
+    if last > 0.0 { fade_curve(mut b, body, body.right() - last, last, look) { t => core.fade_gain(fades.fade_out_curve, 1.0 - t) } }
+    b.unclip(all)
+    if fade_handles(clip, bounds) is .Some(handles) {
+        let half = FADE_HANDLE_SIZE / 2.0
+        for middle in handles { b.fill(middle[0] - half, middle[1] - half, FADE_HANDLE_SIZE, FADE_HANDLE_SIZE, ink) }
+    }
+    if gain_handle(clip, bounds) is .Some(handle) { rounded(mut b, handle, GAIN_HANDLE_HEIGHT / 2.0, ink) }
+    if visible.w >= GAIN_LABEL_MIN_CLIP && visible.h >= GAIN_LABEL_HEIGHT && gain_label(clip) is .Some(words) {
+        label(mut b, words, ui.Rect.new(visible.x, visible.bottom() - GAIN_LABEL_HEIGHT, visible.w, GAIN_LABEL_HEIGHT), LABEL_INSET, ink)
+    }
+}
+
+/// The part above `gain` from `left` on, and the curve.
+priv fn fade_curve(mut b: bloodkit.Brush, body: ui.Rect, left: f32, width: f32, look: ClipLook, gain: |f32| -> f32) {
+    let shade = tint(bloodkit.Ink { a: 1.0, ..look.content }, FADE_SHADE_ALPHA, look.body)
+    let x: f32 = 0.0
+    while x < width {
+        let next = std.f32.min(x + FADE_STEP, width)
+        let (y, after) = (body.bottom() - body.h * gain(x / width), body.bottom() - body.h * gain(next / width))
+        b.slab(left + x, body.y, y, left + next, body.y, after, shade)
+        x = next
+    }
+    trace(mut b, body, left, 0.0, width, FADE_LINE_WIDTH, look.content) { x => gain(x / width) }
+}
