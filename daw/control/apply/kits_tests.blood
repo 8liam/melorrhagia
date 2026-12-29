@@ -1,0 +1,136 @@
+namespace control.apply
+
+/// Cuts the loop on `channel` and gives the starts and tempo.
+priv fn slice(mut model: core.Project, channel: core.ChannelId, sample: Option<str>, slicing: control.SliceSpec)
+    -> (Vec<f64>, Option<f64>) needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError, std.NotFound } {
+    let answer = run(mut model, .LoadSlicerLoop { channel, sample: sample.clone(), slicing: slicing.clone() })?
+    let .LoopSliced { starts_secs, bpm, .. } = answer else { fail std.NotFound {} }
+    (starts_secs.clone(), bpm)
+}
+
+test "slicer loads a loop and dumps notes on the slices" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_click_loop("/kit/clicks.wav")?
+        let clicks: Option<str> = .Some("/kit/clicks.wav")
+        let model = core.Project.new_default()
+        let _ = run(mut model, .SetTempo { bpm: 120.0 })?
+        let pattern = add_pattern(mut model)?
+        let channel = add_kit(mut model, plugin.SLICER_ID)?
+        let onsets: control.SliceSpec = .Onsets { sensitivity: .None, min_length_ms: .None }
+        let (starts, _) = slice(mut model, channel, clicks, onsets)?
+        assert starts.len() == 4
+        for i in 0..starts.len() { assert (starts[i] - i.to_f64() * 0.25).abs() < 0.005 }
+        let .Some(layout) = plugin.slicer.SlicerLoop.from_blob(config_on(model, channel).state.blob) else {
+            assert false; return
+        }
+        assert layout.starts.len() == 4 && layout.path == "/kit/clicks.wav"
+
+        let dumped = run(mut model, .DumpSlices { pattern, channel })?
+        let .NotesWritten { notes, removed } = dumped else { assert false; return }
+        assert notes.len() == 4 && removed == 0
+        // At 120 BPM a quarter second is 48 ticks.
+        let written = notes_in(model, pattern, channel)
+        for i in 0..written.len() {
+            assert (written[i].start.raw.to_i64() - (i * 48).to_i64()).abs() <= 1
+            assert written[i].key == (60 + i).to_u8()
+        }
+        let (grid, _) = slice(mut model, channel, clicks, .Grid { slices: 8 })?
+        assert grid.len() == 8
+        let none = refusal(mut model, .LoadSlicerLoop { channel, sample: clicks, slicing: .Grid { slices: 0 } })
+        assert none is .Invalid(.SliceCount(0))
+        let sampler = model.channels[0].id
+        assert refusal(mut model, .DumpSlices { pattern, channel: sampler }) is .Edit(.WrongInstrument(_, _))
+    }
+}
+
+test "a loaded loop is cut again by transients beats and markers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_click_loop("/kit/clicks.wav")?
+        let model = core.Project.new_default()
+        let _ = run(mut model, .SetTempo { bpm: 120.0 })?
+        let channel = add_kit(mut model, plugin.SLICER_ID)?
+        assert refusal(mut model, .LoadSlicerLoop { channel }) is .Edit(.NoSlices(_))
+        // Four clicks a quarter second apart; at least 0.4 s keeps two.
+        let apart: control.SliceSpec = .Onsets { sensitivity: .Some(0.5), min_length_ms: .Some(400.0) }
+        let (kept, _) = slice(mut model, channel, .Some("/kit/clicks.wav"), apart)?
+        assert kept.len() == 2
+        // Half a beat at 120 BPM is a quarter second. The one second loop is too short for its tempo to
+        // be detected, so the project's is used.
+        for bpm in [Option<f64>.None, .Some(120.0)] {
+            let (starts, tempo) = slice(mut model, channel, .None, .Beats { beats: 0.5, bpm })?
+            assert starts == [0.0, 0.25, 0.5, 0.75] && tempo == .Some(120.0)
+        }
+        let _ = run(mut model, .SetProcessorParam { owner: .Channel { channel }, param: 9, value: .Some(3.0) })?
+        let before = model.clone()
+        // A marker added before slice 2 moves its pitch (id 9) to slice 3 (13).
+        let marks: control.SliceSpec = .Markers { starts_secs: [0.0, 0.1, 0.25, 0.5, 0.75] }
+        let (moved, _) = slice(mut model, channel, .None, marks)?
+        assert moved == [0.0, 0.1, 0.25, 0.5, 0.75]
+        let state = config_on(model, channel).state
+        assert state.param(plugin.ParamId { raw: 9 }) == .None
+        assert state.param(plugin.ParamId { raw: 13 }) == .Some(3.0)
+
+        model = before
+        let bad: Vec<(control.SliceSpec, str)> = [
+            (.Markers { starts_secs: [0.0, 9.0] }, "slice start 9 s is outside the loop"),
+            (.Markers { starts_secs: [] }, "slice count 0"),
+            (.Beats { beats: 0.0, bpm: .None }, "slicing beats 0 is outside"),
+            (
+                .Onsets { sensitivity: .Some(std.f32.NAN), min_length_ms: .None },
+                "slicing sensitivity NaN is outside",
+            ),
+        ]
+        for (slicing, message) in bad {
+            let error = refusal(mut model, .LoadSlicerLoop { channel, slicing: slicing.clone() })
+            assert "$error".contains(message)
+        }
+    }
+}
+
+test "ranges are kept by start and refused when they clash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_click_loop("/kit/clicks.wav")?
+        let model = core.Project.new_default()
+        let cut = cut_file(model, "/kit/clicks.wav", .Ranges { ranges_secs: [(0.5, 1.0), (0.0, 0.25)] })?
+        assert cut.sample_rate == TEST_RATE && cut.frames == TEST_RATE.to_u64()
+        assert [(span.start, span.end) for span in cut.spans] == [(0u64, 12_000u64), (24_000, 48_000)]
+        let clashing: Vec<Vec<(f64, f64)>> = [[(0.5, 0.5)], [(0.0, 0.25), (0.0, 0.5)], [(2.0, 3.0)]]
+        for ranges_secs in clashing {
+            assert (try cut_file(model, "/kit/clicks.wav", .Ranges { ranges_secs: ranges_secs.clone() })) is .Err(_)
+        }
+    }
+}
+
+test "drum pad samples load per pad and layer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_tone("/kit/snare.wav", 4_800)?
+        let model = core.Project.new_default()
+        let channel = add_kit(mut model, plugin.PADS_ID)?
+        for layer in [Option<u8>.None, .Some(1)] {
+            assert run(mut model, .LoadDrumPad { channel, pad: 2, sample: "/kit/snare.wav", layer })? == .Done
+        }
+        let blob = config_on(model, channel).state.blob
+        let .Some(kit) = plugin.pads.PadKit.from_blob(blob) else { assert false; return }
+        assert kit.pads[2].layers.len() == 2
+        assert kit.pad_name(2) == .Some("snare.wav")
+        let refused = refusal(mut model, .LoadDrumPad { channel, pad: 16, sample: "/kit/snare.wav" })
+        assert refused is .Edit(.Pad(_))
+    }
+}
+
+test "a file that was analyzed ahead is not read again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/kit")?
+        std.sys.write_text("/kit/broken.wav", "x")?
+        let model = core.Project.new_default()
+        let channel = add_kit(mut model, plugin.FILAMENT_ID)?
+        let load: control.Command = .LoadGrainSample { channel, sample: "/kit/broken.wav" }
+        assert refusal(mut model, load) is .Invalid(.Resynthesis(_))
+        let files = no_files()
+        assert pending_resynthesis(model, [load.clone()], files) == ["/kit/broken.wav"]
+        let _ = files.analyzed.insert("/kit/broken.wav")
+        assert pending_resynthesis(model, [load.clone()], files).is_empty()
+        let _ = apply(mut model, load, files)?
+        assert plugin.filament.resynthesis_file(config_on(model, channel)) == .Some("/kit/broken.wav")
+    }
+}

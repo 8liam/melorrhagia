@@ -1,0 +1,172 @@
+namespace control.apply
+
+test "sampler channel reuses pool sample" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_tone("/kit/kick.wav", 4_800)?
+        let model = core.Project.new_default()
+        let first = add_sampler_of(mut model, "/kit/kick.wav")?
+        let second = add_sampler_of(mut model, "/kit/kick.wav")?
+        assert first != second
+        assert model.samples.len() == 1
+        let .Some(channel) = model.channel(first) else { assert false; return }
+        assert channel.name == "kick"
+        assert channel.kind is .Sampler { sample: .Some(_), .. }
+    }
+}
+
+test "rejects missing or relative sample paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        for path in ["relative.wav", "/no/such/file.wav"] {
+            assert refusal(mut model, .AddSamplerChannel { sample: path.clone() }) is .Invalid(.SamplePath(_))
+        }
+    }
+}
+
+test "out of range values leave the project unchanged" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let channel = model.channels[0].id
+        let bad: Vec<control.Command> = [
+            .SetTempo { bpm: core.TEMPO_MAX + 1.0 },
+            .SetTempo { bpm: std.f64.NAN },
+            .SetTimeSignature { numerator: 4, denominator: 3 },
+            .SetChannel { channel, setting: .Volume(2.0) },
+            .SetChannel { channel, setting: .Pan(std.f32.INFINITY) },
+            .SetMixerTrack { track: strip(1), setting: .Volume(-0.5) },
+            .SetMixerTrack { track: strip(200), setting: .Muted(true) },
+            .SetMixerTrack { track: strip(1), setting: .StereoSeparation(1.5) },
+            .SetMixerTrack { track: strip(1), setting: .StereoSeparation(std.f32.NAN) },
+        ]
+        // `refusal` compares the project.
+        for command in bad { let _ = refusal(mut model, command) }
+    }
+}
+
+test "recorded command undoes as one step" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_tone("/kit/kick.wav", 4_800)?
+        let model = core.Project.new_default()
+        let history = project.history.History.new()
+        let before = model.clone()
+        let command: control.Command = .AddSamplerChannel {
+            name: .Some("Kick 2"),
+            sample: "/kit/kick.wav",
+            mixer_track: .Some(strip(3)),
+        }
+        let _ = apply_recorded(mut model, mut history, command, no_files())?
+        assert history.undo_len() == 1
+        assert model.samples.len() == 1
+        assert history.undo(mut model)?.is_some()
+        assert same(model, before)
+        assert model.samples.is_empty()
+    }
+}
+
+test "plan only allocates ids" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let before = model.clone()
+        let command: control.Command = .CreatePattern { name: .Some("Verse"), length_steps: .Some(32) }
+        let planned = plan(mut model, command, no_files())?
+        assert same(model, before)
+        let _ = core.apply(mut model, planned.edit)?
+        assert model.patterns[model.patterns.len() - 1].name == "Verse"
+    }
+}
+
+/// Why a batch is refused.
+priv fn batch_refusal(mut model: core.Project, commands: [control.Command]) -> control.ControlError
+    needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let applied: Result<Applied, control.ControlError> = try apply_batch(mut model, .None, commands, no_files())
+    match move applied {
+        .Ok(_) => { assert false; .Unsaved },
+        .Err(error) => error,
+    }
+}
+
+test "failed batch rolls back earlier commands" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null } {
+        let model = core.Project.new_default()
+        let before = model.clone()
+        let missing = core.PatternId { raw: 9_999 }
+        let error = batch_refusal(mut model, [.SetTempo { bpm: 140.0 }, .DeletePattern { pattern: missing }])
+        assert error is .NotFound { kind: "pattern", id: 9_999, .. }
+        assert model == before
+    }
+}
+
+test "unknown ids list the valid ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let ids = std.text.join(["${channel.id.raw}" for channel in model.channels], ", ")
+        let error = refusal(mut model, .DeleteChannel { channel: core.ChannelId { raw: 9_999 } })
+        assert "$error" == "channel 9999 not found; valid channel ids: $ids"
+    }
+}
+
+test "batch undoes as one step" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null } {
+        let model = core.Project.new_default()
+        let history = project.history.History.new()
+        let before = model.clone()
+        let commands: Vec<control.Command> = [.SetTempo { bpm: 128.0 }, .AddPlaylistTrack {}]
+        let applied = apply_batch(mut model, .Some("Arrange"), commands, no_files())?
+        let .Some(undo) = applied.undo else { assert false; return }
+        assert undo.label.raw == "Arrange"
+        history.record(undo.label.clone(), undo.inverse.clone())
+        assert history.undo(mut model)?.is_some()
+        assert same(model, before)
+    }
+}
+
+test "batches past the command limit are refused unchanged" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null } {
+        let model = core.Project.new_default()
+        let before = model.clone()
+        let commands: Vec<control.Command> = [.SetTempo { bpm: 128.0 } for _ in 0..control.MAX_BATCH_COMMANDS]
+        let _ = apply_batch(mut model, .None, commands, no_files())?
+        model = before.clone()
+        commands.push(.SetTempo { bpm: 128.0 })
+        let error = batch_refusal(mut model, commands)
+        assert "$error" ==
+            "a batch of 10001 commands is over the limit of 10000; split it into several batches"
+        assert model == before
+    }
+}
+
+test "refused batch restores the id counter" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null } {
+        let model = core.Project.new_default()
+        let ids = model.id_counter()
+        let missing = core.PatternId { raw: 9_999 }
+        let _ = batch_refusal(mut model, [.CreatePattern { name: .Some("Verse") }, .DeletePattern { pattern: missing }])
+        assert model.id_counter() == ids
+    }
+}
+
+test "set mpe changes only the given fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let _ = run(mut model, .SetMpe { mode: .Some(.Lower), members: .Some(7) })?
+        let _ = run(mut model, .SetMpe { bend_range: .Some(24) })?
+        assert model.mpe == core.MpeSettings { mode: .Lower, members: 7, bend_range: 24 }
+        assert refusal(mut model, .SetMpe { members: .Some(16) }) is .Invalid(.Mpe)
+        assert refusal(mut model, .SetMpe { bend_range: .Some(0) }) is .Invalid(.Mpe)
+    }
+}
+
+priv fn step(name: str, bpm: f64) -> UndoStep {
+    UndoStep { label: core.EditLabel { raw: name.clone() }, inverse: .SetTempo { tempo: core.Bpm { raw: bpm } } }
+}
+
+test "two undo steps become one named after the later" {
+    assert merge_undo(.None, .None) == .None
+    assert merge_undo(.Some(step("a", 1.0)), .None) == .Some(step("a", 1.0))
+    assert merge_undo(.None, .Some(step("b", 2.0))) == .Some(step("b", 2.0))
+    let .Some(both) = merge_undo(.Some(step("a", 100.0)), .Some(step("b", 110.0))) else { assert false; return }
+    assert both.label.raw == "b"
+    let .Batch { edits, .. } = both.inverse else { assert false; return }
+    assert edits.len() == 2
+    assert edits[0] == step("b", 110.0).inverse && edits[1] == step("a", 100.0).inverse
+}

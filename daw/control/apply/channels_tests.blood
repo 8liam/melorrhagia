@@ -1,0 +1,200 @@
+namespace control.apply
+
+test "loop steps groups and step transforms are checked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = model.patterns[0].id
+        let first = model.channels[0].id
+        set(mut model, first, .LoopSteps(.Some(5)))?
+        assert model.channels[0].loop_steps == .Some(5)
+        assert set_refused(mut model, first, .LoopSteps(.Some(0))) is .Invalid(.LoopSteps(0))
+        assert set_refused(mut model, first, .LoopSteps(.Some(core.MAX_LOOP_STEPS + 1))) is .Invalid(.LoopSteps(_))
+        set(mut model, first, .Group(.Some(" Drums ")))?
+        assert model.channels[0].group == .Some("Drums")
+        set(mut model, first, .Group(.Some("  ")))?
+        assert model.channels[0].group == .None
+        assert set_refused(mut model, first, .Group(.Some("x".repeat(40)))) is .Invalid(.ChannelGroup)
+        let all: control.StepOpSpec = .Randomize { seed: 9, density: .Some(1.0) }
+        let filled = run(mut model, .TransformSteps { pattern, channel: first, transform: all })?
+        let .StepsSet { added, .. } = filled else { assert false; return }
+        // Randomize fills only the channel's loop.
+        assert added.len() == 5
+        let more: control.StepOpSpec = .Randomize { seed: 9, density: .Some(1.5) }
+        let refused = refusal(mut model, .TransformSteps { pattern, channel: first, transform: more })
+        assert refused is .Invalid(.StepDensity(_))
+    }
+}
+
+/// Fills a lane and gives the count of notes added and removed.
+priv fn filled(mut model: core.Project, command: control.Command) -> (u64, u64)
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError, std.NotFound } {
+    let .StepsSet { added, removed } = run(mut model, command)? else { fail std.NotFound {} }
+    (added.len(), removed)
+}
+
+test "rack commands clone move fill route and swing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = model.patterns[0].id
+        let channel = model.channels[0].id
+        let count = model.channels.len()
+        assert filled(mut model, .FillSteps { pattern, channel, every: 4 })? == (4, 0)
+        assert refusal(mut model, .FillSteps { pattern, channel, every: 0 }) is .Invalid(.ZeroFillSpacing)
+        let late = refusal(mut model, .FillSteps { pattern, channel, every: 4, offset: 4 })
+        assert late is .Invalid(.FillOffset { offset: 4, every: 4 })
+        // Steps on another key stay.
+        assert filled(mut model, .FillSteps { pattern, channel, every: 4, offset: 2, key: .Some(38) })? == (4, 0)
+        assert notes_in(model, pattern, channel).count { note => note.key == 38 } == 4
+        assert refusal(mut model, .FillSteps { pattern, channel, every: 4, key: .Some(128) }) is .Invalid(.Key(128))
+
+        let copy = channel_of(run(mut model, .CloneChannel { channel })?)?
+        assert model.channels[1].id == copy
+        // The clone keeps the steps of both keys.
+        assert notes_in(model, pattern, copy).len() == 8
+        let _ = run(mut model, .MoveChannel { channel: copy, index: count })?
+        assert model.channels[model.channels.len() - 1].id == copy
+        assert refusal(mut model, .MoveChannel { channel: copy, index: count + 1 }) is .Invalid(.RackPosition(_))
+        let routed = run(mut model, .AssignFreeMixerTrack { channel: copy })?
+        assert routed == .MixerTrackAssigned { channel: copy, track: strip(1) }
+        let _ = run(mut model, .SetSwing { amount: 0.5 })?
+        assert model.swing == 0.5
+        assert refusal(mut model, .SetSwing { amount: 2.0 }) is .Invalid(.Swing(_))
+    }
+}
+
+test "root key on an instrument points at fill steps key" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let drums = add_kit(mut model, plugin.DRUMS_ID)?
+        let error = set_refused(mut model, drums, .RootKey(36))
+        assert error is .Invalid(.RootKeyNeedsSampler)
+        assert "$error".contains("fill_steps")
+    }
+}
+
+test "voice settings change one rule each and undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let history = project.history.History.new()
+        let hat = model.channels[2].id
+        let before = model.clone()
+        let run_up = control.ArpSpec { direction: .Some(.UpDown), range: .Some(2), chord: .Some(.Minor7) }
+        let settings: Vec<control.ChannelSetting> = [
+            .Cut(1),
+            .CutBy(1),
+            .Mono(true),
+            .Porta(true),
+            .SlideMs(250.0),
+            .Arp(run_up),
+            .Arp(control.ArpSpec { gate: .Some(0.25) }),
+        ]
+        for setting in settings {
+            let command: control.Command = .SetChannel { channel: hat, setting: setting.clone() }
+            let _ = apply_recorded(mut model, mut history, command, no_files())?
+        }
+        let voice = model.channels[2].voice
+        assert voice.cut == 1 && voice.cut_by == 1 && voice.mono && voice.porta && voice.slide_ms == 250.0
+        assert voice.arp.direction == .UpDown && voice.arp.range == 2 && voice.arp.chord == .Minor7
+        // A partial arp change keeps the rest.
+        assert voice.arp.gate == 0.25
+        while history.undo_len() > 0 { let _ = history.undo(mut model)? }
+        assert same(model, before)
+    }
+}
+
+test "voice settings out of range are rejected" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let hat = model.channels[2].id
+        let settings: Vec<control.ChannelSetting> = [
+            .Cut(100),
+            .SlideMs(std.f32.NAN),
+            .SlideMs(9_000.0),
+            .Arp(control.ArpSpec { range: .Some(0) }),
+            .Arp(control.ArpSpec { time_ticks: .Some(1) }),
+            .Arp(control.ArpSpec { gate: .Some(0.0) }),
+        ]
+        for setting in settings { assert set_refused(mut model, hat, setting) is .Invalid(.VoiceSetting { .. }) }
+    }
+}
+
+test "layer channels take distinct non layer children" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let kick = model.channels[0].id
+        let clap = model.channels[1].id
+        let layer = channel_of(run(mut model, .AddLayerChannel { children: [kick, clap] })?)?
+        let .Some(channel) = model.channel(layer) else { assert false; return }
+        assert channel.name == control.LAYER_NAME
+        assert channel.layer_children() == [kick, clap]
+        set(mut model, layer, .LayerChildren([clap]))?
+        let .Some(changed) = model.channel(layer) else { assert false; return }
+        assert changed.layer_children() == [clap]
+        assert set_refused(mut model, layer, .LayerChildren([layer])) is .Invalid(.LayerChild(_))
+        assert set_refused(mut model, layer, .LayerChildren([kick, kick])) is .Invalid(.LayerChild(_))
+        assert set_refused(mut model, layer, .LayerChildren([core.ChannelId { raw: 999 }])) is .NotFound { .. }
+        let nested = refusal(mut model, .AddLayerChannel { name: .Some("Outer"), children: [layer] })
+        assert nested is .Invalid(.LayerChild(_))
+        assert set_refused(mut model, layer, .Mono(true)) is .Invalid(.LayerVoice)
+        assert set_refused(mut model, kick, .LayerChildren([clap])) is .Invalid(.NotALayer)
+    }
+}
+
+test "an instrument channel forwards its notes to a mixer track" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let channel = add_kit(mut model, plugin.SYNTH_ID)?
+        let at = model.channel_index(channel) ?? 0
+        set(mut model, channel, .NoteTarget(.Some(strip(3))))?
+        assert model.channels[at].voice.note_target == .Some(strip(3))
+        set(mut model, channel, .NoteTarget(.None))?
+        assert model.channels[at].voice.note_target == .None
+        assert set_refused(mut model, channel, .NoteTarget(.Some(strip(99)))) is .NotFound { .. }
+        let sampler = model.channels[0].id
+        let wrong = set_refused(mut model, sampler, .NoteTarget(.Some(strip(3))))
+        assert wrong is .Invalid(.NoteTargetNeedsInstrument)
+    }
+}
+
+test "loops in bars time shift and group renames are checked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let first = model.channels[0].id
+        let second = model.channels[1].id
+        set(mut model, first, .LoopBars(2))?
+        assert model.channels[0].loop_steps == .Some(32)
+        set(mut model, first, .LoopBeats(3))?
+        assert model.channels[0].loop_steps == .Some(12)
+        let bad: Vec<control.ChannelSetting> = [.LoopBars(0), .LoopBars(u32.MAX), .LoopBeats(129)]
+        for setting in bad { assert set_refused(mut model, first, setting) is .Invalid(.LoopSteps(_)) }
+        set(mut model, first, .TimeShift(0.25))?
+        assert model.channels[0].voice.time_shift == 0.25
+        let _ = set_refused(mut model, first, .TimeShift(1.5))
+
+        for channel in [first, second] { set(mut model, channel, .Group(.Some("Drums")))? }
+        let _ = run(mut model, .RenameChannelGroup { group: "Drums", name: .Some(" Beats ") })?
+        assert model.channels[0].group == .Some("Beats") && model.channels[1].group == .Some("Beats")
+        let unknown = refusal(mut model, .RenameChannelGroup { group: "Drums", name: .Some("x") })
+        assert unknown is .Invalid(.NoChannelGroup { .. })
+        let blank = refusal(mut model, .RenameChannelGroup { group: "Beats", name: .Some("  ") })
+        assert blank is .Invalid(.ChannelGroup)
+        let _ = run(mut model, .RenameChannelGroup { group: "Beats", name: .None })?
+        assert model.channels.all { channel => channel.group.is_none() }
+    }
+}
+
+test "a sampler or grain instrument takes a new file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_wav("/kit/Snare.wav", [])?
+        for id in [plugin.SAMPLER_ID, plugin.GRAIN_ID] {
+            let model = core.Project.new_default()
+            let channel = add_kit(mut model, id)?
+            set(mut model, channel, .Sample("/kit/Snare.wav"))?
+            assert config_on(model, channel).state.blob.reference() == .Some("/kit/Snare.wav")
+            let _ = set_refused(mut model, channel, .Sample("/kit/none.wav"))
+        }
+        let model = core.Project.new_default()
+        let drums = add_kit(mut model, plugin.DRUMS_ID)?
+        assert set_refused(mut model, drums, .Sample("/kit/Snare.wav")) is .Invalid(.NotASampler)
+    }
+}
