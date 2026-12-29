@@ -1,0 +1,320 @@
+/// One struck body: a bank of modal resonators excited by a mallet's
+/// contact pulse, with an optional tube under the bar.
+namespace plugin.bellwood
+
+/// Settings every voice reads, worked out once per segment.
+@derive(Copy)
+struct Shared {
+    rate: f64
+    model: u64
+    /// Semitones added to every key: Tune, Fine and the pitch bend.
+    offset: f64
+    hardness: f64
+    mallet_noise: f64
+    position: f64
+    decay_ms: f64
+    damping: f64
+    stretch: f64
+    resonator: f64
+    velocity: f64
+    velocity_hardness: f64
+    release: f64
+    spread: f64
+    tube_rise: f64
+}
+
+fn Shared.new(params: [f64], rate: f64, bend: f64) -> Shared {
+    Shared {
+        rate,
+        model: model_index(params[MODEL]),
+        offset: params[TUNE] + params[FINE] + bend,
+        hardness: params[HARDNESS],
+        mallet_noise: params[MALLET_NOISE],
+        position: params[POSITION],
+        decay_ms: params[DECAY],
+        damping: params[DAMPING],
+        stretch: params[STRETCH],
+        resonator: params[RESONATOR],
+        velocity: params[VELOCITY],
+        velocity_hardness: params[VELOCITY_HARDNESS],
+        release: kit.decay(params[RELEASE], rate),
+        spread: params[SPREAD],
+        tube_rise: 1.0 - kit.decay(TUBE_RISE_MS, rate),
+    }
+}
+
+/// The Model choice as an index into `MODELS`.
+fn model_index(value: f64) -> u64 { std.num.min(value.round().max(0.0).to_u64(), MODELS.len() - 1) }
+
+/// Mode `index`'s frequency ratio after Stretch: modes above the
+/// fundamental spread out (or squeeze in) as a power of their ratio.
+fn stretched(model: Model, index: u64, stretch: f64) -> f64 { model.ratios[index].pow(1.0 + stretch * STRETCH_DEPTH) }
+
+/// How strongly a strike at `position` (0 at the centre, 1 near the end)
+/// drives mode `index`.
+fn position_weight(index: u64, position: f64) -> f64 {
+    let point = 0.5 - POSITION_SPAN * position.clamp(0.0, 1.0)
+    (std.f64.PI * (index + 1).to_f64() * point).sin().abs()
+}
+
+/// Mallet hardness after velocity: harder strikes harden the mallet.
+priv fn struck_hardness(hardness: f64, velocity_hardness: f64, velocity: f64) -> f64 {
+    (hardness + velocity_hardness * (velocity - 0.5)).clamp(0.0, 1.0)
+}
+
+/// Contact time in seconds at `hardness`, from soft yarn to hard plastic.
+fn contact_seconds(hardness: f64) -> f64 {
+    SOFT_CONTACT_MS * (HARD_CONTACT_MS / SOFT_CONTACT_MS).pow(hardness.clamp(0.0, 1.0)) * 0.001
+}
+
+/// Magnitude of a unit-area half-sine contact pulse of `contact` seconds
+/// at `frequency`: 1 well below 1 / contact, falling fast above it.
+fn contact_response(frequency: f64, contact: f64) -> f64 {
+    let x = 2.0 * frequency * contact
+    let gap = 1.0 - x * x
+    if gap.abs() < CONTACT_POLE { return std.f64.PI * 0.25 }
+    ((std.f64.PI * x * 0.5).cos() / gap).abs()
+}
+
+/// Ring time in milliseconds at `key` of mode `index`, whose stretched ratio is `ratio`.
+fn mode_decay_ms(model: Model, index: u64, ratio: f64, decay_ms: f64, damping: f64, key: f64) -> f64 {
+    let tracked = decay_ms * model.decay_scale * (-(key - MIDDLE_C) / DECAY_HALVING_KEYS).exp2()
+    tracked * model.decays[index] / (1.0 + damping * DAMPING_DEPTH * (ratio - 1.0).max(0.0))
+}
+
+/// How much of a mode at `step` cycles per frame stays, fading out below
+/// the limit so nothing folds back.
+priv fn below_limit(step: f64) -> f64 { ((MODE_LIMIT - step) / MODE_FADE).clamp(0.0, 1.0) }
+
+/// One-pole low-pass coefficient for `cutoff`.
+fn lowpass(cutoff: f64, rate: f64) -> f64 { 1.0 - (-std.f64.TAU * cutoff.min(MAX_TONE * rate) / rate).exp() }
+
+/// How far a body turns and shrinks in one frame, for each mode. It costs
+/// dozens of `pow` calls, so a voice keeps it until a setting it follows changes.
+@derive(Copy)
+struct Turns {
+    /// Rate, offset, stretch, decay, damping, damper and model it was worked out for.
+    from: [f64; 7]
+    cos: [f64; 8]
+    sin: [f64; 8]
+    keep: [f64; 8]
+    tube_cos: f64
+    tube_sin: f64
+    tube_keep: f64
+}
+
+priv fn Turns.inputs(shared: Shared, damp: f64) -> [f64; 7] {
+    [
+        shared.rate,
+        shared.offset,
+        shared.stretch,
+        shared.decay_ms,
+        shared.damping,
+        damp,
+        shared.model.to_f64(),
+    ]
+}
+
+priv fn Turns.new(key: f64, shared: Shared, damp: f64) -> Turns {
+    let rate = shared.rate
+    let model = MODELS[shared.model]
+    let fundamental = kit.hz(key + shared.offset)
+    let (cos, sin, keep): ([f64; 8], [f64; 8], [f64; 8]) = ([0.0; 8], [0.0; 8], [0.0; 8])
+    for index in 0..MODES {
+        let ratio = stretched(model, index, shared.stretch)
+        let step = fundamental * ratio / rate
+        let ms = mode_decay_ms(model, index, ratio, shared.decay_ms, shared.damping, key)
+        let radius = kit.decay(ms, rate) * damp
+        let angle = std.f64.TAU * step.min(0.5)
+        cos[index] = radius * angle.cos()
+        sin[index] = radius * angle.sin()
+        keep[index] = below_limit(step)
+    }
+    let tube_step = fundamental * kit.ratio(TUBE_DETUNE_CENTS / 100.0) / rate
+    let tube_ms = mode_decay_ms(model, 0, model.ratios[0], shared.decay_ms, 0.0, key) * TUBE_DECAY_RATIO
+    let tube_radius = kit.decay(tube_ms, rate) * damp
+    let tube_angle = std.f64.TAU * tube_step.min(0.5)
+    Turns {
+        from: Turns.inputs(shared, damp),
+        cos,
+        sin,
+        keep,
+        tube_cos: tube_radius * tube_angle.cos(),
+        tube_sin: tube_radius * tube_angle.sin(),
+        tube_keep: below_limit(tube_step),
+    }
+}
+
+/// Each mode is a decaying phasor: a complex state turned and shrunk each
+/// frame, so a pitch change keeps its amplitude.
+struct Voice {
+    key: f64 = 0.0
+    turns: Option<Turns> = .None
+    re: [f64; 8] = [0.0; 8]
+    im: [f64; 8] = [0.0; 8]
+    /// Each mode's share of the contact pulse.
+    drive: [f64; 8] = [0.0; 8]
+    tube_re: f64 = 0.0
+    tube_im: f64 = 0.0
+    tube_drive: f64 = 0.0
+    tube_fill: f64 = 0.0
+    /// Frames of mallet contact left, and the contact's length in frames.
+    contact_left: u64 = 0
+    contact_frames: u64 = 0
+    noise_level: f64 = 0.0
+    noise_lowpass: f64 = 0.0
+    noise_state: f64 = 0.0
+    noise: kit.Noise = kit.Noise.new()
+    released: bool = false
+    level: f64 = 0.0
+}
+
+/// Strikes `key` at `velocity` (0 to 1). A body still ringing keeps
+/// ringing: the new strike adds to it.
+fn Voice.strike(mut voice: Voice, key: u8, velocity: f64, seed: u32, shared: Shared) {
+    let force = if velocity.is_finite() { velocity.clamp(0.0, 1.0) } else { 1.0 }
+    let gain = 1.0 - shared.velocity + shared.velocity * force.pow(VELOCITY_CURVE)
+    let hardness = struck_hardness(shared.hardness, shared.velocity_hardness, force)
+    let contact = contact_seconds(hardness)
+    let frames = (contact * shared.rate).round().max(1.0)
+    let model = MODELS[shared.model]
+    let fundamental = kit.hz(key.to_f64() + shared.offset)
+    if !voice.rings_at(key) { voice = Voice { key: key.to_f64() } }
+    // Each frame of the half-sine pulse is scaled so its area is 1.
+    let pulse = std.f64.PI / (2.0 * frames)
+    for index in 0..MODES {
+        let frequency = fundamental * stretched(model, index, shared.stretch)
+        voice.drive[index] = pulse
+            * gain
+            * model.gains[index]
+            * position_weight(index, shared.position)
+            * contact_response(frequency, contact)
+    }
+    voice.tube_drive = pulse * gain * contact_response(fundamental, contact) * TUBE_LEVEL
+    voice.contact_frames = frames.to_u64()
+    voice.contact_left = voice.contact_frames
+    voice.noise_level = shared.mallet_noise * NOISE_LEVEL * gain
+    voice.noise_lowpass = lowpass(SOFT_NOISE_HZ + hardness * (HARD_NOISE_HZ - SOFT_NOISE_HZ), shared.rate)
+    voice.noise = .seeded(seed)
+    voice.released = false
+    voice.level = 1.0
+}
+
+/// Lets the body go: it is damped at the Release time.
+fn Voice.release(mut voice: Voice) { voice.released = true }
+
+/// Whether anything is still sounding.
+fn Voice.sounding(voice: Voice) -> bool { voice.contact_left > 0 || voice.level > SILENT }
+
+/// Whether the body of `key` is still sounding on this voice.
+fn Voice.rings_at(voice: Voice, key: u8) -> bool { voice.key == key.to_f64() && voice.sounding() }
+
+/// Adds this voice to `left` and `right`, at most `MIX_FRAMES` frames.
+fn Voice.render(mut voice: Voice, shared: Shared, mut left: [f64], mut right: [f64]) {
+    let count = std.num.min(left.len(), MIX_FRAMES)
+    let (pulses, sum): ([f64; 64], [f64; 64]) = ([0.0; 64], [0.0; 64])
+    let turns = voice.turns_for(shared)
+    voice.touch(mut pulses[..count], mut sum[..count])
+    let tube_level = shared.resonator * turns.tube_keep
+    voice.ring(turns, tube_level, shared.tube_rise, pulses[..count], mut sum[..count])
+    let pan = ((voice.key - MIDDLE_C) / PAN_KEYS * shared.spread).clamp(-1.0, 1.0)
+    let angle = (pan + 1.0) * std.f64.PI * 0.25
+    let (gain_left, gain_right) = (angle.cos() * SQRT_2, angle.sin() * SQRT_2)
+    for n in 0..count {
+        let sample = sum[n] * OUTPUT_GAIN
+        left[n] += sample * gain_left
+        right[n] += sample * gain_right
+    }
+    voice.settle(turns, tube_level)
+}
+
+priv fn Voice.turns_for(mut voice: Voice, shared: Shared) -> Turns {
+    let damp = if voice.released { shared.release } else { 1.0 }
+    if voice.turns is .Some(kept) && kept.from == Turns.inputs(shared, damp) { return kept }
+    let turns = Turns.new(voice.key, shared, damp)
+    voice.turns = .Some(turns)
+    turns
+}
+
+/// The mallet's contact pulse, and its noise into `noise`.
+priv fn Voice.touch(mut voice: Voice, mut pulses: [f64], mut noise: [f64]) {
+    if voice.contact_left == 0 && voice.noise_state == 0.0 { return }
+    let (state, source) = (voice.noise_state, voice.noise)
+    for n in 0..std.num.min(pulses.len(), noise.len()) {
+        let hiss: f64 = 0.0
+        if voice.contact_left > 0 {
+            let done = (voice.contact_frames - voice.contact_left).to_f64()
+            let shape = (std.f64.PI * (done + 0.5) / voice.contact_frames.to_f64()).sin()
+            voice.contact_left -= 1
+            pulses[n] = shape
+            hiss = shape * source.next()
+        }
+        state += (hiss * voice.noise_level - state) * voice.noise_lowpass
+        noise[n] = state
+    }
+    voice.noise_state = state
+    voice.noise = source
+}
+
+/// Adds the modes and the tube, driven by `pulses`, to `sum`.
+priv fn Voice.ring(
+    mut voice: Voice,
+    turns: Turns,
+    tube_level: f64,
+    tube_rise: f64,
+    pulses: [f64],
+    mut sum: [f64],
+) {
+    let (re, im, drive) = (voice.re, voice.im, voice.drive)
+    let (cos, sin, keep) = (turns.cos, turns.sin, turns.keep)
+    let (tube_re, tube_im, fill) = (voice.tube_re, voice.tube_im, voice.tube_fill)
+    for n in 0..std.num.min(pulses.len(), sum.len()) {
+        let pulse = pulses[n]
+        let rung: [f64; 8] = [0.0; 8]
+        for index in 0..8 {
+            let turned = cos[index] * re[index] - sin[index] * im[index] + pulse * drive[index]
+            im[index] = sin[index] * re[index] + cos[index] * im[index]
+            re[index] = turned
+            rung[index] = im[index] * keep[index]
+        }
+        let modes: f64 = 0.0
+        for index in 0..8 { modes += rung[index] }
+        fill += (1.0 - fill) * tube_rise
+        let turned = turns.tube_cos * tube_re - turns.tube_sin * tube_im + pulse * voice.tube_drive
+        tube_im = turns.tube_sin * tube_re + turns.tube_cos * tube_im
+        tube_re = turned
+        sum[n] += modes + tube_im * fill * tube_level
+    }
+    voice.re = re
+    voice.im = im
+    voice.tube_re = tube_re
+    voice.tube_im = tube_im
+    voice.tube_fill = fill
+}
+
+/// Flushes what has rung out and measures what still sounds.
+priv fn Voice.settle(mut voice: Voice, turns: Turns, tube_level: f64) {
+    if voice.noise_state.abs() < FLUSH { voice.noise_state = 0.0 }
+    if voice.tube_re.abs() + voice.tube_im.abs() < FLUSH {
+        voice.tube_re = 0.0
+        voice.tube_im = 0.0
+    }
+    let level = (voice.tube_re.abs() + voice.tube_im.abs()) * tube_level + voice.noise_state.abs()
+    for index in 0..MODES {
+        let magnitude = voice.re[index].abs() + voice.im[index].abs()
+        if magnitude < FLUSH {
+            voice.re[index] = 0.0
+            voice.im[index] = 0.0
+            continue
+        }
+        level += magnitude * turns.keep[index].max(FOLDED_WEIGHT)
+    }
+    voice.level = if level.is_finite() { level * OUTPUT_GAIN } else { 0.0 }
+    if voice.level <= SILENT && voice.contact_left == 0 {
+        voice.re = [0.0; 8]
+        voice.im = [0.0; 8]
+        voice.tube_re = 0.0
+        voice.tube_im = 0.0
+        voice.level = 0.0
+    }
+}
