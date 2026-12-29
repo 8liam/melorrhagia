@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::legacy;
+use crate::{legacy, players};
 use serde::Serialize;
 use studio_plugin::builtin::kit_goldens::PIECES;
 use studio_plugin::{
@@ -46,6 +46,9 @@ struct Case {
     /// Whether it gets `input.f32` with its channels swapped as sidechain.
     has_sidechain: bool,
     params: Vec<Setting>,
+    /// The saved state besides the parameters, as text.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    blob: String,
     events: Vec<Timed>,
 }
 
@@ -157,7 +160,20 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
         if listens {
             cases.extend(keyed(&params));
         }
-        for (name, settings, moves) in cases {
+        let id = info.id.as_str();
+        let usual = players::blob(id)?;
+        let mut cases: Vec<(Variation, String)> = cases
+            .into_iter()
+            .map(|case| (case, usual.clone()))
+            .collect();
+        for (name, values, blob) in players::cases(id, &params)? {
+            let settings = values
+                .into_iter()
+                .map(|(id, value)| Setting { id, value })
+                .collect();
+            cases.push(((name, settings, Vec::new()), blob));
+        }
+        for ((name, settings, moves), blob) in cases {
             let case = Case {
                 processor: info.id.as_str().to_owned(),
                 sample_rate: SAMPLE_RATE,
@@ -167,6 +183,7 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
                 has_input: info.kind == ProcessorKind::Effect,
                 has_sidechain: name.starts_with(KEYED),
                 params: settings,
+                blob,
                 events: merged(performance(), moves),
             };
             let output = render(&registry, &case, &input)?;
@@ -200,9 +217,11 @@ pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
             });
             continue;
         }
-        let config = ProcessorConfig::new(ProcessorId::new(id));
+        let mut config = ProcessorConfig::new(ProcessorId::new(id));
+        let (params, _) = facts_of(&registry, &config.processor)?;
+        config.state = players::speed_state(id, &params)?;
         let mut processor = registry.instantiate(&config, &setup(128))?.processor;
-        let events: Vec<Event> = chord().iter().map(|timed| event(timed, 0)).collect();
+        let events: Vec<Event> = strikes(id).iter().map(|timed| event(timed, 0)).collect();
         print_fastest(id, || {
             processor.reset();
             black_box(play(processor.as_mut(), &input, false, 128, &events, 0.0));
@@ -372,18 +391,27 @@ fn performance() -> Vec<Timed> {
     ]
 }
 
-/// What the speed runs hold for their whole length.
-fn chord() -> Vec<Timed> {
-    [48, 55, 60, 64]
-        .map(|key| Timed {
-            at: 0,
+/// The notes of a speed run: four that are held, or four that are let go and struck again.
+fn strikes(id: &str) -> Vec<Timed> {
+    let players::Strikes { keys, every } = players::strikes(id);
+    let mut notes = Vec::new();
+    for at in (0..SPEED_FRAMES).step_by(every.unwrap_or(SPEED_FRAMES)) {
+        if at > 0 {
+            notes.extend(keys.map(|key| Timed {
+                at,
+                play: Play::Off { key },
+            }));
+        }
+        notes.extend(keys.map(|key| Timed {
+            at,
             play: Play::On {
                 key,
                 velocity: 0.8,
                 fine_pitch: 0.0,
             },
-        })
-        .into()
+        }));
+    }
+    notes
 }
 
 fn merged(mut events: Vec<Timed>, moves: Vec<Timed>) -> Vec<Timed> {
@@ -406,6 +434,7 @@ fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<
             .state
             .set_param(ParamId(setting.id), Some(setting.value));
     }
+    config.state.blob.0 = case.blob.clone().into_bytes();
     let mut instance = registry.instantiate(&config, &setup(case.block_frames))?;
     let silence = [vec![0.0; case.frames], vec![0.0; case.frames]];
     let input = if case.has_input { input } else { &silence };
