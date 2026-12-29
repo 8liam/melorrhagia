@@ -193,6 +193,17 @@ impl Stage {
         self.settle();
     }
 
+    /// Drags from one place to another and keeps the button down.
+    pub(super) fn hold(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+        let modifiers = Modifiers::default();
+        self.cx.simulate_mouse_move(from, None, modifiers);
+        self.cx
+            .simulate_mouse_down(from, MouseButton::Left, modifiers);
+        self.cx
+            .simulate_mouse_move(to, MouseButton::Left, modifiers);
+        self.settle();
+    }
+
     pub(super) fn double_click(&mut self, at: Point<Pixels>) {
         self.click(at);
         self.cx.simulate_event(MouseDownEvent {
