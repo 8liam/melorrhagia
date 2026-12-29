@@ -1,0 +1,348 @@
+/// Checks a text against the description of a type the way serde and serde_json do in Rust: the
+/// same texts pass, and a refused one gives the same message at the same place.
+///
+/// serde reads a tagged or untagged enum in two steps. It keeps the whole value in memory, so that
+/// an error in the syntax comes first, and then reads the parts from memory, where they have no
+/// place in the text any more. Such an error gets the place where the next value around it ends.
+namespace serde
+
+/// Reads a text and writes what it means: without unknown fields, and with every struct as an
+/// object, which Rust also accepts as a list.
+struct Exact {
+    t: Tokens
+    out: Writer
+    /// Whether the value at the cursor is read for the second time, "from memory".
+    buffered: bool = false
+    /// Whether the value is the rest of a list whose first item was the tag.
+    tail: bool = false
+    /// Fields of the object at the cursor that belong to a type around this one.
+    taken: Vec<str> = []
+}
+
+/// The place of a fault: by index, or none for an error in a value read from memory at the top.
+priv fn error_of(src: [u8], fault: Fault) -> Error {
+    let .Some(at) = fault.at else { return Error { line: 0, column: 0, message: fault.message.clone() } }
+    let line: u64 = 1
+    let line_start: u64 = 0
+    for i in 0..at {
+        if src[i] == '\n' {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    Error { line, column: at - line_start, message: fault.message.clone() }
+}
+
+/// `src` as serde would understand it for the type described by `shape`.
+pub fn exact_text(b: Book, shape: Shape, src: [u8]) -> Vec<u8> fails { Error } {
+    let x = Exact { t: Tokens { src: src.to_vec() }, out: Writer.new(.Compact) }
+    let got: Result<(), Fault> = try x.whole(b, shape)
+    if got is .Err(fault) { fail error_of(src, fault) }
+    let Exact { out, .. } = move x
+    Writer.into_bytes(move out)
+}
+
+/// Reads one value that fills `src`, and fails with the message Rust's serde_json gives.
+pub fn decode_exact<T: Json>(src: [u8]) -> T fails { Error } {
+    let b = Book.new()
+    let shape = Json.shape<T>(mut b)
+    decode_by(b, shape, src)?
+}
+
+/// Like `decode_exact`, for a caller that keeps the description of `T`.
+pub fn decode_by<T: Json>(b: Book, shape: Shape, src: [u8]) -> T fails { Error } {
+    let r = Reader.like_rust(exact_text(b, shape, src)?)
+    let value: T = Json.read(mut r)?
+    r.finish()?
+    value
+}
+
+fn Exact.whole(mut x: Exact, b: Book, shape: Shape) fails { Fault } {
+    x.read(b, shape)?
+    if x.t.peek().is_some() { fail x.t.next(TRAILING_CHARACTERS) }
+}
+
+/// Gives a fault the place the cursor is at, unless it has one or the value is read from memory.
+fn Exact.settle(x: Exact, move fault: Fault) -> Fault {
+    if x.buffered || fault.at.is_some() { return fault }
+    x.t.here(fault.message)
+}
+
+/// Settles a fault inside a list or object. serde_json looks for the closing bracket even then, so
+/// the place lies behind it when it comes next.
+fn Exact.settle_inside(mut x: Exact, move fault: Fault, list: bool) -> Fault {
+    if x.buffered { return fault }
+    let end: Result<(), Fault> = if list { try x.t.end_list() } else { try x.t.end_object() }
+    // The first fault is the one to tell, whether the bracket came or not.
+    match end { .Ok(_) => {}, .Err(_) => {} }
+    x.settle(move fault)
+}
+
+fn Exact.enter(mut x: Exact) fails { Fault } {
+    if x.buffered { x.t.at += 1 } else { x.t.enter()? }
+}
+
+fn Exact.leave_object(mut x: Exact) fails { Fault } {
+    if !x.buffered { x.t.left += 1 }
+    x.t.end_object()?
+}
+
+/// Opens the list at the cursor and answers whether an item was read already.
+fn Exact.enter_list(mut x: Exact) -> bool fails { Fault } {
+    if x.tail {
+        x.tail = false
+        return true
+    }
+    x.enter()?
+    false
+}
+
+/// Closes a list after `count` items, which must be all.
+fn Exact.leave_list(mut x: Exact, count: u64, mut started: bool) fails { Fault } {
+    if !x.buffered {
+        x.t.left += 1
+        return x.t.end_list()?
+    }
+    let more: u64 = 0
+    while x.t.next_item(mut started)? {
+        x.t.value()?
+        more += 1
+    }
+    x.t.at += 1
+    if more > 0 { fail loose("invalid length ${count + more}, expected ${elements(count)} in sequence") }
+}
+
+priv fn elements(count: u64) -> str { if count == 1 { "1 element" } else { "$count elements" } }
+
+/// The first byte of the next value.
+fn Exact.first(mut x: Exact) -> u8 fails { Fault } {
+    if x.tail { return '[' }
+    let .Some(c) = x.t.peek() else { fail x.t.next(END_OF_VALUE) }
+    c
+}
+
+/// The fault of a value that is not what its type expects.
+fn Exact.mismatch(mut x: Exact, expected: str) -> Fault {
+    let found: Result<str, Fault> = try x.describe()
+    match move found {
+        .Ok(what) => x.settle(loose("invalid type: $what, expected $expected")),
+        .Err(fault) => fault,
+    }
+}
+
+/// Names the value at the cursor and reads it, unless it is a list or an object.
+fn Exact.describe(mut x: Exact) -> str fails { Fault } {
+    let c = x.first()?
+    match c {
+        'n' => {
+            x.t.word("null")?
+            "null"
+        },
+        't' => {
+            x.t.word("true")?
+            "boolean `true`"
+        },
+        'f' => {
+            x.t.word("false")?
+            "boolean `false`"
+        },
+        '"' => "string ${debug_text(x.t.string()?)}",
+        '[' => "sequence",
+        '{' => "map",
+        _ => {
+            if c != '-' && !is_digit(c) { fail x.t.next(EXPECTED_VALUE) }
+            describe_number(x.t.number()?)
+        },
+    }
+}
+
+priv fn describe_number(number: Number) -> str {
+    match number {
+        .Whole(value) => "integer `$value`",
+        .Negative(value) => "integer `$value`",
+        .Real(value) => "floating point `${std.json.encode(value)}`",
+    }
+}
+
+/// `text` in quotes, as Rust's `{:?}` writes it.
+pub fn debug_text(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        let code = c
+        match code {
+            0x22 => out.push("\\\""),
+            0x5C => out.push("\\\\"),
+            0x0A => out.push("\\n"),
+            0x0D => out.push("\\r"),
+            0x09 => out.push("\\t"),
+            0 => out.push("\\0"),
+            _ => if is_hidden(code) { out.push("\\u{${hex_text(code)}}") } else { out.push_char(c) },
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// A code point in hexadecimal digits without zeros in front.
+priv fn hex_text(code: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: u64 = 1
+    while code >> (digits * 4).to_u32() != 0 { digits += 1 }
+    out.push_hex(code.to_u64(), digits, .Lower)
+    out.into_str_lossy()
+}
+
+/// Whether a character has no shape of its own. Rust knows some more, in rare scripts.
+priv fn is_hidden(code: u32) -> bool {
+    code < 0x20 || (code >= 0x7F && code < 0xA0) || code == 0xAD || (code >= 0x300 && code < 0x370)
+        || (code >= 0x200B && code <= 0x200F) || (code >= 0x2028 && code <= 0x202E)
+        || (code >= 0x2060 && code <= 0x206F) || (code >= 0xE000 && code <= 0xF8FF)
+        || (code >= 0xFE00 && code <= 0xFE0F) || code == 0xFEFF
+}
+
+/// Copies the text from `start` up to the cursor.
+fn Exact.keep(mut x: Exact, start: u64) {
+    x.out.raw(x.t.src[start..x.t.at])
+}
+
+/// Reads the value at the cursor.
+fn Exact.read(mut x: Exact, b: Book, shape: Shape) fails { Fault } {
+    match b.node(shape) {
+        .Any => {
+            let _ = x.first()?
+            let start = x.t.at
+            x.t.value()?
+            x.keep(start)
+        },
+        .Bool => {
+            let c = x.first()?
+            if c != 't' && c != 'f' { fail x.mismatch("a boolean") }
+            let start = x.t.at
+            x.t.word(if c == 't' { "true" } else { "false" })?
+            x.keep(start)
+        },
+        .Text { what, check } => x.text(what, check)?,
+        .Whole { kind } => x.whole_number(kind)?,
+        .Real { kind } => {
+            let c = x.first()?
+            if c != '-' && !is_digit(c) { fail x.mismatch(kind) }
+            let start = x.t.at
+            let _ = x.t.number()?
+            x.keep(start)
+        },
+        .Optional { inner } => {
+            if !x.tail && x.t.peek() == .Some('n') {
+                x.t.word("null")?
+                x.out.token("null")
+                return
+            }
+            x.read(b, inner)?
+        },
+        .List { item } => x.list(b, item)?,
+        .Array { item, len } => {
+            let items = [item for _ in 0..len]
+            x.tuple(b, items, "an array of length $len")?
+        },
+        .Tuple { items } => x.tuple(b, items, "a tuple of size ${items.len()}")?,
+        .Alias { inner, .. } => x.read(b, inner)?,
+        .Defined { def } => x.defined(b, b.defs[def])?,
+    }
+}
+
+fn Exact.text(mut x: Exact, what: str, check: Option<fn(str) -> Option<str>>) fails { Fault } {
+    if x.first()? != '"' { fail x.mismatch(what) }
+    let start = x.t.at
+    let text = x.t.string()?
+    if check is .Some(judge) {
+        if judge(text) is .Some(reason) { fail loose(reason.clone()) }
+    }
+    x.keep(start)
+}
+
+/// The smallest and largest value of a whole number type of Rust.
+priv fn bounds(kind: str) -> (i64, u64) {
+    match kind {
+        "u8" => (0, std.u8.MAX.to_u64()),
+        "u16" => (0, std.u16.MAX.to_u64()),
+        "u32" => (0, std.u32.MAX.to_u64()),
+        "i8" => (std.i8.MIN.to_i64(), std.i8.MAX.to_u64()),
+        "i16" => (std.i16.MIN.to_i64(), std.i16.MAX.to_u64()),
+        "i32" => (std.i32.MIN.to_i64(), std.i32.MAX.to_u64()),
+        "i64" => (std.i64.MIN, std.i64.MAX.to_u64()),
+        _ => (0, std.u64.MAX),
+    }
+}
+
+fn Exact.whole_number(mut x: Exact, kind: str) fails { Fault } {
+    let c = x.first()?
+    if c != '-' && !is_digit(c) { fail x.mismatch(kind) }
+    let start = x.t.at
+    let number = x.t.number()?
+    let (lowest, highest) = bounds(kind)
+    let fits = match number {
+        .Whole(value) => value <= highest,
+        .Negative(value) => value >= lowest,
+        .Real(_) => fail x.settle(loose("invalid type: ${describe_number(number)}, expected $kind")),
+    }
+    if !fits { fail x.settle(loose("invalid value: ${describe_number(number)}, expected $kind")) }
+    x.keep(start)
+}
+
+fn Exact.list(mut x: Exact, b: Book, item: Shape) fails { Fault } {
+    if x.first()? != '[' { fail x.mismatch("a sequence") }
+    let started = x.enter_list()?
+    x.out.open_list()
+    let count: u64 = 0
+    let got: Result<(), Fault> = try x.list_items(b, item, mut started, mut count)
+    if move got is .Err(fault) { fail x.settle_inside(move fault, true) }
+    x.leave_list(count, mut started)?
+    x.out.close_list()
+}
+
+fn Exact.list_items(
+    mut x: Exact,
+    b: Book,
+    item: Shape,
+    mut started: bool,
+    mut count: u64,
+) fails { Fault } {
+    while x.t.next_item(mut started)? {
+        x.out.item()
+        x.read(b, item)?
+        count += 1
+    }
+}
+
+fn Exact.tuple(mut x: Exact, b: Book, items: Vec<Shape>, expected: str) fails { Fault } {
+    if x.first()? != '[' { fail x.mismatch(expected) }
+    let started = x.enter_list()?
+    x.out.open_list()
+    let got: Result<(), Fault> = try x.tuple_items(b, items, expected, mut started)
+    if move got is .Err(fault) { fail x.settle_inside(move fault, true) }
+    x.leave_list(items.len(), mut started)?
+    x.out.close_list()
+}
+
+fn Exact.tuple_items(
+    mut x: Exact,
+    b: Book,
+    items: Vec<Shape>,
+    expected: str,
+    mut started: bool,
+) fails { Fault } {
+    for i in 0..items.len() {
+        if !x.t.next_item(mut started)? { fail loose("invalid length $i, expected $expected") }
+        x.out.item()
+        x.read(b, items[i])?
+    }
+}
+
+fn Exact.defined(mut x: Exact, b: Book, d: Definition) fails { Fault } {
+    if !d.is_enum { return x.record(b, d.fields, d.strict, "struct ${d.ident}")? }
+    match d.tagging {
+        .External => { let _ = x.external(b, d, false)? },
+        .Internal { tag } => x.internal(b, d, tag)?,
+        .Adjacent { tag, content } => x.adjacent(b, d, tag, content)?,
+        .Untagged => x.untagged(b, d)?,
+    }
+}
