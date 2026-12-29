@@ -1,0 +1,224 @@
+/// What an editor shows, read from the project whenever it changes: rows, items sorted by start, and
+/// what is under the pointer.
+namespace editors
+
+/// An automation envelope of the pattern on a setting of the channel of the piano roll.
+@derive(Eq)
+pub struct LaneEnvelope {
+    pub id: core.AutomationId
+    pub param: core.ChannelAutomation
+    pub points: Vec<core.AutomationPoint>
+}
+
+pub struct Model {
+    pub items: Vec<Item> = []
+    pub spans: Spans = Spans {}
+    /// The later passes of a looped channel in the piano roll: copies of its notes that play but
+    /// cannot be edited, sorted by start.
+    pub repeats: Vec<Item> = []
+    pub repeat_spans: Spans = Spans {}
+    /// How often the channel of the piano roll repeats in the pattern.
+    pub lane_loop: Option<core.Tick> = .None
+    /// The notes of the other channels of the pattern, sorted by start, with the channel of each.
+    pub ghosts: Vec<Item> = []
+    pub ghost_spans: Spans = Spans {}
+    pub ghost_channels: Vec<core.ChannelId> = []
+    /// The top of each row and the bottom of the last.
+    pub rows: Vec<f32> = [0.0]
+    pub tracks: Vec<core.PlaylistTrackId> = []
+    pub signature: core.TimeSignature = core.TimeSignature { numerator: 4, denominator: 4 }
+    /// Bars of the timeline. Markers change them in the playlist.
+    pub meter: Meter = Meter.constant(core.TimeSignature { numerator: 4, denominator: 4 })
+    /// Song ticks to seconds. Only the playlist reads it.
+    pub tempo: core.TempoMap = core.TempoMap.constant(core.Bpm { raw: 120.0 })
+    /// The audio clips next to each other, for the fades where they overlap.
+    pub neighbors: core.ClipNeighbors = core.ClipNeighbors.new([])
+    pub pattern_end: core.Tick = core.Tick.ZERO
+    /// Automation of the pattern on the channel, one for each setting, for the event lane.
+    pub envelopes: Vec<LaneEnvelope> = []
+}
+
+fn Model.read(kind: Kind, settings: Settings, s: state.Studio) -> Model needs { std.Log } {
+    if kind is .Playlist { Model.playlist(s) } else { Model.piano(settings, s) }
+}
+
+priv fn track_height(height: core.TrackHeight) -> f32 {
+    match height {
+        .Small => TRACK_HEIGHT_SMALL
+        .Normal => TRACK_HEIGHT_NORMAL
+        .Large => TRACK_HEIGHT_LARGE
+    }
+}
+
+priv fn Model.playlist(s: state.Studio) -> Model needs { std.Log } {
+    let project = s.project()
+    let count = project.playlist.tracks.len()
+    let rows: Vec<f32> = Vec.with_capacity<f32>(count + 1)
+    rows.push(0.0)
+    let of_track: Map<core.PlaylistTrackId, u64> = Map.with_capacity<core.PlaylistTrackId, u64>(count)
+    let y: f32 = 0.0
+    for row in 0..count {
+        y += track_height(project.playlist.tracks[row].height)
+        rows.push(y)
+        of_track.insert(project.playlist.tracks[row].id, row)
+    }
+    let items: Vec<Item> = Vec.with_capacity<Item>(project.playlist.clips.len())
+    for clip in project.playlist.clips {
+        if of_track.lookup(clip.track) is .Some(row) { items.push(.Clip(clip, row)) }
+    }
+    let spans = Spans.new(items)
+    Model {
+        items: move items, spans: move spans, rows: move rows, tracks: [track.id for track in project.playlist.tracks]
+        signature: project.time_signature, meter: Meter.new(project.time_signature, project.playlist.markers)
+        tempo: s.tempo_map(), neighbors: core.ClipNeighbors.new(project.playlist.clips)
+    }
+}
+
+priv fn Model.piano(settings: Settings, s: state.Studio) -> Model {
+    let project = s.project()
+    let model = Model {
+        rows: [row.to_f32() * PIANO_ROW_HEIGHT for row in 0..MAX_KEY.to_u64() + 2], signature: project.time_signature
+        meter: Meter.constant(project.time_signature), lane_loop: lane_loop(settings, project)
+    }
+    let .Some(pattern) = project.pattern(settings.pattern) else { return move model }
+    model.pattern_end = pattern.length_ticks(project.time_signature)
+    let ghosts: Vec<(core.Tick, u64, u64)> = []
+    for i in 0..pattern.lanes.len() {
+        let channel = pattern.lanes[i].channel
+        if settings.channel == .Some(channel) {
+            model.items = [.Note(note.clone()) for note in pattern.lanes[i].notes]
+        } else if !s.workspace.ghost_notes.hidden.contains(channel) {
+            for at in 0..pattern.lanes[i].notes.len() { ghosts.push((pattern.lanes[i].notes[at].start, i, at)) }
+        }
+    }
+    ghosts.sort_by_key { entry => entry }
+    for entry in ghosts {
+        let (_, lane, at) = entry
+        model.ghosts.push(.Note(pattern.lanes[lane].notes[at].clone()))
+        model.ghost_channels.push(pattern.lanes[lane].channel)
+    }
+    if settings.channel is .Some(channel) { model.envelopes = lane_envelopes(project, settings.pattern, channel) }
+    model.spans = Spans.new(model.items)
+    model.ghost_spans = Spans.new(model.ghosts)
+    model.repeats = repeats(model.items, model.lane_loop, model.pattern_end)
+    model.repeat_spans = Spans.new(model.repeats)
+    move model
+}
+
+/// How often the notes of the channel of the piano roll repeat in the pattern.
+fn lane_loop(settings: Settings, project: core.Project) -> Option<core.Tick> {
+    core.channel_loop(project.channel(settings.channel?)?, project.pattern(settings.pattern)?.length_ticks(project.time_signature))
+}
+
+/// The first envelope of `pattern` for each setting of `channel`.
+priv fn lane_envelopes(project: core.Project, pattern: core.PatternId, channel: core.ChannelId) -> Vec<LaneEnvelope> {
+    let found: Vec<LaneEnvelope> = []
+    for automation in project.automation {
+        let .Channel { channel: owner, param } = automation.target else { continue }
+        if automation.pattern != .Some(pattern) || owner != channel { continue }
+        if (found.view_of().any { envelope => envelope.param == param }) { continue }
+        found.push(LaneEnvelope { id: automation.id, param, points: automation.points.clone() })
+    }
+    move found
+}
+
+/// The passes after the first of a lane that loops at `every`. They keep the ids of their notes.
+priv fn repeats(items: [Item], every: Option<core.Tick>, length: core.Tick) -> Vec<Item> {
+    let passes: Vec<Item> = []
+    if every is .None { return move passes }
+    for item in items {
+        if item.muted() { continue }
+        let starts = core.loop_starts(item.start(), every, length)
+        for i in 1..starts.len() { passes.push(item.with_time(starts[i], item.length())) }
+    }
+    passes.sort_by_key { item => item.start() }
+    move passes
+}
+
+pub fn Model.row_count(m: Model) -> u64 { m.rows.len().saturating_sub(1) }
+
+pub fn Model.row_at(m: Model, y: f32) -> Option<u64> {
+    if y < 0.0 { return .None }
+    let row = m.rows.view_of().partition_point { edge => edge <= y }.saturating_sub(1)
+    if row < m.row_count() { .Some(row) } else { .None }
+}
+
+/// The rows of which something shows in `height` points.
+pub fn Model.visible_rows(m: Model, view: Viewport, height: f32) -> Places {
+    let first = m.rows.view_of().partition_point { edge => edge <= view.scroll_y }.saturating_sub(1)
+    let end = m.rows.view_of().partition_point { edge => edge < view.scroll_y + height }
+    Places { start: std.num.min(first, m.row_count()), end: std.num.min(end, m.row_count()) }
+}
+
+/// Height of all rows.
+pub fn Model.content_height(m: Model) -> f32 { if m.rows.is_empty() { 0.0 } else { m.rows[m.rows.len() - 1] } }
+
+pub fn Model.max_scroll(m: Model, layout: Layout) -> f32 { std.f32.max(m.content_height() - layout.grid().h, 0.0) }
+
+pub fn Model.row_top(m: Model, row: u64, view: Viewport, grid: ui.Rect) -> f32 { grid.y + m.rows[row] - view.scroll_y }
+
+pub fn Model.row_height(m: Model, row: u64) -> f32 { m.rows[row + 1] - m.rows[row] }
+
+/// Where an item is drawn. A clip lines up with the chip of its track. A note keeps clear of the line
+/// at the bottom of its row and of the one above.
+pub fn Model.item_bounds(m: Model, item: Item, layout: Layout, view: Viewport) -> ui.Rect {
+    let grid = layout.grid()
+    let left = view.x(item.start())
+    let width = std.f32.max(view.x(item.end()) - left, ITEM_MIN_WIDTH)
+    let row = item.row()
+    let above: f32 = if item is .Clip(_, _) { 0.0 } else { NOTE_ROW_GAP }
+    let below: f32 = if item is .Clip(_, _) { TRACK_GAP } else { NOTE_ROW_GAP + LINE }
+    ui.Rect.new(
+        grid.x + left, m.row_top(row, view, grid) + above, width, std.f32.max(m.row_height(row) - above - below, LINE)
+    )
+}
+
+/// The place of the topmost item of `items` under `at`.
+priv fn Model.topmost(m: Model, items: [Item], spans: Spans, at: [f32; 2], layout: Layout, view: Viewport) -> Option<u64> {
+    let grid = layout.grid()
+    if !holds(grid, at) { return .None }
+    let x = at[0] - grid.x
+    let near = Ticks { start: view.at_x(x - ITEM_MIN_WIDTH), end: view.at_x(x + ITEM_MIN_WIDTH).saturating_add(core.Tick { raw: 1 }) }
+    let places = spans.candidates(items, near)
+    let next = places.end
+    while next > places.start {
+        next -= 1
+        if holds(m.item_bounds(items[next], layout, view), at) { return .Some(next) }
+    }
+    .None
+}
+
+/// The place in `items` of what is under `at`.
+pub fn Model.hit(m: Model, at: [f32; 2], layout: Layout, view: Viewport) -> Option<u64> {
+    m.topmost(m.items, m.spans, at, layout, view)
+}
+
+/// The channel of the ghost note under `at`.
+pub fn Model.ghost_hit(m: Model, at: [f32; 2], layout: Layout, view: Viewport) -> Option<core.ChannelId> {
+    .Some(m.ghost_channels[m.topmost(m.ghosts, m.ghost_spans, at, layout, view)?])
+}
+
+/// The item with this id.
+pub fn Model.item(m: Model, id: u64) -> Option<Item> {
+    for item in m.items { if item.id() == id { return .Some(item.clone()) } }
+    .None
+}
+
+/// `item` on another row. None when there is no such row.
+pub fn Model.move_row(m: Model, item: Item, row: u64) -> Option<Item> {
+    match item {
+        .Note(note) => if row <= MAX_KEY.to_u64() { .Some(.Note(with_key(note, MAX_KEY - row.to_u8()))) } else { .None }
+        .Clip(clip, _) => if row < m.tracks.len() { .Some(.Clip(core.Clip { track: m.tracks[row], ..clip }, row)) } else { .None }
+    }
+}
+
+/// Whether `at` is inside `area`.
+pub fn holds(area: ui.Rect, at: [f32; 2]) -> bool {
+    at[0] >= area.x && at[1] >= area.y && at[0] < area.right() && at[1] < area.bottom()
+}
+
+/// Whether a piano roll read again shows what `other` shows.
+fn Model.shows_same(m: Model, other: Model) -> bool {
+    m.pattern_end == other.pattern_end && m.lane_loop == other.lane_loop && m.signature == other.signature
+        && m.items == other.items && m.ghosts == other.ghosts && m.envelopes == other.envelopes
+}

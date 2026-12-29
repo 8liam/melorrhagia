@@ -1,0 +1,277 @@
+/// What a press on the canvas does: it finds what is under the pointer and starts a drag, opens a menu or
+/// carries out a command.
+namespace editors
+
+/// A press or a move with the keys held.
+@derive(Copy)
+struct Pointer { at: [f32; 2], mods: ui.Mods, button: ui.Button = .Left, clicks: u32 = 1 }
+
+fn Editor.content_tick(e: Editor, x: f32) -> core.Tick { e.viewport.at_x(x - e.layout().grid().x) }
+
+/// The tick under `x` on the grid. `free` leaves it where it is.
+fn Editor.snapped(e: Editor, x: f32, free: bool, round: core.SnapRound) -> core.Tick {
+    e.model.meter.snap(e.content_tick(x), if free { .None } else { e.snap() }, round)
+}
+
+fn Editor.row_at(e: Editor, y: f32) -> Option<u64> { e.model.row_at(y - e.layout().grid().y + e.viewport.scroll_y) }
+
+/// The row under `y`, or the outer one next to it.
+fn Editor.nearest_row(e: Editor, y: f32) -> u64 {
+    if e.row_at(y) is .Some(row) { return row }
+    if y < e.layout().grid().y { 0 } else { e.model.row_count().saturating_sub(1) }
+}
+
+/// The tick of the pattern under `x` in a pattern clip.
+priv fn Editor.pattern_tick(e: Editor, clip: core.Clip, x: f32, s: state.Studio) -> Option<core.Tick> {
+    let .Pattern { pattern, offset } = clip.source else { return .None }
+    let length = s.project().pattern(pattern)?.length_ticks(s.project().time_signature)
+    let inside = e.content_tick(x).saturating_sub(clip.start)
+    .Some(core.Tick { raw: (inside.raw + offset.raw) % std.num.max(length.raw, 1) })
+}
+
+/// What Draw and Paint add at a place. None where nothing can be.
+fn Editor.new_item(e: Editor, start: core.Tick, row: u64, s: state.Studio) -> Option<Item> {
+    match e.kind {
+        .PianoRoll => {
+            if s.project().channel(e.settings.channel?) is .None || s.project().pattern(e.settings.pattern) is .None { return .None }
+            .Some(.Note(core.Note {
+                id: core.NoteId { raw: 0 }, start, length: std.num.max(e.last_length, core.Tick { raw: 1 })
+                key: e.piano.place_key(MAX_KEY - row.to_u8()), velocity: VELOCITY_DEFAULT, pan: 0.0, muted: false
+                expr: e.piano.new_expression()
+            }))
+        }
+        .Playlist => {
+            let (length, source) = e.place_source(s)?
+            if row >= e.model.tracks.len() { return .None }
+            .Some(.Clip(core.Clip {
+                id: core.ClipId { raw: 0 }, track: e.model.tracks[row], start, length, source, muted: false
+            }, row))
+        }
+    }
+}
+
+/// Starts a drag.
+fn Editor.begin(mut e: Editor, p: Pointer, move mode: Mode) {
+    e.gesture = .Some(Gesture { button: p.button, origin: p.at, last: p.at, mode: move mode })
+}
+
+/// A button went down on the canvas.
+fn Editor.press(mut e: Editor, p: Pointer, mut s: state.Studio, mut touch: bloodkit.Touch, box: ui.Rect) {
+    e.properties = .None
+    e.preview = Preview {}
+    e.redraw()
+    if p.button is .Middle { return e.begin(p, .Pan) }
+    let left = p.button is .Left
+    if left && e.press_frame(p) { return }
+    let layout = e.layout()
+    let grid = layout.grid()
+    if p.at[1] < grid.y {
+        if p.at[0] < grid.x || (e.kind is .Playlist && e.press_ruler(p, mut s, mut touch, box)) { return }
+        if left { s.send(.SetPosition(e.snapped(p.at[0], p.mods.opt, .Floor))) }
+        return
+    }
+    if p.at[0] < grid.x && p.at[1] < grid.bottom() { return e.press_side(p, mut s, mut touch, box) }
+    if e.velocity && holds(layout.event_lane(), p.at) { return e.press_lane(p, s) }
+    if holds(grid, p.at) { e.press_grid(p, mut s, mut touch, box) }
+}
+
+/// Opens the menu of something on the canvas at the pointer.
+priv fn Editor.open_menu(mut e: Editor, mut touch: bloodkit.Touch, owner: Opened, at: [f32; 2], box: ui.Rect) {
+    e.opened = owner
+    e.menu_at = at
+    touch.menu = .Some(bloodkit.OpenMenu { id: e.id(GRID), x: box.x + at[0], y: box.y + at[1] })
+}
+
+/// Starts a drag of the divider above the event lane or of the scrollbar. False beside both.
+priv fn Editor.press_frame(mut e: Editor, p: Pointer) -> bool {
+    let layout = e.layout()
+    if e.on_divider(p.at) {
+        e.begin(p, .LaneHeight(layout.velocity))
+        return true
+    }
+    let track = layout.scrollbar()
+    if e.kind is .Playlist || !holds(track, p.at) { return false }
+    let content = e.model.content_height()
+    let .Some(thumb) = thumb(track, content, e.viewport.scroll_y) else { return true }
+    if !holds(thumb, p.at) {
+        // A press beside the thumb brings it under the pointer.
+        let jump = scroll_by(track, content, p.at[1] - (thumb.y + thumb.h / 2.0))
+        e.viewport.scroll_y = std.f32.clamp(e.viewport.scroll_y + jump, 0.0, e.model.max_scroll(layout))
+    }
+    e.begin(p, .Scroll(e.viewport.scroll_y))
+    true
+}
+
+fn Editor.on_divider(e: Editor, at: [f32; 2]) -> bool {
+    if e.layout().lane_divider() is .Some(divider) { holds(divider, at) } else { false }
+}
+
+/// A press on the ruler of the playlist or in its marker lane. Command and a drag select time, a double
+/// click clears that, and a right press opens the menu of a marker. False leaves the press to the playhead.
+priv fn Editor.press_ruler(
+    mut e: Editor, p: Pointer, mut s: state.Studio, mut touch: bloodkit.Touch, box: ui.Rect,
+) -> bool {
+    if p.button is .Right {
+        if e.marker_at(s.project().playlist.markers, p.at) is .Some(id) { e.open_menu(mut touch, .Marker(id), p.at, box) }
+        return true
+    }
+    if p.mods.cmd {
+        e.begin(p, .RulerSelect(e.snapped(p.at[0], p.mods.opt, .Nearest)))
+        return true
+    }
+    if p.clicks < 2 { return false }
+    set_loop_region(mut s, .None)
+    true
+}
+
+/// A press on the headers of the tracks or on the keyboard.
+priv fn Editor.press_side(mut e: Editor, p: Pointer, mut s: state.Studio, mut touch: bloodkit.Touch, box: ui.Rect) {
+    let .Some(row) = e.row_at(p.at[1]) else { return }
+    if e.kind is .PianoRoll {
+        if p.button is .Right { return }
+        let key = MAX_KEY - row.to_u8()
+        if p.mods.cmd { return e.select_key(key, p.mods.shift) }
+        let .Some(place) = e.channel_place(s) else { return }
+        e.stop_audition(mut s)
+        e.audition = .Some((place.to_u32(), key))
+        s.send(.NoteOn { channel: place.to_u32(), key, velocity: VELOCITY_DEFAULT })
+        return
+    }
+    e.selected_row = row
+    let switched = e.on_mute_switch(p.at[0])
+    if p.button is .Left {
+        if switched { press_mute(mut s, row, p.mods) }
+        return
+    }
+    // As in FL, a right press on the switch solos, and Alt takes the whole group.
+    if switched { return solo_track(mut s, row, p.mods.opt) }
+    if row < e.model.tracks.len() { e.open_menu(mut touch, .Track(e.model.tracks[row]), p.at, box) }
+}
+
+/// Selects every note on `key`, on top of the selection with `extend`.
+priv fn Editor.select_key(mut e: Editor, key: u8, extend: bool) {
+    if !extend { e.selection.clear() }
+    for item in e.model.items { if item is .Note(note) && note.key == key { let _ = e.selection.insert(note.id.raw) } }
+}
+
+/// Selects `item` for a drag. A selection that already has it stays.
+fn Editor.grab(mut e: Editor, item: Item) {
+    if item is .Note(note) { e.last_length = std.num.max(note.length, core.Tick { raw: 1 }) }
+    if !e.selection.contains(item.id()) { e.select_only(item.id()) }
+    e.extend_groups()
+}
+
+/// The item and its edge that a left drag from `at` would resize. The menu and the handles of a clip win
+/// over it. Shift copies and Command selects instead.
+fn Editor.resize_target(e: Editor, at: [f32; 2], mods: ui.Mods) -> Option<(Item, ResizeEdge)> {
+    let resizes = match e.settings.tool { .Draw | .Paint => true, .Slip => e.kind is .PianoRoll, _ => false }
+    if !resizes || mods.shift || mods.cmd { return .None }
+    let layout = e.layout()
+    let item = e.model.items[e.model.hit(at, layout, e.viewport)?].clone()
+    if e.on_clip_menu(item, at) || e.on_fade(item, at) is .Some(_) || e.on_gain(item, at) { return .None }
+    let edge = edge_at(e.model.item_bounds(item, layout, e.viewport), at[0])?
+    .Some((item, edge))
+}
+
+/// A press on the grid.
+priv fn Editor.press_grid(mut e: Editor, p: Pointer, mut s: state.Studio, mut touch: bloodkit.Touch, box: ui.Rect) {
+    let layout = e.layout()
+    let hit: Option<Item> = if e.model.hit(p.at, layout, e.viewport) is .Some(place) { .Some(e.model.items[place].clone()) } else { .None }
+    if p.button is .Right && p.clicks >= 2 && e.kind is .PianoRoll && hit is .None && e.settings.ghosts {
+        if e.model.ghost_hit(p.at, layout, e.viewport) is .Some(channel) { return s.select_channel(channel) }
+    }
+    if p.button is .Left && hit is .Some(item) && e.press_item(p, item, mut s, mut touch, box) { return }
+    let resize: Option<(Item, ResizeEdge)> = if p.button is .Left { e.resize_target(p.at, p.mods) } else { .None }
+    if resize is .Some((item, edge)) {
+        e.grab(item)
+        e.begin(p, .Resize { anchor: item, originals: e.selected(), edge })
+    } else if p.mods.cmd && p.button is .Left {
+        e.begin_select(p, hit)
+    } else if !e.begin_tool(p, e.tool_for(p, hit), hit, s) { return }
+    e.drag(p.at, p.mods, s)
+}
+
+/// The parts of an item that do something of their own, and double clicks. False when it was neither.
+priv fn Editor.press_item(
+    mut e: Editor, p: Pointer, item: Item, mut s: state.Studio, mut touch: bloodkit.Touch, box: ui.Rect,
+) -> bool {
+    if !p.mods.cmd {
+        if e.on_clip_menu(item, p.at) {
+            e.open_menu(mut touch, .Clip(core.ClipId { raw: item.id() }), p.at, box)
+            return true
+        }
+        if e.on_fade(item, p.at) is .Some(edge) {
+            e.select_only(item.id())
+            e.begin(p, .Fade { item: item.clone(), edge })
+            return true
+        }
+        if e.on_gain(item, p.at) && item is .Clip(clip, row) {
+            if p.clicks >= 2 {
+                e.replace_changed(mut s, CHANGE_GAIN, item, [.Clip(gain_reset(clip), row)])
+                return true
+            }
+            e.select_only(item.id())
+            e.begin(p, .Gain(item.clone()))
+            return true
+        }
+    }
+    if p.clicks < 2 { return false }
+    // As in FL, a pattern clip opens its pattern and Alt picks the other editor. The title bar of an
+    // audio clip opens the settings of its channel. Everything else opens its properties.
+    if e.title_bar_channel(item, p.at) is .Some(channel) {
+        s.open_channel_settings(channel)
+    } else if item is .Clip(clip, _) && clip.source is .Pattern { pattern, .. } {
+        let at = e.pattern_tick(clip, p.at[0], s)
+        let _ = s.edit_pattern(pattern, p.mods.opt, at)
+    } else {
+        e.open_target(.Item(item.clone()), p.at, s)
+    }
+    true
+}
+
+/// The tool of a press: the right button deletes, and Alt slips an audio clip without another tool.
+priv fn Editor.tool_for(e: Editor, p: Pointer, hit: Option<Item>) -> state.EditTool {
+    if p.button is .Right { return .Delete }
+    let tool = e.settings.tool
+    // The piano roll has no slip, so the shared tool draws there.
+    if e.kind is .PianoRoll { return if tool is .Slip { .Draw } else { tool } }
+    if !(tool is .Draw) || !p.mods.opt || p.mods.shift { return tool }
+    if hit is .Some(.Clip(clip, _)) && clip.source.is_audio() { .Slip } else { tool }
+}
+
+priv fn Editor.begin_select(mut e: Editor, p: Pointer, hit: Option<Item>) {
+    let base = if p.mods.shift { e.selection.clone() } else { Set.new<u64>() }
+    e.begin(p, .Select { base: move base, hit: if hit is .Some(item) { .Some(item.id()) } else { .None } })
+}
+
+/// Starts the drag of a tool. False when the press did all there was to do.
+priv fn Editor.begin_tool(mut e: Editor, p: Pointer, tool: state.EditTool, hit: Option<Item>, s: state.Studio) -> bool {
+    match tool {
+        .Select => e.begin_select(p, hit)
+        .Delete | .Mute | .Paint => e.begin(p, .Brush(tool))
+        .Slice => e.begin(p, .Slice)
+        .Zoom => e.begin(p, .Zoom)
+        .Slip => {
+            let .Some(item) = hit else {
+                e.selection.clear()
+                return false
+            }
+            e.select_only(item.id())
+            e.begin(p, .Slip(item.clone()))
+        }
+        .Draw => if hit is .Some(item) {
+            e.grab(item)
+            e.begin(p, .Move { anchor: item.clone(), originals: e.selected(), clone: p.mods.shift, new: false })
+        } else {
+            let row = e.row_at(p.at[1]) ?? return false
+            let .Some(anchor) = e.new_item(e.snapped(p.at[0], p.mods.opt, .Floor), row, s) else { return false }
+            e.selection.clear()
+            let originals: Vec<Item> = [anchor.clone()]
+            if anchor is .Note(root) && e.piano.chord is .Some(chord) {
+                originals = [.Note(note.clone()) for note in stamp(root, chord)]
+            }
+            e.begin(p, .Move { anchor: move anchor, originals: move originals, clone: false, new: true })
+        }
+    }
+    true
+}

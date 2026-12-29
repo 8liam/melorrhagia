@@ -1,0 +1,190 @@
+/// What a drag shows while it lasts.
+namespace editors
+
+/// What moving the start of a clip needs, at the rate and tempo of now.
+fn content_scale(s: state.Studio) -> ContentScale {
+    let tempo = s.project().tempo
+    ContentScale { frames_per_tick: core.frames_per_tick(s.engine.sample_rate, tempo), tempo }
+}
+
+/// Whether the pointer went far enough for a drag.
+fn moved(from: [f32; 2], to: [f32; 2]) -> bool {
+    std.f32.max(std.f32.abs(to[0] - from[0]), std.f32.abs(to[1] - from[1])) >= DRAG_THRESHOLD
+}
+
+/// Hides the originals of a drag. They never change while it lasts, so once is enough.
+priv fn Preview.hide(mut p: Preview, items: [Item]) {
+    if !p.hidden.is_empty() { return }
+    for item in items { let _ = p.hidden.insert(item.id()) }
+}
+
+/// Shows `after` instead of `before`.
+priv fn Preview.show(mut p: Preview, before: u64, move after: Item) {
+    let _ = p.hidden.insert(before)
+    p.items = [after]
+}
+
+/// The pointer of the drag is at `at`.
+fn Editor.drag(mut e: Editor, at: [f32; 2], mods: ui.Mods, s: state.Studio) {
+    let .Some(gesture) = std.mem.replace(mut e.gesture, .None) else { return }
+    let (origin, last) = (gesture.origin, gesture.last)
+    let layout = e.layout()
+    let most = e.model.max_scroll(layout)
+    let offset = distance(e.content_tick(origin[0]), e.content_tick(at[0]))
+    match gesture.mode {
+        .Pan => e.viewport.pan(last[0] - at[0], last[1] - at[1], most)
+        .Move { anchor, originals, clone, new } => {
+            let rows = e.nearest_row(at[1]).to_i64() - e.nearest_row(origin[1]).to_i64()
+            let raw = shifted(anchor.start(), offset)
+            let target = if mods.opt || at[0] == origin[0] { raw } else { e.model.meter.snap(raw, e.snap(), .Nearest) }
+            e.preview.items = e.on_scale(e.translated(originals, distance(anchor.start(), target), rows), new, rows != 0)
+            if !clone && !new { e.preview.hide(originals) }
+        }
+        .Resize { anchor, originals, edge } => {
+            let delta = if at[0] == origin[0] { 0 } else { e.edge_delta(anchor, edge, offset, mods.opt) }
+            e.preview.items = e.stretched(originals, edge, delta, mods.opt, s)
+            e.preview.hide(originals)
+        }
+        .Brush(tool) => e.brush_along(tool, last, at, mods.opt, s)
+        .Select { base, hit } => e.marquee(origin, at, base, hit)
+        .Slice => e.preview.slice_x = .Some(layout.grid().x + e.viewport.x(e.snapped(at[0], mods.opt, .Nearest)))
+        .Zoom => e.preview.rectangle = .Some(rectangle(origin, at))
+        .Envelope { erase, .. } => e.draw_envelope(at, erase, mods.opt)
+        .Lane(note) => {
+            e.preview.show(note.id.raw, .Note(e.piano.lane.with_value(note, lane_height_at(layout, at[1]))))
+        }
+        .Curve { note, kind, erase, span } => {
+            let edited = if !e.preview.items.is_empty() && e.preview.items[0] is .Note(drawn) { drawn.clone() } else { note.clone() }
+            if erase {
+                let from = e.content_tick(std.f32.min(at[0], last[0]) - LANE_HIT_WIDTH)
+                erase_curve(mut edited, kind, from, e.content_tick(std.f32.max(at[0], last[0]) + LANE_HIT_WIDTH))
+            } else {
+                let value = curve_at_height(kind, lane_height_at(layout, at[1]), span)
+                draw_curve(mut edited, kind, e.snapped(at[0], mods.opt, .Nearest), value)
+            }
+            e.preview.show(note.id.raw, .Note(move edited))
+        }
+        .RulerSelect(anchor) => {
+            e.preview.loop_region = core.LoopRegion.between(anchor, e.snapped(at[0], mods.opt, .Nearest))
+        }
+        .LaneHeight(height) => {
+            e.lane_height = std.f32.max(std.f32.min(height + origin[1] - at[1], layout.lane_limit()), VELOCITY_LANE_MIN)
+        }
+        .Scroll(from) => {
+            let by = scroll_by(layout.scrollbar(), e.model.content_height(), at[1] - origin[1])
+            e.viewport.scroll_y = std.f32.clamp(from + by, 0.0, most)
+        }
+        .Slip(item) => e.preview.show(item.id(), slipped(item, offset, content_scale(s)))
+        .Fade { item, edge } => if item is .Clip(clip, row) {
+            e.preview.show(item.id(), .Clip(fade_dragged(clip, edge, offset), row))
+        }
+        .Gain(item) => if item is .Clip(clip, row) {
+            e.preview.show(item.id(), .Clip(gain_dragged(clip, origin[1] - at[1]), row))
+        }
+    }
+    gesture.last = at
+    e.gesture = .Some(move gesture)
+    e.redraw()
+}
+
+/// Notes on the keys of the scale while it is on. A new chord keeps its shape: its root lands on the
+/// scale, the rest moves along, and tones past the last key drop. Notes that change their key each
+/// land on the scale.
+priv fn Editor.on_scale(e: Editor, move items: Vec<Item>, new: bool, turned: bool) -> Vec<Item> {
+    if e.kind is .Playlist || !e.piano.snap_to_scale || items.is_empty() || (!new && !turned) { return move items }
+    let shift: i32 = if new && items[0] is .Note(root) { e.piano.place_key(root.key).to_i32() - root.key.to_i32() } else { 0 }
+    let placed: Vec<Item> = []
+    for item in items {
+        let .Note(note) = item else { continue }
+        let key = if new { note.key.to_i32() + shift } else { e.piano.place_key(note.key).to_i32() }
+        if key >= 0 && key <= MAX_KEY.to_i32() { placed.push(.Note(with_key(note, key.to_u8()))) }
+    }
+    move placed
+}
+
+/// Ticks the edge of `anchor` moves for a drag of `offset` ticks. It lands on the grid unless `free`.
+priv fn Editor.edge_delta(e: Editor, anchor: Item, edge: ResizeEdge, offset: i64, free: bool) -> i64 {
+    let from = if edge is .Start { anchor.start() } else { anchor.end() }
+    let to = e.model.meter.snap(shifted(from, offset), if free { .None } else { e.snap() }, .Nearest)
+    distance(from, to)
+}
+
+/// `items` with one edge moved, each at least a cell of the grid long.
+priv fn Editor.stretched(e: Editor, items: [Item], edge: ResizeEdge, delta: i64, free: bool, s: state.Studio) -> Vec<Item> {
+    if delta == 0 { return items.to_vec() }
+    let scale = content_scale(s)
+    let least = cell_size(if free { .None } else { e.snap() }, e.model.signature)
+    let project = s.project()
+    let changed: Vec<Item> = Vec.with_capacity<Item>(items.len)
+    for item in items {
+        changed.push(resized(item, edge, delta, least, scale) { id =>
+            if project.pattern(id) is .Some(pattern) { pattern.length_ticks(project.time_signature) } else { core.Tick { raw: 1 } }
+        })
+    }
+    move changed
+}
+
+/// Selects what the rectangle touches, or what was under the press while there is none yet.
+priv fn Editor.marquee(mut e: Editor, from: [f32; 2], to: [f32; 2], base: Set<u64>, hit: Option<u64>) {
+    e.selection = base.clone()
+    e.preview.rectangle = .None
+    if moved(from, to) {
+        let layout = e.layout()
+        let area = common(rectangle(from, to), layout.grid())
+        let ticks = Ticks { start: e.content_tick(area.x), end: e.content_tick(area.right()).saturating_add(core.Tick { raw: 1 }) }
+        let near = e.model.spans.candidates(e.model.items, ticks)
+        for i in near.start..near.end {
+            if overlap(e.model.item_bounds(e.model.items[i], layout, e.viewport), area) {
+                let _ = e.selection.insert(e.model.items[i].id())
+            }
+        }
+        e.preview.rectangle = .Some(area)
+    } else if hit is .Some(id) {
+        let _ = e.selection.insert(id)
+    }
+    e.extend_groups()
+}
+
+/// What two rectangles have in common.
+fn common(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let (x, y) = (std.f32.max(a.x, b.x), std.f32.max(a.y, b.y))
+    let (right, bottom) = (std.f32.min(a.right(), b.right()), std.f32.min(a.bottom(), b.bottom()))
+    ui.Rect.new(x, y, std.f32.max(right - x, 0.0), std.f32.max(bottom - y, 0.0))
+}
+
+/// Brushes at places between two of the pointer, so that a fast drag leaves nothing out.
+priv fn Editor.brush_along(mut e: Editor, tool: state.EditTool, from: [f32; 2], to: [f32; 2], free: bool, s: state.Studio) {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1])
+    let step = if tool is .Paint {
+        std.f64.max(e.viewport.scale * cell_size(e.snap(), e.model.signature).raw.to_f64(), 1.0).to_f32()
+    } else { BRUSH_STEP }
+    let wanted = std.f32.ceil(std.f32.max(std.f32.abs(dx), std.f32.abs(dy)) / step).to_u64()
+    let samples = std.num.clamp(wanted, 1, MAX_BRUSH_SAMPLES)
+    for i in 1..samples + 1 {
+        let share = i.to_f32() / samples.to_f32()
+        e.brush(tool, [from[0] + dx * share, from[1] + dy * share], free, s)
+    }
+}
+
+priv fn Editor.brush(mut e: Editor, tool: state.EditTool, at: [f32; 2], free: bool, s: state.Studio) {
+    let layout = e.layout()
+    if !holds(layout.grid(), at) { return }
+    if tool is .Paint {
+        let .Some(row) = e.row_at(at[1]) else { return }
+        let .Some(item) = e.new_item(e.snapped(at[0], free, .Floor), row, s) else { return }
+        if !e.is_taken(item) { e.preview.items.push(item) }
+        return
+    }
+    let .Some(place) = e.model.hit(at, layout, e.viewport) else { return }
+    let item = e.model.items[place].clone()
+    if !(e.preview.hidden.insert(item.id())) { return }
+    if tool is .Mute { e.preview.items.push(item.with_mute(!item.muted())) }
+}
+
+/// Whether another item of the row sounds at the time of `item`.
+priv fn Editor.is_taken(e: Editor, item: Item) -> bool {
+    let (start, end, row) = (item.start(), item.end(), item.row())
+    let near = e.model.spans.candidates(e.model.items, Ticks { start, end })
+    e.model.items[near.start..near.end].any { other => other.row() == row && other.end() > start && other.start() < end }
+        || e.preview.items.view_of().any { other => other.row() == row && other.end() > start && other.start() < end }
+}

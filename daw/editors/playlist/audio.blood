@@ -1,0 +1,144 @@
+/// What the menu of an audio clip changes: fade curves, stretch, pitch, gain and the tempo of the clip.
+namespace editors
+
+/// Adds `step` hundredths of a decibel to the gain, or takes it back to 0 dB.
+fn stepped_gain(gain: i16, step: Option<i16>) -> i16 {
+    let .Some(by) = step else { return 0 }
+    std.num.clamp(gain.saturating_add(by), core.CLIP_GAIN_MILLIBELS_MIN, core.CLIP_GAIN_MILLIBELS_MAX)
+}
+
+/// The tempo a sample of `seconds` was recorded at if it takes a whole number of bars: the nearest
+/// such number, and at least one.
+fn whole_bar_tempo(seconds: f64, tempo: core.Bpm, signature: core.TimeSignature) -> Option<core.Bpm> {
+    if seconds <= 0.0 { return .None }
+    let beats = core.ticks_per_bar(signature).raw.to_f64() / core.PPQ.to_f64()
+    let bars = std.f64.max(std.f64.round(seconds * tempo.raw / core.SECONDS_PER_MINUTE / beats), 1.0)
+    .Some(core.Bpm { raw: bars * beats * core.SECONDS_PER_MINUTE / seconds })
+}
+
+/// `clip` with its audio changed, scaled by as much as the audio takes more or less time, so that it
+/// keeps playing the same part.
+fn rescaled(clip: core.Clip, tempo: core.Bpm, change: |mut core.AudioClipParams| -> ()) -> core.Clip {
+    let .Some(audio) = audio_of(clip) else { return clip }
+    let before = audio.time_ratio(tempo)
+    change(mut audio)
+    let after = audio.time_ratio(tempo)
+    let length = core.Tick { raw: std.num.max(std.f64.round(clip.length.raw.to_f64() * after / before).to_u64(), 1) }
+    audio.fade_in = std.num.min(audio.fade_in, length)
+    audio.fade_out = std.num.min(audio.fade_out, length)
+    with_audio(core.Clip { length, ..clip }, audio)
+}
+
+/// `clip` after a change that needs no other knowledge than the tempo of the project.
+priv fn changed_audio(clip: core.Clip, tempo: core.Bpm, change: AudioChange) -> core.Clip {
+    match change {
+        .Stretch(factor) => rescaled(clip, tempo) { mut audio =>
+            audio.set_stretch(core.ClipStretch.from_ratio(audio.stretch_ratio(tempo) * factor))
+        }
+        .Pitch(cents) => rescaled(clip, tempo) { mut audio =>
+            let moved = audio.pitch_cents.saturating_add(cents)
+            audio.pitch_cents = std.num.clamp(moved, core.CLIP_PITCH_CENTS_MIN, core.CLIP_PITCH_CENTS_MAX)
+        }
+        .Reset => rescaled(clip, tempo) { mut audio =>
+            audio.pitch_cents = 0
+            audio.set_stretch(.Off)
+        }
+        .Varispeed => rescaled(clip, tempo) { mut audio => audio.varispeed = !audio.varispeed }
+        _ => {
+            let .Some(audio) = audio_of(clip) else { return clip }
+            match change {
+                .Curve(.In, curve) => audio.fade_in_curve = curve
+                .Curve(.Out, curve) => audio.fade_out_curve = curve
+                .Resample => audio.stretch_mode = if audio.stretch_mode is .Resample { .KeepPitch } else { .Resample }
+                .Reverse => audio.reverse = !audio.reverse
+                .Gain(step) => audio.gain_millibels = stepped_gain(audio.gain_millibels, step)
+                _ => {}
+            }
+            with_audio(clip, audio)
+        }
+    }
+}
+
+priv fn audio_label(change: AudioChange) -> str {
+    match change {
+        .Curve(_, _) => FADE
+        .Tempo(_) => CLIP_TEMPO
+        .Gain(_) => CHANGE_GAIN
+        _ => STRETCH
+    }
+}
+
+/// The clip of the model with this id and its row.
+priv fn Editor.clip_item(e: Editor, id: core.ClipId) -> Option<(core.Clip, u64)> {
+    if e.model.item(id.raw)? is .Clip(clip, row) { .Some((clip, row)) } else { .None }
+}
+
+/// Carries out an audio item of the menu of a clip.
+fn Editor.change_audio(mut e: Editor, mut s: state.Studio, id: core.ClipId, change: AudioChange) {
+    let .Some((clip, row)) = e.clip_item(id) else { return }
+    let tempo = s.project().tempo
+    match change {
+        .Tempo(act) => e.change_tempo(mut s, id, act)
+        .FitTempo => e.look_for_tempo(s, id, .Fit)
+        _ => e.edit_items(mut s, audio_label(change), .Replace, [.Clip(changed_audio(clip, tempo, change), row)])
+    }
+}
+
+priv fn Editor.change_tempo(mut e: Editor, mut s: state.Studio, id: core.ClipId, act: TempoAct) {
+    let .Some((clip, row)) = e.clip_item(id) else { return }
+    let .Some(audio) = audio_of(clip) else { return }
+    let project = s.project().tempo
+    let known = audio.source_bpm()
+    match act {
+        .Follow(follow) => {
+            if follow && known is .None { return e.look_for_tempo(s, id, .Follow) }
+            let next = rescaled(clip, project) { mut own => let _ = own.set_follow_tempo(follow) }
+            e.edit_items(mut s, CLIP_TEMPO, .Replace, [.Clip(next, row)])
+        }
+        .Detect => e.look_for_tempo(s, id, .Declare)
+        .Project => e.declare_tempo(mut s, id, project)
+        .Scale(factor) => e.declare_tempo(mut s, id, core.Bpm { raw: (known ?? project).raw * factor })
+        .Type => e.open_item(.Clip(clip, row), s)
+    }
+}
+
+/// Tells a clip the tempo it was recorded at.
+priv fn Editor.declare_tempo(mut e: Editor, mut s: state.Studio, id: core.ClipId, bpm: core.Bpm) {
+    let .Some((clip, row)) = e.clip_item(id) else { return }
+    let next = rescaled(clip, s.project().tempo) { mut own => own.set_source_bpm(bpm) }
+    e.edit_items(mut s, CLIP_TEMPO, .Replace, [.Clip(next, row)])
+}
+
+/// Asks the app to look for a beat in the sample of a clip. While the sample is not decoded the
+/// properties open instead, to type the tempo.
+priv fn Editor.look_for_tempo(mut e: Editor, s: state.Studio, id: core.ClipId, wish: TempoWish) {
+    if sample_seconds(s, id) is .Some(_) { return e.asks.push(.DetectTempo { clip: id, wish }) }
+    if wish is .Fit { return }
+    if e.model.item(id.raw) is .Some(item) { e.open_item(item, s) }
+}
+
+priv fn sample_seconds(s: state.Studio, id: core.ClipId) -> Option<f64> {
+    let facts = s.samples.facts(s.project().clip_sample(id)?)?
+    if facts.sample_rate == 0 { .None } else { .Some(facts.frames.to_f64() / facts.sample_rate.to_f64()) }
+}
+
+/// The answer to `Ask.DetectTempo`: the tempo of the beat, or none. Without a beat a clip that was to
+/// fit the tempo is taken for whole bars, and for the other wishes the properties open to type one.
+pub fn Editor.tempo_found(
+    mut e: Editor, mut s: state.Studio, id: core.ClipId, wish: TempoWish, bpm: Option<core.Bpm>,
+) {
+    // The clip may have changed or gone meanwhile.
+    let .Some((clip, row)) = e.clip_item(id) else { return }
+    let project = s.project()
+    let tempo = project.tempo
+    let found = bpm
+    if found is .None && wish is .Fit && sample_seconds(s, id) is .Some(seconds) {
+        found = whole_bar_tempo(seconds, tempo, project.time_signature)
+    }
+    let .Some(source) = found else { return if !(wish is .Fit) { e.open_item(.Clip(clip, row), s) } }
+    let next = rescaled(clip, tempo) { mut audio =>
+        if wish is .Fit { audio.set_stretch(core.ClipStretch.from_source_tempo(source)) } else { audio.set_source_bpm(source) }
+        if wish is .Follow { let _ = audio.set_follow_tempo(true) }
+    }
+    e.edit_items(mut s, if wish is .Fit { STRETCH } else { CLIP_TEMPO }, .Replace, [.Clip(next, row)])
+}

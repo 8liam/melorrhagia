@@ -101,33 +101,41 @@ pub fn Toolbar.follow(mut t: Toolbar, s: state.Studio) -> bool { .. }
 pub fn Toolbar.advance(mut t: Toolbar, s: state.Studio, now_ns: u64) -> bool { .. }
 ```
 
-`v.scope` and `cmds.scope` turn the messages of the panel into those of the app, so the panel never names the app. The app joins it in one file, with one line in each place:
+`v.scope` turns the messages of the panel into those of the app and `pass_on` does so with its commands, so the panel never names the app. The app joins it in one file, with one line in each place:
 
 ```blood
 // app/panels.blood
-pub enum Msg { .., Levels(levels.Msg) }                      // one variant
-struct Panels { .., levels: levels.Levels = levels.Levels.new() }  // one field
+pub enum Msg { .., Toolbar(toolbar.Msg) }                          // one variant
+struct Panels { .., toolbar: toolbar.Toolbar = toolbar.Toolbar.new() }  // one field
 
 // in `view`
-v.scope("levels", { move m => Msg.Levels(m) }) { mut v => p.levels.view(mut v, s, touch) }
+v.scope("toolbar", { move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v, s, touch) }
 // in `paint` and `tip`
-2 => p.levels.paint(mut b, spot, s, touch, theme)
-2 => p.levels.tip(at, s)
+1 => p.toolbar.paint(mut b, spot, s, touch, theme)
+1 => p.toolbar.tip(at, s)
 
 // `on` in app/app.blood
-.Levels(m) => cmds.scope({ move m => Msg.Levels(m) }) { mut c => a.panels.levels.on(m, mut a.studio, mut a.touch, mut c) }
+.Toolbar(m) => {
+    let own = ui.Cmds.new<toolbar.Msg>()
+    a.panels.toolbar.on(m, mut a.studio, mut a.touch, mut own)
+    pass_on(move own, mut cmds) { move m => .Toolbar(m) }
+}
 ```
 
-`told`, `follow` and `advance` get a line too, if the panel has them. The last place is the manifest of the app: `Dep { name: "levels", caps: [.Env, .Fs], allow_ffi: true }`. Without `allow_ffi: true` the tests of the panel itself are refused with "package does not declare capability `.Ffi`", because they open a window.
+`told`, `follow` and `advance` get a line too, if the panel has them. The last place is the manifest of the app: `Dep { name: "toolbar", caps: [.Env, .Fs], allow_ffi: true }`. Without `allow_ffi: true` the tests of the panel itself are refused with "package does not declare capability `.Ffi`", because they open a window.
 
-[daw/panels/levels](../daw/panels/levels/levels.blood) is the smallest complete panel. Copy it.
+[daw/panels/toolbar](../daw/panels/toolbar/toolbar.blood) is the smallest complete panel. [daw/panels/channel_rack](../daw/panels/channel_rack/rack.blood) is one with rows, menus, fields and a dialog.
+
+A panel that floats has three more functions. `header(mut v, s, touch, theme, width)` lays its part of the title bar. `keys(mut v)` declares its keys, and the app calls it before its own table while the panel is the active one, because the first binding of a key wins. `menu_view` and `menu_paint` show its open menu. The app adds a `Frame` to the stack in [floating.blood](../daw/app/floating.blood), which draws the frame, keeps the order and saves a finished drag as one undo step. `Panels.fit` tells the panel its size and the path of its fields.
+
+[daw/panels/parts](../daw/panels/parts/choices.blood) has what the menus of several panels share: automation, controllers, the lists of instruments and effects, and the badge of a crashed plugin. They are entries as data, because Blood 0.0.26 refuses a generic function that fills the menu of its caller from a block.
 
 Canvas families are numbers of the whole window, so each panel gets a hundred of them. `spot.id.family / 100` finds the panel. In `config.blood` of the panel each is written out, `const FADER: u32 = 203`, because a `match` pattern takes only a constant that is one literal. Take the next free hundred and add it to this table in the same change:
 
 | From | Panel | From | Panel |
 | --- | --- | --- | --- |
 | 100 | toolbar | 600 | mixer |
-| 200 | levels, until the rack is there | 700 | browser |
+| 200 | free | 700 | browser |
 | 300 | channel rack | 800 | performance |
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
@@ -229,8 +237,8 @@ if touch.press(e) { s.ask(.PlayStop) }
 A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
 
 - **Keys.** The app puts the table into `v.key`. The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
-- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. No menu is drawn yet.
-- **Dialogs.** The app draws a dialog last, over everything, and it is the only one that hears input. [unsaved.blood](../daw/app/unsaved.blood) is the example. A panel asks through `Command` or `News.OpenLinkDialog`. The answer is a message like any other.
+- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas.
+- **Dialogs.** The app draws a dialog last, over everything, and it is the only one that hears input. [unsaved.blood](../daw/app/unsaved.blood) is the example. A panel asks through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
 - **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app is to keep `carried: Option<state.Dragged>`, the payload, and the panel under the pointer gets it with the `Up`. The task that ports the browser adds the field.
 - **Tooltips.** Each panel answers `tip(id, s)` for its canvases. The app draws the one tip.
@@ -424,6 +432,12 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 - Arrow keys step, with Shift finely. Page Up and Page Down go further. Home resets.
 - `Turn.changed` comes with each move, `Turn.committed` once at the end. Send the value to the engine with the first and write the undo step with the second.
 
+`Control.every_button` lets the right and the middle button press too. `Event.button` says which one went down, and `touch.held_button()` which one a drag is held with. With `menu: true` the right one still opens the menu.
+
+`touch.drop_down(e)` opens a menu on any event it is given, so write `if touch.press(e) { touch.drop_down(e) }`. Menus hang from menus up to four deep, and one that is taller than the window scrolls.
+
+A list that keeps its own scroll offset uses `v.open_list` with a `ui.ListAt`, and lays only the rows that show. See `list_view` in the rack.
+
 Always call `touch.hear(e, ..)` first. It keeps hover, focus, cursor, tooltip and the open menu. Then hand the event to the one reader for its family: `turn`, `press`, `steps`, `pulled`, `panel`, `pick` or `menu_bar`. The reader is also what ends a drag, so an editor that reads `Act.Up` by itself calls `touch.press(e)` there.
 
 ## Tests
@@ -449,7 +463,7 @@ The package needs `test_caps: [.Env, .Fs, .Clock]`. `EV_SCROLL` has the way the 
 A panel of the app has no `impl ui.App`, so its test puts a small window around it, with a `Studio` and nothing else:
 
 ```blood
-struct Stand { panel: Levels, s: state.Studio, touch: bloodkit.Touch }
+struct Stand { panel: Toolbar, s: state.Studio, touch: bloodkit.Touch }
 
 impl ui.App<Msg> for Stand {
     fn draw(a: Stand, mut v: ui.View<Msg>) { a.panel.view(mut v, a.s, a.touch) }
@@ -457,7 +471,7 @@ impl ui.App<Msg> for Stand {
 }
 ```
 
-[levels_tests.blood](../daw/panels/levels/levels_tests.blood) is the one to copy. It drags a fader and asks the project and the history what happened. What the engine says is made up with `s.follow(heard, 0)`, and what a panel asked of the app is in `s.take_asked()`. Tests of several panels together, with commands and file dialogs, are in [app_tests.blood](../daw/app/app_tests.blood).
+[stand_tests.blood](../daw/panels/channel_rack/stand_tests.blood) is the one to copy. The tests beside it drag knobs and steps and ask the project and the history what happened. What the engine says is made up with `s.follow(heard, 0)`, and what a panel asked of the app is in `s.take_asked()`. Tests of several panels together, with commands and file dialogs, are in [app_tests.blood](../daw/app/app_tests.blood).
 
 Do not test colors with numbers from a picture. Compare inks from the theme, or the marks in `s.stage.brush.out`.
 
@@ -519,6 +533,8 @@ Things that cost us time.
 15. **A message with a `str` cannot be `@derive(Copy)`.** Send a number and look the text up.
 16. **`host.app` replaced from outside shows nothing** until `host.scene.invalidate()`. Messages do that by themselves.
 17. **Tooltips and timers wait for `.Tick`.** In a capture send `.Tick { now_ns }` past the 400 ms first.
+18. **A function that calls itself inside a block for a generic** makes the compiler run forever or say `bad_callback`. A menu in a menu in a menu is such a case. Write the levels out.
+19. **`v.key` below a dialog that blocks input is not heard.** The keys of a dialog belong inside its own stack.
 
 ## Accessibility
 

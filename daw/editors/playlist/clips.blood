@@ -1,0 +1,136 @@
+/// What the menu of a clip does.
+namespace editors
+
+/// Whether two clips play the same thing, wherever in it they start.
+fn same_source(a: core.ClipSource, b: core.ClipSource) -> bool {
+    match (a, b) {
+        (.Pattern { pattern: x, .. }, .Pattern { pattern: y, .. }) => x == y
+        (.Audio { channel: x, .. }, .Audio { channel: y, .. }) => x == y
+        (.Automation { automation: x, .. }, .Automation { automation: y, .. }) => x == y
+        _ => false
+    }
+}
+
+/// `clip` playing another source of the same kind from the same offset.
+fn with_source(clip: core.Clip, source: core.ClipSource) -> Option<core.Clip> {
+    let next: core.ClipSource = match (clip.source, source) {
+        (.Pattern { offset, .. }, .Pattern { pattern, .. }) => .Pattern { pattern, offset }
+        (.Audio { offset_frames, audio, .. }, .Audio { channel, .. }) => .Audio { channel, offset_frames, audio }
+        (.Automation { offset, .. }, .Automation { automation, .. }) => .Automation { automation, offset }
+        _ => return .None
+    }
+    .Some(core.Clip { source: next, ..clip })
+}
+
+/// Carries out an item of the menu of a clip.
+fn Editor.on_clip(mut e: Editor, id: core.ClipId, act: ClipAct, mut s: state.Studio) {
+    let .Some(item) = e.model.item(id.raw) else { return }
+    let .Clip(clip, row) = item else { return }
+    match act {
+        .Preview => preview_clip(mut s, clip)
+        .Edit => if clip.source is .Pattern { pattern, .. } { let _ = s.edit_pattern(pattern, false) } else { e.open_target(.Item(item), e.menu_at, s) }
+        .Source(source) => if with_source(clip, source) is .Some(next) {
+            e.edit_items(mut s, SET_SOURCE, .Replace, [.Clip(next, row)])
+        }
+        .ChannelSettings => if clip.source is .Audio { channel, .. } { s.open_channel_settings(channel) }
+        .EditAudio => {
+            let path = core.target_sample(s.project(), .Clip(id)) catch { refused => return s.set_hint("$refused") }
+            s.open_audio_editor(path, .Some(.Clip(id)))
+        }
+        .EditPitch => e.asks.push(.EditPitch(id))
+        .ConvertToMidi => e.asks.push(.ConvertToMidi(id))
+        .Audio(change) => e.change_audio(mut s, id, change)
+        .Rename => e.open_target(.Item(item), e.menu_at, s)
+        .MakeUnique => e.make_unique(mut s, [id])
+        .Chop(grid) => e.chop(mut s, id, grid)
+        .Consolidate => e.asks.push(.Consolidate(e.clips_with(id)))
+        .SelectSimilar => e.selection = e.ids() { other =>
+            if other is .Clip(own, _) { same_source(own.source, clip.source) } else { false }
+        }
+        .Delete => e.edit_items(mut s, DELETE, .Remove, [item])
+    }
+}
+
+/// Gives clips copies of what they play, as one step.
+fn Editor.make_unique(e: Editor, mut s: state.Studio, clips: [core.ClipId]) {
+    if clips.len == 0 || e.kind is .PianoRoll { return }
+    let _ = apply_planned(mut s, MAKE_UNIQUE) { mut model =>
+        .Ok(core.make_unique(mut model, clips) catch { refused => return .Err(refused) })
+    }
+}
+
+/// Frames the sample of a clip plays in a tick, and 1 for a clip without one. None while the sample
+/// is not decoded.
+priv fn clip_rate(s: state.Studio, clip: core.Clip) -> Option<f64> {
+    if !clip.source.is_audio() { return .Some(1.0) }
+    let facts = s.samples.facts(s.project().clip_sample(clip.id)?)?
+    if facts.sample_rate == 0 { return .None }
+    .Some(core.frames_per_tick(facts.sample_rate, s.project().tempo))
+}
+
+/// Cuts a clip, or the selection when it holds the clip, on every line of `grid` as one step.
+fn Editor.chop(e: Editor, mut s: state.Studio, clip: core.ClipId, grid: core.ChopGrid) {
+    let tempo = s.project().tempo
+    let every = grid.ticks(s.project().time_signature)
+    let first: Vec<core.Clip> = []
+    let rest: Vec<core.Clip> = []
+    for id in e.clips_with(clip) {
+        let .Some(own) = s.project().clip(id) else { continue }
+        let .Some(rate) = clip_rate(s, own) else { continue }
+        let pieces = core.chop_clip(own, every, rate, tempo)
+        for i in 0..pieces.len() { if i == 0 { first.push(pieces[0]) } else { rest.push(pieces[i]) } }
+    }
+    if rest.is_empty() { return }
+    for i in 0..rest.len() { rest[i].id = s.allocate<core.ClipId>() { mut model => model.allocate_clip_id() } }
+    let _ = apply_edits(mut s, CHOP_CLIP_ITEM, [.ReplaceClips { clips: first }, .AddClips { clips: rest }])
+}
+
+/// Plays a clip on its own: the part of the sample an audio clip has, or the pattern in a loop from
+/// where the clip starts in it.
+fn preview_clip(mut s: state.Studio, clip: core.Clip) {
+    let project = s.project()
+    let tempo = project.tempo
+    match clip.source {
+        .Audio { offset_frames, audio, .. } => {
+            let .Some(sample) = project.clip_sample(clip.id) else { return }
+            let .Some(facts) = s.samples.facts(sample) else { return }
+            let scale = core.frames_per_tick(facts.sample_rate, tempo)
+            let frames = core.stretched_frames(clip.length, scale, audio.time_ratio(tempo))
+            let _ = s.preview_range(sample, offset_frames, std.f64.round(frames).to_u64())
+        }
+        .Pattern { pattern, offset } => {
+            let .Some(found) = project.pattern(pattern) else { return }
+            let length = std.num.max(found.length_ticks(project.time_signature).raw, 1)
+            s.set_current_pattern(pattern)
+            s.set_mode() { mut w => w.play_mode = .Pattern }
+            s.send(.Stop)
+            s.send(.SetPosition(core.Tick { raw: offset.raw % length }))
+            s.play()
+        }
+        .Automation { .. } => {}
+    }
+}
+
+/// Length and source of a clip that Draw or Paint places. None when the source is gone.
+fn Editor.place_source(e: Editor, s: state.Studio) -> Option<(core.Tick, core.ClipSource)> {
+    let project = s.project()
+    match e.place {
+        .Pattern => {
+            let pattern = project.pattern(e.settings.pattern)?
+            .Some((pattern.length_ticks(project.time_signature), .Pattern { pattern: pattern.id, offset: core.Tick.ZERO }))
+        }
+        .Audio(channel) => {
+            let .AudioClip { sample } = project.channel(channel)?.kind else { return .None }
+            let facts = s.samples.facts(sample)?
+            if facts.sample_rate == 0 || facts.frames == 0 { return .None }
+            let length = state.audio_length(facts.frames, core.frames_per_tick(facts.sample_rate, project.tempo))
+            .Some((length, .Audio { channel, offset_frames: 0, audio: core.AudioClipParams {} }))
+        }
+        .Automation(automation) => {
+            let points = project.automation(automation)?.points
+            let last = if points.is_empty() { core.Tick.ZERO } else { points[points.len() - 1].time }
+            let length = std.num.max(last, core.ticks_per_bar(project.time_signature))
+            .Some((length, .Automation { automation, offset: core.Tick.ZERO }))
+        }
+    }
+}
