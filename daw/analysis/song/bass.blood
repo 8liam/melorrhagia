@@ -1,0 +1,153 @@
+/// Bass pitch per beat.
+namespace analysis.song
+
+/// Sixteenth steps per beat in 4/4.
+priv const STEPS_PER_BEAT: u64 = 4
+
+/// What one beat's spectrum says about the bass.
+@derive(Copy)
+struct BassReading {
+    note: u8
+    /// The fundamental over the strongest low peak, 0 to 1.
+    clarity: f32
+    /// The strongest low peak.
+    level: f32
+}
+
+/// Bass note per beat from one FFT over the later part of each beat.
+///
+/// Method: skip the first `BASS_SKIP_BEATS` of the beat so a kick's thump has decayed, take a
+/// Hann-windowed FFT of the rest (zero padded to about `BASS_FFT_SECS`), then score every MIDI note
+/// from `BASS_MIN_MIDI` to `BASS_MAX_MIDI` by its first four harmonics. A note must have its own
+/// fundamental at `BASS_FUNDAMENTAL_SHARE` of the strongest low peak, so a chord tone above the range
+/// never reads as a bass note an octave down. Beats whose strongest low peak sits `BASS_RANGE_DB`
+/// under the song's loudest bass beat read as silent.
+///
+/// Busyness counts noted beats with a low-band onset on an off-beat sixteenth at least
+/// `BASS_BUSY_RATIO` of the on-beat one.
+fn bass_line(mono: [f32], sample_rate: u32, beats: [f64], period: f64, short: ShortFrames) -> BassLine {
+    let readings = bass_readings(mono, sample_rate, beats, period)
+    let loudest = 0.0f32
+    for reading in readings {
+        if reading is .Some(found) { loudest = loudest.max(found.level) }
+    }
+    let floor = loudest * analysis.features.pow32(10.0, BASS_RANGE_DB / 20.0)
+    let notes: Vec<Option<u8>> = Vec.with_capacity(beats.len())
+    let clarity: Vec<f32> = []
+    for reading in readings {
+        let note: Option<u8> = .None
+        if reading is .Some(found) && found.level >= floor && found.level >= BASS_MIN_LEVEL {
+            note = .Some(found.note)
+            clarity.push(found.clarity)
+        }
+        notes.push(note)
+    }
+    let noted = clarity.len()
+    let busy = busy_beats(short, beats, period, notes)
+    BassLine {
+        busyness: if noted == 0 { 0.0 } else { busy.to_f32() / noted.to_f32() },
+        confidence: unit(mean(clarity) * noted.to_f32() / std.num.max(beats.len(), 1).to_f32()),
+        notes,
+    }
+}
+
+priv fn bass_readings(mono: [f32], sample_rate: u32, beats: [f64], period: f64) -> Vec<Option<BassReading>> {
+    let rate = sample_rate.to_f64()
+    let least = (BASS_FFT_SECS * rate).ceil().max(2.0).to_u64()
+    let size = 2u64
+    while size < least { size *= 2 }
+    let fft = analysis.features.RealFft.new(size)
+    let input: Vec<f32> = Vec.filled(size, 0.0)
+    let bin_hz = rate.to_f32() / size.to_f32()
+    let top_bin = (BASS_MAX_HZ * (BASS_HARMONIC_WEIGHTS.len() + 1).to_f32() / bin_hz).ceil().to_u64()
+    let magnitudes: Vec<f32> = Vec.filled(std.num.min(top_bin + 2, size / 2 + 1), 0.0)
+    let readings: Vec<Option<BassReading>> = Vec.with_capacity(beats.len())
+    for index in 0..beats.len() {
+        let (start, end) = (beats[index], beat_end(beats, index, period))
+        let from = ((start + BASS_SKIP_BEATS * (end - start)) * rate).round().max(0.0).to_u64()
+        let to = std.num.min(std.num.min((end * rate).round().max(0.0).to_u64(), mono.len()), from + size)
+        if to <= from + 1 {
+            readings.push(.None)
+            continue
+        }
+        let window_sum = weigh_beat(mono[from..to], mut input)
+        fft.run(input)
+        let scale = 2.0 / window_sum.max(analysis.features.EPSILON)
+        for bin in 0..magnitudes.len() {
+            let (re, im) = (fft.real()[bin].to_f64(), fft.imaginary()[bin].to_f64())
+            magnitudes[bin] = (re * re + im * im).sqrt().to_f32() * scale
+        }
+        readings.push(pick_note(magnitudes, bin_hz))
+    }
+    readings
+}
+
+/// Puts `segment` under a Hann window at the start of `out`, zeros behind it, and answers with the
+/// sum of the window.
+priv fn weigh_beat(segment: [f32], mut out: [f32]) -> f32 requires segment.len() > 1 && segment.len() <= out.len() {
+    let last = (segment.len() - 1).to_f32()
+    let sum = 0.0f32
+    for i in 0..segment.len() {
+        let phase = std.f32.TAU * i.to_f32() / last
+        let weight = 0.5 - 0.5 * analysis.features.cos32(phase)
+        sum += weight
+        out[i] = segment[i] * weight
+    }
+    for i in segment.len()..out.len() { out[i] = 0.0 }
+    sum
+}
+
+/// The note whose harmonics are strongest.
+priv fn pick_note(magnitudes: [f32], bin_hz: f32) -> Option<BassReading> {
+    let low_bin = (BASS_MIN_HZ / bin_hz).floor().to_u64()
+    let high_bin = std.num.min((BASS_MAX_HZ / bin_hz).ceil().to_u64(), magnitudes.len().saturating_sub(1))
+    if low_bin > high_bin { return .None }
+    let strongest = analysis.features.largest32(magnitudes[low_bin..high_bin + 1])
+    if strongest <= analysis.features.EPSILON { return .None }
+    let best: Option<(u8, f32, f32)> = .None
+    for note in BASS_MIN_MIDI..BASS_MAX_MIDI + 1 {
+        let steps = note.to_f32() - analysis.features.A4_MIDI
+        let hz = analysis.features.A4_HZ * analysis.features.pow32(2.0, steps / analysis.features.SEMITONES)
+        let fundamental = magnitude_at(magnitudes, bin_hz, hz)
+        if fundamental < BASS_FUNDAMENTAL_SHARE * strongest { continue }
+        let salience = 0.0f32
+        for harmonic in 0..BASS_HARMONIC_WEIGHTS.len() {
+            let level = magnitude_at(magnitudes, bin_hz, hz * (harmonic + 1).to_f32())
+            salience += BASS_HARMONIC_WEIGHTS[harmonic] * level
+        }
+        if best is .Some((_, other, _)) && salience <= other { continue }
+        best = .Some((note, salience, fundamental))
+    }
+    let .Some((note, _, fundamental)) = best else { return .None }
+    .Some(BassReading { note, clarity: unit(fundamental / strongest), level: strongest })
+}
+
+/// The spectrum at `hz`, on a line between its two bins.
+priv fn magnitude_at(magnitudes: [f32], bin_hz: f32, hz: f32) -> f32 {
+    let position = hz / bin_hz
+    let below = position.floor().to_u64()
+    let fraction = position - position.floor()
+    let near = if below < magnitudes.len() { magnitudes[below] } else { 0.0 }
+    let far = if below + 1 < magnitudes.len() { magnitudes[below + 1] } else { 0.0 }
+    near * (1.0 - fraction) + far * fraction
+}
+
+priv fn busy_beats(short: ShortFrames, beats: [f64], period: f64, notes: [Option<u8>]) -> u64
+    requires notes.len() == beats.len() {
+    let reference = quantile(short.low, PEAK_QUANTILE)
+    let tolerance = BEAT_CUE_TOLERANCE * period / STEPS_PER_BEAT.to_f64()
+    let count = 0u64
+    for index in 0..beats.len() {
+        if notes[index] is .None { continue }
+        let start = beats[index]
+        let step = (beat_end(beats, index, period) - start) / STEPS_PER_BEAT.to_f64()
+        let on = peak_value(short.low, short.hop_secs, start - tolerance, start + tolerance)
+        let off = 0.0f32
+        for sixteenth in 1..STEPS_PER_BEAT {
+            let time = start + step * sixteenth.to_f64()
+            off = off.max(peak_value(short.low, short.hop_secs, time - tolerance, time + tolerance))
+        }
+        if off >= BASS_BUSY_RATIO * on && off >= BASS_BUSY_FLOOR * reference { count += 1 }
+    }
+    count
+}
