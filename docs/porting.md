@@ -65,6 +65,9 @@ daw/engine/hosted     hosted plugins as `engine.Guests`
 daw/library           sample folders: scan, index, search, favorites
 daw/library/packs     installed sample packs and `pack:/` references
 daw/project           reading, checking and writing `.osp` files
+daw/project/compile   a project as the song that the engine plays
+daw/project/history   undo and redo
+daw/project/processors  keeps processors and sounds of the engine in step with a project
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface
@@ -460,6 +463,19 @@ What brought the engine from 20% behind to this:
 - Keep the end of the used part of a pool. Every loop over the voices went through all 128 slots, mostly empty ones.
 - Write a log into the snapshot of the state only when it has changed.
 
+### Opening and compiling a project
+
+`daw/parity.sh compile-speed`, the fastest of many runs, taken in turns on a busy Apple Silicon Mac. Compiling is what the UI thread does after every edit.
+
+| Project | Load, Rust ms | Blood ms | Compile, Rust µs | Blood µs |
+|---|---:|---:|---:|---:|
+| 5,000 notes in 50 patterns | 1.05 | 0.94 | 48 | 33 |
+| 4,000 audio clips, half of them stretched | 1.35 | 1.18 | 281 | 335 |
+| Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
+| `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
+
+The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. Envelopes are slower because Rust shares the points of an envelope between its clips, and here each clip gets a copy, 19 MB in this project.
+
 ## Tests
 
 Port every test one for one, with the same name as a sentence: `fn keeps_the_order()` becomes `test "keeps the order"`. A test that cannot be ported yet is named in the comment at the top of the test file, with the reason. Never write a test that passes without checking anything.
@@ -485,7 +501,8 @@ test "output never passes the threshold" {
 | `kit` | 18 pieces that families share, such as the oscillators, the crossover or the pitch detector, called without a processor around them | the same |
 | `maths` | the functions in the table above | reports only |
 | `engine` | 15 whole songs with everything the engine reports: 12 made up for one feature each, and the demos of `assets/demo`, one of them with swing. Callbacks of 700 frames | null test at or below -120 dBFS, and no heap allocation while it plays |
-| `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced | the same bytes, and the same files refused |
+| `compile` | 24 projects as the song the engine plays: the demos, all format versions, twelve after hundreds of random edits and six with every kind of clip, controller and launch slot. Rust compiles the same files | every field the same, stretched sounds within -138 dBFS, and the first ten seconds, or all of `night-drive`, within -117 dBFS, one song within -105 |
+| `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced. Those that load are compiled too | the same bytes, and the same files refused |
 | `edits` | 4,500 random edits of three projects: the inverse, the project after the edit, the project after the undo, and the message when an edit is refused | no difference |
 | `media` | decoding ten files at 44.1 and 48 kHz, four stretches, 17 edits, loudness, the pitch of a voice with its notes, edits and rendering, a search in 10,000 files, a peak file and the library lists | see below |
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
@@ -546,6 +563,8 @@ Results so far:
 | Undertow | bit equal at rest, -105.3 dBFS with everything moving, from `sin` and `tanh` |
 | Vocal Rider | -126.4 dBFS, from `log10f` and `powf` |
 | Waveshaper | bit equal |
+
+All 24 compiled songs have the same fields, and the same time in seconds at 17 places of each. Their processors are the ones both sides have. `night-drive` is opened, decoded, compiled and played by the Blood code alone, all 83 seconds of it, and stays at -117.6 dBFS. With the maths library of the demos below the stretched sounds are bit equal and the worst song goes from -105.9 to -124.9 dBFS. The other songs take the samples as Rust decoded them: the two resamplers differ by -120 dBFS, and in one sample that moves the splice of a time stretch. The tempos of these projects are whole numbers, because of the numbers of 17 digits below.
 
 All five project files come out byte for byte equal, and all 4,500 edits agree. Of the damaged copies 20 differ on purpose: a number too large for an `f32` field, such as a panel 1e300 wide. Rust reads it as infinity and saves `null`. The Blood code refuses the file. The report counts them apart.
 
@@ -791,6 +810,10 @@ The tests that touch files or devices run every time, which is most of the last 
 - A service with a default layer still has to be in `needs`, and `main` or the test still has to provide it.
 - Names of test helpers, their methods and the tests themselves are unique in the whole package.
 - A test that counts heap allocations also counts its own mock. A mock that logs events needs a fixed capacity.
+- A pattern borrows, so `match try f()` cannot move the value out. Write `let made = f() catch { .. }` and take `move made` apart.
+- `Renderer.settle_offline` stops when the queue of garbage is full, after 256 commands. To empty a full command queue, call it in turns with `collect_garbage`.
+- A parameter called `project` hides the package `project.compile`. Call it `model`.
+- `sample` and `blood profile --sample` may time out on a busy Mac. Time the steps with `std.perf.now_ns()`.
 - Blood's `rem_euclid(1.0)` gives 0.0 just under a whole turn where Rust's gives 1.0. `x - x.floor()` agrees with Rust and is faster. `dsp.part_of_turn` does it.
 - Text of a whole float differs: Blood prints `1.0` where Rust's `Display` prints `1`. Compare messages that hold numbers.
 - `blood test` prints `refused .. superseded before execution` when a source changes while it runs. Those tests did not run: start it again.

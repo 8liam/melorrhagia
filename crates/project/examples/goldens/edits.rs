@@ -16,7 +16,7 @@ use crate::random::Random;
 
 const STEPS: usize = 1500;
 /// Ids set free before every edit, for what it adds. `daw/parity` does the same.
-const FRESH_IDS: u64 = 4;
+pub const FRESH_IDS: u64 = 4;
 /// An id no project has.
 const NO_ID: u64 = 4_000_000;
 
@@ -83,7 +83,7 @@ fn project_digest(project: &Project) -> Result<String, serde_json::Error> {
 }
 
 /// The items of the list at `pointer`.
-fn items<'a>(project: &'a Value, pointer: &str) -> &'a [Value] {
+pub fn items<'a>(project: &'a Value, pointer: &str) -> &'a [Value] {
     project
         .pointer(pointer)
         .and_then(Value::as_array)
@@ -124,7 +124,7 @@ fn color(random: &mut Random) -> Value {
     json!(format!("#{:06x}", random.below(0x0100_0000)))
 }
 
-fn note(id: u64, random: &mut Random) -> Value {
+pub fn note(id: u64, random: &mut Random) -> Value {
     let mut note = json!({
         "id": id, "start": random.below(384), "length": 1 + random.below(96),
         "key": random.below(128), "velocity": random.within(0.0, 1.0),
@@ -141,7 +141,7 @@ fn note(id: u64, random: &mut Random) -> Value {
     note
 }
 
-fn target(project: &Value, random: &mut Random) -> Value {
+pub fn target(project: &Value, random: &mut Random) -> Value {
     let channel = id(items(project, "/channels"), random);
     let track = random.below(20);
     match random.below(5) {
@@ -155,7 +155,7 @@ fn target(project: &Value, random: &mut Random) -> Value {
     }
 }
 
-fn points(random: &mut Random) -> Value {
+pub fn points(random: &mut Random) -> Value {
     let points: Vec<Value> = (0..1 + random.below(5))
         .map(|index| {
             json!({
@@ -168,7 +168,7 @@ fn points(random: &mut Random) -> Value {
     json!(points)
 }
 
-fn effect_ids(project: &Value) -> Vec<Value> {
+pub fn effect_ids(project: &Value) -> Vec<Value> {
     items(project, "/mixer/tracks")
         .iter()
         .flat_map(|track| items(track, "/effects"))
@@ -181,7 +181,7 @@ fn processor(random: &mut Random) -> Value {
     json!({"processor": id, "state": {"params": [{"id": random.below(9), "value": random.within(0.0, 9.0)}]}})
 }
 
-fn random_edit(project: &Project, random: &mut Random) -> Result<Value, Box<dyn Error>> {
+pub fn random_edit(project: &Project, random: &mut Random) -> Result<Value, Box<dyn Error>> {
     if random.below(30) == 0 {
         let edits: Vec<Value> = (0..3)
             .map(|_| single_edit(project, random))

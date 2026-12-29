@@ -35,6 +35,8 @@ const SAMPLE_RATE: u32 = 48_000;
 const CALLBACK: usize = 700;
 const SPEED_CALLBACK: usize = 64;
 const SPEED_RUNS: usize = 3;
+/// Places of each song whose time in seconds is compared.
+const TEMPO_STEPS: u64 = 16;
 const PERCENT: usize = 100;
 const DEMOS: [&str; 2] = ["night-drive", "black-ice"];
 /// Global swing of the demo that is compiled a second time with it.
@@ -113,7 +115,7 @@ struct Installed<'a> {
     config: &'a ProcessorConfig,
 }
 
-fn setup() -> ProcessSetup {
+pub fn setup() -> ProcessSetup {
     ProcessSetup {
         sample_rate: SAMPLE_RATE,
         max_block_frames: MAX_BLOCK_FRAMES,
@@ -121,7 +123,7 @@ fn setup() -> ProcessSetup {
 }
 
 /// `project` with nothing but ported processors.
-fn reduced(mut project: Project) -> Project {
+pub fn reduced(mut project: Project) -> Project {
     let ported = |config: &ProcessorConfig| PORTED.contains(&config.processor.as_str());
     for channel in &mut project.channels {
         if let ChannelKind::Instrument { processor } = &mut channel.kind
@@ -157,20 +159,33 @@ fn demo(name: &str, swing: Option<f32>) -> Result<Case, Box<dyn Error>> {
     if let Some(swing) = swing {
         project.swing = swing;
     }
+    let name = swing.map_or_else(|| name.to_owned(), |_| format!("{name}-swing"));
+    Ok(played(name, &project, &decoded(&project), f64::INFINITY))
+}
+
+/// The samples of `project`, without those that are not there.
+pub fn decoded(project: &Project) -> SamplePool {
     let mut pool = SamplePool::new();
     for sample in &project.samples {
-        pool.insert(sample.id, Arc::new(decode_file(&sample.path, SAMPLE_RATE)?));
+        if let Ok(buffer) = decode_file(&sample.path, SAMPLE_RATE) {
+            pool.insert(sample.id, Arc::new(buffer));
+        }
     }
+    pool
+}
+
+/// The song of `project` played from its start to a second after its end, or for `most` seconds.
+pub fn played(name: String, project: &Project, pool: &SamplePool, most: f64) -> Case {
     let registry = Arc::new(Registry::with_builtins());
-    let (song, _) = compile_offline(&project, &pool, registry, setup());
+    let (song, _) = compile_offline(project, pool, registry, setup());
     let seconds = song.tempo_map.seconds_at(song.song_length.0 as f64) + 1.0;
-    Ok(Case {
-        name: swing.map_or_else(|| name.to_owned(), |_| format!("{name}-swing")),
-        processors: processors_of(&project, &song),
+    Case {
+        name,
+        processors: processors_of(project, &song),
         song,
-        frames: (seconds * f64::from(SAMPLE_RATE)) as usize,
+        frames: (seconds.min(most) * f64::from(SAMPLE_RATE)) as usize,
         script: vec![(0, Action::Song(true)), (0, Action::Play)],
-    })
+    }
 }
 
 fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
@@ -182,15 +197,20 @@ fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
     Ok(cases)
 }
 
-/// Writes every case into `folder`.
+/// Writes the cases of the engine into `folder`.
 pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(folder)?;
-    for case in cases()? {
-        write_song(folder, &case)?;
-        let file = folder.join(format!("{}.f32", case.name));
-        fs::write(file, bytes(&render(&case)?))?;
-    }
+    write_cases(folder, &cases()?)?;
     println!("engine cases in {}", folder.display());
+    Ok(())
+}
+
+pub fn write_cases(folder: &Path, cases: &[Case]) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(folder)?;
+    for case in cases {
+        write_song(folder, case)?;
+        let file = folder.join(format!("{}.f32", case.name));
+        fs::write(file, bytes(&render(case)?))?;
+    }
     Ok(())
 }
 
@@ -210,6 +230,11 @@ fn write_song(folder: &Path, case: &Case) -> Result<(), Box<dyn Error>> {
         words.int(sample.channels);
         words.count(sample.frames);
     });
+    // The tempo map, which the reader makes anew from the tempo lane.
+    for step in 0..=TEMPO_STEPS {
+        let tick = case.song.song_length.0 * step / TEMPO_STEPS;
+        words.double(case.song.tempo_map.seconds_at(tick as f64));
+    }
     let song: Vec<u8> = words
         .words
         .iter()

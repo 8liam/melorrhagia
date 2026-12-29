@@ -1,0 +1,183 @@
+/// Random edit sequences against undo, redo, the song compiler and files.
+///
+/// Each case applies random edits to a default project. After every edit the project must pass the
+/// loader's checks unchanged and compile. A failed edit must leave the project as it was. At random
+/// points the project is saved and loaded back, and must come back equal. At the end every edit is
+/// undone, which must give the start project back, and redone, which must give the end project back.
+/// Whenever the history says the project is clean, it must equal the project as last saved.
+///
+/// The Rust test reads its number of cases and a seed from the environment. Here a failure names the
+/// seed, and `fuzz_case(seed)` in a test of its own runs it again. The cases are shared between four
+/// tests, which run at the same time.
+namespace project
+
+/// Cases run by each of the four tests: 64 in all, as in Rust.
+priv const CASES: u64 = 16
+/// Edits per case. Below `HISTORY_LIMIT`, so every edit can be undone.
+priv const STEPS: u64 = 120
+/// Out of 100, how often a step undoes or redoes instead of editing.
+priv const HISTORY_STEP_PERCENT: u64 = 10
+/// Out of 100, how often a step saves and loads the project.
+priv const ROUND_TRIP_PERCENT: u64 = 4
+/// Mixed into the case number to get its seed.
+priv const SEED_BASE: u64 = 0xFEA7_DA00
+
+/// What went wrong, with the edits that led to it.
+@derive(Show)
+struct Fuzzed { text: str }
+
+/// Where a case is, for the text of a failure.
+struct FuzzLog {
+    seed: u64
+    entries: Vec<str>
+}
+
+priv fn FuzzLog.failure(log: FuzzLog, what: str) -> Fuzzed {
+    let edits = std.text.join(log.entries, "\n")
+    Fuzzed { text: "seed ${log.seed}: $what\n$edits" }
+}
+
+/// The takes of a group, the active one emptied.
+priv fn without_active(group: core.TakeGroup) -> core.TakeSource {
+    let .Notes { pattern, takes } = group.source else { return group.source.clone() }
+    let kept = takes.clone()
+    let active = group.active.to_u64()
+    if active < kept.len() { kept[active].lanes.clear() }
+    .Notes { pattern, takes: kept }
+}
+
+/// `project` without what may differ by design: the id counter, which only grows, and the active note
+/// take's copy, which is stale: switching takes stores the pattern's notes there, and switching back
+/// keeps them.
+priv fn comparable(project: core.Project) -> core.Project {
+    let copy = project.clone()
+    for i in 0..copy.takes.len() { copy.takes[i].source = without_active(project.takes[i]) }
+    copy.restore_id_counter(0)
+    copy
+}
+
+priv fn assert_same(actual: core.Project, expected: core.Project, what: str, log: FuzzLog) fails { Fuzzed } {
+    let found = comparable(actual)
+    let wanted = comparable(expected)
+    if found != wanted {
+        let fields = first_difference(found, wanted)
+        fail log.failure("$what changed the project\n$fields")
+    }
+}
+
+/// The first top-level field that differs, to keep failures readable.
+priv fn first_difference(a: core.Project, b: core.Project) -> str {
+    if a.channels != b.channels { return "channels:\n${a.channels}\n${b.channels}" }
+    if a.patterns != b.patterns { return "patterns:\n${a.patterns}\n${b.patterns}" }
+    if a.playlist != b.playlist { return "playlist:\n${a.playlist}\n${b.playlist}" }
+    if a.automation != b.automation { return "automation:\n${a.automation}\n${b.automation}" }
+    if a.mixer != b.mixer { return "mixer:\n${a.mixer}\n${b.mixer}" }
+    if a.controllers != b.controllers { return "controllers:\n${a.controllers}\n${b.controllers}" }
+    if a.samples != b.samples { return "samples:\n${a.samples}\n${b.samples}" }
+    if a.takes != b.takes { return "takes:\n${a.takes}\n${b.takes}" }
+    if a.pitch_edits != b.pitch_edits { return "pitch edits:\n${a.pitch_edits}\n${b.pitch_edits}" }
+    if a.controller_links != b.controller_links { return "links:\n${a.controller_links}\n${b.controller_links}" }
+    "other fields differ"
+}
+
+/// The loader accepts the project and has nothing to repair, and it compiles.
+priv fn check_fuzzed(project: core.Project, log: FuzzLog) needs { std.Log } fails { Fuzzed } {
+    let checked = project.clone()
+    if (try validate(mut checked)) is .Err(error) { fail log.failure("project fails the loader's checks: $error") }
+    assert_same(checked, project, "the loader's repairs", log)?
+    let _ = compile.compile_song(project, compile.Sounds.new(), compile.ProcessorSlots.new())
+}
+
+priv fn fuzz_round_trip(project: core.Project, log: FuzzLog) needs { std.Log } fails { Fuzzed } {
+    let loaded = saved_again(project) catch { error => fail log.failure("a save and load failed: $error") }
+    // Saving fills in paths relative to the file; the editor has none.
+    for sample in mut loaded.samples { sample.relative_path = .None }
+    // Loading drops the note edits that no clip can use any more.
+    let expected = project.clone()
+    keep_live_pitch_edits(mut expected)
+    assert_same(loaded, expected, "a save and load", log)?
+}
+
+/// One step through the history or one edit. A step that must change nothing says so in the text.
+priv fn fuzz_step(
+    mut random: FuzzRandom,
+    mut project: core.Project,
+    mut past: history.History,
+    mut log: FuzzLog,
+) fails { Fuzzed } {
+    if random.chance(HISTORY_STEP_PERCENT) {
+        let undo = random.chance(60)
+        let before = project.clone()
+        let name = if undo { "undo" } else { "redo" }
+        let label = try { if undo { past.undo(mut project)? } else { past.redo(mut project)? } } catch {
+            error => fail log.failure("$name failed: $error")
+        }
+        match label {
+            .None => assert_same(project, before, "an empty history step", log)?,
+            .Some(done) => log.entries.push("$name ${done.raw}"),
+        }
+        return
+    }
+    let edit = fuzz_edit(mut random, mut project)
+    let before = project.clone()
+    let label = edit.label()
+    let entry = "$edit"
+    match try core.apply(mut project, edit) {
+        .Ok(inverse) => {
+            past.record(label, inverse)
+            log.entries.push("ok $entry")
+        }
+        .Err(error) => {
+            log.entries.push("err $error: $entry")
+            assert_same(project, before, "a failed edit", log)?
+        }
+    }
+}
+
+priv fn fuzz_case(seed: u64) needs { std.Log } fails { Fuzzed } {
+    let random = FuzzRandom { raw: seed }
+    let log = FuzzLog { seed, entries: [] }
+    let project = core.Project.new_default()
+    let start = project.clone()
+    let past = history.History.new()
+    // The project as last saved, which a clean history must match.
+    let saved = project.clone()
+    for _ in 0..STEPS {
+        fuzz_step(mut random, mut project, mut past, mut log)?
+        check_fuzzed(project, log)?
+        if past.is_clean() { assert_same(project, saved, "a clean history", log)? }
+        if random.chance(ROUND_TRIP_PERCENT) {
+            fuzz_round_trip(project, log)?
+            past.mark_clean()
+            saved = project.clone()
+        }
+    }
+    let end = project.clone()
+    let undone = past.undo_len()
+    for _ in 0..undone {
+        let _ = past.undo(mut project) catch { error => fail log.failure("undo failed: $error") }
+        check_fuzzed(project, log)?
+    }
+    assert_same(project, start, "undoing every edit", log)?
+    for _ in 0..undone {
+        let _ = past.redo(mut project) catch { error => fail log.failure("redo failed: $error") }
+    }
+    assert_same(project, end, "redoing every edit", log)?
+}
+
+/// The cases from `first` on.
+priv fn fuzz_cases(first: u64) needs { std.test.Asserts } {
+    provide { std.Log.Null } {
+        for case in first..first + CASES {
+            fuzz_case(SEED_BASE ^ case) catch { Fuzzed { text } => std.test.fail_msg(text) }
+        }
+    }
+}
+
+test "random edits undo redo and round trip" { fuzz_cases(0) }
+
+test "random edits undo redo and round trip, second quarter" { fuzz_cases(CASES) }
+
+test "random edits undo redo and round trip, third quarter" { fuzz_cases(CASES * 2) }
+
+test "random edits undo redo and round trip, last quarter" { fuzz_cases(CASES * 3) }

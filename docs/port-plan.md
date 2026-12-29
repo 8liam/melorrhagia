@@ -25,6 +25,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
+| `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except chains (Weave, B8) and the layer that hosts plugins |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders |
@@ -53,6 +54,17 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `RenderSong` with `Arc<SampleBuffer>` | `SampleSlot`, an index into the list of buffers the engine holds |
 | `Arc<NoteCurves>` | `Box<NoteCurves>` |
 | `load_project(path)`, `save_project(project, path)` | both take the folder of the packs as their last argument |
+
+### What changed in the song compiler and the processor host
+
+| Rust | Blood |
+|---|---|
+| `compile_song(&project, &pool, slots)` | `project.compile.compile_song(model, sounds, host.slots())`. `sounds` comes from `SoundBank.load`, which gives the engine the buffers it lacks |
+| the global cache of stretched buffers | a `StretchCache` that the app owns. `run_stretches` fills it off the UI thread, `trim` drops what no song plays |
+| `host.sync(&project)` returns `EngineCommand`s | it returns `HostCommand`s. `deliver` sends them, then comes `confirm_delivered` or, when the queue was full, `reinstall_all` |
+| `compile_offline`, `compile_offline_hosted` | `load_offline(model, pool, packs, setup, mut renderer, mut handle)` |
+| `host.defer_analysis`, `take_pending`, `analyze_resynthesis(path, ..)` | the same, and `keep_analysis` takes what `analyze_resynthesis` returns: the host owns the list of analyzed files |
+| `Registry` with hosted plugins | the service `project.processors.Plugins`. `NoPlugins` refuses them all |
 
 ### What changed in media and library
 
@@ -89,6 +101,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
 | C2 | `port/engine-driver` |
+| C3 | `port/project` |
 
 ## Order
 

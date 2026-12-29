@@ -5,9 +5,11 @@
 //!     cargo run --release -p studio-project --example goldens -- --speed openstudio.delay kit.voices
 //!     cargo run --release -p studio-project --example goldens -- --media-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --analysis-speed target/goldens/speed
+//!     cargo run --release -p studio-project --example goldens -- --compile-speed target/goldens/speed
 
 mod analysis;
 mod audio;
+mod compile;
 mod compose;
 mod edits;
 mod engine;
@@ -25,7 +27,7 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 10] = [
+const PARTS: [(&str, Part); 11] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
@@ -34,6 +36,7 @@ const PARTS: [(&str, Part); 10] = [
     ("media", media::write),
     ("engine", engine::write),
     ("export", engine::write_exports),
+    ("compile", compile::write),
     ("compose", compose::write),
     ("analysis", analysis::write),
 ];
@@ -44,6 +47,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [flag, ids @ ..] if flag == "--speed" => audio::print_speed(ids),
         [flag] if flag == "--engine-speed" => engine::print_speed(),
         [flag, folder] if flag == "--media-speed" => media::print_speed(Path::new(folder)),
+        [flag, folder] if flag == "--compile-speed" => compile::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--analysis-speed" => analysis::print_speed(Path::new(folder)),
         [folder, parts @ ..] => {
             let folder = Path::new(folder);
@@ -56,7 +60,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => Err(
             "usage: goldens FOLDER [PART...] | goldens --speed ID... | goldens --media-speed FOLDER | \
-             goldens --analysis-speed FOLDER | goldens --engine-speed"
+             goldens --analysis-speed FOLDER | goldens --compile-speed FOLDER | \
+             goldens --engine-speed"
                 .into(),
         ),
     }
