@@ -1,0 +1,160 @@
+/// One harmony voice: its settings, its shifter and what follows the shared
+/// formant stage.
+namespace plugin.descant
+
+/// Linear gain of a level knob, silent at the bottom of its range.
+fn level_gain(db: f64) -> f32 { if db <= LEVEL_RANGE.0 { 0.0 } else { dsp.db_to_lin(db.to_f32()) } }
+
+struct Voice {
+    on: bool
+    semitone_mode: bool
+    /// Scale steps from the lead.
+    degrees: i32
+    semitones: f64
+    level: f64 = VOICE_LEVEL_DEFAULT
+    pan: f64
+    keep_formants: bool = KEEP_FORMANTS_DEFAULT
+    formant: f64 = FORMANT_DEFAULT
+    /// In semitones.
+    detune: f64 = DETUNE_DEFAULT
+    delay_ms: f64 = DELAY_DEFAULT
+
+    taps: dsp.TapShifter
+    /// Shift the glide is heading for, in semitones, without detune.
+    target: f64 = 0.0
+    /// Current shift, in semitones, with detune.
+    shift: f64 = 0.0
+    /// Opens while the voice sings. Applied before the formant stage, so it
+    /// stays in time with the pitch.
+    gate: dsp.SmoothedParam
+    gains: (dsp.SmoothedParam, dsp.SmoothedParam)
+    line: dsp.DelayLine
+    /// Wanted and current delay, in frames.
+    delay_target: f32 = 0.0
+    delay: f32 = 0.0
+    delay_glide: f32 = 0.0
+    /// Frames until everything the voice sang has left the later stages.
+    tail: u64 = 0
+    rate: f64 = 1.0
+}
+
+fn Voice.new(defaults: VoiceDefaults) -> Voice {
+    Voice {
+        on: defaults.on,
+        semitone_mode: MODE_DEFAULT == MODE_SEMITONES,
+        degrees: defaults.degree.to_i32() - UNISON,
+        semitones: defaults.semitones,
+        pan: defaults.pan,
+        taps: .new(),
+        gate: .new(0.0),
+        gains: (.new(0.0), .new(0.0)),
+        line: .new(),
+    }
+}
+
+/// Sets the parameter at `offset` of this voice.
+fn Voice.set_param(mut voice: Voice, offset: u32, value: f64) {
+    match offset {
+        ON => voice.on = kit.is_on(value),
+        MODE => voice.semitone_mode = kit.choice_of(value, MODES.len()) == MODE_SEMITONES,
+        DEGREE => voice.degrees = kit.choice_of(value, DEGREES.len()).to_i32() - UNISON,
+        SEMITONES => voice.semitones = kit.within(value, SEMITONES_RANGE).round(),
+        LEVEL => voice.level = kit.within(value, LEVEL_RANGE),
+        PAN => voice.pan = kit.within(value, PAN_RANGE),
+        KEEP_FORMANTS => voice.keep_formants = kit.is_on(value),
+        FORMANT => voice.formant = kit.within(value, FORMANT_RANGE),
+        DETUNE => voice.detune = kit.within(value, DETUNE_RANGE) / dsp.CENTS_PER_SEMITONE,
+        DELAY => {
+            voice.delay_ms = kit.within(value, DELAY_RANGE)
+            voice.delay_target = dsp.ms_to_frames(voice.delay_ms, voice.rate).to_f32()
+        }
+        _ => {}
+    }
+}
+
+/// Follows the level and pan knobs, with `master` for every voice.
+fn Voice.update_gains(mut voice: Voice, master: f32) {
+    let gain = level_gain(voice.level) * master
+    let (left, right) = kit.balance(voice.pan)
+    voice.gains.0.set(gain * left.to_f32())
+    voice.gains.1.set(gain * right.to_f32())
+}
+
+fn Voice.prepare(mut voice: Voice, sample_rate: f64, half: u64) {
+    voice.rate = sample_rate
+    voice.taps.set_half(half)
+    voice.gate.set_rate(sample_rate)
+    voice.gains.0.set_rate(sample_rate)
+    voice.gains.0.snap()
+    voice.gains.1.set_rate(sample_rate)
+    voice.gains.1.snap()
+    voice.line.allocate(dsp.ms_to_frames(DELAY_RANGE.1, sample_rate) + 4)
+    voice.delay_target = dsp.ms_to_frames(voice.delay_ms, sample_rate).to_f32()
+    voice.delay_glide = dsp.time_coef(DELAY_SMOOTHING_MS, sample_rate)
+    voice.clear()
+}
+
+/// Silences the voice at once.
+fn Voice.clear(mut voice: Voice) {
+    voice.taps.reset()
+    voice.gate.set(0.0)
+    voice.gate.snap()
+    voice.line.clear()
+    voice.delay = voice.delay_target
+    voice.tail = 0
+}
+
+/// Semitones from the lead's `note` to this voice.
+fn Voice.interval(voice: Voice, mask: [bool; 12], note: i32) -> f64 {
+    if voice.semitone_mode { voice.semitones } else { (dsp.step_note(mask, note, voice.degrees) - note).to_f64() }
+}
+
+/// Opens or closes the voice. One that starts from silence starts on its
+/// pitch instead of gliding to it.
+fn Voice.sing(mut voice: Voice, sings: bool) {
+    if sings && voice.gate.current() == 0.0 { voice.shift = voice.target + voice.detune }
+    voice.gate.set(if sings { 1.0 } else { 0.0 })
+}
+
+/// Whether anything the voice sang is still on its way out, `after`
+/// frames of later stages.
+fn Voice.is_active(mut voice: Voice, after: u64) -> bool {
+    if voice.gate.current() > 0.0 || voice.gate.is_ramping() { voice.tail = after + voice.line.capacity() }
+    voice.tail > 0
+}
+
+/// Pitch the voice sings over a lead at `lead`, while it is open.
+fn Voice.pitch(voice: Voice, lead: f64) -> Option<f64> {
+    if voice.gate.current() > 0.0 { .Some(lead + voice.shift) } else { .None }
+}
+
+/// The next frame of `source` shifted and gated, and the formant warp it
+/// needs.
+@inline(always)
+fn Voice.shifted(mut voice: Voice, source: dsp.DelayLine, frame: u64, glide: f64) -> (f32, f64) {
+    let target = voice.target + voice.detune
+    voice.shift = target + (voice.shift - target) * glide
+    let pitch = kit.ratio(voice.shift)
+    let sample = voice.taps.taps().read(source) * voice.gate.peek(frame)
+    voice.taps.advance(voice.taps.speed(pitch))
+    // The envelope moved with the pitch; put it back unless it should
+    // follow, then move it by the formant shift.
+    (sample, (if voice.keep_formants { pitch } else { 1.0 }) / kit.ratio(voice.formant))
+}
+
+/// Delays and places a frame that left the formant stage.
+@inline(always)
+fn Voice.place(mut voice: Voice, sample: f32, frame: u64) -> (f32, f32) {
+    voice.line.push(sample)
+    voice.delay = voice.delay_target + (voice.delay - voice.delay_target) * voice.delay_glide
+    let late = voice.line.read_frac(1.0 + voice.delay)
+    (late * voice.gains.0.peek(frame), late * voice.gains.1.peek(frame))
+}
+
+/// Ends a stretch of `frames`.
+fn Voice.advance(mut voice: Voice, frames: u64) {
+    voice.gate.advance(frames)
+    voice.gains.0.advance(frames)
+    voice.gains.1.advance(frames)
+    voice.tail = voice.tail.saturating_sub(frames)
+}

@@ -234,7 +234,7 @@ Tests that compared with a literal within a tolerance keep the tolerance. Do not
 
 ## Fast loops
 
-With default settings every ported processor runs within 11 % of the Rust code or faster than it. These rules got them there.
+With default settings every ported processor runs within 14 % of the Rust code or faster than it. These rules got them there.
 
 **A shared helper gets its speed fixes in `dsp`, not in a second copy.** Look there before you write a loop, and when a helper is too slow for you, make that one faster and measure the processors that use it. Two jobs once tuned the decibels, `tanh` and the sine apart from each other, and the copies had to be measured and joined again.
 
@@ -336,6 +336,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Crusher | 3.6 | 1.8 | 0.50 | 1.10, low |
 | De-esser | 11.1 | 10.9 | 0.99 | 0.98, low |
 | Delay | 5.2 | 2.8 | 0.54 | 1.04, low |
+| Descant | 228.5 | 223.3 | 0.98 | 1.01, high |
 | Distortion | 28.0 | 24.5 | 0.87 | 1.08, mixed |
 | Doubler | 11.3 | 10.5 | 0.94 | 0.93, low |
 | Drawbar, four notes | 63.1 | 41.8 | 0.66 | 0.66, mixed |
@@ -349,6 +350,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Flanger | 7.2 | 7.3 | 1.02 | 1.13, low |
 | Floorline | 37.9 | 35.2 | 0.93 | 0.88, low |
 | FM, four notes | 25.0 | 19.9 | 0.80 | 0.79, mixed |
+| Formant Shifter | 21.0 | 23.9 | 1.14 | 1.05, high |
 | Gate | 3.1 | 2.9 | 0.92 | 0.87, low |
 | Grain Cloud, four notes | 85.7 | 45.2 | 0.53 | 1.05, mixed |
 | Grain Haze, four notes | 24.9 | 12.8 | 0.52 | 0.91, high |
@@ -359,12 +361,15 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Maximizer | 46.8 | 42.7 | 0.91 | 0.99, high |
 | Multiband | 47.0 | 41.8 | 0.89 | 1.08, mixed |
 | Phaser | 23.2 | 21.2 | 0.91 | 1.10, low |
+| Pitch Corrector | 181.1 | 190.7 | 1.05 | 1.11, mixed |
+| Pitch Shifter | 9.9 | 7.2 | 0.72 | 1.05, high |
 | Plate | 31.6 | 26.1 | 0.83 | 0.86, high |
 | Prism, four notes | 117.8 | 62.9 | 0.53 | 0.92, high |
 | Reelcut | 14.9 | 10.4 | 0.70 | 0.74, high |
 | Reverb | 25.7 | 20.6 | 0.80 | 1.11, mixed |
 | Rotary | 28.6 | 19.6 | 0.68 | 0.79, low |
 | Sampler, four struck | 12.1 | 13.2 | 1.09 | 1.00, high |
+| Shift | 9.3 | 10.0 | 1.07 | 0.98, mixed |
 | Shimmer | 66.8 | 66.4 | 0.99 | 0.92, high |
 | Slackline | 18.3 | 4.7 | 0.26 | 0.27, high |
 | Soft Clipper | 18.8 | 16.2 | 0.86 | 1.15, mixed |
@@ -382,8 +387,10 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Tremolo | 7.3 | 5.2 | 0.70 | 0.88, low |
 | Tri Osc, four notes | 57.2 | 60.8 | 1.06 | 0.88, low |
 | Trisquash | 32.1 | 32.6 | 1.02 | 1.00, low |
+| Tuner | 23.4 | 22.0 | 0.94 | 0.94, low |
 | Undertow | 36.5 | 33.8 | 0.92 | 1.07, mixed |
 | Vocal Rider | 4.9 | 5.6 | 1.13 | 1.13, low |
+| Vocoder | 66.2 | 52.4 | 0.79 | 0.81, low |
 | Waveshaper | 23.8 | 23.8 | 1.00 | 1.02, low |
 | Weave | 2.7 | 1.3 | 0.47 | 0.62, a chain of several nodes |
 | Weave Synth, four notes | 15.9 | 13.8 | 0.87 | 0.84, a chain of several nodes |
@@ -527,6 +534,7 @@ Results so far:
 | Crusher | bit equal |
 | De-esser | -144.5 dBFS, from `pow(10, x)` |
 | Delay | bit equal, except one old project at -93.7 dBFS |
+| Descant | -77.4 dBFS at a peak of 22, from the `f32` transform of `realfft` in the formant warp |
 | Distortion | -121.6 dBFS, from `tanh` |
 | Doubler | -96.4 dBFS, from `sinf` in the low-frequency oscillators |
 | Drawbar | bit equal, except one frame at -180.6 dBFS |
@@ -537,6 +545,7 @@ Results so far:
 | Filter | -138.2 dBFS, from `sinf`, `exp2f`, `powf` and `tanhf` |
 | Flanger | -86.5 dBFS, from `sinf`, repeated by the feedback |
 | Floorline | -120.4 dBFS, from `tanhf` |
+| Formant Shifter | -52.7 dBFS, from the same transform |
 | Gate | bit equal |
 | Grit | -115.6 dBFS, from `tanh` |
 | Limiter | bit equal |
@@ -551,12 +560,15 @@ Results so far:
 | Grain Haze | bit equal |
 | Hex FM | bit equal or at -174.6 dBFS, except with everything moving: -18.4 dBFS, see below |
 | Loop Slicer | bit equal, except where a slice goes through the formant warp: -102.0 dBFS |
+| Pitch Corrector | -75.9 dBFS, from the same transform |
+| Pitch Shifter | bit equal, except where it keeps the formants: -88.6 dBFS, from the same transform |
 | Plate | bit equal |
 | Prism | -156.5 dBFS, -135.9 with mixed settings, from `dsp.sin` and `dsp.exp2`; with everything moving -108.1 dBFS, from `sinf` in the chorus, flanger and phaser of its rack |
 | Reelcut | bit equal |
 | Reverb | -134.3 dBFS, from `sin_cos` and `tanh` |
 | Rotary | -126.4 dBFS, from `tanhf` and `powf` |
 | Sampler | bit equal |
+| Shift | bit equal at rest, -77.4 dBFS with everything moving, 23 samples, from `powf`, `exp2f` and `cosf` |
 | Shimmer | -124.8 dBFS, from `tanh` |
 | Slackline | bit equal |
 | Soft Clipper | -126.4 dBFS, from `tanh` |
@@ -574,8 +586,10 @@ Results so far:
 | Tremolo | bit equal |
 | Tri Osc | bit equal |
 | Trisquash | -72.2 dBFS at a peak of 3266, one step of an `f32` there, from `log10` and `pow(10, x)` |
+| Tuner | bit equal |
 | Undertow | bit equal at rest, -105.3 dBFS with everything moving, from `sin` and `tanh` |
 | Vocal Rider | -126.4 dBFS, from `log10f` and `powf` |
+| Vocoder | bit equal, except four samples at -126.4 dBFS, from `powf` |
 | Waveshaper | bit equal |
 | Weave, Weave Synth | bit equal, a chain of several nodes -144.5 dBFS, from `log10f` and `pow(10, x)` in the compressor node |
 
@@ -593,7 +607,7 @@ Bellwood, Drawbar and Tines call their functions in 64 bits, so a difference onl
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Thirty-five cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
+50 cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - Ten cases of the chorus, the flanger and the phaser follow the sine of `dsp.Lfo`. Apple's `sinf` does not return the nearest `f32` for one input in 75, and is up to 0.56 ULP off. Blood's stays within 0.51. The sine moves the read position or the notches by a step, and feedback repeats it. With Blood's sine written into Rust's `Lfo::sine`, all 15 cases of the three are bit equal.
@@ -603,6 +617,8 @@ Thirty-five cases miss the limit and are listed as exceptions with a limit of th
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
 - Tideline in linear phase reaches -108.1 dBFS with everything high and -79.5 dBFS with mixed settings, where the output peaks at 12.8 and 48.8. Rust's transform counts in `f32`. With `RealFftPlanner<f64>` in the Rust code, Rust's own output moves by -108.4 and -79.3 dBFS. The Blood output is nearer to that one: -114.4 and -100.0 dBFS.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
+- Twelve cases of the formant shifter, the pitch corrector, the pitch shifter and Descant go through that warp and reach between -52.7 and -116.0 dBFS. The proof is a Rust build whose warp plans `realfft` in `f64` and rounds where the Blood code does, run with the library described under the songs below. Of the 20 cases of the four, 12 are then bit equal, 7 are below -270 dBFS, and the formant shifter with everything high is at -144.5. Against the unchanged Rust code a listener has nothing to hear either: the pitch, read every 50 ms, moves by at most 0.04 cents, no octave band by more than 0.015 dB and the loudness by at most 0.014 dB.
+- Three cases of Shift reach -82.4, -98.6 and -77.4 dBFS. `powf`, `exp2f` and `cosf` draw its shapes, and a shape is a read position. With that library loaded all six cases are bit equal.
 - Three slicer cases go through that warp and reach -115.4, -102.0 and -118.2 dBFS. One step on every sample of the loop moves Rust's own output by -109.2, -100.0 and -114.9 dBFS.
 - Hex FM with everything moving reaches -18.4 dBFS. Six operators modulate each other and themselves, which is chaotic: a step in the last bit grows until the two renderings only share their character. With the functions of `std.f64`, 27,025 of 595,372 calls of `exp2`, `sin` and `tan` differ from Apple's. With Apple's answers fed in from a table the case is bit equal, so the code is the same and only the maths library differs.
 - Strand with faint notes at the highest settings reaches -119.8 dBFS through its feedback. The same table, for 17 calls of `exp2` and 63 of `hypot`, makes it bit equal.
@@ -851,6 +867,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - Biquads in series that run one after the other over a block wait for their own last sample. Run two of them in one loop: the equaliser with everything high went from 65.7 to 47.5 ns.
 - When one oscillator hears another, only a true loop has to run frame by frame. Sort the rest so that each hears a finished block, and inside the loop read all unison voices of a frame at once: Prism with three coupled oscillators went from 129 to 64 ns.
 - A line that starts with `.new(..)` goes on with the `let` above it. Write the type: `Voice.new(..)`.
+- Filters side by side, such as the bands of a vocoder, have the same trouble when each band runs alone over a chunk. Put two bands into the lanes of a `simd<f64, 2>`: 16 bands went from 79.1 to 52.4 ns, and every bit stayed. Convert the lanes one by one, since `std.simd` has no step from `f32` to `f64`.
+- `priv fn` belongs to its file, and so does `priv fn Type.method`, while a `priv const` is seen by the whole package. A helper that two files share is a plain `fn`.
+- A parameter that takes a closure with captures is written `f: T -> bool`. `f: fn(T) -> bool` takes only one that captures nothing.
+- The library for `DYLD_INSERT_LIBRARIES` also changes the input that the Rust program writes. Compare Blood with the goldens in that same folder, never with those of the plain run.
+- A processor with a transform is slow in a debug build. When a test over the whole catalog or a whole song nears the limit of 30 s, split its cases over more tests, which run side by side.
 - Work out a resting point with the function the loop uses. The Drawbar took `tanh(bias)` from the library and the curve from `kit.fast_tanh`, and silence came out as 2.8e-18 in place of 0.
 - Read which signal a loop over filter states takes. `for state in split { state += (x - state) * c }` in Rust runs two filters beside each other on the same `x`. Two poles in a row write `x = state` as well. The rotary speaker of the Drawbar was off by -24 dBFS over this.
 - A default case can hide a processor. Slackline's first slots change nothing, so its goldens `drawn` and `keys` in `players.rs` give it curves and keys of their own.
