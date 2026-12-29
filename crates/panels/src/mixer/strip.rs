@@ -17,6 +17,7 @@ use studio_core::{
 };
 use studio_state::actions::{ResampleSource, request_resample};
 use studio_state::{AppState, ChangeScope, ProjectEvent};
+use studio_ui::blood::BLOOD_SWATCHES;
 use studio_ui::{ControlExt as _, TooltipExt as _};
 use studio_ui::{FlGlyph, FlIcon, Theme, format_db, labeled, theme};
 
@@ -359,16 +360,17 @@ fn name_menu(
             .separator()
     };
     let menu = menu.label(COLOR_LABEL);
-    TRACK_COLORS.iter().fold(menu, |menu, &(label, value)| {
-        let color = Rgb(value);
-        menu.item(
-            PopupMenuItem::new(label)
-                .checked(color == current)
-                .on_click(move |_, _, cx| {
-                    apply_field(index, Field::Color(color), cx);
-                }),
-        )
-    })
+    BLOOD_SWATCHES
+        .into_iter()
+        .fold(menu, |menu, (label, color)| {
+            menu.item(
+                PopupMenuItem::new(label)
+                    .checked(color == current)
+                    .on_click(move |_, _, cx| {
+                        apply_field(index, Field::Color(color), cx);
+                    }),
+            )
+        })
 }
 
 /// A small square switch of the tools rows.

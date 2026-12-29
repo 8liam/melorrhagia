@@ -119,7 +119,7 @@ Decisions:
 - A corner notice asks for a GitHub star once, 15 minutes into a session. It waits while a dialog or a recording is open. `star_prompt_shown` in settings is written before it appears, so it never comes back.
 - Panels do not snap to each other in v1. That is a deliberate deviation.
 - The macOS native menu bar carries File, Edit, Add, Patterns, View, Options, Tools and Help in FL's order, set with `cx.set_menus`. The toolbar has the same menus as words at its left, or behind one Menu button when the window is too narrow for them. Both build from one spec, `studio_state::menu::MAIN_MENU`, so items, labels and check marks match.
-- Themes: Dark (default), Light, Classic, Lagoon, and System, which follows the operating system between Dark and Light while the app runs. Each is one `Palette` in `crates/ui/src/theme/config.rs`, the only place with hex colors. `set_theme` switches live and repaints every window; the choice is `theme` in settings. Project colors are user data and stay as stored: text and notes on them take `ThemeColors::ink_on`.
+- Themes: Clot (default), Gauze, Flesh, Vein, and System, which follows the operating system between Clot and Gauze while the app runs. Each is one `Palette` in `crates/ui/src/theme/config.rs`, the only place with hex colors. `set_theme` switches live and repaints every window; the choice is `theme` in settings. Project colors are user data and stay as stored. `Theme::project_color` maps them to blood for the screen, and text and notes on them take `ThemeColors::ink_on`. [blood.md](blood.md) describes the marks everything is drawn with.
 
 ### Mapping to GPUI views
 
@@ -789,7 +789,7 @@ pub fn compile_song(project: &Project, pool: &SamplePool) -> RenderSong;
 pub fn save_project(project: &Project, path: &Path) -> Result<(), ProjectError>;     // atomic write: temp file then rename
 pub fn load_project(path: &Path) -> Result<LoadedProject, ProjectError>;            // migrates older format_version
 pub fn resolve_missing_samples(project: &mut Project, search_roots: &[PathBuf]) -> Vec<SampleId>;
-pub struct AppSettings { pub audio: AudioSettings, pub recent_files: Vec<PathBuf>, pub browser_width: f32, pub panels: Vec<PanelKind>, pub star_prompt_shown: bool, pub theme: ThemeChoice }
+pub struct AppSettings { pub audio: AudioSettings, pub recent_files: Vec<PathBuf>, pub browser_width: f32, pub panels: Vec<PanelKind>, pub star_prompt_shown: bool, pub theme: ThemeChoice, pub bleeding: Bleeding }
 pub fn load_settings() -> Result<AppSettings, ProjectError>;
 pub fn save_settings(settings: &AppSettings) -> Result<(), ProjectError>;
 ```

@@ -4,7 +4,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use studio_core::{DEFAULT_PANELS, Edit, EditLabel, PanelKind, Project, SampleId, ThemeChoice};
+use studio_core::{
+    Bleeding, DEFAULT_PANELS, Edit, EditLabel, PanelKind, Project, SampleId, ThemeChoice,
+};
 
 use crate::config::{DEFAULT_BROWSER_WIDTH, DEFAULT_BUFFER_FRAMES, DEFAULT_SAMPLE_RATE};
 
@@ -93,6 +95,10 @@ pub struct AppSettings {
     /// Color theme. A value this version does not know reads as the default.
     #[serde(deserialize_with = "theme_or_default")]
     pub theme: ThemeChoice,
+    /// How much of the interface moves. A value this version does not know
+    /// reads as the default.
+    #[serde(deserialize_with = "bleeding_or_default")]
+    pub bleeding: Bleeding,
     /// Global controller links, FL's links kept between projects. A project
     /// link on the same control overrides one. Older settings have none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -123,6 +129,14 @@ mod open_panels {
     }
 }
 
+fn bleeding_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bleeding, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Bleeding::deserialize(&value).unwrap_or_else(|error| {
+        tracing::warn!(%error, "unknown bleeding in settings, using the default");
+        Bleeding::default()
+    }))
+}
+
 fn theme_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ThemeChoice, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(ThemeChoice::deserialize(&value).unwrap_or_else(|error| {
@@ -144,6 +158,7 @@ impl Default for AppSettings {
                 .collect(),
             star_prompt_shown: false,
             theme: ThemeChoice::default(),
+            bleeding: Bleeding::default(),
             controller_links: Vec::new(),
             sandbox_plugins: false,
         }

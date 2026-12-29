@@ -406,7 +406,7 @@ impl Editor {
                             palette.colors,
                         );
                         let face = playlist::face(base, muted, selected, palette.colors);
-                        playlist::surface(bounds, face, palette.colors, window);
+                        playlist::surface(clip, bounds, face, muted, palette.colors, window);
                         let ink = playlist::ink(face, muted, palette.colors);
                         let visible = bounds.intersect(&grid);
                         playlist::type_icon(clip.source, bounds, visible, ink, window);

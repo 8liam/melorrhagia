@@ -8,7 +8,7 @@
 //! | --- | --- |
 //! | `WINDOW_SHOT` | The PNG file to write |
 //! | `WINDOW_SHOT_PANELS` | Open panels as in `playlist,browser,mixer` |
-//! | `WINDOW_SHOT_THEME` | `dark`, `light`, `classic` or `lagoon` |
+//! | `WINDOW_SHOT_THEME` | `clot`, `gauze`, `flesh` or `vein` |
 //! | `WINDOW_SHOT_SIZE` | Window size in logical pixels, as in `1440x900` |
 //! | `WINDOW_SHOT_SCALE` | Picture pixels per logical pixel |
 //! | `WINDOW_SHOT_LAYOUT` | `default` for the panel positions of a new project |
@@ -97,7 +97,7 @@ fn window_shot() {
     let shown: Vec<PanelKind> = option(PANELS).map_or(SHOWN.to_vec(), |list| {
         list.split(',').map(|word| named(&kinds, word)).collect()
     });
-    let theme = option(THEME).map_or(ThemeChoice::Dark, |word| named(&ThemeChoice::ALL, &word));
+    let theme = option(THEME).map_or(ThemeChoice::Clot, |word| named(&ThemeChoice::ALL, &word));
     let (width, height) = option(SIZE).map_or(DEFAULT_SIZE, |size| {
         let (width, height) = size.split_once('x').expect("a size like 2000x1125");
         (width.parse().unwrap(), height.parse().unwrap())

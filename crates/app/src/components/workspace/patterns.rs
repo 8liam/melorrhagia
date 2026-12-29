@@ -5,10 +5,9 @@ use std::borrow::Cow;
 use gpui::{Context, Window};
 use studio_core::{Edit, EditLabel, Pattern, PatternField, PatternId};
 use studio_state::AppState;
+use studio_ui::blood::BLOOD_SWATCHES;
 
-use super::config::{
-    CLONE_PATTERN_LABEL, CLONE_SUFFIX, LAST_PATTERN_KEPT, PATTERN_COLOR_CYCLE, RENAME_PATTERN_TITLE,
-};
+use super::config::{CLONE_PATTERN_LABEL, CLONE_SUFFIX, LAST_PATTERN_KEPT, RENAME_PATTERN_TITLE};
 use super::types::Workspace;
 use crate::components::dialogs;
 
@@ -238,12 +237,12 @@ impl Workspace {
     }
 }
 
-/// The color after `color` in the F2 cycle; a color outside it starts the
-/// cycle over.
+/// The swatch after `color`, which F2 steps to. A color that is no swatch
+/// starts over.
 fn next_pattern_color(color: studio_core::Rgb) -> studio_core::Rgb {
-    let next = PATTERN_COLOR_CYCLE
+    let next = BLOOD_SWATCHES
         .iter()
-        .position(|candidate| *candidate == color)
-        .map_or(0, |index| (index + 1) % PATTERN_COLOR_CYCLE.len());
-    PATTERN_COLOR_CYCLE[next]
+        .position(|(_, swatch)| *swatch == color)
+        .map_or(0, |index| (index + 1) % BLOOD_SWATCHES.len());
+    BLOOD_SWATCHES[next].1
 }

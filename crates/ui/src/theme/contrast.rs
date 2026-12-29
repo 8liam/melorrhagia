@@ -26,7 +26,7 @@ fn luminance(color: Hsla) -> f32 {
 }
 
 /// WCAG contrast ratio of two opaque colors, from 1 to 21.
-pub(super) fn contrast(a: Hsla, b: Hsla) -> f32 {
+pub(crate) fn contrast(a: Hsla, b: Hsla) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + CONTRAST_FLARE) / (a.min(b) + CONTRAST_FLARE)
 }

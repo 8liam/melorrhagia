@@ -82,12 +82,13 @@ pub(super) const NO_MOVE: &str = "--";
 pub(super) const GLOBAL_PAGE: usize = 0;
 pub(super) const GLOBAL_SECTION: usize = 1;
 
-/// Every band has its own hue, from sea green round to coral.
+/// Every band has its own blood, as sixteen project colors do: neighbors take
+/// hues far apart, which show as fresh next to dried.
 pub(super) fn band_color(band: usize) -> Hsla {
     const FIRST_HUE: f32 = 0.42;
     const HUE_SPAN: f32 = 0.62;
     let hue = FIRST_HUE + HUE_SPAN * band as f32 / (BANDS - 1) as f32;
-    hsla(hue.fract(), 0.62, 0.62, 1.0)
+    studio_ui::aged(hsla(hue.fract(), 0.62, 0.62, 1.0))
 }
 
 /// The hint while a band is dragged.

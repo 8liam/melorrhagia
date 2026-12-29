@@ -12,6 +12,7 @@ use studio_core::{
 };
 use studio_state::AppState;
 use studio_state::actions::{ResampleSource, request_resample};
+use studio_ui::blood::BLOOD_SWATCHES;
 
 use super::actions::RackCommand;
 use super::config::*;
@@ -109,7 +110,7 @@ impl ChannelRack {
             .project()
             .channel(id)
             .map(|channel| channel.color);
-        let others: Vec<Rgb> = CHANNEL_COLORS
+        let others: Vec<Rgb> = BLOOD_SWATCHES
             .into_iter()
             .map(|(_, color)| color)
             .filter(|color| Some(*color) != current)
@@ -212,7 +213,7 @@ pub(super) fn channel_menu(
     );
     let colors = rack.clone();
     let menu = menu.submenu(MENU_COLOR, window, cx, move |menu, _, _| {
-        CHANNEL_COLORS
+        BLOOD_SWATCHES
             .into_iter()
             .fold(menu, |menu, (label, color)| {
                 let rack = colors.clone();

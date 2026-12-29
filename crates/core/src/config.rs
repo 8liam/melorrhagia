@@ -194,13 +194,13 @@ pub const INSERT_NAME_PREFIX: &str = "Insert";
 pub const RENDERED_DIR: &str = "Rendered";
 
 /// Color of a new channel.
-pub const DEFAULT_CHANNEL_COLOR: Rgb = Rgb(0x5f686d);
+pub const DEFAULT_CHANNEL_COLOR: Rgb = Rgb(0x6e443e);
 /// Color of a new pattern.
-pub const DEFAULT_PATTERN_COLOR: Rgb = Rgb(0x6a9c7a);
+pub const DEFAULT_PATTERN_COLOR: Rgb = Rgb(0x9e1420);
 /// Color of a new playlist track.
-pub const DEFAULT_PLAYLIST_TRACK_COLOR: Rgb = Rgb(0x485056);
+pub const DEFAULT_PLAYLIST_TRACK_COLOR: Rgb = Rgb(0x482024);
 /// Color of a new mixer track.
-pub const DEFAULT_MIXER_TRACK_COLOR: Rgb = Rgb(0x485056);
+pub const DEFAULT_MIXER_TRACK_COLOR: Rgb = Rgb(0x7a2436);
 
 /// Panel geometry of a new project, in pixels from the corner of the area
 /// right of the browser. The rack sits bottom left, the piano roll right of it
@@ -281,7 +281,7 @@ pub const TEMPO_AUTOMATION_MAX: f64 = 180.0;
 /// Spacing of the samples `TempoMap` takes of a tempo automation lane.
 pub const TEMPO_MAP_STEP_TICKS: u64 = 4;
 /// Color of new automation clips.
-pub const DEFAULT_AUTOMATION_COLOR: Rgb = Rgb(0x9c6ad0);
+pub const DEFAULT_AUTOMATION_COLOR: Rgb = Rgb(0xf05a40);
 /// Most automation envelopes the engine plays at once.
 pub const MAX_AUTOMATION_LANES: usize = 256;
 /// Largest envelope-value error a thinned recorded point may leave out.

@@ -53,7 +53,7 @@ fn live_requests_need_the_app() {
             hidden_channels: None,
         },
         LiveCommand::SetTheme {
-            theme: crate::model::ThemeSpec::Light,
+            theme: crate::model::ThemeSpec::Gauze,
         },
     ] {
         let result = session.handle(RequestPayload::Live(live));

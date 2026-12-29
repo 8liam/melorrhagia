@@ -19,5 +19,5 @@ pub(crate) use recent::{clear_recent_files, recent_entries};
 #[cfg(unix)]
 pub(crate) use record_offset::save_record_offset;
 pub(crate) use star_prompt::claim_star_prompt;
-pub(crate) use theme::save_theme;
+pub(crate) use theme::{save_bleeding, save_theme};
 pub(crate) use types::LaunchOptions;

@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod bindings;
+pub mod blood;
 pub mod clip_indicator;
 pub mod control;
 pub mod curve_view;
@@ -41,7 +42,7 @@ pub use step_button::*;
 pub use step_strip::*;
 pub use theme::{
     AccentColors, CONTROL_CORNER, SURFACE_CORNER, Theme, ThemeColors, ThemeSizes, ThemeStatus,
-    follow_appearance, init, set_theme, theme, theme_status,
+    aged, follow_appearance, init, set_theme, theme, theme_status,
 };
 pub use tool_button::*;
 pub use tooltip::{TooltipExt, TooltipHost};

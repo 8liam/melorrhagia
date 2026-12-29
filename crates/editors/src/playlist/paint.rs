@@ -1,12 +1,13 @@
 //! Clip surface, miniature notes and sample waveform.
 
 use gpui::{
-    BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, PathBuilder, Pixels, SharedString,
-    Window, fill, outline, point, px, size,
+    BorderStyle, Bounds, ContentMask, Edges, Hsla, PathBuilder, Pixels, SharedString, Window, fill,
+    outline, point, px, size,
 };
 use std::sync::Arc;
 
 use studio_core::{Automation, Clip, ClipSource, Project, SampleId, Tick, WaveformPeaks, value_at};
+use studio_ui::blood::{self, Flow, Ink, Seed};
 use studio_ui::{FlIcon, Theme, ThemeColors, Waveform};
 
 use super::cache::{ClipCache, EnvelopeShape, WaveColumns, WaveLook, wave_columns as measured};
@@ -127,7 +128,7 @@ pub(crate) fn face(color: Hsla, muted: bool, selected: bool, colors: ThemeColors
         colors.note_selected
     } else {
         Hsla {
-            l: color.l.max(CAPTION_LIGHTNESS),
+            l: color.l.clamp(CAPTION_LIGHTNESS.0, CAPTION_LIGHTNESS.1),
             ..color
         }
     };
@@ -138,10 +139,13 @@ pub(crate) fn face(color: Hsla, muted: bool, selected: bool, colors: ThemeColors
     }
 }
 
-/// Paints the clip face with a tinted body and a solid caption strip.
+/// Paints a clip: a thin pool for the body, full to every edge so the clip's
+/// length reads, and one thick smear for the caption. Muted clips have dried.
 pub(crate) fn surface(
+    clip: Clip,
     mut bounds: Bounds<Pixels>,
     face: Hsla,
+    muted: bool,
     colors: ThemeColors,
     window: &mut Window,
 ) {
@@ -150,11 +154,9 @@ pub(crate) fn surface(
     }
     bounds.size.width = (bounds.size.width - px(CLIP_SEAM)).max(px(LINE));
     let body = colors.background.blend(face.opacity(OVERVIEW_ALPHA));
-    // A larger radius than half a side would draw outside a narrow clip.
-    let corner = px(CLIP_CORNER)
-        .min(bounds.size.width / 2.0)
-        .min(bounds.size.height / 2.0);
-    window.paint_quad(fill(bounds, body).corner_radii(corner));
+    let ink = if muted { Ink::dry } else { Ink::wet };
+    let seed = Seed::of(clip.id);
+    blood::pool(bounds, ink(body), seed, window);
     let caption = Bounds::new(
         bounds.origin,
         size(
@@ -162,11 +164,18 @@ pub(crate) fn surface(
             bounds.size.height.min(px(CAPTION_HEIGHT)),
         ),
     );
-    window.paint_quad(fill(caption, face).corner_radii(Corners {
-        top_left: corner,
-        top_right: corner,
-        ..Corners::default()
-    }));
+    // The smear runs on past the clip, so its dry end leaves room for the name.
+    let mut drag = caption;
+    drag.size.width += caption.size.height * CAPTION_OVERRUN;
+    window.with_content_mask(Some(ContentMask { bounds: caption }), |window| {
+        blood::smear(
+            drag,
+            Flow::Right,
+            ink(face),
+            seed.part(CAPTION_PART),
+            window,
+        );
+    });
 }
 
 /// Paints the icon of the clip's type at the left of its caption, on clips

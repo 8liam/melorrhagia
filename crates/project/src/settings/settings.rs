@@ -85,7 +85,7 @@ fn save_to(path: &Path, settings: &AppSettings) -> Result<(), ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use studio_core::{PanelKind, ThemeChoice};
+    use studio_core::{Bleeding, PanelKind, ThemeChoice};
 
     #[test]
     fn defaults_and_settings_round_trip() {
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(settings.audio.input_device_name, None);
         assert_eq!(settings.audio.midi_inputs, None);
         assert!(!settings.star_prompt_shown);
-        assert_eq!(settings.theme, ThemeChoice::Dark);
+        assert_eq!(settings.theme, ThemeChoice::Clot);
     }
 
     #[test]
@@ -171,7 +171,40 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_theme_reads_as_dark_and_keeps_the_other_settings() {
+    fn themes_saved_under_their_old_names_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        for (old, theme) in [
+            ("dark", ThemeChoice::Clot),
+            ("light", ThemeChoice::Gauze),
+            ("classic", ThemeChoice::Flesh),
+            ("lagoon", ThemeChoice::Vein),
+        ] {
+            fs::write(&path, format!(r#"{{"theme":"{old}"}}"#)).unwrap();
+            assert_eq!(read_from(&path).unwrap().theme, theme);
+        }
+    }
+
+    #[test]
+    fn bleeding_round_trips_and_anything_else_reads_as_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        for bleeding in Bleeding::ALL {
+            let settings = AppSettings {
+                bleeding,
+                ..AppSettings::default()
+            };
+            save_to(&path, &settings).unwrap();
+            assert_eq!(read_from(&path).unwrap().bleeding, bleeding);
+        }
+        for text in [r#"{}"#, r#"{"bleeding":"gush"}"#, r#"{"bleeding":3}"#] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(read_from(&path).unwrap().bleeding, Bleeding::Hemorrhage);
+        }
+    }
+
+    #[test]
+    fn an_unknown_theme_reads_as_clot_and_keeps_the_other_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FILE);
         for theme in [r#""sepia""#, "7", "null", r#"{"a":1}"#] {
@@ -181,7 +214,7 @@ mod tests {
             )
             .unwrap();
             let settings = read_from(&path).unwrap();
-            assert_eq!(settings.theme, ThemeChoice::Dark, "{theme}");
+            assert_eq!(settings.theme, ThemeChoice::Clot, "{theme}");
             assert_eq!(settings.browser_width, 310.0);
             assert!(settings.star_prompt_shown);
         }

@@ -17,6 +17,7 @@ use studio_state::PanelVisibility;
 use studio_ui::FloatingPanel;
 
 use crate::components::debug_overlay::DebugOverlay;
+use crate::components::glass::Glass;
 use crate::utils::LaunchOptions;
 
 /// Everything startup hands to the main window.
@@ -97,6 +98,7 @@ pub(crate) struct Workspace {
     pub(super) devices: super::device_watch::DeviceWatch,
     pub(super) exporting: bool,
     pub(super) overlay: DebugOverlay,
+    pub(super) glass: Entity<Glass>,
     /// The command palette or shortcuts sheet last opened. It closes when a
     /// quit or open asks about unsaved changes.
     pub(super) transient: Option<DialogId>,

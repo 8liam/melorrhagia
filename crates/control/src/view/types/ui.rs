@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use studio_core::{ChannelId, PatternId, PlaylistTrackId, Tick};
 
-use crate::model::{PanelSpec, PlayModeSpec, ProcessorOwner, ThemeSpec};
+use crate::model::{BleedingSpec, PanelSpec, PlayModeSpec, ProcessorOwner, ThemeSpec};
 
 /// The app's selection, panels and transport, so a client can act on what
 /// the user sees. Only the running app answers it.
@@ -52,6 +52,8 @@ pub struct UiView {
     pub performance: Option<LaunchesView>,
     /// The color theme.
     pub theme: ThemeView,
+    /// How much of the interface moves while a song plays.
+    pub bleeding: BleedingSpec,
     /// Which other channels' notes the piano roll shows faintly.
     #[serde(default)]
     pub ghost_notes: GhostNotesView,

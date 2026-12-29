@@ -312,11 +312,11 @@ fn the_appearance_tab_switches_the_theme_at_once(cx: &mut TestAppContext) {
     app.keys("down");
     app.keys("down");
     app.keys("enter");
-    assert_eq!(choice(&mut app), ThemeChoice::Light);
+    assert_eq!(choice(&mut app), ThemeChoice::Gauze);
     // Cancel keeps it.
     app.keys("escape");
     assert!(!app.cx.update(|window, cx| window.has_active_dialog(cx)));
-    assert_eq!(choice(&mut app), ThemeChoice::Light);
+    assert_eq!(choice(&mut app), ThemeChoice::Gauze);
 }
 
 #[gpui::test]

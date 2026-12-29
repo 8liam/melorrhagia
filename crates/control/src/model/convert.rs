@@ -1,9 +1,10 @@
 //! Conversions between wire forms and model types.
 
 use studio_core::{
-    AutomationTarget, ChannelAutomation, ChannelIcon, ChopGrid, ClipStretch, CurveShape, FadeCurve,
-    Glide, MixerAutomation, MpeMode, PanelKind, PlayMode, ProcessorKey, SOURCE_BPM_SCALE,
-    STRETCH_UNITY_PPM, SampleTarget, SlotAutomation, StretchMode, ThemeChoice, TrackMode,
+    AutomationTarget, Bleeding, ChannelAutomation, ChannelIcon, ChopGrid, ClipStretch, CurveShape,
+    FadeCurve, Glide, MixerAutomation, MpeMode, PanelKind, PlayMode, ProcessorKey,
+    SOURCE_BPM_SCALE, STRETCH_UNITY_PPM, SampleTarget, SlotAutomation, StretchMode, ThemeChoice,
+    TrackMode,
 };
 use studio_engine::{BitDepth, LevelMode, TailMode};
 use studio_plugin::{ParamId, ProcessorKind};
@@ -231,11 +232,31 @@ impl From<PanelSpec> for PanelKind {
 impl From<ThemeChoice> for ThemeSpec {
     fn from(choice: ThemeChoice) -> Self {
         match choice {
-            ThemeChoice::Dark => Self::Dark,
-            ThemeChoice::Light => Self::Light,
-            ThemeChoice::Classic => Self::Classic,
-            ThemeChoice::Lagoon => Self::Lagoon,
+            ThemeChoice::Clot => Self::Clot,
+            ThemeChoice::Gauze => Self::Gauze,
+            ThemeChoice::Flesh => Self::Flesh,
+            ThemeChoice::Vein => Self::Vein,
             ThemeChoice::System => Self::System,
+        }
+    }
+}
+
+impl From<Bleeding> for BleedingSpec {
+    fn from(bleeding: Bleeding) -> Self {
+        match bleeding {
+            Bleeding::Dry => Self::Dry,
+            Bleeding::Seep => Self::Seep,
+            Bleeding::Hemorrhage => Self::Hemorrhage,
+        }
+    }
+}
+
+impl From<BleedingSpec> for Bleeding {
+    fn from(spec: BleedingSpec) -> Self {
+        match spec {
+            BleedingSpec::Dry => Self::Dry,
+            BleedingSpec::Seep => Self::Seep,
+            BleedingSpec::Hemorrhage => Self::Hemorrhage,
         }
     }
 }
@@ -243,10 +264,10 @@ impl From<ThemeChoice> for ThemeSpec {
 impl From<ThemeSpec> for ThemeChoice {
     fn from(spec: ThemeSpec) -> Self {
         match spec {
-            ThemeSpec::Dark => Self::Dark,
-            ThemeSpec::Light => Self::Light,
-            ThemeSpec::Classic => Self::Classic,
-            ThemeSpec::Lagoon => Self::Lagoon,
+            ThemeSpec::Clot => Self::Clot,
+            ThemeSpec::Gauze => Self::Gauze,
+            ThemeSpec::Flesh => Self::Flesh,
+            ThemeSpec::Vein => Self::Vein,
             ThemeSpec::System => Self::System,
         }
     }

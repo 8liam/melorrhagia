@@ -140,14 +140,14 @@ WINDOW_SHOT=/tmp/window.png cargo test -p melorrhagia window_shot -- --ignored -
 | --- | --- |
 | `WINDOW_SHOT` | The PNG file to write. Required |
 | `WINDOW_SHOT_PANELS` | Open panels, as in `playlist,browser,mixer`. Names are those of `PanelKind`, in any case |
-| `WINDOW_SHOT_THEME` | `dark` (default), `light`, `classic` or `lagoon` |
+| `WINDOW_SHOT_THEME` | `clot` (default), `gauze`, `flesh` or `vein` |
 | `WINDOW_SHOT_SIZE` | Window size in logical pixels. Defaults to `2000x1125` |
 | `WINDOW_SHOT_SCALE` | Picture pixels per logical pixel. Defaults to 1 |
 | `WINDOW_SHOT_LAYOUT` | `default` puts the panels where a new project has them |
 | `WINDOW_SHOT_PROJECT` | A project file to show, with its own panels, instead of the built-in demo. An absolute path |
 | `WINDOW_SHOT_PATTERN` | Name of the pattern to select. The last one by default |
 
-[design.md](design.md) has the measurements to hold a capture against. `plugin_gallery` does the same for the plugin editors: `cargo run -p studio-panels --example plugin_gallery -- <folder> [id words]`.
+[design.md](design.md) has the measurements to hold a capture against. `cargo run -p studio-ui --example blood_gallery -- <file.png>` draws every mark of [blood.md](blood.md) in all four themes. `scripts/blood/check-hue.py <file.png>` fails when a capture has a color that is not blood. `plugin_gallery` does the same for the plugin editors: `cargo run -p studio-panels --example plugin_gallery -- <folder> [id words]`.
 
 ### Every surface at once
 

@@ -15,7 +15,7 @@ pub(super) const CLIP_INSET: f32 = 4.0;
 pub(crate) const CAPTION_HEIGHT: f32 = 15.0;
 /// Gap that separates a clip from the next one.
 pub(super) const CLIP_SEAM: f32 = 2.0;
-/// Corner radius of a clip.
+/// Corner radius of a pattern in the picker.
 pub(super) const CLIP_CORNER: f32 = 3.0;
 /// Space between the caption and the notes or the waveform.
 pub(super) const CLIP_BODY_GAP: f32 = 2.0;
@@ -35,8 +35,13 @@ pub(super) const PATTERN_ICON_STEPS: [[f32; 4]; 3] = [
 pub(super) const PATTERN_ICON_BAR: f32 = 3.0;
 /// Left part of the caption the type icon takes. The name follows it.
 pub(crate) const CLIP_ICON_ZONE: f32 = 16.0;
-/// Darkest caption strip, so every project color reads as a tint.
-pub(super) const CAPTION_LIGHTNESS: f32 = 0.71;
+/// Lightness of the darkest and the brightest caption: light enough to stand
+/// out from the grid, dark enough for a pale name to read on wet blood.
+pub(super) const CAPTION_LIGHTNESS: (f32, f32) = (0.30, 0.43);
+/// How far the caption's smear runs past the clip, in caption heights.
+pub(super) const CAPTION_OVERRUN: f32 = 1.3;
+/// Part of a clip's seed that shapes its caption.
+pub(super) const CAPTION_PART: u64 = 1;
 /// Thinnest miniature note.
 pub(super) const MINI_NOTE_MIN_HEIGHT: f32 = 2.0;
 /// Largest share of a low band the thinnest note takes, so the notes of a chord
