@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Draws the blood marks of the app into assets/blood.
 
-    python3 scripts/blood/build-sprites.py
+    python3 -m venv /tmp/blood-venv
+    /tmp/blood-venv/bin/pip install -r scripts/blood/requirements.txt
+    /tmp/blood-venv/bin/python scripts/blood/build-sprites.py
 
-Needs numpy, scipy and pillow. Every run writes the same bytes, and nothing is
+Every run writes the same bytes, and nothing is
 read from outside this repository.
 
 A mark starts as the outline of a puddle or a drag and how much blood lies on

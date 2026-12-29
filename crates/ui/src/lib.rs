@@ -21,7 +21,6 @@ pub mod step_strip;
 pub mod theme;
 pub mod tool_button;
 mod tooltip;
-pub mod typeface;
 pub mod waveform;
 
 pub use assets::Assets;
@@ -47,5 +46,4 @@ pub use theme::{
 };
 pub use tool_button::*;
 pub use tooltip::{TooltipExt, TooltipHost};
-pub use typeface::{GUSH, HAND};
 pub use waveform::*;

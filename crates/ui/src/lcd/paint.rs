@@ -6,7 +6,7 @@ use super::{
     config::*,
     types::{LcdSize, LcdStyle},
 };
-use crate::{HAND, ThemeColors};
+use crate::ThemeColors;
 
 /// Face, outline and text colors.
 fn look(style: LcdStyle, colors: ThemeColors) -> (Hsla, Hsla, Hsla) {
@@ -76,8 +76,7 @@ pub(super) fn face(
         .border_1()
         .border_color(outline)
         .bg(background)
-        // A window without a `Root` has the system font, so name ours.
-        .font_family(HAND)
+        .font_family(FONT)
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_size(px(digit_size))
         .text_color(digits)

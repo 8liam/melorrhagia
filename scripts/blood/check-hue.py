@@ -8,8 +8,8 @@ close to gray that no hue shows. For each picture that fails, prints the number
 of pixels outside the band and the boxes they lie in, largest first, as
 x, y, width and height in picture pixels with the most common hue in the box.
 
-Exits with 1 when a picture fails and 2 when one cannot be read. Needs numpy
-and Pillow.
+Exits with 1 when a picture fails and 2 when one cannot be read. Needs what
+`requirements.txt` next to it lists.
 """
 
 import argparse

@@ -7,18 +7,14 @@ use super::config::{
     ACTIVE_LIGHTNESS, DIALOG_CORNER, HOVER_LIGHTNESS, SELECTION_ALPHA, SHROUD_ALPHA, SURFACE_CORNER,
 };
 use super::types::ThemeColors;
-use crate::HAND;
 
-/// Overwrites the component colors, corners and fonts with studio tokens.
+/// Overwrites the component colors and corners with studio tokens.
 pub(super) fn apply(theme: &mut ComponentTheme, colors: &ThemeColors) {
     surfaces(&mut theme.colors, colors);
     buttons(&mut theme.colors, colors);
     lists(&mut theme.colors, colors);
     states(&mut theme.colors, colors);
     charts(&mut theme.colors, colors);
-    theme.font_family = HAND.into();
-    // Its digits share one width, which is what the mono font is used for.
-    theme.mono_font_family = HAND.into();
     theme.radius = px(SURFACE_CORNER);
     theme.radius_lg = px(DIALOG_CORNER);
 }
