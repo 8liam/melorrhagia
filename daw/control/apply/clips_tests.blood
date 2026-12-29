@@ -1,0 +1,168 @@
+namespace control.apply
+
+test "pattern clips default to pattern length" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = add_pattern(mut model)?
+        let _ = run(mut model, .SetPattern { pattern, setting: .LengthSteps(.Some(32)) })?
+        let track = model.playlist.tracks[0].id
+        let spec = control.PatternClipSpec { track, pattern, start: tick(0) }
+        let .ClipsPlaced { clips } = run(mut model, .PlacePatternClips { clips: [spec] })? else { assert false; return }
+        let id = clips[0]
+        let .Some(clip) = model.clip(id) else { assert false; return }
+        assert clip.length == tick(32 * core.ticks_per_step().raw)
+        assert clip.source is .Pattern { .. }
+        let second = model.playlist.tracks[1].id
+        let move_to = control.ClipMove { clip: id, start: tick(384), track: .Some(second) }
+        let _ = run(mut model, .MoveClips { moves: [move_to] })?
+        let .Some(moved) = model.clip(id) else { assert false; return }
+        assert moved.start == tick(384) && moved.track == second
+        let longer = control.ClipResize { clip: id, length: tick(1536) }
+        let _ = run(mut model, .ResizeClips { resizes: [longer] })?
+        let .Some(resized) = model.clip(id) else { assert false; return }
+        assert resized.start == tick(384) && resized.length == tick(1536)
+        let _ = refusal(mut model, .ResizeClips { resizes: [control.ClipResize { clip: id, length: tick(0) }] })
+    }
+}
+
+/// The length of an audio clip placed in a new project.
+priv fn placed_length(command: control.Command, files: Files) -> u64
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError, std.NotFound } {
+    let model = core.Project.new_default()
+    let placed = apply(mut model, command, files)?
+    let .AudioClipPlaced { length, .. } = placed.response else { fail std.NotFound {} }
+    length.raw
+}
+
+test "audio clips use probes read ahead" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_tone("/kit/loop.wav", TEST_RATE)?
+        let track = core.Project.new_default().playlist.tracks[0].id
+        let place: control.Command = .PlaceAudioClip { track, sample: "/kit/loop.wav", start: tick(0) }
+        let files = no_files()
+        files.probes = probe_audio_clips([place.clone()])
+        let .Some(real) = files.probes.lookup("/kit/loop.wav") else { assert false; return }
+        let doctored = real.clone()
+        let inline = placed_length(place, no_files())?
+        assert placed_length(place, files)? == inline
+        // A doctored probe proves the file is not read again.
+        doctored.duration_secs *= 2.0
+        let _ = files.probes.insert("/kit/loop.wav", doctored)
+        assert placed_length(place, files)? > inline * 3 / 2
+    }
+}
+
+test "playlist arrangement commands round trip through undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let history = project.history.History.new()
+        let pattern = model.patterns[0].id
+        let track = model.playlist.tracks[0].id
+        let add: control.Command = .AddPlaylistTrack { name: .Some("Drums"), index: .Some(0) }
+        let added = apply_recorded(mut model, mut history, add, no_files())?
+        let .TrackAdded { track: inserted } = added else { assert false; return }
+        assert model.playlist.tracks[0].id == inserted
+        let set_mode: control.Command = .SetPlaylistTrack { track, setting: .Mode(.Audio) }
+        let _ = apply_recorded(mut model, mut history, set_mode, no_files())?
+        assert model.playlist.tracks[1].mode == .Audio
+        assert history.undo(mut model)?.is_some()
+        assert model.playlist.tracks[1].mode == .Normal
+
+        let clip = place_and_cut(mut model, track, pattern)?
+        check_markers(mut model)?
+        assert model.clip(clip).is_some()
+
+        let cloned = run(mut model, .ClonePlaylistTrack { track: inserted })?
+        let .TrackAdded { track: copy } = cloned else { assert false; return }
+        assert model.track_index(copy) == .Some((model.track_index(inserted) ?? 0) + 1)
+        let _ = run(mut model, .DeletePlaylistTrack { track: inserted })?
+        assert model.track(inserted) is .None
+    }
+}
+
+/// Places a clip, makes it unique, points it back at `pattern` and cuts it at every beat. Gives the
+/// first piece.
+priv fn place_and_cut(mut model: core.Project, track: core.PlaylistTrackId, pattern: core.PatternId) -> core.ClipId
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError, std.NotFound } {
+    let spec = control.PatternClipSpec { track, pattern, start: tick(0) }
+    let .ClipsPlaced { clips } = run(mut model, .PlacePatternClips { clips: [spec] })? else { fail std.NotFound {} }
+    let unique = run(mut model, .MakeClipsUnique { clips: clips.clone() })?
+    let .ClipsMadeUnique { clips: changed } = unique else { fail std.NotFound {} }
+    let .Pattern { pattern: copy, .. } = changed[0].source else { fail std.NotFound {} }
+    assert copy != pattern
+    let id = clips[0]
+    let _ = run(mut model, .SetClipSource { clip: id, source: .Pattern { pattern, offset: tick(48) } })?
+    let .Some(clip) = model.clip(id) else { fail std.NotFound {} }
+    assert clip.source == .Pattern { pattern, offset: tick(48) }
+    let length = clip.length.raw
+    let chopped = run(mut model, .ChopClips { clips: [id], grid: .Beat })?
+    let .ClipsChopped { clips: pieces } = chopped else { fail std.NotFound {} }
+    let beat = core.ticks_per_signature_beat(model.time_signature)
+    assert pieces.len() == length / beat.raw
+    assert pieces[0].id == id && pieces[1].start == beat
+    assert refusal(mut model, .ChopClips { clips: [id], grid: .Bar }) is .Invalid(.NothingToChop)
+    id
+}
+
+/// Adds a marker, changes every part of it, and sets and clears the loop region.
+priv fn check_markers(mut model: core.Project)
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError, std.NotFound } {
+    let .MarkerAdded { marker } = run(mut model, .AddTimeMarker { at: tick(384) })? else { fail std.NotFound {} }
+    let _ = run(mut model, .SetTimeMarker {
+        marker,
+        name: .Some("Drop"),
+        at: .Some(tick(768)),
+        action: .Some(.Pause),
+        signature: .Some("7/8"),
+    })?
+    assert model.playlist.markers[0].action == .Pause
+    assert model.playlist.markers[0].signature == .Some(core.TimeSignature { numerator: 7, denominator: 8 })
+    for bad in ["7/9", "seven", "0/4"] {
+        let refused = refusal(mut model, .SetTimeMarker { marker, signature: .Some(bad.clone()) })
+        assert refused is .Invalid(.TimeSignature(_, _))
+    }
+    let _ = run(mut model, .SetTimeMarker { marker, signature: .Some("none") })?
+    let kept = model.playlist.markers[0].clone()
+    assert kept.signature == .None && kept.name == "Drop" && kept.at == tick(768)
+    assert model.playlist.markers.len() == 1
+    assert refusal(mut model, .SetLoopRegion { start: tick(96), end: tick(96) }) is .Invalid(.EmptyRange { .. })
+    let _ = run(mut model, .SetLoopRegion { start: tick(0), end: tick(384) })?
+    assert model.playlist.loop_region == core.LoopRegion.between(tick(0), tick(384))
+    let _ = run(mut model, .ClearLoopRegion)?
+    assert model.playlist.loop_region is .None
+    let _ = run(mut model, .DeleteTimeMarker { marker })?
+    assert refusal(mut model, .DeleteTimeMarker { marker }) is .Edit(.MarkerNotFound(_))
+}
+
+test "launch slots and performance mode are edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let track = model.playlist.tracks[0].id
+        let pattern = model.patterns[0].id
+        assert model.performance.is_default()
+        let loop_of: control.LaunchContentSpec = .Pattern { pattern, length: .Some(tick(192)) }
+        let slot: control.Command = .SetLaunchSlot {
+            track,
+            scene: 1,
+            content: .Some(loop_of.clone()),
+            mode: .Some(.Toggle),
+            key: .Some(40),
+        }
+        let _ = run(mut model, slot)?
+        let _ = run(mut model, .SetPerformanceMode { enabled: .Some(true) })?
+        assert model.performance.enabled && model.performance.quantize == .Bar
+        assert model.performance.slots.len() == 1
+        let shown = model.performance.slots[0].clone()
+        assert shown.mode == .Toggle && shown.key == .Some(40)
+        let source: core.ClipSource = .Pattern { pattern, offset: tick(0) }
+        assert shown.content == .Clip { source, length: .Some(tick(192)) }
+
+        let too_far = refusal(mut model, .SetLaunchSlot { track, scene: 8, content: .Some(loop_of) })
+        assert "$too_far".contains("scenes are 0 to 7")
+        let empty: control.LaunchContentSpec = .Pattern { pattern, length: .Some(tick(0)) }
+        let too_short = refusal(mut model, .SetLaunchSlot { track, scene: 0, content: .Some(empty) })
+        assert "$too_short".contains("at least one tick")
+        let _ = run(mut model, .SetLaunchSlot { track, scene: 1, mode: .Some(.Toggle), key: .Some(40) })?
+        assert model.performance.slots.is_empty()
+    }
+}
