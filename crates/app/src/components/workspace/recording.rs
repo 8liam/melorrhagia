@@ -19,6 +19,7 @@ use studio_state::{AppState, ProjectStore, Punch};
 
 use super::config::{
     AUTOMATION_SONG_ONLY, INPUT_LOST, NOTHING_CAPTURED, PRINT_NEEDS_MONITOR, PUNCH_SONG_ONLY,
+    RECORDING, RECORDING_COUNT_IN, TAKE_RECORDED,
 };
 use super::live_input::Source;
 use super::types::Workspace;
@@ -880,9 +881,9 @@ impl Workspace {
             self.take = Some(take);
             hint(
                 if count_in_bars > 0 {
-                    "Recording armed with count-in"
+                    RECORDING_COUNT_IN
                 } else {
-                    "Recording"
+                    RECORDING
                 },
                 cx,
             );
@@ -1039,7 +1040,7 @@ impl Workspace {
                         .clone()
                         .update(cx, |samples, cx| samples.load_project_sample(sample, cx));
                 }
-                hint("Recorded take", cx);
+                hint(TAKE_RECORDED, cx);
             }
             Ok((false, _)) => hint(NOTHING_CAPTURED, cx),
             Err(error) => window.push_notification(

@@ -11,10 +11,10 @@ pub(super) const TOOLBAR_ID: &str = "pitch-editor-tools";
 pub(super) const SCALE_ID: &str = "pitch-scale";
 
 /// Shown with no file open.
-pub(super) const EMPTY: &str = "No voice open. Right-click an audio clip in the playlist and choose Edit pitch, or use Pitch on a Sampler.";
-pub(super) const LOADING: &str = "Finding the notes in";
+pub(super) const EMPTY: &str = "No voice on the page. Right-click an audio clip in the playlist and choose Edit pitch, or use Pitch on a Sampler.";
+pub(super) const LOADING: &str = "Drawing the notes out of";
 pub(super) const OPEN_FAILED: &str = "Could not open";
-pub(super) const NO_NOTES: &str = "No sung notes found. Plume follows one voice at a time.";
+pub(super) const NO_NOTES: &str = "No sung notes came out. Plume follows one voice at a time.";
 pub(super) const HELP: &str =
     "Drag a note to move it, Alt for free pitch. Drag its ends to stretch, double-click to split.";
 pub(super) const RENDERING: &str = "Rendering";
@@ -25,7 +25,7 @@ pub(super) const SAVED_NOT_FITTING: &str =
 pub(super) const RENDERED: &str = "The clip now plays";
 pub(super) const PLACED: &str = "Placed on the playlist:";
 pub(super) const NOT_PLACED: &str = "The playlist has no track for it. Saved as";
-pub(super) const NOTHING_TO_LISTEN: &str = "There is nothing to play here.";
+pub(super) const NOTHING_TO_LISTEN: &str = "Dry here. There is nothing to play.";
 pub(super) const MIDI_FAILED: &str = "Could not write the notes";
 
 /// Undo labels in the project.

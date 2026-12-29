@@ -64,14 +64,15 @@ pub(super) const PACKAGE_EXPORT_FAILED: &str = "Could not export the zipped pack
 pub(super) const PACKAGE_OPEN_FAILED: &str = "Could not open the zipped project";
 pub(super) const TEMPLATE_PROMPT: &str = "Use template";
 pub(super) const TEMPLATE_FAILED: &str = "Could not open the template";
-pub(super) const TEMPLATE_SAVED: &str = "Saved template";
+pub(super) const TEMPLATE_SAVED: &str = "Template saved and dry";
 pub(super) const TEMPLATE_SAVE_FAILED: &str = "Could not save the template";
 /// MIDI file extension.
-pub(super) const FLP_IMPORTED: &str = "Imported from FL Studio. Save it as .osp to keep it";
+pub(super) const FLP_IMPORTED: &str =
+    "Imported from FL Studio, still wet. Save it as .osp to keep it";
 pub(super) const FLP_IMPORT_FAILED: &str = "Could not import the FL Studio project";
 /// Warnings listed after an FL Studio import; the rest are counted.
 pub(super) const FLP_WARNINGS_SHOWN: usize = 8;
-pub(super) const FLP_WARNINGS_MORE: &str = "more did not carry over";
+pub(super) const FLP_WARNINGS_MORE: &str = "more did not bleed through";
 pub(super) const MIDI_EXTENSION: &str = "mid";
 pub(super) const MIDI_IMPORT_PROMPT: &str = "Import";
 pub(super) const MIDI_EXPORTED: &str = "Exported";
@@ -79,10 +80,9 @@ pub(super) const MIDI_IMPORTED: &str = "Imported";
 pub(super) const MIDI_NOTES_SUFFIX: &str = "notes";
 pub(super) const MIDI_EXPORT_FAILED: &str = "MIDI export failed";
 pub(super) const MIDI_IMPORT_FAILED: &str = "MIDI import failed";
-pub(super) const MIDI_NO_CHANNEL: &str = "Select a channel to import into first.";
+pub(super) const MIDI_NO_CHANNEL: &str = "Select a channel for the notes to run into first.";
 pub(super) const SCORE_LOG_DUMPED: &str = "Dumped";
-pub(super) const SCORE_LOG_EMPTY: &str =
-    "The score log has no notes yet. Play on a MIDI keyboard first.";
+pub(super) const SCORE_LOG_EMPTY: &str = "The score log is dry. Play on a MIDI keyboard first.";
 /// Marks unsaved changes in the window title.
 pub(super) const DIRTY_MARK: &str = " *";
 /// Between the project name and the app name in the title.
@@ -97,18 +97,18 @@ pub(super) const DIALOG_FAILED: &str = "The file dialog failed";
 pub(super) const NO_DEMO: &str = "The demo song is not installed.";
 pub(super) const NO_RECENT: &str = "There is no such recent project.";
 pub(super) const CLEAR_RECENT_FAILED: &str = "Could not clear the recent projects";
-pub(super) const NO_AUDIO: &str = "Running without audio";
+pub(super) const NO_AUDIO: &str = "Running dry, without audio";
 pub(super) const AUDIO_FAILED: &str = "Could not restart audio";
 pub(super) const RESTART_AUDIO: &str = "Restart audio";
 /// After the name of a device that went away, before the one that plays now.
-pub(super) const AUDIO_FELL_BACK: &str = "is not connected. Playing on";
+pub(super) const AUDIO_FELL_BACK: &str = "is not connected. Sound runs to";
 pub(super) const AUDIO_UNTIL_BACK: &str = "until it is back.";
-pub(super) const AUDIO_BACK: &str = "Audio is back on";
+pub(super) const AUDIO_BACK: &str = "Audio flows again on";
 pub(super) const AUDIO_RESTARTED: &str = "Audio was restarted on";
 pub(super) const AUDIO_PANICKED: &str = "The audio engine crashed:";
 /// After the panic message.
 pub(super) const AUDIO_PANIC_RESTARTED: &str = "It was restarted, with playback paused.";
-pub(super) const AUDIO_GAVE_UP: &str = "Audio keeps failing, so it was not restarted.";
+pub(super) const AUDIO_GAVE_UP: &str = "Audio kept failing until it clotted. It was not restarted.";
 /// Time between looks for a missing output or input device.
 pub(super) const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Times a failing stream is restarted within `RESTART_WINDOW` before the
@@ -116,10 +116,10 @@ pub(super) const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const MAX_AUTO_RESTARTS: usize = 3;
 pub(super) const RESTART_WINDOW: Duration = Duration::from_secs(30);
 pub(super) const INPUT_LOST: &str =
-    "The audio input was disconnected. The take is kept up to that point.";
+    "The audio input was disconnected. The take is kept up to where it ran dry.";
 pub(super) const INPUT_LOST_MONITORING: &str =
-    "The audio input was disconnected. Monitoring resumes when it is back.";
-pub(super) const EXPORTING: &str = "Exporting...";
+    "The audio input was disconnected. Monitoring runs again when it is back.";
+pub(super) const EXPORTING: &str = "Exporting, let it bleed...";
 pub(super) const EXPORT_TITLE: &str = "Export";
 pub(super) const CONSOLIDATE_UNSAVED: &str =
     "Save the project first: consolidated audio goes next to it.";
@@ -280,15 +280,15 @@ pub(super) const EXPORT_LUFS: &str = "LUFS";
 pub(super) const EXPORT_DBTP: &str = "dBTP";
 pub(super) const EXPORT_CANCEL: &str = "Cancel";
 pub(super) const EXPORT_CANCELLING: &str = "Cancelling";
-pub(super) const EXPORT_CANCELLED: &str = "Export cancelled";
+pub(super) const EXPORT_CANCELLED: &str = "Export cancelled before it dried";
 /// Progress is shared as whole thousandths so an atomic integer can carry it.
 pub(super) const PERMILLE_SCALE: f32 = 1000.0;
 pub(super) const EXPORT_REFRESH_MS: u64 = 100;
-pub(super) const EXPORTED: &str = "Exported";
+pub(super) const EXPORTED: &str = "Exported and dry:";
 pub(super) const EXPORT_FAILED: &str = "Export failed";
 pub(super) const EXPORT_BUSY: &str = "An export is already running.";
 pub(super) const EXPORT_EMPTY: &str =
-    "The project has no clips or patterns, so there is nothing to export.";
+    "The project has no clips or patterns, so there is not a drop to export.";
 pub(super) const EXPORT_ANALYZING: &str =
     "A file is still being analyzed. Export again once it is done";
 pub(super) const EXPORT_MISSING: &str = "Some samples are not loaded and will be silent";
@@ -300,11 +300,11 @@ pub(super) const TYPING_ON: &str = "Typing keyboard to piano on. Tools need Shif
 pub(super) const TYPING_OFF: &str = "Typing keyboard to piano off.";
 pub(super) const ADDED_CHANNEL_PREFIX: &str = "Sampler";
 pub(super) const FIRST_HINT: &str =
-    "F1 lists the shortcuts. On Mac laptops, hold fn for the F-keys.";
+    "The ink ran out. F1 lists the shortcuts. On Mac laptops, hold fn too.";
 
 pub(super) const RECOVERY_TITLE: &str = "Recover an autosave?";
 pub(super) const RECOVERY_BODY: &str =
-    "Melorrhagia did not close cleanly. Open the latest backup as an unsaved copy?";
+    "Melorrhagia did not close cleanly. Open the last backup that dried, as an unsaved copy?";
 pub(super) const RECOVERY_OPEN: &str = "Open backup";
 pub(super) const RECOVERY_SKIP: &str = "Skip";
 
@@ -315,7 +315,11 @@ pub(super) const PUNCH_SONG_ONLY: &str =
 pub(super) const MONITOR_FAILED: &str = "Could not open the audio input for monitoring.";
 /// Shown when the audio editor asks to record during a song take.
 pub(super) const SONG_TAKE_RUNNING: &str = "Stop recording the song first.";
-pub(super) const NOTHING_CAPTURED: &str = "No notes, audio or automation captured";
+/// Hints when a take starts, without and with a count-in, and when it is kept.
+pub(super) const RECORDING: &str = "Recording. Let it run.";
+pub(super) const RECORDING_COUNT_IN: &str = "Recording armed. It runs after the count-in.";
+pub(super) const TAKE_RECORDED: &str = "Take recorded and dry";
+pub(super) const NOTHING_CAPTURED: &str = "The take is dry: no notes, audio or automation captured";
 /// Shown when a track set to record wet is not monitoring its input.
 pub(super) const PRINT_NEEDS_MONITOR: &str =
     "Record wet needs the input monitored; recording the dry input";
@@ -328,9 +332,9 @@ pub(super) const STAR_PROMPT_WIDTH: f32 = 340.0;
 pub(super) const STAR_PROMPT_LOGO: &[u8] =
     include_bytes!("../../../../../assets/icons/melorrhagia-256.png");
 pub(super) const STAR_PROMPT_LOGO_SIZE: f32 = 44.0;
-pub(super) const STAR_PROMPT_TITLE: &str = "Enjoying Melorrhagia?";
+pub(super) const STAR_PROMPT_TITLE: &str = "Melorrhagia still flowing?";
 pub(super) const STAR_PROMPT_BODY: &str =
-    "It's free and open source. A star on GitHub helps other producers find it.";
+    "Free and open source. A star on GitHub leaves a trail other producers can follow.";
 pub(super) const STAR_PROMPT_DISMISS: &str = "No thanks";
 pub(super) const STAR_PROMPT_OPEN: &str = "Star on GitHub";
 /// How often controller feedback checks linked values and sends the ones

@@ -10,7 +10,7 @@ pub(super) const RESCAN: &str = "Rescan";
 pub(super) const SANDBOX: &str = "Run plugins sandboxed";
 pub(super) const SANDBOX_TIP: &str = "Each plugin gets its own process, so a crash \
     only silences that plugin. A slot or channel menu can choose otherwise.";
-pub(super) const SCANNING: &str = "Scanning for plugins...";
+pub(super) const SCANNING: &str = "Scanning, plugins seeping in...";
 pub(super) const FOUND: &str = "plugins found";
 pub(super) const INSTRUMENT: &str = "Instrument";
 pub(super) const EFFECT: &str = "Effect";

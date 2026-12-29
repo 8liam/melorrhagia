@@ -20,7 +20,7 @@ pub(super) const WAVE_ID: &str = "audio-editor-wave";
 pub(super) const TOOLBAR_ID: &str = "audio-editor-tools";
 
 /// Shown with no file open.
-pub(super) const EMPTY: &str = "No audio open. Right-click an audio clip in the playlist and choose Edit audio, or use Edit on a Sampler.";
+pub(super) const EMPTY: &str = "No audio on the page. Right-click an audio clip in the playlist and choose Edit audio, or use Edit on a Sampler.";
 pub(super) const LOADING: &str = "Loading";
 pub(super) const NEED_SELECTION: &str = "Select a range first.";
 pub(super) const SAVED: &str = "Saved";
@@ -30,9 +30,9 @@ pub(super) const UPDATED_CHANNEL: &str = "and the channel plays it";
 pub(super) const REPLACED: &str = "Replaced the original";
 pub(super) const INSERTED: &str = "Inserted the recording";
 pub(super) const TAKE_KEPT: &str = "Busy with another edit. The recording is in";
-pub(super) const RECORDING: &str = "Recording the audio input";
+pub(super) const RECORDING: &str = "Recording the audio input. Let it run.";
 pub(super) const RECORD_FAILED: &str = "Could not record";
-pub(super) const NOTHING_RECORDED: &str = "Nothing was recorded.";
+pub(super) const NOTHING_RECORDED: &str = "Nothing was recorded. The take is dry.";
 /// Status while an edit runs, before its name.
 pub(super) const WORKING: &str = "Working:";
 pub(super) const NO_TRACK: &str = "The playlist has no track to place the audio on.";
