@@ -1,21 +1,10 @@
 /// Opening and closing CoreAudio streams, and the layer that offers them as `AudioHost`.
 namespace audio_io
 
-priv fn box_status(status: std.sync.Shared<StreamStatus>) -> u64 {
-    match std.hot.try_box_new_shared(status.share()) {
-        .Ok(handle) => handle
-        .Err(back) => { back.release(); 0 }
-    }
-}
-
-priv fn free_status(handle: u64) {
-    match std.hot.try_box_into_inner<std.sync.Shared<StreamStatus>>(handle) { .Some(s) => s.release(), .None => {} }
-}
-
 /// A HAL unit for one direction, with its device and format set. Not initialised yet.
 priv fn new_unit(device: u32, direction: Direction, format: StreamFormat) -> AudioUnit needs { CoreAudio } fails { AudioError } {
     let component = CoreAudio.find_component(0, ComponentDescription { kind: KIND_OUTPUT, subtype: SUBTYPE_HAL, maker: MAKER_APPLE })
-    if component == 0 { fail AudioError.System { call: "AudioComponentFindNext", status: 0 } }
+    if component == 0 { fail system_error("AudioComponentFindNext", 0) }
     let raw: u64 = 0
     check("AudioComponentInstanceNew", CoreAudio.new_instance(component, mut raw))?
     let unit = AudioUnit { raw }
@@ -71,16 +60,17 @@ priv fn stop_unit(unit: AudioUnit) needs { CoreAudio } {
 priv fn mac_open(config: StreamConfig, direction: Direction, callback: u64, state: u64) -> Stream needs { CoreAudio, MacCallbacks } fails { AudioError } {
     let device = find_device(config, direction)?
     let input = direction is .Input
-    if channels(device, if input { SCOPE_INPUT } else { SCOPE_OUTPUT })? == 0 { fail AudioError.WrongDirection }
-    let rate = config.rate ?? device_rate(device)?
+    let available = channels(device, if input { SCOPE_INPUT } else { SCOPE_OUTPUT })?
+    if available == 0 { fail AudioError.WrongDirection }
+    let wide = config.channels ?? available
+    // The output unit converts rates. An input unit does not.
+    let own = device_rate(device)?
+    let rate = if input { own } else { config.rate ?? own }
     let frames = set_buffer(device, config.buffer_frames)?
-    let info = stream_info(device, direction, rate, config.channels, frames)?
-    let unit = new_unit(device, direction, interleaved_f32(rate, config.channels))?
+    let info = stream_info(device, direction, rate, wide, frames)?
+    let unit = new_unit(device, direction, interleaved_f32(rate, wide))?
     let status = std.sync.Shared.new(new_status())
-    let context = box_stream(MacStream {
-        unit: unit.raw, callback, state, rate, channels: config.channels
-        failed: false, started: false, next_sample: 0.0, status: status.share()
-    })
+    let context = box_stream(MacStream { unit: unit.raw, thread: 0, caller: Caller.new(callback, state, rate, wide, status) })
     let started = try {
         let id = if input { UNIT_INPUT_CALLBACK } else { UNIT_RENDER_CALLBACK }
         let scope = if input { UNIT_GLOBAL } else { UNIT_INPUT }
@@ -124,14 +114,14 @@ priv fn mac_watch() -> DeviceWatch needs { CoreAudio, MacCallbacks } fails { Aud
         let answer = CoreAudio.listen(SYSTEM_OBJECT, PropertyAddress { selector }, MacCallbacks.changed(), listener)
         if answer != 0 { refused = answer }
     }
-    let watch = DeviceWatch { listener, status }
+    let watch = DeviceWatch { native: 0, stop: 0, listener, status }
     if refused == 0 { return watch }
     mac_unwatch(move watch)
-    fail AudioError.System { call: "AudioObjectAddPropertyListener", status: refused.to_i64() }
+    fail system_error("AudioObjectAddPropertyListener", refused.to_i64())
 }
 
 priv fn mac_unwatch(move watch: DeviceWatch) needs { CoreAudio, MacCallbacks } {
-    let DeviceWatch { listener, status } = move watch
+    let DeviceWatch { listener, status, .. } = move watch
     for selector in WATCH_TOPICS { let _ = CoreAudio.unlisten(SYSTEM_OBJECT, PropertyAddress { selector }, MacCallbacks.changed(), listener) }
     free_status(listener)
     status.release()
@@ -148,5 +138,6 @@ pub layer CoreAudioHost: AudioHost needs { CoreAudio, MacCallbacks } {
     }
     fn close(move stream: Stream) { mac_close(move stream) }
     fn watch() -> DeviceWatch fails { AudioError } { mac_watch()? }
+    fn changed(watch: DeviceWatch) -> bool { watch.take_change() }
     fn unwatch(move watch: DeviceWatch) { mac_unwatch(move watch) }
 }

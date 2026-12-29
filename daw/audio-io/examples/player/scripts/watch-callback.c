@@ -18,6 +18,8 @@
 static _Atomic(pthread_t) inside;
 static atomic_ulong calls;
 static AURenderCallbackStruct real;
+// The number of the first callback that wrote a sample other than 0.
+static atomic_ulong first_sound;
 
 #define KINDS(X) X(malloc) X(calloc) X(realloc) X(free) X(posix_memalign) X(mutex_lock) X(mutex_trylock) \
     X(unfair_lock) X(wait_on_address) X(wait_timeout) X(nanosleep) X(sched_yield) X(write) X(mmap) X(munmap) X(madvise) X(thread_create)
@@ -31,7 +33,11 @@ static OSStatus wrapper(void *ctx, AudioUnitRenderActionFlags *f, const AudioTim
     atomic_store(&inside, pthread_self());
     OSStatus s = real.inputProc(real.inputProcRefCon, f, t, bus, n, io);
     atomic_store(&inside, NULL);
-    atomic_fetch_add(&calls, 1);
+    unsigned long number = atomic_fetch_add(&calls, 1) + 1;
+    if (!atomic_load(&first_sound)) {
+        const float *x = io->mBuffers[0].mData;
+        for (UInt32 i = 0; i < io->mBuffers[0].mDataByteSize / sizeof(float); i++) if (x[i] != 0) { atomic_store(&first_sound, number); break; }
+    }
     return s;
 }
 static OSStatus w_set(AudioUnit u, AudioUnitPropertyID id, AudioUnitScope sc, AudioUnitElement el, const void *d, UInt32 size) {
@@ -45,12 +51,13 @@ static OSStatus w_set(AudioUnit u, AudioUnitPropertyID id, AudioUnitScope sc, Au
 // Where each malloc inside a callback came from, printed at exit with WATCH_TRACE=1.
 static void *trace[16][12];
 static int traced[16];
+static unsigned long traced_in[16];
 static atomic_int traces;
 static void *w_malloc(size_t n) {
     COUNT(malloc);
     if (pthread_self() == atomic_load_explicit(&inside, memory_order_relaxed)) {
         int i = atomic_fetch_add(&traces, 1);
-        if (i < 16) traced[i] = backtrace(trace[i], 12);
+        if (i < 16) { traced_in[i] = atomic_load(&calls) + 1; traced[i] = backtrace(trace[i], 12); }
     }
     return malloc(n);
 }
@@ -78,9 +85,9 @@ INTERPOSE(w_madvise, madvise) INTERPOSE(w_create, pthread_create)
 
 __attribute__((destructor)) static void report(void) {
     unsigned long total = 0;
-    dprintf(2, "watched callbacks: %lu\n", atomic_load(&calls));
+    dprintf(2, "watched callbacks: %lu, first sound in callback %lu\n", atomic_load(&calls), atomic_load(&first_sound));
 #define PRINT(k) { unsigned long v = atomic_load(&n_##k); total += v; if (v) dprintf(2, "  %s: %lu\n", #k, v); }
     KINDS(PRINT)
-    if (getenv("WATCH_TRACE")) for (int i = 0; i < 16 && traced[i]; i++) { dprintf(2, "malloc %d:\n", i); backtrace_symbols_fd(trace[i], traced[i], 2); }
+    if (getenv("WATCH_TRACE")) for (int i = 0; i < 16 && traced[i]; i++) { dprintf(2, "malloc in callback %lu:\n", traced_in[i]); backtrace_symbols_fd(trace[i], traced[i], 2); }
     dprintf(2, "allocator, lock and blocking calls inside them: %lu\n", total);
 }

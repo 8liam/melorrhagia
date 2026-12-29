@@ -18,29 +18,39 @@ priv const FORMAT_CHANGED: u64 = 2
 priv const DEFAULT_CHANGED: u64 = 4
 priv const DEVICES_CHANGED: u64 = 8
 priv const CALLBACK_FAILED: u64 = 16
+priv const REALTIME_DENIED: u64 = 32
 
-/// Written by the audio thread and by the system's notification threads, read by the app.
+/// Written by the audio thread and by the system's notification threads, read by the app. Only
+/// `stop` goes the other way.
 pub struct StreamStatus {
     priv flags: Atomic<u64>
     priv overloads: Atomic<u64>
     priv callbacks: Atomic<u64>
+    /// Tells a thread this package started to end.
+    priv stop: Atomic<bool>
 }
 
 priv fn new_status() -> StreamStatus {
-    StreamStatus { flags: Atomic.new(0), overloads: Atomic.new(0), callbacks: Atomic.new(0) }
+    StreamStatus { flags: Atomic.new(0), overloads: Atomic.new(0), callbacks: Atomic.new(0), stop: Atomic.new(false) }
 }
+
+pub fn StreamStatus.raise(s: StreamStatus, flags: u64) { let _ = s.flags.fetch_or(flags, .Release) }
 
 /// What happened since the last `Stream.events`.
 @derive(Copy, Eq, Show)
 pub struct StreamEvents {
     /// The device is gone. Close the stream and open another.
     pub device_lost: bool = false
-    /// The device's rate or buffer size changed. The stream goes on; reopen it to follow.
+    /// The device's rate, format or buffer size changed. Reopen the stream. Until then it goes on
+    /// on macOS, and is silent on Windows.
     pub format_changed: bool = false
     /// The system has a new default device.
     pub default_changed: bool = false
     /// The callback trapped or gave up. The stream is silent from now on.
     pub callback_failed: bool = false
+    /// The system refused the audio thread its priority. The stream runs, and a busy machine will
+    /// make it drop out sooner. Reported once.
+    pub realtime_denied: bool = false
 }
 
 /// A running stream. End it with `AudioHost.close`.
@@ -62,6 +72,7 @@ pub fn Stream.events(s: Stream) -> StreamEvents {
         format_changed: (flags & FORMAT_CHANGED) != 0
         default_changed: (flags & DEFAULT_CHANGED) != 0
         callback_failed: (flags & CALLBACK_FAILED) != 0
+        realtime_denied: (flags & REALTIME_DENIED) != 0
     }
 }
 
@@ -73,16 +84,17 @@ pub fn Stream.callbacks(s: Stream) -> u64 { s.status.with { x => x.callbacks.loa
 
 /// Notices devices that come, go, or become the default. End it with `AudioHost.unwatch`.
 pub linear struct DeviceWatch {
+    /// The words below belong to the host that opened the watch.
+    priv native: u64
+    priv stop: u64
     priv listener: u64
     priv status: std.sync.Shared<StreamStatus>
 }
 
-/// Whether the device list or a default changed since the last call.
-pub fn DeviceWatch.changed(w: DeviceWatch) -> bool {
-    (w.status.with { x => x.flags.swap(0, .AcqRel) }) != 0
-}
+/// Whether a notification thread raised anything since the last call.
+pub fn DeviceWatch.take_change(w: DeviceWatch) -> bool { (w.status.with { x => x.flags.swap(0, .AcqRel) }) != 0 }
 
-/// One operating system's audio. Provide the layer for the platform: `audio_io.CoreAudioHost`.
+/// One operating system's audio. Provide `audio_io.SystemAudio` for the one the program runs on.
 pub service AudioHost {
     fn devices() -> Vec<Device> fails { AudioError }
     fn open_output(config: StreamConfig, callback: std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError }
@@ -90,5 +102,44 @@ pub service AudioHost {
     /// Stops the stream. No callback runs after this returns, so `state` can be freed.
     fn close(move stream: Stream)
     fn watch() -> DeviceWatch fails { AudioError }
+    /// Whether the device list or a default changed since the last call. Never waits.
+    fn changed(watch: DeviceWatch) -> bool
     fn unwatch(move watch: DeviceWatch)
+}
+
+/// An output, and the device that was asked for when the default plays in its place.
+pub linear struct OpenedOutput { pub stream: Stream, pub missing: Option<str> }
+
+/// Opens the device in `config`, or the system's default when that one cannot be opened.
+pub fn open_output_or_default(config: StreamConfig, callback: std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>, state: u64) -> OpenedOutput needs { AudioHost } fails { AudioError } {
+    match try AudioHost.open_output(config, callback, state) {
+        .Ok(stream) => OpenedOutput { stream, missing: .None }
+        .Err(e) => {
+            let .Some(wanted) = config.device else { fail e }
+            let fallback = StreamConfig { rate: config.rate, channels: config.channels, buffer_frames: config.buffer_frames }
+            OpenedOutput { stream: AudioHost.open_output(fallback, callback, state)?, missing: .Some(wanted.clone()) }
+        }
+    }
+}
+
+pub fn OpenedOutput.split(move o: OpenedOutput) -> (Stream, Option<str>) {
+    let OpenedOutput { stream, missing } = move o
+    (stream, missing)
+}
+
+/// Notices a stream whose device stopped asking for audio without saying why.
+@derive(Copy)
+pub struct StallCheck { priv callbacks: u64 = 0, priv since_ns: u64 = 0 }
+
+/// Whether `stream` made no progress for `limit_ns`. Ask regularly, with the time from
+/// `std.perf.now_ns`.
+pub fn StallCheck.stalled(mut c: StallCheck, stream: Stream, now_ns: u64, limit_ns: u64) -> bool { c.observe(stream.callbacks(), now_ns, limit_ns) }
+
+pub fn StallCheck.observe(mut c: StallCheck, callbacks: u64, now_ns: u64, limit_ns: u64) -> bool {
+    if callbacks != c.callbacks || c.since_ns == 0 {
+        c.callbacks = callbacks
+        c.since_ns = now_ns
+        return false
+    }
+    now_ns > c.since_ns && now_ns - c.since_ns >= limit_ns
 }

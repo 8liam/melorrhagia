@@ -1,0 +1,102 @@
+/// Device change notices: a COM object of ours that Windows calls.
+///
+/// Its memory is a block of words: the address of the method table, then what the methods need,
+/// then the table itself. Windows calls from its own threads and the methods must not wait.
+namespace audio_io
+
+/// Words in the block.
+priv const NOTICE_TABLE: u64 = 0
+/// Handle of the box with a `Shared<StreamStatus>`.
+priv const NOTICE_STATUS: u64 = 1
+/// Flags this object may raise.
+priv const NOTICE_MASK: u64 = 2
+/// The one direction whose default counts, or [[ANY_FLOW]].
+priv const NOTICE_FLOW: u64 = 3
+priv const NOTICE_METHODS: u64 = 4
+priv const METHOD_COUNT: u64 = 8
+priv const ANY_FLOW: u64 = 2
+
+/// Fills a block of COM memory. 0 when there is none.
+priv fn new_notice(status: u64, mask: u64, flow: u64) -> u64 needs { WinThread, WinCallbacks, std.Unsafe } {
+    let block = WinThread.allocate((NOTICE_METHODS + METHOD_COUNT) * 8)
+    if block == 0 { return 0 }
+    let words = std.ffi.MutPtr.from_raw<u64>(block)
+    words.write_at(NOTICE_TABLE, block + NOTICE_METHODS * 8)
+    words.write_at(NOTICE_STATUS, status)
+    words.write_at(NOTICE_MASK, mask)
+    words.write_at(NOTICE_FLOW, flow)
+    let methods: [u64; 8] = [
+        WinCallbacks.query().raw(), WinCallbacks.count().raw(), WinCallbacks.count().raw(), WinCallbacks.state().raw()
+        WinCallbacks.listed().raw(), WinCallbacks.listed().raw(), WinCallbacks.default_device().raw(), WinCallbacks.property().raw()
+    ]
+    for i in 0..METHOD_COUNT { words.write_at(NOTICE_METHODS + i, methods[i]) }
+    block
+}
+
+/// Raises what the object's mask allows. A box that is gone or in use is left alone.
+priv fn notify(object: u64, flags: u64) needs { std.Unsafe } {
+    let words = std.ffi.Ptr.from_raw<u64>(object)
+    let allowed = flags & words.read_at(NOTICE_MASK)
+    if allowed == 0 { return }
+    let _ = std.hot.try_with_box<std.sync.Shared<StreamStatus>, ()>(words.read_at(NOTICE_STATUS)) { status =>
+        status.with { x => x.raise(allowed) }
+    }
+}
+
+/// `QueryInterface`. The object is one interface and its base.
+@target(os: "windows")
+@c_fn("audio_io_win_query")
+pub fn win_query(object: u64, interface: Guid, out: std.ffi.MutPtr<u64>) -> i32 {
+    let known = interface == ID_UNKNOWN || interface == ID_NOTIFICATIONS
+    provide { std.Unsafe } { out.write(if known { object } else { 0 }) }
+    if known { 0 } else { NO_INTERFACE }
+}
+
+/// `AddRef` and `Release`. The thread that made the object frees it, after it is unregistered.
+@target(os: "windows")
+@c_fn("audio_io_win_count")
+pub fn win_count(_object: u64) -> u32 { 1 }
+
+/// `OnDeviceStateChanged`: plugged, unplugged, enabled or disabled.
+@target(os: "windows")
+@c_fn("audio_io_win_state")
+pub fn win_state(object: u64, _device: u64, _state: u32) -> i32 {
+    provide { std.Unsafe } { notify(object, DEVICES_CHANGED) }
+    0
+}
+
+/// `OnDeviceAdded` and `OnDeviceRemoved`.
+@target(os: "windows")
+@c_fn("audio_io_win_listed")
+pub fn win_listed(object: u64, _device: u64) -> i32 {
+    provide { std.Unsafe } { notify(object, DEVICES_CHANGED) }
+    0
+}
+
+/// `OnDefaultDeviceChanged`. It comes once for each of three roles. Role 0 is ours.
+@target(os: "windows")
+@c_fn("audio_io_win_default")
+pub fn win_default(object: u64, flow: i32, role: i32, _device: u64) -> i32 {
+    if role != 0 { return 0 }
+    provide { std.Unsafe } {
+        let wanted = std.ffi.Ptr.from_raw<u64>(object).read_at(NOTICE_FLOW)
+        if wanted == ANY_FLOW || wanted == flow.to_u64() { notify(object, DEFAULT_CHANGED) }
+    }
+    0
+}
+
+/// `OnPropertyValueChanged`: volume, name and the like. Not of interest.
+@target(os: "windows")
+@c_fn("audio_io_win_property")
+pub fn win_property(_object: u64, _device: u64, _key: u64) -> i32 { 0 }
+
+priv fn listen(enumerator: u64, notice: u64) -> i32 needs { Com, std.Unsafe } {
+    Com.word(method(enumerator, ENUMERATOR_LISTEN), enumerator, notice)
+}
+
+/// Unregisters and frees. Windows makes no call after it unregistered.
+priv fn unlisten(enumerator: u64, notice: u64) needs { WinThread, Com, std.Unsafe } {
+    if notice == 0 { return }
+    let _ = Com.word(method(enumerator, ENUMERATOR_UNLISTEN), enumerator, notice)
+    WinThread.free(notice)
+}

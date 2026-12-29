@@ -1,0 +1,117 @@
+/// Recording: the input callback queues blocks with their times, and another thread turns them
+/// into a take that starts exactly where playback did.
+namespace audio_io
+
+/// Blocks between the input callback and the thread that writes the take.
+pub struct CaptureQueue {
+    priv blocks: realtime.Spsc
+    priv samples: realtime.SampleRing
+    priv lost: Atomic<bool>
+    priv first: u64
+    /// Channels a take has: two, or one when the device has no second in the pair.
+    pub channels: u64
+}
+
+/// Room for this many callbacks.
+priv const BLOCKS: u64 = 1024
+
+/// Records the stereo input `pair` of a stream with `device_channels`: 0 is inputs 1 and 2. A
+/// pair the device does not have becomes the first. `capacity` is in samples, a power of two;
+/// 2^18 is 2.7 s of stereo at 48 kHz.
+pub fn CaptureQueue.new(device_channels: u32, pair: u32, capacity: u64) -> CaptureQueue requires device_channels > 0 && capacity > 0 && (capacity & (capacity - 1)) == 0 {
+    let first = if pair < (device_channels + 1) / 2 { pair * 2 } else { 0 }
+    CaptureQueue {
+        blocks: realtime.Spsc.new(BLOCKS), samples: realtime.SampleRing.new(capacity), lost: Atomic.new(false)
+        first: first.to_u64(), channels: std.num.min(device_channels - first, 2).to_u64()
+    }
+}
+
+/// For the input callback: no allocation and no wait. A block that does not fit is lost whole.
+pub fn CaptureQueue.push(q: CaptureQueue, input: [f32], info: BlockInfo) {
+    let stride = info.channels.to_u64()
+    if stride < q.first + q.channels { return }
+    let frames = input.len() / stride
+    let time_ns = if info.time_ns == 0 { std.perf.now_ns() } else { info.time_ns }
+    if q.samples.free() < frames * q.channels {
+        q.lost.store(true, .Release)
+        return
+    }
+    let part: [f32; 256] = [0.0; 256]
+    let filled: u64 = 0
+    for f in 0..frames {
+        for c in 0..q.channels { part[filled + c] = input[f * stride + q.first + c] }
+        filled += q.channels
+        if filled == 256 {
+            let _ = q.samples.write(part)
+            filled = 0
+        }
+    }
+    if filled > 0 { let _ = q.samples.write(part[0..filled]) }
+    if !q.blocks.push([time_ns, frames, std.f64.to_bits(info.rate), info.gap.to_u64()]) { q.lost.store(true, .Release) }
+}
+
+/// Whether a block did not fit. The take has a hole then, and its later part is early.
+pub fn CaptureQueue.lost(q: CaptureQueue) -> bool { q.lost.load(.Acquire) }
+
+/// How much is kept from before the start is known.
+priv const PREROLL_NS: u64 = 1_000_000_000
+
+priv struct HeldBlock { time_ns: u64, rate: f64, samples: Vec<f32> }
+
+/// The take's side of a [[CaptureQueue]], for one thread that may allocate.
+pub struct Take {
+    priv origin_ns: Option<u64> = .None
+    priv held: Vec<HeldBlock> = []
+    /// Frames handed out so far.
+    pub frames: u64 = 0
+    priv started: bool = false
+}
+
+pub fn Take.new() -> Take { Take {} }
+
+/// The capture time that lines up with the first transport frame, which was heard at `heard_ns`.
+/// Block times already contain the latency that devices report. `offset_us` corrects what they
+/// leave out: positive when takes land late.
+pub fn aligned_origin(heard_ns: u64, offset_us: i32) -> u64 {
+    let offset = offset_us.to_i64().abs().to_u64() * 1000
+    if offset_us >= 0 { heard_ns + offset } else { heard_ns.saturating_sub(offset) }
+}
+
+/// Says when the take starts. The first call counts.
+pub fn Take.start_at(mut t: Take, origin_ns: u64) { if t.origin_ns is .None { t.origin_ns = .Some(origin_ns) } }
+
+priv fn frames_in(ns: u64, rate: f64) -> u64 { std.f64.round(ns.to_f64() * rate / 1e9).to_u64() }
+
+/// Takes what the callback queued. Returns the interleaved samples that come next in the take, or
+/// none while its start is not known. Call it at least every second.
+pub fn Take.drain(mut t: Take, q: CaptureQueue) -> Vec<f32> {
+    while q.blocks.pop() is .Some(words) {
+        let samples: Vec<f32> = Vec.filled(words[1] * q.channels, 0.0)
+        let _ = q.samples.read(mut samples)
+        t.held.push(HeldBlock { time_ns: words[0], rate: std.f64.from_bits(words[2]), samples })
+    }
+    let out: Vec<f32> = []
+    let .Some(origin) = t.origin_ns else {
+        if t.held.len() > 0 {
+            let cutoff = t.held[t.held.len() - 1].time_ns.saturating_sub(PREROLL_NS)
+            t.held.retain { b => b.time_ns >= cutoff }
+        }
+        return out
+    }
+    for b in t.held {
+        let skip: u64 = 0
+        // One alignment holds for the whole take, so that jitter in block times never adds or
+        // removes samples between blocks.
+        if !t.started {
+            skip = frames_in(origin.saturating_sub(b.time_ns), b.rate) * q.channels
+            if skip >= b.samples.len() { continue }
+            let late = std.num.min(b.time_ns.saturating_sub(origin), PREROLL_NS)
+            for _ in 0..frames_in(late, b.rate) * q.channels { out.push(0.0) }
+            t.started = true
+        }
+        for i in skip..b.samples.len() { out.push(b.samples[i]) }
+    }
+    t.held = []
+    t.frames += out.len() / q.channels
+    out
+}
