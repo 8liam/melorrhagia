@@ -1,0 +1,219 @@
+/// Stretched, pitched and reversed clip audio, kept between compiles so an edit does not stretch every
+/// clip again.
+///
+/// Rust keeps one cache for the whole process and stretches inside the compiler when a buffer is
+/// missing. Here the caller owns the cache: it lists what is missing with `pending_stretches`, makes it
+/// on any thread, puts it in, and loads it into the engine before it compiles.
+namespace project.compile
+
+/// Names a prepared buffer: the audio it comes from, its stretch and its direction. The same audio
+/// decoded again has the same key, another take does not.
+@derive(Copy, Eq, Hash, Show)
+pub struct StretchKey {
+    pub source: core.SampleFacts
+    /// Prepared frames per sample frame, in parts per million.
+    pub ratio_ppm: u32
+    pub reverse: bool
+}
+
+/// A clip buffer the cache does not hold yet. Run it on any thread, then `insert` the result. It has
+/// to be run or released.
+pub linear struct PendingStretch {
+    priv key: StretchKey
+    priv buffer: std.sync.Shared<core.SampleBuffer>
+}
+
+/// A prepared buffer.
+pub struct Stretched {
+    pub key: StretchKey
+    pub audio: core.SampleBuffer
+}
+
+pub fn PendingStretch.key(pending: PendingStretch) -> StretchKey { pending.key }
+
+/// Makes the buffer. This takes a while.
+pub fn PendingStretch.run(pending: PendingStretch) -> Stretched {
+    let key = pending.key
+    Stretched { key, audio: pending.buffer.with({ source => prepared(source, key) }) }
+}
+
+pub fn PendingStretch.release(move pending: PendingStretch) {
+    let PendingStretch { buffer, .. } = move pending
+    buffer.release()
+}
+
+/// `source` stretched to `key.ratio_ppm / 1_000_000` of its length, then played backwards when
+/// `key.reverse` is set.
+priv fn prepared(source: core.SampleBuffer, key: StretchKey) -> core.SampleBuffer {
+    let made = if key.ratio_ppm == core.STRETCH_UNITY_PPM {
+        source.clone()
+    } else {
+        media.signal.time_stretch(source, key.ratio_ppm.to_f64() / core.STRETCH_UNITY_PPM.to_f64())
+    }
+    if key.reverse { reverse_audio(mut made) }
+    made
+}
+
+/// Turns `buffer` around in place, one channel at a time.
+priv fn reverse_audio(mut buffer: core.SampleBuffer) {
+    let frames = buffer.frames
+    for channel in 0..buffer.channels.to_u64() { flip(mut buffer.data[channel * frames..(channel + 1) * frames]) }
+}
+
+priv fn flip(mut samples: [f32]) {
+    let count = samples.len()
+    for i in 0..count / 2 {
+        let early = samples[i]
+        samples[i] = samples[count - 1 - i]
+        samples[count - 1 - i] = early
+    }
+}
+
+/// Prepared buffers by key. It has to be released.
+pub linear struct StretchCache {
+    priv entries: Vec<CachedStretch>
+    priv clock: u64
+}
+
+priv linear struct CachedStretch {
+    key: StretchKey
+    made: std.sync.Shared<core.SampleBuffer>
+    used: u64
+}
+
+/// Whether only the cache holds the buffer. The engine that plays it holds it too, so dropping it then
+/// would free nothing.
+priv fn CachedStretch.is_idle(entry: CachedStretch) -> bool { entry.made.strong_count() == 1 }
+
+priv fn CachedStretch.release(move entry: CachedStretch) {
+    let CachedStretch { made, .. } = move entry
+    made.release()
+}
+
+/// An empty cache.
+pub fn StretchCache.new() -> StretchCache { StretchCache { entries: Vec.new_linear<CachedStretch>(), clock: 0 } }
+
+priv fn StretchCache.place(cache: StretchCache, key: StretchKey) -> Option<u64> {
+    for i in 0..cache.entries.len() { if cache.entries[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Whether the buffer is there.
+pub fn StretchCache.has(cache: StretchCache, key: StretchKey) -> bool { cache.place(key).is_some() }
+
+/// Number of buffers.
+pub fn StretchCache.len(cache: StretchCache) -> u64 { cache.entries.len() }
+
+/// Whether it holds nothing.
+pub fn StretchCache.is_empty(cache: StretchCache) -> bool { cache.entries.is_empty() }
+
+/// Another handle to a buffer, which counts as used last now. Whoever takes it releases it.
+pub fn StretchCache.share(mut cache: StretchCache, key: StretchKey) -> Option<std.sync.Shared<core.SampleBuffer>> {
+    let at = cache.place(key)?
+    cache.clock += 1
+    cache.entries[at].used = cache.clock
+    .Some(cache.entries[at].made.share())
+}
+
+/// Keeps a buffer. One that is there already stays, since a song may play it.
+pub fn StretchCache.insert(mut cache: StretchCache, move made: Stretched) {
+    let Stretched { key, audio } = move made
+    if cache.has(key) { return }
+    cache.clock += 1
+    cache.entries.push_linear(CachedStretch { key, made: std.sync.Shared.new(audio), used: cache.clock })
+}
+
+/// Drops the idle buffers used longest ago, beyond `STRETCH_CACHE_IDLE_ENTRIES` kept for undo.
+pub fn StretchCache.trim(mut cache: StretchCache) {
+    loop {
+        let idle = 0u64
+        let oldest = 0u64
+        for i in 0..cache.entries.len() {
+            if !cache.entries[i].is_idle() { continue }
+            if idle == 0 || cache.entries[i].used < cache.entries[oldest].used { oldest = i }
+            idle += 1
+        }
+        if idle <= STRETCH_CACHE_IDLE_ENTRIES { return }
+        let last = cache.entries.len() - 1
+        cache.entries.swap(oldest, last)
+        let entry = cache.entries.pop_linear() catch { std.NotFound => return }
+        entry.release()
+    }
+}
+
+/// Lets go of every buffer.
+pub fn StretchCache.release(move cache: StretchCache) {
+    let StretchCache { entries, .. } = move cache
+    Vec.drain_with(move entries) { move entry => CachedStretch.release(move entry) }
+}
+
+/// Prepared audio frames per sample frame, in parts per million.
+priv fn buffer_ppm(audio: core.AudioClipParams, tempo: core.Bpm) -> u32 {
+    (audio.buffer_ratio(tempo) * core.STRETCH_UNITY_PPM.to_f64()).round().to_u32()
+}
+
+/// Playback speed of the prepared audio, in parts per million.
+priv fn speed_ppm(audio: core.AudioClipParams, tempo: core.Bpm) -> u32 {
+    (audio.speed(tempo) * core.STRETCH_UNITY_PPM.to_f64()).round().to_u32()
+}
+
+/// A prepared buffer that a song plays and the sample it comes from.
+@derive(Copy, Eq, Show)
+pub struct NeededStretch {
+    pub sample: core.SampleId
+    pub key: StretchKey
+}
+
+/// The sample of an audio clip that plays stretched or backwards, `.None` for one that plays its
+/// sample as it is.
+priv fn stretched_sample(project: core.Project, channel: core.ChannelId, audio: core.AudioClipParams)
+    -> Option<(core.SampleId, u32)> {
+    let ratio_ppm = buffer_ppm(audio, project.tempo)
+    if ratio_ppm == core.STRETCH_UNITY_PPM && !audio.reverse { return .None }
+    let .AudioClip { sample } = project.channel(channel)?.kind else { return .None }
+    .Some((sample, ratio_ppm))
+}
+
+/// Every stretched or reversed buffer that a song of `project` plays, each once: those of the audible
+/// clips, and of the launch slots while performance mode is on.
+pub fn needed_stretches(project: core.Project, pool: core.SamplePool) -> Vec<NeededStretch> {
+    let audible = audible_tracks(project)
+    let found: Vec<NeededStretch> = []
+    let seen: Set<StretchKey> = Set.new()
+    for clip in project.playlist.clips {
+        if !clip.muted && audible.contains(clip.track) { need(project, pool, clip.source, mut found, mut seen) }
+    }
+    if project.performance.enabled {
+        for slot in project.performance.slots {
+            if slot.content is .Clip { source, .. } { need(project, pool, source, mut found, mut seen) }
+        }
+    }
+    found
+}
+
+priv fn need(
+    project: core.Project,
+    pool: core.SamplePool,
+    source: core.ClipSource,
+    mut found: Vec<NeededStretch>,
+    mut seen: Set<StretchKey>,
+) {
+    let .Audio { channel, audio, .. } = source else { return }
+    let .Some((sample, ratio_ppm)) = stretched_sample(project, channel, audio) else { return }
+    let .Some(facts) = pool.facts(sample) else { return }
+    let key = StretchKey { source: facts, ratio_ppm, reverse: audio.reverse }
+    if seen.insert(key) { found.push(NeededStretch { sample, key }) }
+}
+
+/// The stretched or reversed clip buffers that a song needs and `cache` lacks. Make them off the UI
+/// thread, `insert` them, then load and compile.
+pub fn pending_stretches(project: core.Project, pool: core.SamplePool, cache: StretchCache) -> Vec<PendingStretch> {
+    let missing = Vec.new_linear<PendingStretch>()
+    for need in needed_stretches(project, pool) {
+        if cache.has(need.key) { continue }
+        if pool.share(need.sample) is .Some(buffer) {
+            missing.push_linear(PendingStretch { key: need.key, buffer })
+        }
+    }
+    missing
+}

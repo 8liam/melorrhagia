@@ -1,0 +1,162 @@
+/// Tests of stretched clip audio. "pending stretches warm the cache for the next compile" and "an edit
+/// reuses every stretched buffer of a big song" also cover the engine's side in `project.processors`.
+namespace project.compile
+
+priv fn ramp(frames: u64, channels: u16) -> core.SampleBuffer {
+    let data = [((i % 480).to_f32() / 240.0 - 1.0) * 0.5 for i in 0..frames * channels.to_u64()]
+    core.SampleBuffer { sample_rate: 48_000, channels, frames, data }
+}
+
+priv fn stretched_clip(project: core.Project, id: u64, start: u64, audio: core.AudioClipParams) -> core.Clip {
+    clip_on(project, 0, id, start, 100, .Audio { channel: project.channels[1].id, offset_frames: 0, audio })
+}
+
+/// Runs what `project` misses, keeps it, and gives every buffer of the cache and the pool a slot.
+priv fn load_all(project: core.Project, pool: core.SamplePool, mut cache: StretchCache) -> Sounds {
+    Vec.drain_with(pending_stretches(project, pool, cache)) { move pending =>
+        cache.insert(pending.run())
+        PendingStretch.release(move pending)
+    }
+    let sounds = Sounds.new()
+    let slot = 0u32
+    for need in needed_stretches(project, pool) {
+        if pool.facts(need.sample) is .Some(facts) {
+            sounds.put_sample(need.sample, facts, core.SampleSlot { raw: 1_000 })
+        }
+        sounds.put_stretched(need.key, core.SampleSlot { raw: slot })
+        slot += 1
+    }
+    sounds
+}
+
+/// A copy of a buffer the cache holds, or an empty one.
+priv fn kept(mut cache: StretchCache, key: StretchKey) -> core.SampleBuffer {
+    let .Some(made) = cache.share(key) else { return core.SampleBuffer { sample_rate: 1, channels: 1, frames: 0, data: [] } }
+    let copy = made.with({ buffer => buffer.clone() })
+    made.release()
+    copy
+}
+
+test "stretched clips share prepared audio and overlaps crossfade" {
+    let project = core.Project.new_default()
+    let sample = core.SampleId { raw: 6 }
+    project.channels[1].kind = .AudioClip { sample }
+    let stretched = core.AudioClipParams.default()
+    stretched.stretch = .Ratio { ppm: 1_500_000 }
+    stretched.pitch_cents = 1200
+    project.playlist.clips = [
+        stretched_clip(project, 1, 0, stretched),
+        stretched_clip(project, 2, 60, stretched),
+        stretched_clip(project, 3, 500, core.AudioClipParams.default()),
+    ]
+    let frames = 4800u64
+    let pool = core.SamplePool.new()
+    pool.insert(sample, core.SampleBuffer { sample_rate: 48_000, channels: 1, frames, data: Vec.filled(frames, 0.25f32) })
+    let cache = StretchCache.new()
+    let sounds = load_all(project, pool, mut cache)
+    // One buffer per sample and ratio.
+    assert cache.len() == 1
+    let key = needed_stretches(project, pool)[0].key
+    assert kept(mut cache, key).frames == frames * 3
+    let song = song_with(project, sounds)
+    assert song.clip_buffers.len() == 1
+    let audio: Vec<core.RenderClipAudio> = []
+    for clip in song.clips { if clip.kind is .Audio { audio: played, .. } { audio.push(played) } }
+    assert audio.len() == 3
+    assert audio[0].buffer == .Some(0)
+    assert audio[0].buffer_ppm == 3_000_000
+    assert audio[0].speed_ppm == 2_000_000
+    assert audio[0].fades.fade_out == at(40)
+    assert audio[0].fades.fade_out_curve == .EqualPower
+    assert audio[1].fades.fade_in == at(40)
+    assert audio[2] == core.RenderClipAudio.default()
+    cache.release()
+    pool.release()
+}
+
+test "a reversed clip plays its sample backwards" {
+    let project = core.Project.new_default()
+    let sample = core.SampleId { raw: 6 }
+    project.channels[1].kind = .AudioClip { sample }
+    let reversed = core.AudioClipParams.default()
+    reversed.reverse = true
+    project.playlist.clips = [stretched_clip(project, 1, 0, reversed)]
+    let pool = core.SamplePool.new()
+    pool.insert(sample, core.SampleBuffer { sample_rate: 48_000, channels: 2, frames: 3, data: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0] })
+    let cache = StretchCache.new()
+    let _ = load_all(project, pool, mut cache)
+    let backwards = kept(mut cache, needed_stretches(project, pool)[0].key)
+    assert backwards.data == [3.0, 2.0, 1.0, 6.0, 5.0, 4.0]
+    cache.release()
+    pool.release()
+}
+
+/// A song may play more stretched buffers than the cache keeps idle. Each edit must still find all of
+/// them, or every edit stretches them again.
+test "an edit reuses every stretched buffer of a big song" {
+    let count = STRETCH_CACHE_IDLE_ENTRIES + 8
+    let project = core.Project.new_default()
+    let sample = core.SampleId { raw: 9_002 }
+    project.channels[1].kind = .AudioClip { sample }
+    let clips: Vec<core.Clip> = []
+    for i in 0..count {
+        let audio = core.AudioClipParams.default()
+        audio.stretch = .Ratio { ppm: 1_100_000 + i.to_u32() * 1_000 }
+        clips.push(stretched_clip(project, i + 1, i * 100, audio))
+    }
+    project.playlist.clips = clips
+    let source = ramp(4_800, 2)
+    let pool = core.SamplePool.new()
+    pool.insert(sample, source.clone())
+    let cache = StretchCache.new()
+    let sounds = load_all(project, pool, mut cache)
+    assert cache.len() == count
+    assert song_with(project, sounds).clip_buffers.len() == count
+
+    // The engine holds what the song plays, so the cache keeps all of it.
+    let playing = Vec.new_linear<std.sync.Shared<core.SampleBuffer>>()
+    let needs = needed_stretches(project, pool)
+    for i in 0..count {
+        if cache.share(needs[i].key) is .Some(made) {
+            let expected = media.signal.time_stretch(source, 1.1 + i.to_f64() * 0.001)
+            assert made.with({ buffer => buffer == expected })
+            playing.push_linear(made)
+        }
+    }
+    assert playing.len() == count
+    cache.trim()
+    project.mixer.tracks[1].volume = 0.5
+    let pending = pending_stretches(project, pool, cache)
+    assert pending.is_empty()
+    Vec.drain_with(move pending) { move one => PendingStretch.release(move one) }
+
+    // Once nothing plays them, only the ones used last stay for undo.
+    Vec.drain_with(move playing) { move one => one.release() }
+    cache.trim()
+    assert cache.len() == STRETCH_CACHE_IDLE_ENTRIES
+    assert !cache.has(needs[0].key)
+    assert cache.has(needs[count - 1].key)
+    cache.release()
+    pool.release()
+}
+
+test "the same audio decoded again finds its stretches and another take does not" {
+    let project = core.Project.new_default()
+    let sample = core.SampleId { raw: 9_001 }
+    project.channels[1].kind = .AudioClip { sample }
+    let fitted = core.AudioClipParams.default()
+    fitted.stretch = core.ClipStretch.from_source_tempo(core.Bpm { raw: 100.0 })
+    project.tempo = core.Bpm { raw: 120.0 }
+    project.playlist.clips = [stretched_clip(project, 1, 0, fitted)]
+    let pool = core.SamplePool.new()
+    pool.insert(sample, ramp(4_800, 2))
+    let cache = StretchCache.new()
+    let _ = load_all(project, pool, mut cache)
+    assert cache.len() == 1
+    pool.insert(sample, ramp(4_800, 2))
+    assert cache.has(needed_stretches(project, pool)[0].key)
+    pool.insert(sample, ramp(4_801, 2))
+    assert !cache.has(needed_stretches(project, pool)[0].key)
+    cache.release()
+    pool.release()
+}

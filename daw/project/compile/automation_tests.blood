@@ -1,0 +1,114 @@
+/// Tests of automation lanes. "send and slot targets resolve to engine positions" and "synth cutoff
+/// automation becomes a lane on its slot" are in `project.processors`: they need the host.
+namespace project.compile
+
+/// Puts a clip of an envelope on the first playlist track.
+priv fn add_envelope_clip(mut project: core.Project, automation: core.AutomationId, start: u64, length: u64) {
+    let id = project.allocate_clip_id()
+    let source = core.ClipSource.Automation { automation, offset: core.Tick.ZERO }
+    project.playlist.clips.push(clip_on(project, 0, id.raw, start, length, source))
+}
+
+priv fn hold(time: u64, value: f32) -> core.AutomationPoint {
+    core.AutomationPoint { time: at(time), value, shape: .Hold, tension: 0.0 }
+}
+
+test "overlapping clips of one target hand over and others are skipped" {
+    let project = core.Project.new_default()
+    let volume = core.AutomationTarget.MixerTrack { track: mixer_at(1), param: .Volume }
+    let missing = core.AutomationTarget.Channel { channel: core.ChannelId { raw: 999 }, param: .Pan }
+    let low = project.allocate_automation_id()
+    let high = project.allocate_automation_id()
+    let gone = project.allocate_automation_id()
+    project.automation.push(core.Automation.flat(low, "Low", volume, 0.25, at(96)))
+    project.automation.push(core.Automation.flat(high, "High", volume, 0.75, at(96)))
+    project.automation.push(core.Automation.flat(gone, "Gone", missing, 0.5, at(96)))
+    add_envelope_clip(mut project, low, 0, 96)
+    add_envelope_clip(mut project, high, 48, 96)
+    add_envelope_clip(mut project, gone, 0, 96)
+    let song = silent_song(project)
+    assert song.automation.len() == 1
+    let only = song.automation[0]
+    assert only.target == .MixerVolume(1)
+    assert only.spans.len() == 2
+    assert only.spans[0].end == at(48)
+    assert only.value_at(10.0) == .Some(0.5)
+    assert only.value_at(60.0) == .Some(1.5)
+    assert song.clips.is_empty()
+}
+
+test "the tempo map follows audible tempo clips" {
+    let project = core.Project.new_default()
+    project.tempo = core.Bpm { raw: 120.0 }
+    assert !map_of(project).is_automated()
+    let id = project.allocate_automation_id()
+    let tempo = core.Automation.flat(id, "Tempo", .Tempo, 1.0, at(96))
+    tempo.points = [hold(0, 1.0)]
+    project.automation.push(tempo)
+    add_envelope_clip(mut project, id, 384, 384)
+    let map = map_of(project)
+    assert map.is_automated()
+    // Two seconds of 120 BPM, then a bar at the automation maximum.
+    let bar = 4.0 * 60.0 / core.TEMPO_AUTOMATION_MAX
+    assert (map.seconds_at(768.0) - 2.0 - bar).abs() < 0.000001
+    assert silent_song(project).tempo_map == map
+    project.playlist.tracks[0].muted = true
+    assert !map_of(project).is_automated()
+}
+
+test "pattern envelopes play under every loop of their pattern" {
+    let project = core.Project.new_default()
+    let pattern = project.patterns[0].id
+    // One bar of 4/4 is 384 ticks.
+    project.patterns[0].length = .Steps(16)
+    let id = project.allocate_automation_id()
+    let target = core.AutomationTarget.Channel { channel: project.channels[0].id, param: .Pan }
+    let pan = core.Automation.flat(id, "Pan", target, 0.0, at(96))
+    pan.points = [hold(0, 0.0), hold(192, 1.0)]
+    pan.pattern = .Some(pattern)
+    project.automation.push(pan)
+    let clip = project.allocate_clip_id()
+    let source = core.ClipSource.Pattern { pattern, offset: at(96) }
+    project.playlist.clips = [clip_on(project, 0, clip.raw, 768, 768 + 96, source)]
+    let song = silent_song(project)
+    assert song.automation.len() == 1
+    let only = song.automation[0]
+    assert only.target == .ChannelPan(0)
+    // The clip starts a beat into the pattern and loops it twice more.
+    let spans = [(span.start.raw, span.end.raw, span.offset.raw) for span in only.spans]
+    assert spans == [(768, 1056, 96), (1056, 1440, 0), (1440, 1632, 0)]
+    // Hard left on the first beat of each loop, hard right from beat three.
+    assert only.value_at(1060.0) == .Some(-1.0)
+    assert only.value_at(1250.0) == .Some(1.0)
+    project.patterns.clear()
+    assert silent_song(project).automation.is_empty()
+}
+
+/// Overlapping clips of one target become spans that each end where the next begins, and clips left
+/// with no time are dropped.
+test "overlapping automation clips are cut where the next starts" {
+    let project = core.Project.new_default()
+    project.playlist.clips.clear()
+    let id = project.allocate_automation_id()
+    project.automation.push(core.Automation.flat(id, "Tempo", .Tempo, 0.5, at(960)))
+    let seed = 7u64
+    for _ in 0..300 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)
+        let start = (seed >> 33) % 2_000
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)
+        add_envelope_clip(mut project, id, start, (seed >> 33) % 200)
+    }
+    let clips = project.playlist.clips.clone()
+    clips.sort_by_key({ clip => (clip.start, clip.id) })
+    let expected: Vec<(u64, u64)> = []
+    for i in 0..clips.len() {
+        let next = if i + 1 < clips.len() { clips[i + 1].start } else { at(18_446_744_073_709_551_615) }
+        let end = std.num.min(clips[i].start.saturating_add(clips[i].length), next)
+        if end > clips[i].start { expected.push((clips[i].start.raw, end.raw)) }
+    }
+    let song = silent_song(project)
+    assert [(span.start.raw, span.end.raw) for span in song.automation[0].spans] == expected
+    assert map_of(project) == song.tempo_map
+    project.automation.clear()
+    assert !map_of(project).is_automated()
+}
