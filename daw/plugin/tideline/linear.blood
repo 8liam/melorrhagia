@@ -1,0 +1,219 @@
+/// The linear-phase path: convolution with a zero-phase kernel drawn from the bands' magnitudes. The
+/// kernel is redrawn every hop while a band moves, and two hops' kernels are cross-faded, so dynamic
+/// bands work here too.
+///
+/// Rust transforms 16,384 samples for each hop of 512. Here the kernel is cut into partitions as long
+/// as a hop, which gives the same sums for a fraction of the work.
+namespace plugin.tideline
+
+/// A kernel for each plane. With only stereo bands, `side` is not used and `mid` serves both.
+struct Kernels {
+    mid: dsp.ConvolutionKernel
+    side: dsp.ConvolutionKernel
+    alike: bool = true
+}
+
+priv fn Kernels.new(partitions: u64) -> Kernels {
+    Kernels { mid: .silent(partitions), side: .silent(partitions) }
+}
+
+struct LinearPhase {
+    /// The rate it was made for.
+    rate: f64
+    taps: u64
+    /// Half of the window over the taps, from the centre out: flat, then `LINEAR_TAPER` of it falling
+    /// as a cosine. The flat part keeps low, steep curves accurate.
+    window: Vec<f64>
+    /// `sin^2(w/2)` of every bin.
+    phis: Vec<f64>
+    mid: dsp.Convolution
+    side: dsp.Convolution
+    transform: dsp.ConvolutionFft
+    kernels: Kernels
+    fresh: Kernels
+    /// Bands of the kernel in use, to tell when it must be redrawn. None are before the first hop.
+    is_drawn: bool = false
+    drawn: [Option<KernelBand>; 8] = [.None; 8]
+    /// Dynamic gains of the last hops, one after the other, newest at `gain_at`.
+    gains: Vec<f32>
+    gain_at: u64 = 0
+    /// Turns the even spectrum of a kernel into its impulse response, half of each.
+    cosine: dsp.Cosine
+    /// Stages of the kernel being drawn.
+    powers: Vec<Power>
+    /// The magnitude of the kernel being drawn, squared, and of one band of it.
+    power: Vec<f64>
+    band_power: Vec<f64>
+    impulse: Vec<f64>
+}
+
+/// The window `n` frames from the centre of a kernel `half` frames long on each side.
+priv fn taper(n: u64, half: u64) -> f64 {
+    let edge = 1.0 - n.to_f64() / half.to_f64()
+    if edge >= LINEAR_TAPER { 1.0 } else { 0.5 - 0.5 * (std.f64.PI * edge / LINEAR_TAPER).cos() }
+}
+
+/// Allocates for `rate`.
+fn LinearPhase.new(rate: f64) -> LinearPhase {
+    let taps = if rate > LINEAR_BASE_RATE { LINEAR_TAPS * 2 } else { LINEAR_TAPS }
+    let size = taps * 2
+    let bins = size / 2 + 1
+    let partitions = taps / LINEAR_HOP
+    LinearPhase {
+        rate,
+        taps,
+        window: [taper(n, taps / 2) for n in 0..taps / 2],
+        phis: [phi_of(bin.to_f64(), size.to_f64()) for bin in 0..bins],
+        mid: .new(partitions),
+        side: .new(partitions),
+        transform: .new(),
+        kernels: .new(partitions),
+        fresh: .new(partitions),
+        gains: Vec.filled(GAIN_HISTORY * BANDS, 0.0),
+        cosine: .new(size),
+        powers: Vec.with_capacity(BANDS * MAX_STAGES),
+        power: Vec.filled(bins, 1.0),
+        band_power: Vec.filled(bins, 1.0),
+        impulse: Vec.filled(taps, 0.0),
+    }
+}
+
+/// Frames the path delays the signal.
+fn LinearPhase.latency(l: LinearPhase) -> u64 { l.taps / 2 + LINEAR_HOP }
+
+fn LinearPhase.reset(mut l: LinearPhase) {
+    l.mid.reset()
+    l.side.reset()
+    dsp.zero(mut l.gains)
+    l.gain_at = 0
+    l.is_drawn = false
+}
+
+/// Frames that fit before the next kernel is needed.
+fn LinearPhase.room(l: LinearPhase) -> u64 { l.mid.room() }
+
+/// Takes mid and side of each frame in turn, at most `room` frames, and leaves the delayed result in
+/// their place. Returns whether a whole hop is in and `render` is due.
+fn LinearPhase.push(mut l: LinearPhase, mut planes: [f64]) -> bool {
+    let frames = planes.len() / 2
+    for n in 0..frames {
+        l.mid.put(n, planes[2 * n].to_f32())
+        l.side.put(n, planes[2 * n + 1].to_f32())
+    }
+    let (mid, side) = (l.mid.ready(), l.side.ready())
+    for n in 0..frames {
+        planes[2 * n] = mid[n].to_f64()
+        planes[2 * n + 1] = side[n].to_f64()
+    }
+    let _ = l.side.step(frames)
+    l.mid.step(frames)
+}
+
+/// Renders the next hop of `bands`.
+fn LinearPhase.render(mut l: LinearPhase, bands: Vec<Band>) {
+    // The audio of this hop came in half a kernel ago; so did its gains.
+    l.gain_at = (l.gain_at + 1) % GAIN_HISTORY
+    for index in 0..BANDS { l.gains[l.gain_at * BANDS + index] = bands[index].dynamic }
+    let behind = l.taps / 2 / LINEAR_HOP
+    let past = (l.gain_at + GAIN_HISTORY - behind) % GAIN_HISTORY
+    let first = !l.is_drawn
+    let moved = first
+    for index in 0..BANDS {
+        let wanted = bands[index].for_kernel(l.gains[past * BANDS + index])
+        moved = moved || !same_band(l.drawn[index], wanted)
+        l.drawn[index] = wanted
+    }
+    if moved {
+        l.draw()
+        l.is_drawn = true
+        // The kernel in use from now on, and in `fresh` the one before it.
+        std.mem.swap(mut l.kernels, mut l.fresh)
+    }
+    if moved && !first {
+        l.mid.fade(l.fresh.mid, l.kernels.mid, mut l.transform)
+        match (l.fresh.alike, l.kernels.alike) {
+            (true, true) => l.side.fade(l.fresh.mid, l.kernels.mid, mut l.transform),
+            (true, false) => l.side.fade(l.fresh.mid, l.kernels.side, mut l.transform),
+            (false, true) => l.side.fade(l.fresh.side, l.kernels.mid, mut l.transform),
+            (false, false) => l.side.fade(l.fresh.side, l.kernels.side, mut l.transform),
+        }
+        return
+    }
+    l.mid.play(l.kernels.mid, mut l.transform)
+    if l.kernels.alike {
+        l.side.play(l.kernels.mid, mut l.transform)
+    } else {
+        l.side.play(l.kernels.side, mut l.transform)
+    }
+}
+
+priv fn same_band(a: Option<KernelBand>, b: Option<KernelBand>) -> bool {
+    if a is .Some(left) && b is .Some(right) { return left.same(right) }
+    a.is_none() && b.is_none()
+}
+
+/// Draws the kernels of the bands in `drawn` into `fresh`.
+priv fn LinearPhase.draw(mut l: LinearPhase) {
+    let alike = true
+    for index in 0..BANDS {
+        if l.drawn[index] is .Some(band) { alike = alike && band.channel == .Stereo }
+    }
+    l.fresh.alike = alike
+    l.draw_plane(false)
+    l.fresh.mid.fill(l.impulse, mut l.transform)
+    if alike { return }
+    l.draw_plane(true)
+    l.fresh.side.fill(l.impulse, mut l.transform)
+}
+
+/// Works out the magnitude of all bands on one plane together, then the impulse response of it. Cuts
+/// that to the taps, which Rust does so that its convolution does not wrap around.
+priv fn LinearPhase.draw_plane(mut l: LinearPhase, side: bool) {
+    for n in 0..l.power.len() { l.power[n] = 1.0 }
+    l.powers.clear()
+    for index in 0..BANDS {
+        let .Some(band) = l.drawn[index] else { continue }
+        let (on_mid, on_side) = band.channel.planes()
+        if !(if side { on_side } else { on_mid }) { continue }
+        if band.fade == 1.0 {
+            for stage in 0..band.curve.stages() { l.powers.push(band.curve.section(stage, l.rate).power()) }
+        } else {
+            l.fade_band(band)
+        }
+    }
+    multiply_all(l.powers, l.phis, mut l.power)
+    take_roots(mut l.power)
+    l.cosine.run(mut l.power)
+    let half = l.taps / 2
+    let scale = 1.0 / (2 * l.taps).to_f64()
+    centre(l.power[..half], l.window, scale, mut l.impulse)
+}
+
+/// Multiplies a band that is on its way in or out into `power`.
+priv fn LinearPhase.fade_band(mut l: LinearPhase, band: KernelBand) {
+    for n in 0..l.band_power.len() { l.band_power[n] = 1.0 }
+    let stages = l.powers.len()
+    for stage in 0..band.curve.stages() { l.powers.push(band.curve.section(stage, l.rate).power()) }
+    multiply_all(l.powers[stages..], l.phis, mut l.band_power)
+    l.powers.truncate(stages)
+    for n in 0..l.power.len() {
+        let gain = 1.0 + (l.band_power[n].sqrt() - 1.0) * band.fade
+        l.power[n] *= gain * gain
+    }
+}
+
+priv fn take_roots(mut values: [f64]) {
+    for n in 0..values.len() { values[n] = values[n].sqrt() }
+}
+
+/// Puts the second half of an even response around the middle of `impulse`, windowed.
+priv fn centre(response: [f64], window: [f64], scale: f64, mut impulse: [f64]) {
+    let half = response.len()
+    impulse[0] = 0.0
+    impulse[half] = response[0] * scale
+    for n in 1..half {
+        let sample = response[n] * window[n] * scale
+        impulse[half + n] = sample
+        impulse[half - n] = sample
+    }
+}

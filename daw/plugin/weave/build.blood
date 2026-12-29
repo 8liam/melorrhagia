@@ -1,0 +1,128 @@
+/// Turning a saved chain into a graph. UI thread.
+namespace plugin.weave
+
+/// What a host makes of the saved configuration of one node.
+pub struct Made<P> {
+    /// `.None` when it could not be made.
+    pub processor: Option<P>
+    pub params: Vec<plugin.ParamDescriptor>
+    /// Why there is no processor.
+    pub error: Option<plugin.PluginError> = .None
+    pub instrument: bool
+    /// Whether it was made in a helper process.
+    pub sandboxed: bool = false
+}
+
+/// What knows every processor a node can be: the registry of the host.
+pub trait Workshop<P> {
+    /// Makes and prepares the processor of a node.
+    fn make(
+        mut w: Self,
+        node: plugin.NodeId,
+        config: plugin.ProcessorConfig,
+        setup: plugin.ProcessSetup,
+    ) -> Made<P>
+
+    /// Whether this configuration belongs in a helper process.
+    fn sandboxes(_w: Self, _config: plugin.ProcessorConfig) -> bool { false }
+
+    /// The data of a running node that only the host can ask it for, such as the state of a hosted
+    /// plugin. `.None` keeps what the project has.
+    fn saved(mut _w: Self, _node: plugin.NodeId) -> Option<plugin.StateBlob> { .None }
+}
+
+/// The UI-thread side of one plugin node.
+pub struct NodeInstance {
+    pub id: plugin.NodeId
+    /// Empty for a node that could not be made.
+    pub params: Vec<plugin.ParamDescriptor>
+    /// Why there is no processor, such as a missing plugin.
+    pub error: Option<plugin.PluginError>
+    /// Whether it was created in a helper process.
+    pub sandboxed: bool
+    priv instrument: bool
+}
+
+/// A processor for a node of a graph that is being built.
+struct Fresh<P> {
+    id: plugin.NodeId
+    processor: P
+}
+
+/// Splits what was made into the halves of the two threads.
+fn part<P>(id: plugin.NodeId, move made: Made<P>, mut processors: Vec<Fresh<P>>) -> NodeInstance {
+    let Made { processor, params, error, instrument, sandboxed } = move made
+    if move processor is .Some(found) { processors.push(Fresh { id, processor: found }) }
+    NodeInstance { id, params, error, sandboxed, instrument }
+}
+
+/// A plugin node without a processor, mixed `wet`.
+priv fn Unit.new<P>(instrument: bool, enabled: bool, wet: f32) -> Unit<P> {
+    Unit {
+        processor: [],
+        instrument,
+        wet: Ramp.new(if enabled { wet } else { 0.0 }),
+        dry: Align.new(),
+        enabled,
+    }
+}
+
+priv fn feed(cable: plugin.Cable, from: Source) -> Feed {
+    Feed { ends: cable.ends, from, gain: Ramp.new(gain_of(cable.gain_db.to_f64())), align: Align.new() }
+}
+
+/// Where a cable starts, once its node has a place in the schedule.
+priv fn source_of<P>(graph: Graph<P>, ends: plugin.CableEnds) -> Option<Source> {
+    if ends.from == plugin.INPUT_NODE { return .Some(if ends.from_port == .Sidechain { .Key } else { .Input }) }
+    .Some(.Stage(graph.stage_of(ends.from)?))
+}
+
+/// The schedule of `chain`. Nodes missing from `processors` take theirs from
+/// the running graph, or pass audio when there is none. `nodes` has the
+/// parameters the macros move.
+fn graph_of<P>(chain: plugin.Chain, nodes: [NodeInstance], move processors: Vec<Fresh<P>>) -> Graph<P> {
+    let graph = Graph.empty<P>()
+    let waiting = processors
+    for id in chain.order() {
+        let .Some(node) = chain.node(id) else { continue }
+        let heard = chain.reaches(id, plugin.OUTPUT_NODE)
+        let stage: Stage<P> = match node.kind {
+            .Input | .Output => continue,
+            .Keys(keys) => Stage.new(id, .Some(keys), Unit.none(), heard),
+            .Plugin(saved) => {
+                let instrument = nodes.any { known => known.id == id && known.instrument }
+                let unit: Unit<P> = Unit.new(instrument, saved.enabled, saved.mix)
+                if waiting.find_index({ fresh => fresh.id == id }) is .Some(at) {
+                    if waiting.try_remove(at) is .Some(taken) { unit.processor.push(taken.processor) }
+                }
+                Stage.new(id, .None, unit, heard)
+            }
+        }
+        for cable in chain.cables {
+            if cable.ends.to != id { continue }
+            let .Some(from) = source_of(graph, cable.ends) else { continue }
+            match cable.ends.to_port {
+                .Audio => stage.audio.push(feed(cable, from)),
+                .Sidechain => stage.key.push(feed(cable, from)),
+                .Notes => stage.notes.push(from),
+            }
+        }
+        graph.stages.push(stage)
+        graph.sent.push(Sent { events: plugin.EventList.new() })
+    }
+    for cable in chain.cables {
+        if cable.ends.to != plugin.OUTPUT_NODE { continue }
+        let .Some(from) = source_of(graph, cable.ends) else { continue }
+        if cable.ends.to_port == .Notes { graph.out_notes.push(from) } else { graph.out.push(feed(cable, from)) }
+    }
+    for link in chain.links {
+        let .Some(stage) = graph.stage_of(link.node) else { continue }
+        for node in nodes {
+            if node.id != link.node { continue }
+            for param in node.params {
+                if param.id == link.param { graph.links.push(Link { link, stage, param: param.clone() }) }
+            }
+        }
+    }
+    graph
+}

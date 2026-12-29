@@ -1,0 +1,115 @@
+/// The level detector and gain computer of one band.
+namespace plugin.tideline
+
+/// Filters the key down to the band, then reads its envelope from the signal and a copy turned by 90
+/// degrees. The two together give the level of a tone at the band's frequency without ripple, so fast
+/// attack and release times do not distort low notes.
+///
+/// One lane for each side of the key. A detector on mid or side alone uses the first.
+@derive(Copy)
+struct Detector {
+    coefficients: Coefficients = Coefficients {}
+    /// First-order all-pass that turns the key by 90 degrees.
+    turn: f64 = 0.0
+    filter: Svf
+    turned: simd<f64, 2>
+}
+
+fn Detector.new() -> Detector { Detector { filter: .silent(), turned: std.simd.f64x2.splat(0.0) } }
+
+/// `tan(w/2)` of a frequency.
+priv fn half_angle(freq: f64, rate: f64) -> f64 {
+    dsp.tan(std.f64.PI * freq.clamp(FREQ_RANGE.0 / 2.0, rate * dsp.MAX_FREQ_RATIO) / rate)
+}
+
+/// Tunes the key filter to what a band changes: its centre for a bell, its shelf side for a shelf.
+fn Detector.tune(mut d: Detector, shape: Shape, freq: f64, q: f64, rate: f64) {
+    let g = half_angle(freq, rate)
+    let shelf_k = 1.0 / dsp.BUTTERWORTH_Q
+    let turn_at = freq
+    match shape {
+        .LowShelf => {
+            d.coefficients = .core(g, shelf_k, (0.0, 0.0, 1.0))
+            turn_at = freq / 2.0
+        }
+        .HighShelf => {
+            d.coefficients = .core(g, shelf_k, (1.0, 0.0, 0.0))
+            turn_at = (freq * 2.0).min(freq.max(rate / 4.0))
+        }
+        _ => d.coefficients = .core(g, 1.0 / q, (0.0, 1.0 / q, 0.0)),
+    }
+    let turn = half_angle(turn_at, rate)
+    d.turn = (turn - 1.0) / (turn + 1.0)
+}
+
+fn Detector.reset(mut d: Detector) {
+    d.filter = .silent()
+    d.turned = std.simd.f64x2.splat(0.0)
+}
+
+/// The level of up to `CONTROL_FRAMES` frames of the key in the band, in dBFS. A full-scale sine at
+/// the band's frequency reads 0.
+@inline(always)
+fn Detector.levels(mut d: Detector, channel: Channel, left: [f32], right: [f32], mut levels: [f32]) {
+    let (c, turn) = (d.coefficients.lanes(), std.simd.f64x2.splat(d.turn))
+    let (filter, turned) = (d.filter, d.turned)
+    for i in 0..left.len() {
+        let (l, r) = (left[i].to_f64(), right[i].to_f64())
+        let key = match channel {
+            .Stereo => std.simd.f64x2.from_array([l, r]),
+            .Mid => std.simd.f64x2.from_array([(l + r) / 2.0, 0.0]),
+            .Side => std.simd.f64x2.from_array([(l - r) / 2.0, 0.0]),
+        }
+        let x = filter.process(c, key)
+        let y = turn * x + turned
+        turned = x - turn * y
+        let power = x * x + y * y
+        let (first, second) = (power.lane(0), power.lane(1))
+        levels[i] = (if second > first { second } else { first }).sqrt().to_f32()
+    }
+    filter.flush()
+    d.filter = filter
+    d.turned = settled(turned)
+    for i in 0..left.len() { levels[i] = dsp.larger(DETECTOR_FLOOR_DB, dsp.lin_to_db(levels[i])) }
+}
+
+/// The static curve from level to gain change.
+@derive(Copy)
+struct GainCurve {
+    mode: Dynamics = .Off
+    threshold: f32
+    ratio: f32
+    range: f32
+}
+
+fn GainCurve.new() -> GainCurve {
+    GainCurve {
+        threshold: THRESHOLD_DEFAULT.to_f32(),
+        ratio: RATIO_DEFAULT.to_f32(),
+        range: RANGE_DEFAULT.to_f32(),
+    }
+}
+
+/// The gain change in dB for a level in dBFS: past the threshold it grows by `1 - 1/ratio` dB per dB,
+/// up to the range.
+@inline(always)
+fn GainCurve.gain(curve: GainCurve, level: f32) -> f32 {
+    let over = level - curve.threshold
+    let past = match curve.mode {
+        .Off => return 0.0,
+        .Above => over,
+        .Below => -over,
+    }
+    let edge = past + KNEE_DB / 2.0
+    let bent = if past <= -KNEE_DB / 2.0 {
+        0.0
+    } else if past < KNEE_DB / 2.0 {
+        edge * edge / (2.0 * KNEE_DB)
+    } else {
+        past
+    }
+    let amount = bent * (1.0 - 1.0 / curve.ratio)
+    let limit = curve.range.abs()
+    let held = if amount > limit { limit } else { amount }
+    if curve.range < 0.0 { -held } else { held }
+}

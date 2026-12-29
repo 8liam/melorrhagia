@@ -9,10 +9,12 @@
 
 mod analysis;
 mod audio;
+mod chains;
 mod compile;
 mod compose;
 mod edits;
 mod engine;
+mod extra;
 mod kit;
 mod legacy;
 mod maths;
