@@ -6,7 +6,8 @@ use std::path::Path;
 
 use studio_media::decode_file;
 use studio_plugin::builtin::{
-    DRUMS_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID, SliceKey, SlicerLoop,
+    DRUMS_ID, FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID,
+    STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TRIOSC_ID,
 };
 use studio_plugin::{ParamDescriptor, ProcessorState};
 
@@ -18,7 +19,19 @@ const LOW_BASE_KEY: f64 = 36.0;
 /// The keys the performance plays.
 const PLAYED_KEYS: [f64; 6] = [48.0, 55.0, 64.0, 60.0, 67.0, 36.0];
 /// Ends of the names of parameters that silence a player at one end of their range.
-const SILENCING: [&str; 4] = ["Gain", "Level", "Attack", "Start Offset"];
+const SILENCING: [&str; 5] = ["Gain", "Level", "Attack", "Start Offset", "Freeze"];
+/// Synths and grain players that are given no state, most of them silent at their lowest and highest
+/// settings.
+const FAINT: [&str; 8] = [
+    FM_ID,
+    GRAIN_ID,
+    GRAINHAZE_ID,
+    HEXFM_ID,
+    STEPBASS_ID,
+    STRAND_ID,
+    THUMP_ID,
+    TRIOSC_ID,
+];
 
 /// A case: its name, parameter values by id, and the saved state besides them.
 pub type PlayerCase = (&'static str, Vec<(u32, f64)>, String);
@@ -56,10 +69,10 @@ fn text(cut: &SlicerLoop) -> String {
     String::from_utf8_lossy(&cut.blob().0).into_owned()
 }
 
-/// Cases besides the usual ones, whose lowest and highest settings leave most of a file player
+/// Cases besides the usual ones, whose lowest and highest settings leave most of these processors
 /// silent.
 pub fn cases(id: &str, params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Box<dyn Error>> {
-    if ![SAMPLER_ID, PADS_ID, SLICER_ID].contains(&id) {
+    if ![SAMPLER_ID, PADS_ID, SLICER_ID].contains(&id) && !FAINT.contains(&id) {
         return Ok(Vec::new());
     }
     let state = blob(id)?;
@@ -127,7 +140,10 @@ pub fn strikes(id: &str) -> Strikes {
         SLICER_ID => [60, 62, 64, 66],
         _ => [48, 55, 60, 64],
     };
-    let dies = [DRUMS_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID].contains(&id);
+    let dies = [
+        DRUMS_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID, STRAND_ID, THUMP_ID,
+    ]
+    .contains(&id);
     Strikes {
         keys,
         every: dies.then_some(12_000),
