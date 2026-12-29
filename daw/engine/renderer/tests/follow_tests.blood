@@ -1,0 +1,172 @@
+/// Internal controllers: peak, LFO, envelope, keyboard, formula and X-Y outputs.
+namespace engine
+
+fn link(output: u8, target: core.RenderAutomationTarget) -> core.RenderControllerTarget {
+    core.RenderControllerTarget { output, target, scale: UNIT_SCALE, min: 0.0, max: 1.0, curve: 0.0 }
+}
+
+/// The fixture song with one controller.
+fn controlled(
+    move notes: Vec<core.RenderNote>,
+    move kind: core.RenderControllerKind,
+    lfo: core.Lfo,
+    move targets: Vec<core.RenderControllerTarget>,
+) -> core.RenderSong {
+    let played = song(notes)
+    played.controllers = [core.RenderController { kind, lfo, targets }]
+    played
+}
+
+/// A controller that moves the volume of insert 2.
+fn on_volume(move notes: Vec<core.RenderNote>, move kind: core.RenderControllerKind) -> core.RenderSong {
+    controlled(notes, kind, core.Lfo.default(), [link(0, .MixerVolume(2))])
+}
+
+/// Whether the volume of insert 2 is about `expected`.
+fn Rig.volume_near(rig: Rig, expected: f32) -> bool {
+    near(rig.renderer.mixer.strips[2].settings.volume, expected, 0.02)
+}
+
+/// A peak controller on a silent track that only adds its LFO to 0.5.
+fn lfo_only(lfo: core.Lfo) -> core.RenderSong {
+    let still: core.RenderControllerKind = .Peak {
+        source: 2,
+        base: 0.5,
+        volume: 0.0,
+        tension: 0.0,
+        attack_ms: 0.0,
+        release_ms: 0.0,
+    }
+    controlled([], still, lfo, [link(0, .MixerVolume(2))])
+}
+
+/// A saw at half depth: on 0.5 it reads the phase itself.
+fn saw(speed_hz: f32, sync_beats: Option<f32>) -> core.Lfo {
+    core.Lfo { shape: .Saw, speed_hz, sync_beats, amount: 0.5 }
+}
+
+test "a synced lfo follows the playhead beat" {
+    let rig = Rig.playing(lfo_only(saw(1.0, .Some(1.0))))
+    defer rig.close()
+    let _ = rig.stereo(24 * TICK)
+    assert rig.volume_near(0.25)
+    let _ = rig.stereo(24 * TICK)
+    assert rig.volume_near(0.5)
+    // A two-beat cycle is half as far through after the same time.
+    let slow = Rig.playing(lfo_only(saw(1.0, .Some(2.0))))
+    defer slow.close()
+    let _ = slow.stereo(48 * TICK)
+    assert slow.volume_near(0.25)
+}
+
+test "a stopped lfo runs free or at the tempo" {
+    // 2 Hz for 0.125 s is a quarter cycle. At 120 BPM, two beats a second, a one-beat cycle moves as
+    // fast. A square is high for the first half of the cycle.
+    let cases: [(core.Lfo, f32); 3] = [
+        (saw(2.0, .None), 0.25),
+        (saw(0.1, .Some(1.0)), 0.25),
+        (core.Lfo { shape: .Square, ..saw(2.0, .None) }, 1.0),
+    ]
+    for (lfo, expected) in cases {
+        let rig = Rig.new(lfo_only(lfo))
+        defer rig.close()
+        let _ = rig.stereo(6_000)
+        assert rig.volume_near(expected)
+    }
+}
+
+test "notes restart the envelope" {
+    let decay: Vec<core.AutomationPoint> = [point(0, 1.0, .Single), point(96, 0.0, .Single)]
+    let rig = Rig.playing(on_volume(
+        [note(192, 24, 0)],
+        .Envelope { channel: .Some(0), points: decay, sustain: .None },
+    ))
+    defer rig.close()
+    // Before the first note it rests at its last value.
+    let _ = rig.stereo(192 * TICK)
+    assert rig.volume_near(0.0)
+    let _ = rig.stereo(48 * TICK)
+    assert rig.volume_near(0.5)
+    let _ = rig.stereo(96 * TICK)
+    assert rig.volume_near(0.0)
+}
+
+test "the envelope holds its sustain point while the note is held" {
+    // A slow release, so a block of timing slack barely moves it.
+    let shape: Vec<core.AutomationPoint> = [
+        point(0, 0.0, .Single),
+        point(48, 1.0, .Single),
+        point(432, 0.0, .Single),
+    ]
+    let rig = Rig.playing(on_volume(
+        [note(0, 192, 0)],
+        .Envelope { channel: .Some(0), points: shape, sustain: .Some(1) },
+    ))
+    defer rig.close()
+    let _ = rig.stereo(24 * TICK)
+    assert rig.volume_near(0.5)
+    let _ = rig.stereo(150 * TICK)
+    assert rig.volume_near(1.0)
+    // The note ends at tick 192, then the release runs on from the hold.
+    let _ = rig.stereo(18 * TICK + 192 * TICK)
+    assert rig.volume_near(0.5)
+}
+
+test "a keyboard controller reads pitch and velocity" {
+    let rig = Rig.new(controlled(
+        [],
+        .Keyboard { channel: .Some(0), key_low: 60, key_high: 84 },
+        core.Lfo.default(),
+        [link(0, .MixerVolume(1)), link(1, .MixerVolume(2))],
+    ))
+    defer rig.close()
+    let _ = rig.stereo(512)
+    assert near(rig.renderer.mixer.strips[1].settings.volume, 0.0, 0.02)
+    rig.send(.NoteOn { channel: 0, key: 72, velocity: 0.25 })
+    let _ = rig.stereo(512)
+    assert near(rig.renderer.mixer.strips[1].settings.volume, 0.5, 0.02)
+    assert rig.volume_near(0.25)
+}
+
+test "an xy controller drives two outputs through link ranges" {
+    let pan = core.RenderControllerTarget { scale: .Linear { min: -1.0, max: 1.0 }, ..link(0, .MixerPan(1)) }
+    let volume = core.RenderControllerTarget { min: 0.5, ..link(1, .MixerVolume(2)) }
+    let rig = Rig.new(controlled([], .Xy { x: 0.25, y: 0.75 }, core.Lfo.default(), [pan, volume]))
+    defer rig.close()
+    let _ = rig.stereo(512)
+    assert near(rig.renderer.mixer.strips[1].settings.pan, -0.5, 0.02)
+    assert rig.volume_near(0.875)
+}
+
+test "a formula controller evaluates its inputs and beat" {
+    let parsed = core.parse_formula("a * 2 + frac(beat) / 4")?
+    let ops: Vec<core.FormulaOp> = []
+    for op in parsed.ops() { ops.push(op) }
+    let rig = Rig.playing(on_volume([], .Formula { ops, inputs: [0.3, 0.0, 0.0] }))
+    defer rig.close()
+    let _ = rig.stereo(48 * TICK)
+    assert rig.volume_near(0.6 + 0.125)
+}
+
+test "a peak controller follows the source level with its release" {
+    let follower: core.RenderControllerKind = .Peak {
+        source: 1,
+        base: 0.0,
+        volume: 1.0,
+        tension: 0.0,
+        attack_ms: 0.0,
+        release_ms: 50.0,
+    }
+    let rig = Rig.playing(on_volume([note(0, 100, 0)], follower))
+    defer rig.close()
+    let _ = rig.stereo(50 * TICK)
+    // A centered note reaches the insert at -3 dB.
+    let held = rig.renderer.mixer.strips[2].settings.volume
+    assert near(held, LEVEL * HALF_POWER, 0.02)
+    // The note ends at tick 100; a 50 ms release falls over a few blocks.
+    let _ = rig.stereo(50 * TICK + 1_200)
+    let falling = rig.renderer.mixer.strips[2].settings.volume
+    assert falling > 0.01 && falling < held
+    let _ = rig.stereo(SECOND)
+    assert rig.renderer.mixer.strips[2].settings.volume < 1e-3
+}
