@@ -1,0 +1,177 @@
+/// The Formant Shifter: moves the spectral envelope of a voice (its formants)
+/// without moving its pitch, with an optional pitch shift that keeps the
+/// formants where they are.
+///
+/// Each channel writes into a delay line. With a pitch shift, a
+/// `dsp.TapShifter` reads it at the wanted ratio; without one, a plain read at
+/// the same mean delay passes it straight through, so the taps add no
+/// crossfade colour. The result runs through a `dsp.FormantWarp`, a cepstral
+/// envelope warp, that puts the spectral envelope back where the input had
+/// it and then moves it by the formant shift: its warp is the pitch ratio
+/// over the formant ratio. Throat bends the warp below 1 kHz, where the
+/// first formant sits.
+///
+/// Character is a macro on top of Formant and Pitch: it moves both the same
+/// way, a little, for a smaller or bigger voice.
+///
+/// Each mode has its own shifter window and warp frame: Quality resolves
+/// the envelope finely, Low latency cuts the delay to about 15 ms. The
+/// latency is half the window plus the warp frame, whatever the settings,
+/// and the dry path is delayed to match.
+namespace plugin.formant
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.FORMANT_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.semitones_param(FORMANT, FORMANT_NAME, FORMANT_RANGE, FORMANT_DEFAULT),
+        kit.semitones_param(PITCH, PITCH_NAME, PITCH_RANGE, PITCH_DEFAULT),
+        kit.percent_param(CHARACTER, CHARACTER_NAME, CHARACTER_RANGE, CHARACTER_DEFAULT),
+        kit.percent_param(THROAT, THROAT_NAME, THROAT_RANGE, THROAT_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        .choice(MODE, MODE_NAME, MODE_LABELS, QUALITY),
+    ]
+}
+
+/// The formant shifter as a processor.
+pub fn new() -> kit.EffectProcessor<FormantShifter> { kit.EffectProcessor.metered(FormantShifter.new()) }
+
+/// The formant and pitch shifts in semitones that `formant`, `pitch` and
+/// `character` add up to, each inside its range.
+priv fn shifts(formant: f64, pitch: f64, character: f64) -> (f64, f64) {
+    (
+        kit.within(formant + character * CHARACTER_FORMANT_SEMITONES, FORMANT_RANGE),
+        kit.within(pitch + character * CHARACTER_PITCH_SEMITONES, PITCH_RANGE),
+    )
+}
+
+/// The warp tilt below the pivot for `throat`: more throat, lower first
+/// formant.
+priv fn tilt(throat: f64) -> f64 { -throat * THROAT_TILT }
+
+/// How far the output's envelope at `hz` reads the input's: the inverse of
+/// the formant move, bent below the pivot by `lean`.
+priv fn source_hz(hz: f64, formant_ratio: f64, lean: f64) -> f64 {
+    let bend = std.f64.pow((hz / dsp.FORMANT_TILT_PIVOT_HZ).min(1.0), lean)
+    hz / formant_ratio * bend
+}
+
+pub struct FormantShifter {
+    priv formant: f64 = FORMANT_DEFAULT
+    priv pitch: f64 = PITCH_DEFAULT
+    priv character: f64 = CHARACTER_DEFAULT
+    priv throat: f64 = THROAT_DEFAULT
+    priv mode: u64 = QUALITY
+    priv taps: dsp.TapShifter
+    /// Half shifter windows of each mode, in frames.
+    priv halves: [u64; 2]
+    /// Phasor step per frame.
+    priv speed: f64 = 0.0
+    /// Whether the pitch moves, so the taps run.
+    priv shifting: bool = false
+    /// Envelope warp: pitch ratio over formant ratio.
+    priv warp: f64 = 1.0
+    priv tilt: f32 = 0.0
+    /// One for each mode.
+    priv warps: Vec<dsp.FormantWarp>
+    priv mix: dsp.SmoothedParam
+    priv left: dsp.DelayLine
+    priv right: dsp.DelayLine
+}
+
+priv fn FormantShifter.new() -> FormantShifter {
+    let e = FormantShifter {
+        taps: .new(),
+        halves: [1, 1],
+        warps: [.new(), .new()],
+        mix: .new(MIX_DEFAULT.to_f32()),
+        left: .new(),
+        right: .new(),
+    }
+    e.update()
+    e
+}
+
+priv fn FormantShifter.update(mut e: FormantShifter) {
+    e.taps.set_half(e.halves[e.mode])
+    let (formant, pitch) = shifts(e.formant, e.pitch, e.character)
+    let ratio = kit.ratio(pitch)
+    e.shifting = (ratio - 1.0).abs() > PITCH_UNITY
+    e.speed = e.taps.speed(ratio)
+    e.warp = ratio / kit.ratio(formant)
+    e.tilt = tilt(e.throat).to_f32()
+}
+
+impl kit.Effect for FormantShifter {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        let capacity = 0u64
+        for mode in 0..MODE_COUNT {
+            e.warps[mode].allocate_adaptive(sample_rate, FRAME_SECONDS[mode])
+            e.halves[mode] = std.num.max(dsp.ms_to_frames(WINDOW_MS[mode], sample_rate) / 2, 1)
+            capacity = std.num.max(capacity, 2 * e.halves[mode] + e.warps[mode].latency() + 4)
+        }
+        e.left.allocate(capacity)
+        e.right.allocate(capacity)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+        for mode in 0..MODE_COUNT { e.warps[mode].reset() }
+        e.taps.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            FORMANT => e.formant = kit.within(value, FORMANT_RANGE),
+            PITCH => e.pitch = kit.within(value, PITCH_RANGE),
+            CHARACTER => e.character = kit.within(value, CHARACTER_RANGE),
+            THROAT => e.throat = kit.within(value, THROAT_RANGE),
+            MODE => {
+                let mode = if value.round().to_u64() == LOW_LATENCY { LOW_LATENCY } else { QUALITY }
+                if mode != e.mode {
+                    e.mode = mode
+                    e.warps[mode].reset()
+                    e.taps.reset()
+                }
+            }
+            MIX => {
+                e.mix.set(kit.within(value, MIX_RANGE).to_f32())
+                return
+            }
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let (taps, mix, speed, shifting, warp, tilt) = (e.taps, e.mix, e.speed, e.shifting, e.warp, e.tilt)
+        let (mode, half) = (e.mode, taps.half())
+        let behind = half + e.warps[mode].latency()
+        for frame in 0..block.frames {
+            let dry_left = e.left.delayed(in_left[frame], behind)
+            let dry_right = e.right.delayed(in_right[frame], behind)
+            let voice = if shifting {
+                let now = taps.taps()
+                taps.advance(speed)
+                (now.read(e.left), now.read(e.right))
+            } else {
+                (e.left.read(half + 1), e.right.read(half + 1))
+            }
+            let wet = e.warps[mode].tick_tilted(voice.0, voice.1, warp, tilt)
+            let share = mix.peek(frame)
+            left[frame] = dry_left * (1.0 - share) + wet.0 * share
+            right[frame] = dry_right * (1.0 - share) + wet.1 * share
+        }
+        e.taps = taps
+        e.mix.advance(block.frames)
+    }
+
+    fn latency(e: Self) -> u32 { (e.taps.half() + e.warps[e.mode].latency()).to_u32() }
+}
