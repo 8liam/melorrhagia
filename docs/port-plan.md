@@ -1,0 +1,185 @@
+# Port plan
+
+Which parts of the Rust code move to Blood, in what order, and what can run at the same time. How to port one is in [porting.md](porting.md).
+
+Lines are lines of Rust, tests and comments included, counted on 0641b40d. The whole of `crates/` is 361,000 lines with 2,890 tests. A task is meant to be 5,000 to 12,000 lines. Smaller ones are listed where the code does not divide further.
+
+## State
+
+| Rust | Blood | State |
+|---|---|---|
+| `crates/utils` | `daw/utils`, `daw/utils/paths`, `daw/utils/parallel` | Done |
+| serde, serde_json | `daw/serde` | Done for the shapes in use so far. Flattened, untagged and content-tagged types are written by hand |
+| `crates/plugin/src/{param,state,registry,processor,chain}` | `daw/plugin` | Done |
+| `builtin/dsp` | `daw/plugin/dsp` | Smoothing, delay lines, all-pass, follower, LFO, sync, biquad, oversampler. Missing: `cycle_clock`, `formant`, `gain_tap`, `held_notes`, `pitch_cell`, `pitch_detector`, `scale`, `spectrum`, `tap_shifter` |
+| `builtin/{effect,segments,factory}.rs`, part of `instrument` | `daw/plugin/kit`, `daw/plugin/builtins` | Effect wrapper, event splitting, pitch ratios, BLEP, expression, catalog. Missing: envelopes, voice allocation, noise and filters of `instrument`, meter taps |
+| `builtin/{synth,soft_clipper,delay}` | `daw/plugin/{synth,soft_clipper,delay}` | Sound done. Editor layouts and presets missing |
+| `crates/core` | `daw/core` | In progress (task A1) |
+| `.osp` part of `crates/project` | `daw/project` | In progress (task A2) |
+
+`daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
+
+## Taken
+
+A task is taken when its branch is on `origin` or it is listed here. Add a line when you start one.
+
+| Task | Branch |
+|---|---|
+| A1, A2 | `port/core` |
+| B17 | `port/ui-base` |
+| B19, C5 | `port/hosting` |
+| The device driver for C2 | `port/audio-io` |
+| Decoding MP3, part of B15 | `port/codec-mp3` |
+| Decoding Vorbis, AAC and PCM, part of B15 | `port/codecs` |
+| A3, A4 | started from `port/foundation` |
+
+## Order
+
+```mermaid
+graph TD
+    utils --> plugin
+    serde --> plugin
+    plugin --> core
+    plugin --> dsp["dsp, kit"]
+    dsp --> families["processor families"]
+    families --> builtins["builtins catalog"]
+    core --> osp["project: .osp"]
+    core --> media
+    core --> compose
+    core --> ui
+    media --> analysis
+    compose --> analysis
+    core --> engine
+    builtins --> engine
+    engine --> project["project: the rest"]
+    media --> project
+    project --> state
+    project --> hosting
+    analysis --> control
+    project --> control
+    control --> mixassist
+    mixassist --> reference
+    reference --> mcp
+    hosting --> mcp
+    ui --> editors
+    state --> editors
+    ui --> panels
+    state --> panels
+    editors --> app
+    panels --> app
+    control --> app
+    hosting --> app
+```
+
+## Tasks
+
+Tasks of one wave touch no common folder, so they can run at the same time. Two files are shared by design and only ever grow by a line or two: `daw/plugin/builtins/{any_processor,catalog}.blood` (one entry per processor) and `daw/parity.sh`. Merge conflicts there are solved by keeping both sides.
+
+### Wave A: the ground
+
+| Task | Content | Lines | Tests | Needs |
+|---|---|---:|---:|---|
+| A1 | `core`: model, edits, inverses, queries, controllers, kits, racks | 18,056 | 174 | plugin |
+| A2 | `project` `.osp`: `io/{load,save,refs,resolve,migrate}`, plus `library` packs | 1,938 + 1,754 | 60 | A1 |
+| A3 | Rest of `builtin/dsp`, `instrument`, `dynamics_kit`, `sample_kit`, `display`, `metered`, `probe`, the shared tests in `builtin/*.rs` | 6,500 | 60 | done parts |
+| A4 | `layout` and `visual`, layouts of the three ported processors | 2,900 | 34 | plugin |
+
+A3 comes before wave B: nearly every family uses something from it. A4 has to fix the shape of layouts before the families write theirs.
+
+### Wave B: processors
+
+Each family is a package of its own under `daw/plugin/<family>`, sound, parameters, layout and tests together.
+
+| Task | Families | Lines | Tests |
+|---|---|---:|---:|
+| B1 | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
+| B2 | filter, eq, filament | 5,874 | 45 |
+| B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
+| B4 | reverb, plate, spring, shimmer, convolver, undertow | 5,560 | 69 |
+| B5 | prism | 6,532 | 49 |
+| B6 | wavetable with its file reader, xenology | 7,348 | 45 |
+| B7 | atlas, stack | 7,147 | 41 |
+| B8 | weave, tideline | 4,933 | 45 |
+| B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
+| B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze | 4,991 | 42 |
+| B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
+| B12 | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
+| B13 | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
+| B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
+
+B14 is mostly tables. Convert them with a script, and compare the count and a hash of every preset with the Rust code. It needs the parameters of all families, so it starts last.
+
+### Wave B, beside the processors
+
+These need only `core`.
+
+| Task | Content | Lines | Tests | Needs |
+|---|---|---:|---:|---|
+| B15 | `media`: decode, encode, stretch, peaks, pitch, edit | 6,329 | 81 | A1 |
+| B16 | `compose` | 6,674 | 59 | A1 |
+| B17 | `ui`: blood kit, theme, controls, icons | 12,575 | 53 | A1 |
+| B18 | `project/io/flp`: FL Studio import | 5,543 | 40 | A2 |
+| B19 | `host-common`, `host-clap`, `host-vst3`, `host-au` | 7,515 | 27 | plugin |
+
+B17 fixes how a gpui view becomes a Blood view, so its author should write that chapter of the guide before wave D starts.
+
+Hosting needs no C: a spike loaded plug-ins of all formats from Blood. A trait in Blood cannot ask for services, and a hosted plug-in needs some, so it enters the engine as its own case of the enum of processors.
+
+### Wave C: engine and project
+
+| Task | Content | Lines | Tests | Needs |
+|---|---|---:|---:|---|
+| C1 | `engine/renderer`, `voice`, `mixer` without their tests' long tail | 7,900 | 110 | A1, builtins |
+| C2 | `engine` driver, handle, processors, export, preview, metronome, monitor, and `renderer/tests` | 7,700 | 114 | C1 |
+| C3 | `project`: compile, midi, history, processors, package, presets, templates, controller, settings | 9,500 | 100 | A2, C1, B15 |
+| C4 | `analysis` | 9,005 | 72 | B15, B16 |
+| C5 | `hosting` | 3,564 | 18 | B19, C3 |
+
+### Wave D: the shared model of the app
+
+| Task | Content | Lines | Tests | Needs |
+|---|---|---:|---:|---|
+| D1 | `state` | 7,977 | 55 | C3 |
+| D2 | `control`: command, view, model, protocol, error, library, hints | 6,900 | 20 | C3, C4 |
+| D3 | `control`: apply | 8,445 | 53 | D2 |
+| D4 | `control`: session, render, chop, query, catalog | 8,500 | 73 | D2 |
+
+### Wave E: views and tools
+
+| Task | Content | Lines | Tests | Needs |
+|---|---|---:|---:|---|
+| E1 | `editors/shared` | 11,542 | 70 | B17, D1 |
+| E2 | `editors`: playlist, pitch_editor, piano_roll, audio_editor, automation | 11,200 | 81 | E1 |
+| E3 | `panels/param_editor` | 12,255 | 42 | B17, D1, A4 |
+| E4 | `panels/channel_rack`, `mixer` | 10,528 | 60 | B17, D1 |
+| E5 | `panels`: browser, toolbar, controllers, performance, presets, dialogs | 9,600 | 36 | B17, D1 |
+| E6 | `mixassist`, `reference` | 7,791 | 33 | D3, D4 |
+| E7 | `mcp`: backend, config, server, paths and `tools` | 10,439 | 32 | D3, D4, E6 |
+| E8 | `mcp/tests` | 14,446 | 233 | E7 |
+
+### Wave F: the app
+
+| Task | Content | Lines | Tests | Needs |
+|---|---|---:|---:|---|
+| F1 | `app/components/workspace` without tests | 8,000 | 0 | E1 to E5 |
+| F2 | `app/control_server`, commands, keymap, menus, audio, autosave, startup | 11,800 | 100 | F1, D3 |
+| F3 | workspace tests, packaging, removal of `crates/` | 5,100 | 78 | F2 |
+
+Test counts of tasks that split a crate are estimates; the counts per crate are exact:
+
+| Crate | Tests | Crate | Tests | Crate | Tests |
+|---|---:|---|---:|---|---:|
+| plugin | 990 | core | 174 | state | 55 |
+| mcp | 265 | project | 164 | ui | 53 |
+| engine | 224 | editors | 151 | library | 29 |
+| app | 182 | control | 146 | mixassist | 25 |
+| panels | 138 | analysis | 72 | hosting | 18 |
+| media | 81 | compose | 59 | utils | 18 |
+| host-clap | 9 | host-vst3 | 9 | reference | 8 |
+| host-au | 5 | host-common | 4 | | |
+
+## Open questions
+
+- gpui has no Blood counterpart with the same layout rules. `pkg/ui` is the closest. B17 decides.
+- Audio devices: no package that comes with Blood 0.0.26 mentions CoreAudio. `port/audio-io` writes the driver that Rust gets from cpal.
+- Saved projects must stay readable by the released Rust app for as long as both exist, so a change of the format waits until the end of the port.
