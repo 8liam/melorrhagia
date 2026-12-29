@@ -1,0 +1,138 @@
+/// Scalefactors: the per-band gains, and the positions that intensity stereo stores in their place.
+namespace mp3
+
+/// One value per band of the granule's layout. A short band has one per window.
+@derive(Copy)
+priv struct ScaleFactors {
+    values: [u8; 40] = [0; 40]
+    /// Intensity positions, with `NO_POSITION` where the band is not intensity coded.
+    positions: [u8; 40] = [0; 40]
+}
+
+priv const NO_POSITION: u8 = 255
+/// The MPEG 1 position that turns intensity stereo off for a band.
+priv const MPEG1_OFF_POSITION: u8 = 7
+
+/// Added to the high bands of a long block when `preflag` is set.
+priv const PRETAB: [u8; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+
+/// Bits per scalefactor in the low and high bands, by `scalefac_compress`.
+priv const MPEG1_WIDTHS: [[u64; 2]; 16] = [
+    [0, 0], [0, 1], [0, 2], [0, 3], [3, 0], [1, 1], [1, 2], [1, 3],
+    [2, 1], [2, 2], [2, 3], [3, 1], [3, 2], [3, 3], [4, 2], [4, 3],
+]
+
+/// First band of each group that `shared` covers, and the end.
+priv const SHARED_GROUPS: [u64; 5] = [0, 6, 11, 16, 21]
+
+/// Bands in each of the four runs of a lower sampling frequency granule (13818-3 table 9), by
+/// split and then layout: long, short, mixed. The last three splits are for intensity stereo.
+priv const LSF_RUNS: [[[u64; 4]; 3]; 6] = [
+    [[6, 5, 5, 5], [9, 9, 9, 9], [6, 9, 9, 9]],
+    [[6, 5, 7, 3], [9, 9, 12, 6], [6, 9, 12, 6]],
+    [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]],
+    [[7, 7, 7, 0], [12, 12, 12, 0], [6, 15, 12, 0]],
+    [[6, 6, 6, 3], [12, 9, 9, 6], [6, 12, 9, 6]],
+    [[8, 8, 5, 0], [15, 12, 9, 0], [6, 18, 9, 0]],
+]
+
+/// How `scalefac_compress` splits the bands of a lower sampling frequency granule.
+@derive(Copy, Eq, Show)
+priv struct LsfSplit {
+    widths: [u64; 4]
+    /// Row of `LSF_RUNS`.
+    runs: u64
+    preflag: bool
+}
+
+priv fn lsf_split(compress: u64, intensity: bool) -> LsfSplit {
+    if intensity {
+        let c = compress >> 1
+        if c < 180 {
+            return LsfSplit { widths: [c / 36, c % 36 / 6, c % 6, 0], runs: 3, preflag: false }
+        }
+        if c < 244 {
+            let d = c - 180
+            return LsfSplit { widths: [d >> 4, (d >> 2) & 3, d & 3, 0], runs: 4, preflag: false }
+        }
+        let d = c - 244
+        return LsfSplit { widths: [d / 3, d % 3, 0, 0], runs: 5, preflag: false }
+    }
+    if compress < 400 {
+        let c = compress >> 4
+        let widths: [u64; 4] = [c / 5, c % 5, (compress >> 2) & 3, compress & 3]
+        return LsfSplit { widths, runs: 0, preflag: false }
+    }
+    if compress < 500 {
+        let c = compress - 400
+        return LsfSplit { widths: [(c >> 2) / 5, (c >> 2) % 5, c & 3, 0], runs: 1, preflag: false }
+    }
+    let c = compress - 500
+    LsfSplit { widths: [c / 3, c % 3, 0, 0], runs: 2, preflag: true }
+}
+
+/// Bands that carry the first width in an MPEG 1 granule, and all bands with a width.
+priv fn mpeg1_runs(layout: Layout) -> (u64, u64) {
+    match layout {
+        .Long => (11, 21),
+        .Short => (18, 36),
+        .Mixed => (17, 35),
+    }
+}
+
+/// Reads an MPEG 1 granule's scalefactors. `first` holds those of the frame's first granule.
+priv fn read_scalefactors_mpeg1(
+    mut r: BitReader, data: [u8], g: Granule, shared: [bool; 4], first: ScaleFactors,
+) -> ScaleFactors {
+    let factors = ScaleFactors {}
+    let widths = MPEG1_WIDTHS[g.scalefac_compress]
+    let layout = layout_of(g)
+    let (low, all) = mpeg1_runs(layout)
+    if layout == Layout.Long {
+        for group in 0..4 {
+            let width = widths[if group < 2 { 0 } else { 1 }]
+            for band in SHARED_GROUPS[group]..SHARED_GROUPS[group + 1] {
+                factors.values[band] = if shared[group] {
+                    first.values[band]
+                } else {
+                    read_bits(mut r, data, width).to_u8()
+                }
+            }
+        }
+    } else {
+        for band in 0..all {
+            let width = widths[if band < low { 0 } else { 1 }]
+            factors.values[band] = read_bits(mut r, data, width).to_u8()
+        }
+    }
+    for band in 0..all {
+        let value = factors.values[band]
+        factors.positions[band] = if value == MPEG1_OFF_POSITION { NO_POSITION } else { value }
+    }
+    factors
+}
+
+/// Reads a lower sampling frequency granule's scalefactors and sets its implied `preflag`.
+/// `intensity` is set for the second channel of an intensity stereo frame.
+priv fn read_scalefactors_lsf(
+    mut r: BitReader, data: [u8], mut g: Granule, intensity: bool,
+) -> ScaleFactors {
+    let factors = ScaleFactors {}
+    let split = lsf_split(g.scalefac_compress, intensity)
+    g.preflag = split.preflag
+    let column: u64 = match layout_of(g) { .Long => 0, .Short => 1, .Mixed => 2 }
+    let runs = LSF_RUNS[split.runs][column]
+    let band: u64 = 0
+    for run in 0..4 {
+        let width = split.widths[run]
+        // The largest value a run can hold means "not intensity coded" (13818-3 clause 2.4.3.2).
+        let off = ((1u64 << width) - 1).to_u8()
+        for _ in 0..runs[run] {
+            let value = read_bits(mut r, data, width).to_u8()
+            factors.values[band] = value
+            factors.positions[band] = if width > 0 && value == off { NO_POSITION } else { value }
+            band += 1
+        }
+    }
+    factors
+}

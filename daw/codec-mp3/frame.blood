@@ -1,0 +1,156 @@
+/// Decodes the payload of one frame. Holds everything that carries over between frames.
+namespace mp3
+
+priv const MAX_CHANNELS: u64 = 2
+priv const MAX_GRANULES: u64 = 2
+priv const MAX_FRAME_SAMPLES: u64 = 1152
+
+priv struct FrameDecoder {
+    /// Main data of past frames, then of this one, then `BIT_READER_SLACK` zeros.
+    reservoir: Vec<u8> = []
+    /// Bytes in `reservoir` before the slack.
+    filled: u64 = 0
+    /// Spectra by granule and channel.
+    lines: Vec<f32> = []
+    /// The tail of the last inverse MDCT, by channel.
+    overlap: Vec<f32> = []
+    /// Synthesis history, by channel.
+    rings: Vec<f32> = []
+    slots: Vec<f32> = []
+    /// Output, by channel.
+    pcm: Vec<f32> = []
+}
+
+priv fn new_frame_decoder() -> FrameDecoder {
+    FrameDecoder {
+        reservoir: Vec.with_capacity<u8>(MAX_BACK_BYTES + MAX_FRAME_BYTES + BIT_READER_SLACK),
+        filled: 0,
+        lines: Vec.filled<f32>(MAX_GRANULES * MAX_CHANNELS * LINES, 0.0),
+        overlap: Vec.filled<f32>(MAX_CHANNELS * LINES, 0.0),
+        rings: Vec.filled<f32>(MAX_CHANNELS * RING_VALUES, 0.0),
+        slots: Vec.filled<f32>(LINES, 0.0),
+        pcm: Vec.filled<f32>(MAX_CHANNELS * MAX_FRAME_SAMPLES, 0.0),
+    }
+}
+
+priv fn reset_frame_decoder(mut d: FrameDecoder) {
+    d.reservoir.clear()
+    d.filled = 0
+    std.slice.fill(mut d.overlap, 0.0)
+    std.slice.fill(mut d.rings, 0.0)
+}
+
+/// Puts a frame's main data behind what is left of the frames before it. Returns the byte where the
+/// frame's data starts, and how many bytes before that are missing.
+priv fn fill_reservoir(mut d: FrameDecoder, main_data: [u8], back: u64) -> (u64, u64) {
+    let kept = std.num.min(d.filled, MAX_BACK_BYTES)
+    if kept > 0 { d.reservoir.copy_within(0, d.filled - kept, kept) }
+    d.reservoir.truncate(kept)
+    d.reservoir.push_bytes(main_data)
+    d.filled = d.reservoir.len()
+    let zeros: [u8; 64] = [0; 64]
+    d.reservoir.push_bytes(zeros)
+    if back > kept { (0, back - kept) } else { (kept - back, 0) }
+}
+
+/// Decodes one whole frame into `pcm`. On failure nothing but the reservoir has changed.
+priv fn decode_frame(mut d: FrameDecoder, frame: [u8], h: FrameHeader) fails { Error } {
+    let header_end = side_info_at(h) + side_info_bytes(h)
+    if frame.len() < header_end { fail .Truncated }
+    // The reservoir holds the frame's zero slack, so the side information is read from a copy.
+    let head: [u8; 102] = [0; 102]
+    std.slice.copy_from(mut head, frame[side_info_at(h)..header_end])
+    let side = read_side_info(head, h) catch {
+        e => {
+            fill_reservoir(mut d, frame[header_end..], 0)
+            fail e
+        },
+    }
+    let (start, missing) = fill_reservoir(mut d, frame[header_end..], side.main_data_begin)
+    let factors: [[ScaleFactors; 2]; 2] = [[ScaleFactors {}; 2]; 2]
+    let used: [[u64; 2]; 2] = [[0; 2]; 2]
+    read_main_data(mut d, h, mut side, start, missing, mut factors, mut used)?
+    for granule in 0..granule_count(h) {
+        render_granule(mut d, h, side.granules[granule], factors[granule], used[granule], granule)
+    }
+}
+
+/// Reads the scalefactors and spectra of every granule. Granules whose data went missing with an
+/// earlier frame come out silent.
+priv fn read_main_data(
+    mut d: FrameDecoder, h: FrameHeader, mut side: SideInfo, start: u64, missing: u64,
+    mut factors: [[ScaleFactors; 2]; 2], mut used: [[u64; 2]; 2],
+) fails { Error } {
+    // Bits from the start of the frame's main data, missing bytes included.
+    let offset: u64 = 0
+    for granule in 0..granule_count(h) {
+        let lost = offset < missing * 8
+        for channel in 0..channel_count(h) {
+            let g = side.granules[granule][channel]
+            let (lines_from, lines_to) = spectrum_range(granule, channel)
+            let from = offset
+            offset += g.part2_3_bits
+            if lost {
+                std.slice.fill(mut d.lines[lines_from..lines_to], 0.0)
+                continue
+            }
+            let r = BitReader { pos: start * 8 + from - missing * 8 }
+            let end = r.pos + g.part2_3_bits
+            if end > d.filled * 8 { fail .Malformed }
+            factors[granule][channel] = if h.version == Version.Mpeg1 {
+                let shared: [bool; 4] = if granule == 0 { [false; 4] } else { side.shared[channel] }
+                read_scalefactors_mpeg1(mut r, d.reservoir, g, shared, factors[0][channel])
+            } else {
+                let intensity = h.intensity && channel == 1
+                read_scalefactors_lsf(mut r, d.reservoir, mut side.granules[granule][channel], intensity)
+            }
+            if r.pos > end { fail .Malformed }
+            used[granule][channel] = read_spectrum(
+                mut r, d.reservoir, h, g, end, mut d.lines[lines_from..lines_to],
+            )
+        }
+    }
+}
+
+/// Where a spectrum sits in `lines`.
+priv fn spectrum_range(granule: u64, channel: u64) -> (u64, u64) {
+    let from = (granule * MAX_CHANNELS + channel) * LINES
+    (from, from + LINES)
+}
+
+/// Turns one granule's spectra into samples.
+priv fn render_granule(
+    mut d: FrameDecoder, h: FrameHeader, sides: [Granule; 2], factors: [ScaleFactors; 2],
+    used: [u64; 2], granule: u64,
+) {
+    let (left_from, _) = spectrum_range(granule, 0)
+    for channel in 0..channel_count(h) {
+        let (from, to) = spectrum_range(granule, channel)
+        requantize(h, sides[channel], factors[channel], used[channel], mut d.lines[from..to])
+    }
+    let reach = used
+    if h.mid_side || h.intensity {
+        let widest = std.num.max(used[0], used[1])
+        undo_stereo(h, sides[1], factors[1], widest, mut d.lines[left_from..left_from + 2 * LINES])
+        reach = [widest; 2]
+    }
+    for channel in 0..channel_count(h) {
+        let (from, to) = spectrum_range(granule, channel)
+        let g = sides[channel]
+        interleave_windows(h, layout_of(g), mut d.lines[from..to])
+        let subbands = (reach[channel] + SLOTS - 1) / SLOTS
+        if g.block == Block.Short {
+            // Lines moved inside their band, so the end is only known to the subband and beyond.
+            subbands = SUBBANDS
+            if g.mixed { reduce_alias(mut d.lines[from..to], 1) }
+        } else {
+            reduce_alias(mut d.lines[from..to], std.num.min(subbands, SUBBANDS - 1))
+            subbands = std.num.min(subbands + 1, SUBBANDS)
+        }
+        let tail = channel * LINES
+        inverse_mdct(g, d.lines[from..to], subbands * SLOTS, mut d.overlap[tail..tail + LINES], mut d.slots)
+        let ring = channel * RING_VALUES
+        let out = channel * MAX_FRAME_SAMPLES + granule * LINES
+        synthesize(d.slots, mut d.rings[ring..ring + RING_VALUES], mut d.pcm[out..out + LINES])
+    }
+}
