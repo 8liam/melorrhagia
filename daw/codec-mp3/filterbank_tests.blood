@@ -1,0 +1,140 @@
+/// The filterbanks against the formulas in the standard, and against each other.
+namespace mp3
+
+priv const ANGLE_36: f64 = std.f64.PI / 72.0
+priv const ANGLE_12: f64 = std.f64.PI / 24.0
+
+/// Values between -1 and 1 that repeat for a seed.
+priv fn noise(seed: u64, count: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<f32> = []
+    for _ in 0..count { out.push(rng.range_f32(-1.0, 1.0)) }
+    out
+}
+
+/// The inverse MDCT as clause 2.4.3.4.10 writes it, window included.
+priv fn slow_imdct(x: [f32], block: Block) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled<f64>(36, 0.0)
+    if block == Block.Short {
+        for w in 0..3 {
+            for i in 0..12 {
+                let sum: f64 = 0.0
+                for k in 0..6 {
+                    let angle = ANGLE_12 * ((2 * i + 7) * (2 * k + 1)).to_f64()
+                    sum += x[3 * k + w].to_f64() * std.f64.cos(angle)
+                }
+                out[6 + 6 * w + i] += sum * block_window(block, i)
+            }
+        }
+        return out
+    }
+    for i in 0..36 {
+        let sum: f64 = 0.0
+        for k in 0..18 {
+            sum += x[k].to_f64() * std.f64.cos(ANGLE_36 * ((2 * i + 19) * (2 * k + 1)).to_f64())
+        }
+        out[i] = sum * block_window(block, i)
+    }
+    out
+}
+
+test "the inverse MDCT matches the formula for every block type" {
+    let lines = noise(3, LINES)
+    for block in [Block.Normal, Block.Start, Block.Short, Block.Stop] {
+        let overlap = Vec.filled<f32>(LINES, 0.0)
+        let slots = Vec.filled<f32>(LINES, 0.0)
+        inverse_mdct(Granule { block }, lines, LINES, mut overlap, mut slots)
+        for subband in 0..SUBBANDS {
+            let from = subband * SLOTS
+            let expected = slow_imdct(lines[from..from + SLOTS], block)
+            for slot in 0..SLOTS {
+                let sign = if slot % 2 == 1 && subband % 2 == 1 { -1.0 } else { 1.0 }
+                let first = slots[slot * SUBBANDS + subband].to_f64() * sign
+                let second = overlap[slot * SUBBANDS + subband].to_f64()
+                assert std.f64.abs(first - expected[slot]) < 1e-5
+                assert std.f64.abs(second - expected[slot + SLOTS]) < 1e-5
+            }
+        }
+    }
+}
+
+test "the lowest two subbands of a mixed block use the long window" {
+    let lines = noise(4, LINES)
+    let mixed = Vec.filled<f32>(LINES, 0.0)
+    let overlap = Vec.filled<f32>(LINES, 0.0)
+    inverse_mdct(Granule { block: Block.Short, mixed: true }, lines, LINES, mut overlap, mut mixed)
+    for subband in 0..4 {
+        let block = if subband < 2 { Block.Normal } else { Block.Short }
+        let from = subband * SLOTS
+        let expected = slow_imdct(lines[from..from + SLOTS], block)
+        assert std.f64.abs(mixed[8 * SUBBANDS + subband].to_f64() - expected[8]) < 1e-5
+    }
+}
+
+test "synthesis matches the formula" {
+    let slots = noise(5, LINES)
+    let ring = Vec.filled<f32>(RING_VALUES, 0.0)
+    let out = Vec.filled<f32>(LINES, 0.0)
+    synthesize(slots, mut ring, mut out)
+    // The standard shifts a 1024 value buffer. This indexes the vectors by age instead.
+    for slot in 0..SLOTS {
+        for j in 0..SUBBANDS {
+            let sum: f64 = 0.0
+            for i in 0..16 {
+                if i > slot { continue }
+                let row = if i % 2 == 0 { j } else { j + 32 }
+                let v: f64 = 0.0
+                for k in 0..SUBBANDS {
+                    let angle = std.f64.PI / 64.0 * ((16 + row) * (2 * k + 1)).to_f64()
+                    v += slots[(slot - i) * SUBBANDS + k].to_f64() * std.f64.cos(angle)
+                }
+                sum += v * SYNTHESIS_WINDOW[j + 32 * i].to_f64()
+            }
+            assert std.f64.abs(out[slot * SUBBANDS + j].to_f64() - sum) < 1e-5
+        }
+    }
+}
+
+test "analysis and synthesis give the input back 481 samples late" {
+    let blocks: [Block; 6] = [
+        Block.Normal, Block.Start, Block.Short, Block.Short, Block.Stop, Block.Normal,
+    ]
+    let samples = noise(6, ANALYSIS_HISTORY + 6 * LINES)
+    std.slice.fill(mut samples[..ANALYSIS_HISTORY], 0.0)
+    let last = Vec.filled<f32>(LINES, 0.0)
+    let overlap = Vec.filled<f32>(LINES, 0.0)
+    let ring = Vec.filled<f32>(RING_VALUES, 0.0)
+    let out: Vec<f32> = []
+    for g in 0..6 {
+        let slots = Vec.filled<f32>(LINES, 0.0)
+        let lines = Vec.filled<f32>(LINES, 0.0)
+        analyze(samples, ANALYSIS_HISTORY + g * LINES, mut slots)
+        forward_mdct(blocks[g], last, slots, mut lines)
+        if blocks[g] != Block.Short { reduce_alias(mut lines, SUBBANDS - 1) }
+        let back = Vec.filled<f32>(LINES, 0.0)
+        inverse_mdct(Granule { block: blocks[g] }, lines, LINES, mut overlap, mut back)
+        let pcm = Vec.filled<f32>(LINES, 0.0)
+        synthesize(back, mut ring, mut pcm)
+        append_samples(mut out, pcm)
+        last = move slots
+    }
+    let delay = LINES + 481
+    for i in delay..out.len() {
+        // The polyphase filterbank itself is only near perfect: its error is below -90 dB.
+        assert std.f32.abs(out[i] - samples[ANALYSIS_HISTORY + i - delay]) < 1e-4
+    }
+}
+
+test "grouping windows undoes interleaving them" {
+    for rate in 0..9 {
+        let lines = noise(rate, LINES)
+        let copy = noise(rate, LINES)
+        group_windows(rate, mut copy)
+        let h = FrameHeader {
+            version: Version.Mpeg1, rate_index: rate, bitrate_index: 9, padding: false,
+            has_crc: false, mode: Mode.Stereo,
+        }
+        interleave_windows(h, .Short, mut copy)
+        assert copy.eq(lines)
+    }
+}

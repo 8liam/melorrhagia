@@ -1,0 +1,271 @@
+/// Huffman coding of the quantized spectrum: picks the regions and tables, then writes the codes.
+namespace mp3
+
+/// Lanes 0 to 14 of a cost count bits by book, lane 15 counts values that need `linbits`.
+priv const BOOK_COUNT: u64 = 15
+priv const ESCAPE_LANE: u64 = 15
+/// Stands for a value that a book has no code for. Costs add up with saturation.
+priv const NO_CODE: u16 = 40000
+/// Books that take escapes, and the first table that uses each.
+priv const SMALL_ESCAPE_BOOK: u64 = 13
+priv const LARGE_ESCAPE_BOOK: u64 = 14
+/// Table for each of the other books.
+priv const BOOK_TABLE: [u64; 13] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]
+priv const MAX_REGION0_BANDS: u64 = 16
+priv const MAX_REGION1_BANDS: u64 = 8
+
+/// Bits for a pair of values up to 15 in every book, signs included.
+priv fn pair_costs() -> [[u16; 16]; 256] {
+    let table: [[u16; 16]; 256] = [[NO_CODE; 16]; 256]
+    for x in 0..16 {
+        for y in 0..16 {
+            let signs: u16 = (if x > 0 { 1 } else { 0 }) + (if y > 0 { 1 } else { 0 })
+            for b in 0..BOOK_COUNT {
+                let book = BOOKS[b]
+                if x < book.side && y < book.side {
+                    let length = PAIR_LENGTHS[book.start + x * book.side + y].to_u16()
+                    table[x * 16 + y][b] = length + signs
+                }
+            }
+            table[x * 16 + y][ESCAPE_LANE] =
+                (if x == ESCAPE { 1 } else { 0 }) + (if y == ESCAPE { 1 } else { 0 })
+        }
+    }
+    table
+}
+
+priv const PAIR_COSTS: [[u16; 16]; 256] = pair_costs()
+
+/// Bits for a quad of values up to 1, by the four values as bits, for tables A and B.
+priv fn quad_costs() -> [[u64; 2]; 16] {
+    let table: [[u64; 2]; 16] = [[0; 2]; 16]
+    for v in 0u64..16 {
+        let signs = (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + (v >> 3)
+        table[v] = [QUAD_LENGTHS[v] + signs, QUAD_B_LENGTH + signs]
+    }
+    table
+}
+
+priv const QUAD_COSTS: [[u64; 2]; 16] = quad_costs()
+
+/// The cheapest table for some lines, and its bits.
+@derive(Copy)
+priv struct Choice {
+    bits: u64 = 0
+    table: u64 = 0
+}
+
+/// First table from `first` on whose `linbits` hold `largest`.
+priv fn escape_table(first: u64, largest: u64) -> u64 {
+    let table = first
+    while table % 8 < 7 && largest > ESCAPE + (1u64 << LINBITS[table]) - 1 { table += 1 }
+    table
+}
+
+/// Picks the table for a sum of `PAIR_COSTS` over `pairs` pairs with `largest` as the top value.
+@inline
+priv fn best_table(cost: simd<u16, 16>, largest: u64) -> Choice {
+    if largest == 0 { return Choice {} }
+    let bits = std.simd.u16x16.to_array(cost)
+    let best = Choice { bits: std.u64.MAX, table: 0 }
+    if largest <= ESCAPE {
+        for b in 0..BOOK_TABLE.len() {
+            if bits[b].to_u64() < best.bits {
+                best = Choice { bits: bits[b].to_u64(), table: BOOK_TABLE[b] }
+            }
+        }
+    }
+    let escapes = bits[ESCAPE_LANE].to_u64()
+    let small = escape_table(16, largest)
+    let small_bits = bits[SMALL_ESCAPE_BOOK].to_u64() + escapes * LINBITS[small]
+    if small_bits < best.bits { best = Choice { bits: small_bits, table: small } }
+    let large = escape_table(24, largest)
+    let large_bits = bits[LARGE_ESCAPE_BOOK].to_u64() + escapes * LINBITS[large]
+    if large_bits < best.bits { best = Choice { bits: large_bits, table: large } }
+    best
+}
+
+/// Table costs and largest value of each long band, or of a switched granule's two regions.
+priv struct BandCosts {
+    costs: [simd<u16, 16>; 22]
+    largest: [u64; 22]
+    /// Bands that hold any pair.
+    count: u64
+}
+
+@inline
+priv fn capped(value: u32) -> u64 { std.num.min(value, 15).to_u64() }
+
+/// Adds up the pairs in lines `from` to `to`.
+@inline
+priv fn add_pairs(q: [u32], from: u64, to: u64) -> (simd<u16, 16>, u64) {
+    let sum = std.simd.u16x16.splat(0)
+    let seen: u32 = 0
+    let line = from
+    while line < to {
+        let x = q[line]
+        let y = q[line + 1]
+        seen |= x | y
+        sum = std.simd.u16x16.sat_add(
+            sum, std.simd.u16x16.from_array(PAIR_COSTS[capped(x) * 16 + capped(y)]),
+        )
+        line += 2
+    }
+    if seen <= 15 {
+        // Below 16 the exact top value makes no difference, only whether there is one.
+        return (sum, seen.to_u64())
+    }
+    let largest: u32 = 0
+    for i in from..to { largest = std.num.max(largest, q[i]) }
+    (sum, largest.to_u64())
+}
+
+/// The lines after the last nonzero value do not get coded. Returns where they start, rounded up
+/// to a pair.
+priv fn coded_end(q: [u32]) -> u64 {
+    let end = LINES
+    while end >= 8 {
+        let any: u32 = 0
+        for i in end - 8..end { any |= q[i] }
+        if any != 0 { break }
+        end -= 8
+    }
+    while end > 0 && q[end - 1] == 0 && q[end - 2] == 0 { end -= 2 }
+    end
+}
+
+/// Chooses how to code `q`, notes it in `g` and returns the bits it takes.
+priv fn plan_spectrum(h: FrameHeader, mut g: Granule, q: [u32]) -> u64 {
+    let end = coded_end(q)
+    // Quads at the top, as long as no value passes one.
+    let big = end
+    let quads: [u64; 2] = [0; 2]
+    while big >= 4 && (q[big - 1] | q[big - 2] | q[big - 3] | q[big - 4]) <= 1 {
+        big -= 4
+        let v = (q[big] << 3) | (q[big + 1] << 2) | (q[big + 2] << 1) | q[big + 3]
+        quads[0] += QUAD_COSTS[v.to_u64()][0]
+        quads[1] += QUAD_COSTS[v.to_u64()][1]
+    }
+    g.quad_b = quads[1] < quads[0]
+    g.big_pairs = big / 2
+    let quad_bits = std.num.min(quads[0], quads[1])
+    if g.block == Block.Normal { return quad_bits + plan_regions(h, mut g, q, big) }
+    let (second, _) = region_starts(h, g)
+    let split = std.num.min(second, big)
+    let (low, low_top) = add_pairs(q, 0, split)
+    let (high, high_top) = add_pairs(q, split, big)
+    let first = best_table(low, low_top)
+    let rest = best_table(high, high_top)
+    g.tables = [first.table, rest.table, 0]
+    g.region0_count = 0
+    g.region1_count = 0
+    quad_bits + first.bits + rest.bits
+}
+
+/// Splits the pairs of a normal granule into three regions at band edges, the cheapest way.
+priv fn plan_regions(h: FrameHeader, mut g: Granule, q: [u32], big: u64) -> u64 {
+    let zero = std.simd.u16x16.splat(0)
+    let costs: [simd<u16, 16>; 22] = [zero; 22]
+    let tops: [u64; 22] = [0; 22]
+    let bands: u64 = 0
+    while bands < LONG_BANDS {
+        let from = band_edge(h.rate_index, .Long, bands)
+        if from >= big { break }
+        let to = std.num.min(band_edge(h.rate_index, .Long, bands + 1), big)
+        let (sum, top) = add_pairs(q, from, to)
+        costs[bands] = sum
+        tops[bands] = top
+        bands += 1
+    }
+    g.tables = [0; 3]
+    g.region0_count = 0
+    g.region1_count = 0
+    if bands == 0 { return 0 }
+
+    // Region 2 from each band to the end.
+    let tails: [Choice; 23] = [Choice {}; 23]
+    let sum = zero
+    let top: u64 = 0
+    let band = bands
+    while band > 1 {
+        band -= 1
+        sum = std.simd.u16x16.sat_add(sum, costs[band])
+        top = std.num.max(top, tops[band])
+        tails[band] = best_table(sum, top)
+    }
+
+    let best = std.u64.MAX
+    let head = zero
+    let head_top: u64 = 0
+    for first in 1..std.num.min(bands, MAX_REGION0_BANDS) + 1 {
+        head = std.simd.u16x16.sat_add(head, costs[first - 1])
+        head_top = std.num.max(head_top, tops[first - 1])
+        let region0 = best_table(head, head_top)
+        if region0.bits >= best { break }
+        let middle = zero
+        let middle_top: u64 = 0
+        for count in 1..MAX_REGION1_BANDS + 1 {
+            let second = first + count
+            if second <= bands {
+                middle = std.simd.u16x16.sat_add(middle, costs[second - 1])
+                middle_top = std.num.max(middle_top, tops[second - 1])
+            } else if count > 1 {
+                break
+            }
+            let region1 = best_table(middle, middle_top)
+            let region2 = tails[std.num.min(second, bands)]
+            let bits = region0.bits + region1.bits + (if second < bands { region2.bits } else { 0 })
+            if bits < best {
+                best = bits
+                g.region0_count = first - 1
+                g.region1_count = count - 1
+                g.tables = [region0.table, region1.table, if second < bands { region2.table } else { 0 }]
+            }
+        }
+    }
+    best
+}
+
+/// Writes one value's `linbits`, if it needs them, and its sign.
+@inline
+priv fn write_tail(mut w: BitWriter, value: u32, x: f32, linbits: u64) {
+    if value == 0 { return }
+    if linbits > 0 && value >= 15 { write_bits(mut w, (value - 15).to_u64(), linbits) }
+    write_bits(mut w, if x < 0.0 { 1 } else { 0 }, 1)
+}
+
+/// Writes the codes that `plan_spectrum` chose. The signs come from `lines`.
+priv fn write_spectrum(mut w: BitWriter, h: FrameHeader, g: Granule, q: [u32], lines: [f32]) {
+    let big = g.big_pairs * 2
+    let (second, third) = region_starts(h, g)
+    let stops: [u64; 3] = [std.num.min(second, big), std.num.min(third, big), big]
+    let line: u64 = 0
+    for part in 0..3 {
+        let table = g.tables[part]
+        if TABLE_BOOK[table] == NO_BOOK {
+            line = stops[part]
+            continue
+        }
+        let book = BOOKS[TABLE_BOOK[table]]
+        while line < stops[part] {
+            let x = q[line]
+            let y = q[line + 1]
+            let code = book.start + capped(x) * book.side + capped(y)
+            write_bits(mut w, PAIR_CODES[code].to_u64(), PAIR_LENGTHS[code].to_u64())
+            write_tail(mut w, x, lines[line], LINBITS[table])
+            write_tail(mut w, y, lines[line + 1], LINBITS[table])
+            line += 2
+        }
+    }
+    let end = coded_end(q)
+    while line < end {
+        let v = ((q[line] << 3) | (q[line + 1] << 2) | (q[line + 2] << 1) | q[line + 3]).to_u64()
+        if g.quad_b {
+            write_bits(mut w, 15 - v, QUAD_B_LENGTH)
+        } else {
+            write_bits(mut w, QUAD_CODES[v], QUAD_LENGTHS[v])
+        }
+        for i in 0..4 { write_tail(mut w, q[line + i], lines[line + i], 0) }
+        line += 4
+    }
+}
