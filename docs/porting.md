@@ -230,7 +230,7 @@ The compressor went from 24 to 7 ns with more changes:
 - A `Vec` checks its length and whether it is shared on every access. Take `view_of_mut()` before the loop, or use `line.delayed(sample, frames)` of the delay line for a push and a read in one.
 - `std.f64.fma` is one instruction, a multiplication and an addition are two that wait for each other. It rounds once, so use it only where the result is rounded to an `f32` anyway.
 - A smoothed value or an all-pass stage waits for the frame before. Sines and decibels do not. Work those out for 32 frames first, then run the loop that has to wait: the phaser went from 34 to 25 ns.
-- A slow path that calls a function makes the loop around it give up its registers, even when it never runs.
+- A slow path that calls a function makes the loop around it give up its registers, even when it never runs. A long inlined path does the same: keep a stage that is mostly off, such as the drive of the delay, a call with `@inline(never)`.
 - `std.f32.tanh` stays a call. `dsp.tanh_near` gives the same `f32` and is inlined.
 - With several pieces of maths in one loop the compiler builds their 64-bit factors again in every frame. Give each piece its own loop over the 32 frames: `dsp.levels_to_db`, `dsp.gains_to_lin` and `dsp.sines` do that for an array. Trisquash went from 35% behind Rust to 5%.
 - Step the phases of all low-frequency oscillators in one loop, since each waits only for its own last value, and take the sines in a second loop.
@@ -246,15 +246,15 @@ Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the
 
 | Processor, defaults | Rust, ns per frame | Blood |
 |---|---:|---:|
-| Chorus | 14.0 | 13.8 |
-| Compressor | 5.4 | 6.5 |
+| Chorus | 12.6 | 12.2 |
+| Compressor | 5.4 | 6.1 |
 | Convolver | 64.7 | 74.0 |
 | Crusher | 3.6 | 2.3 |
 | De-esser | 11.3 | 12.1 |
-| Delay | 5.8 | 5.7 |
+| Delay | 5.7 | 5.2 |
 | Distortion | 31.1 | 25.6 |
 | Doubler | 11.3 | 11.3 |
-| Flanger | 8.0 | 8.0 |
+| Flanger | 7.3 | 7.4 |
 | Gate | 3.6 | 3.5 |
 | Grit | 26.3 | 23.6 |
 | Limiter | 6.8 | 7.5 |
@@ -276,7 +276,7 @@ Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the
 | Waveshaper | 26.5 | 27.9 |
 | `kit.voices` | 13.0 | 15.8 |
 
-The compressor is the one of these effects that stays more than 15% behind, by 1.1 ns. No single part explains it. Taking out one at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
+What the compressor is behind has no single cause. Taking out one part at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
 
 ## Tests
 
