@@ -2,7 +2,7 @@
 
 This is `pkg/ui` of Blood 0.0.26 (MIT, see [LICENSE](LICENSE)) with the changes below. Blood finds a package by its name, so a program that depends on `ui` inside this workspace gets this copy. The commit "copy Blood's ui package 0.0.26" holds the untouched files, and `git diff 28c887d5 -- daw/ui-fork` shows every change since.
 
-Left out of the copy: `android/`, `app/`, `examples/`, `terminal/` and `web/`. Nothing here uses them. File dialogs are in `desktop/` (package `ui.desktop`), which is unchanged.
+Left out of the copy: `android/`, `app/`, `examples/`, `terminal/`, `web/` and `android_vk_tests.blood`, which compiles the C files of `android/`. Nothing here uses them. File dialogs are in `desktop/` (package `ui.desktop`), which is unchanged.
 
 ## Changes
 
