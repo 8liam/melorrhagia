@@ -13,9 +13,10 @@ use super::types::{
     AccentColors, AccentPalette, Palette, Theme, ThemeColors, ThemeSizes, ThemeStatus,
 };
 
-/// Registers the theme global with the default theme. Call after `gpui::init`
+/// Registers the typeface and the theme global with the default theme. Call after `gpui::init`
 /// and before `AppState::init`.
 pub fn init(cx: &mut App) {
+    crate::typeface::register(cx);
     show(ThemeChoice::default(), ThemeChoice::default(), cx);
 }
 

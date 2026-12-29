@@ -50,6 +50,7 @@ impl Render for Demo {
             .key_context("Workspace")
             .track_focus(&self.focus)
             .size_full()
+            .font_family(studio_ui::HAND)
             .flex()
             .flex_col()
             .bg(theme(cx).colors.background)
