@@ -1,0 +1,163 @@
+/// One state-variable filter with its modulation.
+namespace plugin.filter
+
+struct Slot {
+    mode: u32
+    /// Cutoff in hertz, ramped so sweeps do not step.
+    cutoff: dsp.SmoothedParam
+    resonance: f64 = RESONANCE_DEFAULT
+    env_amount: f32
+    env_attack: f64 = ENV_ATTACK_DEFAULT
+    env_release: f64 = ENV_RELEASE_DEFAULT
+    env: dsp.Follower
+    lfo_amount: f32
+    lfo_rate: f64 = LFO_RATE_DEFAULT
+    lfo_sync: u64 = LFO_SYNC_DEFAULT
+    lfo: dsp.Lfo
+    coeffs: Coeffs = Coeffs {}
+    left: Integrators = Integrators {}
+    right: Integrators = Integrators {}
+}
+
+@derive(Copy)
+struct Coeffs {
+    damping: f32 = 0.0
+    a1: f32 = 0.0
+    a2: f32 = 0.0
+    a3: f32 = 0.0
+}
+
+/// The two integrator states of a channel.
+@derive(Copy)
+struct Integrators {
+    first: f32 = 0.0
+    second: f32 = 0.0
+}
+
+/// Slot `index` at rest.
+fn Slot.new(index: u64) -> Slot {
+    let (mode, cutoff) = SLOT_DEFAULTS[index]
+    Slot {
+        mode,
+        cutoff: .new(cutoff.to_f32()),
+        env_amount: ENV_AMOUNT_DEFAULT.to_f32(),
+        env: dsp.Follower.default(),
+        lfo_amount: LFO_AMOUNT_DEFAULT.to_f32(),
+        lfo: dsp.Lfo.default(),
+    }
+}
+
+priv fn Slot.modulated(slot: Slot) -> bool { slot.env_amount != 0.0 || slot.lfo_amount != 0.0 }
+
+/// Recomputes the filter for `cutoff` hertz and the current resonance.
+fn Slot.update_coefficients(mut slot: Slot, cutoff: f32, rate: f64) {
+    let held = cutoff.to_f64().min(rate * dsp.MAX_FREQ_RATIO)
+    let g = (std.f64.PI * held / rate).tan().to_f32()
+    let damping = DAMPING_MAX - slot.resonance.to_f32() * (DAMPING_MAX - DAMPING_MIN)
+    let a1 = 1.0 / (1.0 + g * (g + damping))
+    let a2 = g * a1
+    slot.coeffs = Coeffs { damping, a1, a2, a3: g * a2 }
+}
+
+fn Slot.reset(mut slot: Slot) {
+    slot.left = Integrators {}
+    slot.right = Integrators {}
+    slot.env.reset()
+    slot.lfo.reset()
+}
+
+/// Sets the parameter at `offset`. Returns whether anything has to be worked out again: a cutoff
+/// is picked up along its ramp.
+fn Slot.set_param(mut slot: Slot, offset: u32, value: f64) -> bool {
+    match offset {
+        SLOT_MODE => slot.mode = kit.choice_of(value, MODE_LABELS.len()).to_u32(),
+        SLOT_CUTOFF => {
+            slot.cutoff.set(kit.within(value, CUTOFF_RANGE).to_f32())
+            return false
+        }
+        SLOT_RESONANCE => slot.resonance = kit.within(value, RESONANCE_RANGE),
+        ENV_AMOUNT => slot.env_amount = kit.within(value, ENV_AMOUNT_RANGE).to_f32(),
+        ENV_ATTACK => slot.env_attack = kit.within(value, ENV_ATTACK_RANGE),
+        ENV_RELEASE => slot.env_release = kit.within(value, ENV_RELEASE_RANGE),
+        LFO_AMOUNT => slot.lfo_amount = kit.within(value, LFO_AMOUNT_RANGE).to_f32(),
+        LFO_RATE => slot.lfo_rate = kit.within(value, LFO_RATE_RANGE),
+        LFO_SYNC => slot.lfo_sync = dsp.note_index(value),
+        _ => return false,
+    }
+    true
+}
+
+/// Cycles the LFO moves per frame.
+fn Slot.lfo_step(slot: Slot, tempo: f64, rate: f64) -> f32 {
+    (dsp.synced_rate(slot.lfo_sync, tempo, slot.lfo_rate) / rate).to_f32()
+}
+
+/// How many of `frames` run on one set of coefficients.
+fn Slot.next_stretch(slot: Slot, frames: u64) -> u64 {
+    dsp.control_block(frames, slot.modulated() || slot.cutoff.is_ramping())
+}
+
+/// Moves the cutoff along its ramp, the envelope and the LFO over a stretch, which is given as the
+/// slot hears it.
+fn Slot.modulate(mut slot: Slot, left: [f32], right: [f32], lfo_step: f32, rate: f64) {
+    let frames = left.len()
+    if !slot.modulated() {
+        if !slot.cutoff.is_ramping() { return }
+        slot.update_coefficients(slot.cutoff.peek(frames - 1), rate)
+        slot.cutoff.advance(frames)
+        return
+    }
+    let base = slot.cutoff.peek(frames - 1)
+    slot.cutoff.advance(frames)
+    if slot.env_amount != 0.0 {
+        let env = slot.env
+        for n in 0..frames { let _ = env.follow(dsp.louder(left[n], right[n])) }
+        slot.env = env
+    }
+    let level = (slot.env.level() / ENV_FULL_LEVEL).min(1.0)
+    let octaves = slot.env_amount * level + slot.lfo_amount * slot.lfo.sine(0.0)
+    slot.lfo.advance(lfo_step * frames.to_f32())
+    let top = (rate * dsp.MAX_FREQ_RATIO).to_f32()
+    slot.update_coefficients((base * octaves.exp2()).clamp(CUTOFF_RANGE.0.to_f32(), top), rate)
+}
+
+/// Filters both channels in place.
+fn Slot.render(mut slot: Slot, mut left: [f32], mut right: [f32]) {
+    // A loop for each mode, so that none asks in every frame.
+    match slot.mode {
+        LOW_PASS => slot.run(LOW_PASS, mut left, mut right),
+        HIGH_PASS => slot.run(HIGH_PASS, mut left, mut right),
+        BAND_PASS => slot.run(BAND_PASS, mut left, mut right),
+        _ => slot.run(NOTCH, mut left, mut right),
+    }
+}
+
+/// `render` in a `mode` the compiler knows. The channels wait only for themselves, so they run side
+/// by side.
+@inline(always)
+priv fn Slot.run(mut slot: Slot, mode: u32, mut left: [f32], mut right: [f32]) {
+    let (c, a, b) = (slot.coeffs, slot.left, slot.right)
+    for n in 0..left.len() {
+        left[n] = a.step(c, mode, left[n])
+        right[n] = b.step(c, mode, right[n])
+    }
+    slot.left = a
+    slot.right = b
+}
+
+/// One sample through the integrators.
+@inline(always)
+priv fn Integrators.step(mut ic: Integrators, c: Coeffs, mode: u32, v0: f32) -> f32 {
+    let v3 = v0 - ic.second
+    let v1 = c.a1 * ic.first + c.a2 * v3
+    let v2 = ic.second + c.a2 * ic.first + c.a3 * v3
+    // A silent input lets the state decay through the subnormal range.
+    ic.first = dsp.flush_denormal(2.0 * v1 - ic.first)
+    ic.second = dsp.flush_denormal(2.0 * v2 - ic.second)
+    dsp.flush_denormal(match mode {
+        LOW_PASS => v2,
+        HIGH_PASS => v0 - c.damping * v1 - v2,
+        BAND_PASS => c.damping * v1,
+        _ => v0 - c.damping * v1,
+    })
+}

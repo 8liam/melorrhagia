@@ -1,0 +1,157 @@
+/// The equaliser processor.
+namespace plugin.eq
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.EQ_ID, NAME, .Effect) }
+
+/// Every parameter, in the order they were added.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let list: Vec<plugin.ParamDescriptor> = []
+    for index in 0..BANDS.len() {
+        let base = index.to_u32() * BAND_STRIDE
+        list.push(kit.hz_param(base + FREQ, BAND_NAMES[index][0], FREQ_RANGE, BANDS[index].freq))
+        if BANDS[index].kind.has_gain() { list.push(gain_param(index)) }
+        list.push(kit.number_param(base + Q, BAND_NAMES[index][2], Q_RANGE, BANDS[index].q))
+        list.push(.toggle(base + ON, BAND_NAMES[index][3], BANDS[index].on))
+    }
+    list.push(kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, 0.0))
+    // Added later: every band can take any type, so cuts gain a gain control.
+    for index in 0..BANDS.len() {
+        let base = index.to_u32() * BAND_STRIDE
+        if !BANDS[index].kind.has_gain() { list.push(gain_param(index)) }
+        list.push(.choice(base + TYPE, BAND_NAMES[index][4], TYPE_LABELS, BANDS[index].kind.index()))
+        list.push(.choice(base + SLOPE, BAND_NAMES[index][5], SLOPE_LABELS, SLOPE_DEFAULT))
+    }
+    list
+}
+
+priv fn gain_param(index: u64) -> plugin.ParamDescriptor {
+    kit.db_param(index.to_u32() * BAND_STRIDE + GAIN, BAND_NAMES[index][1], GAIN_RANGE, 0.0)
+}
+
+/// The equaliser as a processor.
+pub fn new() -> kit.EffectProcessor<Equalizer> { kit.EffectProcessor.metered(Equalizer.new()) }
+
+struct Band {
+    settings: BandSettings
+    on: bool
+    stages: u64 = 1
+    /// `MAX_STAGES` for each channel.
+    left: [dsp.Biquad; 4] = [dsp.Biquad.new(); 4]
+    right: [dsp.Biquad; 4] = [dsp.Biquad.new(); 4]
+}
+
+priv fn Band.new(spec: BandSpec) -> Band {
+    Band { settings: BandSettings { kind: spec.kind, freq: spec.freq, q: spec.q }, on: spec.on }
+}
+
+priv fn Band.reset(mut band: Band) {
+    for stage in 0..MAX_STAGES {
+        band.left[stage].reset()
+        band.right[stage].reset()
+    }
+}
+
+priv fn Band.update(mut band: Band, rate: f64) {
+    let stages = band.settings.stages()
+    if stages != band.stages {
+        // New stages start from silence.
+        band.reset()
+        band.stages = stages
+    }
+    let coeffs = band.settings.coeffs(rate)
+    for stage in 0..MAX_STAGES {
+        band.left[stage].set(coeffs[stage])
+        band.right[stage].set(coeffs[stage])
+    }
+}
+
+/// Filters both channels in place, stage by stage: each stage sees the same samples in the same
+/// order as frame by frame. The channels are independent, so side by side they overlap.
+priv fn Band.render(mut band: Band, mut left: [f32], mut right: [f32]) {
+    for stage in 0..band.stages {
+        let (a, b) = (band.left[stage], band.right[stage])
+        for n in 0..left.len() {
+            left[n] = a.process(left[n])
+            right[n] = b.process(right[n])
+        }
+        a.flush(FLUSH)
+        b.flush(FLUSH)
+        band.left[stage] = a
+        band.right[stage] = b
+    }
+}
+
+pub struct Equalizer {
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One for each of `BANDS`.
+    priv bands: Vec<Band>
+    priv output: dsp.SmoothedParam
+    /// The output, for the editor's spectrum.
+    priv spectrum: dsp.SpectrumTap
+}
+
+priv fn Equalizer.new() -> Equalizer {
+    let eq = Equalizer {
+        bands: [Band.new(BANDS[index]) for index in 0..BANDS.len()],
+        output: .new(1.0),
+        spectrum: .new(),
+    }
+    eq.update_all()
+    eq
+}
+
+priv fn Equalizer.update_all(mut e: Equalizer) {
+    for index in 0..e.bands.len() { e.bands[index].update(e.rate) }
+}
+
+impl kit.Effect for Equalizer {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.rate = sample_rate
+        e.spectrum.set_rate(sample_rate)
+        e.update_all()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        for index in 0..e.bands.len() { e.bands[index].reset() }
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        if id == OUTPUT {
+            e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32()))
+            return
+        }
+        let index = (id / BAND_STRIDE).to_u64()
+        if index >= e.bands.len() { return }
+        match id % BAND_STRIDE {
+            FREQ => e.bands[index].settings.freq = kit.within(value, FREQ_RANGE),
+            GAIN => e.bands[index].settings.gain = kit.within(value, GAIN_RANGE),
+            Q => e.bands[index].settings.q = kit.within(value, Q_RANGE),
+            ON => e.bands[index].on = kit.is_on(value),
+            TYPE => e.bands[index].settings.kind = BandKind.from_value(value),
+            SLOPE => e.bands[index].settings.slope = kit.choice_of(value, MAX_STAGES),
+            _ => return,
+        }
+        e.bands[index].update(e.rate)
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let _ = std.slice.copy_from(mut left, block.input.left)
+        let _ = std.slice.copy_from(mut right, block.input.right)
+        for index in 0..e.bands.len() {
+            if e.bands[index].on { e.bands[index].render(mut left, mut right) }
+        }
+        let output = e.output
+        for frame in 0..block.frames {
+            let gain = output.peek(frame)
+            left[frame] *= gain
+            right[frame] *= gain
+        }
+        e.output.advance(block.frames)
+        e.spectrum.push(left, right)
+    }
+
+    fn report(e: Self, mut live: plugin.Live) { live.output.fill(e.spectrum) }
+}
