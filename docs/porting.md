@@ -82,6 +82,11 @@ daw/control           commands, answers and errors of the control protocol
 daw/control/outside   errors of packages that touch files, on the wire
 daw/control/library   the library as the protocol shows it
 daw/control/apply     turns commands into edits and applies them
+daw/control/query     answers questions about a project: the snapshot, one item, statistics
+daw/control/catalog   lists processors and their parameters, and checks commands against them
+daw/control/chop      analyses, cuts and transcribes audio for the protocol
+daw/control/render    songs, stems and bounces as files, and mixes in memory
+daw/control/session   one open project without a window, which answers every request but the live ones
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
 daw/panels/*          one package for each panel: `toolbar`, `levels`
@@ -576,6 +581,7 @@ test "output never passes the threshold" {
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
 | `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
 | `control` | the JSON Schemas of commands, requests and responses, 16,570 request lines and 8,000 response lines, half of them damaged, and 270 samples of errors. Then 6,000 random scripts with about 23,700 commands on four projects: a new one, one with something of every kind, `night-drive` and `black-ice`. A twelfth of them run as one batch. A program of its own, `parity.control.main` | the same schemas as JSON, the same bytes written back, the same answers and messages, and the same bytes of the project after each command and after its undo. Randomized values may differ in the last bit, and for a file that is no sound each side has the words of its own decoder |
+| `session` | 14 sessions without a window with 1,971 requests, of which 583 are refused: the demos, every kind of processor, renders in all formats, stems, bounces, isolation, resampling, templates, presets, packages, MIDI and FL Studio files, and four stories of random chops, transcriptions, audio edits and pitch edits. Also the project after each request and the 513 files they leave. A program of its own, `parity.session.main` | the same answers, messages and projects byte for byte. Measured numbers may differ by 1e-5, a 16-bit file by one step, other sounds by -120 dBFS, and MP3 and Ogg files by a power of -40 dBFS, because the encoders are other programs |
 
 Results so far:
 
@@ -744,6 +750,18 @@ Decoding belongs to `media` and is 5 % of the time a song takes, so it is left a
 
 `presets` finds no difference in 55,367 parameter values, 71 browser lists, 8,393 search hits, 1,350 rankings and 255 chains. Of the 568 randomized states, 16 differ from Rust by at most 4.74e-16, from `ln` and `pow` in logarithmic knobs. In `preset-sound`, 346 of 543 sounds are bit equal, and the levels of the others are within 0.094 dB. There are no exceptions.
 
+`session` finds no difference in the answers, messages and projects. Nine answers hold a loudness, a peak or a note level that is at most 2.4e-6 apart. Of 513 files, 32 are sounds within the limits: 32-bit files at most at -124.5 dBFS, 16-bit and FLAC files one step at -90.3 dBFS. In one project a transcribed drum hit has a velocity that differs in its last digit, 0.8362265 next to 0.83622646, from the Fourier transform before it. `files` compares the contents of packages, so this part only checks that they are written.
+
+`daw/parity.sh session-speed`, milliseconds, the fastest of three rounds of at least 1.5 s for each part, on a Mac with other work running. All parts but the first include writing the answer as a line. The render depends most on that other work: single rounds were between 13 % faster and 76 % slower than Rust.
+
+| Work | Rust | Blood | Change |
+|---|---:|---:|---:|
+| Snapshot of `black-ice` | 0.0087 | 0.0073 | -16 % |
+| The same, written as a line of 67 KB | 0.0506 | 0.0555 | +10 % |
+| List of processors | 0.0061 | 0.0037 | -39 % |
+| Parameters of 69 processors | 2.52 | 0.59 | -77 % |
+| Analysis of a voice | 26.1 | 8.9 | -66 % |
+| Open and render `night-drive` | 2,327 | 2,263 | -3 % |
 The next section says how to add a processor.
 
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
@@ -1065,6 +1083,8 @@ The tests that touch files or devices run every time, which is most of the last 
 - A `match` arm `.Err(error)` binds what `catch { error => .. }` binds. An enum error takes no `Type(error)` pattern.
 - `std.path.is_under_in(flavor, path, folder)` is false for the folder itself, where Rust's `starts_with` is true.
 - A package without capabilities cannot name the errors of one that has some. `control` keeps such an error as its code and message, and `control.outside` makes it from the typed error.
+- `std.sys.Fs.resolve` also answers for a path that is not there, where Rust's `canonicalize` fails. Call `Fs.stat` first when the error matters.
+- `"$x"` allocates a string for each number. `serde` writes whole numbers straight into its buffer, which made the snapshot of a large project 16 % faster.
 - A generic type that a `quote` builds is a borrowed view until it has a name: `let made = quote { .. }` first.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
