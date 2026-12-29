@@ -1,0 +1,204 @@
+/// Checks model invariants before a file enters the editor or the audio engine.
+namespace project
+
+/// The ids a file uses, to check what refers to them.
+struct KnownIds {
+    channels: Set<core.ChannelId>
+    patterns: Set<core.PatternId>
+    tracks: Set<core.PlaylistTrackId>
+    automation: Set<core.AutomationId>
+}
+
+/// Refuses a project the app cannot hold, and repairs what a hand-edited or damaged file can get
+/// wrong without losing music.
+priv fn validate(mut project: core.Project) needs { std.Log } fails { ProjectError } {
+    check_settings(project)?
+    let known = check_ids(mut project)?
+    check_controllers(project)?
+    check_markers(mut project)?
+    let top_id = highest_id(project)
+    check_channels(mut project)?
+    check_mixer(mut project.mixer)?
+    for pattern in mut project.patterns { check_lanes(mut pattern.lanes, known.channels)? }
+    check_automation(mut project.automation)?
+    check_clips(mut project, known)?
+    repair_launch_slots(mut project)
+    project.samples.sort_by { a, b => a.id.cmp(b.id) }
+    require_unique([sample.id for sample in project.samples], "duplicate sample id")?
+    check_takes(project.takes)?
+    let next_id = project.id_counter()
+    if next_id <= top_id || next_id >= u32.MAX.to_u64() { fail invalid("id counter is out of range") }
+}
+
+priv fn invalid(reason: str) -> ProjectError { .InvalidProject { reason: reason.clone() } }
+
+priv fn within(value: f32, low: f32, high: f32) -> bool { value >= low && value <= high }
+
+/// The set of `ids`, which must all differ.
+priv fn require_unique<T: std.Eq + std.Hash>(move ids: Vec<T>, reason: str) -> Set<T> fails { ProjectError } {
+    let count = ids.len()
+    let seen: Set<T> = Set.new()
+    for id in move ids { seen.insert(id) }
+    if seen.len() != count { fail invalid(reason) }
+    seen
+}
+
+priv fn check_settings(project: core.Project) fails { ProjectError } {
+    if !project.mpe.is_valid() { fail invalid("MPE setting is out of range") }
+    let tempo = project.tempo.raw
+    if !(tempo >= core.TEMPO_MIN && tempo <= core.TEMPO_MAX) { fail invalid("tempo is out of range") }
+    if !project.time_signature.is_valid() { fail invalid("invalid time signature") }
+    let count = project.mixer.tracks.len()
+    if count == 0 || count > core.MAX_MIXER_TRACKS { fail invalid("invalid mixer track count") }
+    let links = project.controller_links.view_of()
+    for i in 0..links.len() {
+        if !links[i].is_valid() || links[..i].any({ other => other.same_control(links[i]) }) {
+            fail invalid("invalid controller link")
+        }
+    }
+    if project.channels.len() > core.MAX_CHANNELS { fail invalid("too many channels") }
+}
+
+/// Checks that no id is used twice, and drops the envelopes of patterns that are gone.
+priv fn check_ids(mut project: core.Project) -> KnownIds needs { std.Log } fails { ProjectError } {
+    let channels = require_unique([channel.id for channel in project.channels], "duplicate channel id")?
+    let patterns = require_unique([pattern.id for pattern in project.patterns], "duplicate pattern id")?
+    let tracks = require_unique([track.id for track in project.playlist.tracks], "duplicate playlist track id")?
+    require_unique(effect_ids(project), "duplicate effect slot id")?
+    drop_orphan_envelopes(mut project, patterns)
+    let automation = require_unique([envelope.id for envelope in project.automation], "duplicate automation id")?
+    require_unique([marker.id for marker in project.playlist.markers], "duplicate marker id")?
+    require_unique([controller.id for controller in project.controllers], "duplicate controller id")?
+    KnownIds { channels, patterns, tracks, automation }
+}
+
+priv fn effect_ids(project: core.Project) -> Vec<core.EffectSlotId> {
+    let ids: Vec<core.EffectSlotId> = []
+    for track in project.mixer.tracks {
+        for slot in track.effects { ids.push(slot.id) }
+    }
+    ids
+}
+
+/// The highest id in the file. New ids are counted up from it.
+priv fn highest_id(project: core.Project) -> u64 {
+    let top = 0u64
+    for channel in project.channels { top = std.num.max(top, channel.id.raw.to_u64()) }
+    for pattern in project.patterns {
+        top = std.num.max(top, pattern.id.raw.to_u64())
+        top = std.num.max(top, highest_note_id(pattern.lanes))
+    }
+    for track in project.playlist.tracks { top = std.num.max(top, track.id.raw.to_u64()) }
+    for sample in project.samples { top = std.num.max(top, sample.id.raw) }
+    for clip in project.playlist.clips { top = std.num.max(top, clip.id.raw) }
+    for id in effect_ids(project) { top = std.num.max(top, id.raw) }
+    for envelope in project.automation { top = std.num.max(top, envelope.id.raw.to_u64()) }
+    for marker in project.playlist.markers { top = std.num.max(top, marker.id.raw) }
+    for controller in project.controllers { top = std.num.max(top, controller.id.raw.to_u64()) }
+    for group in project.takes {
+        top = std.num.max(top, group.id.raw.to_u64())
+        if group.source is .Notes { takes, .. } {
+            for take in takes { top = std.num.max(top, highest_note_id(take.lanes)) }
+        }
+    }
+    top
+}
+
+priv fn highest_note_id(lanes: [core.PatternLane]) -> u64 {
+    let top = 0u64
+    for lane in lanes {
+        for note in lane.notes { top = std.num.max(top, note.id.raw) }
+    }
+    top
+}
+
+/// Targets that no longer exist are kept: they are skipped when the song is compiled, like
+/// automation targets.
+priv fn check_controllers(project: core.Project) fails { ProjectError } {
+    let good = project.controllers.len() <= core.MAX_PEAK_CONTROLLERS &&
+        project.controllers.view_of().all({ controller => is_in_range(controller, project.mixer.tracks.len()) })
+    if !good { fail invalid("controller source, setting or target is out of range") }
+}
+
+priv fn is_in_range(controller: core.Controller, track_count: u64) -> bool {
+    if controller.as_peak() is .Some(peak) && peak.source.raw.to_u64() >= track_count { return false }
+    controller.kind.is_valid() && core.targets_valid(controller.kind.tag(), controller.targets)
+}
+
+priv fn check_markers(mut project: core.Project) fails { ProjectError } {
+    project.playlist.markers.sort_by { a, b => (a.at, a.id).cmp((b.at, b.id)) }
+    for marker in project.playlist.markers {
+        if marker.signature is .Some(signature) && !signature.is_valid() {
+            fail invalid("invalid time signature marker")
+        }
+    }
+    if project.playlist.loop_region is .Some(selection) && selection.end <= selection.start {
+        fail invalid("time selection ends before it starts")
+    }
+}
+
+priv fn check_channels(mut project: core.Project) fails { ProjectError } {
+    let track_count = project.mixer.tracks.len()
+    for channel in mut project.channels {
+        if channel.processor().cloned() is .Some(processor) {
+            processor.state.normalize()
+            channel.kind = .Instrument { processor }
+        }
+        if channel.loop_steps is .Some(steps) { channel.loop_steps = .Some(std.num.clamp(steps, 1, core.MAX_LOOP_STEPS)) }
+        if channel.group is .Some(group) { channel.group = .Some(first_chars(group, core.MAX_CHANNEL_GROUP_CHARS)) }
+        let bad_root = channel.kind is .Sampler { root_key, .. } && root_key > core.MIDI_KEY_MAX
+        if bad_root || !within(channel.volume, 0.0, core.CHANNEL_VOLUME_MAX) || !within(channel.pan, -1.0, 1.0)
+            || channel.mixer_track.raw.to_u64() >= track_count {
+            fail invalid("channel gain, pan, root key, or routing is out of range")
+        }
+    }
+}
+
+/// The first `count` characters of `text`.
+priv fn first_chars(text: str, count: u64) -> str {
+    let seen = 0u64
+    for (at, _) in std.text.char_indices(text) {
+        if seen == count { return text[..at].clone() }
+        seen += 1
+    }
+    text.clone()
+}
+
+priv fn check_automation(mut automation: Vec<core.Automation>) fails { ProjectError } {
+    for envelope in mut automation {
+        let good = envelope.points.view_of().all({ point =>
+            within(point.value, 0.0, 1.0) && within(point.tension, -1.0, 1.0)
+        })
+        if !good { fail invalid("automation value or tension is out of range") }
+        envelope.points.sort_by { a, b => a.time.cmp(b.time) }
+    }
+}
+
+priv fn check_clips(mut project: core.Project, known: KnownIds) fails { ProjectError } {
+    require_unique([clip.id for clip in project.playlist.clips], "duplicate clip id")?
+    for clip in project.playlist.clips {
+        let has_source = match clip.source {
+            .Pattern { pattern, .. } => known.patterns.contains(pattern),
+            .Audio { channel, .. } => known.channels.contains(channel),
+            .Automation { automation, .. } => known.automation.contains(automation),
+        }
+        if !has_source || !known.tracks.contains(clip.track) {
+            fail invalid("playlist clip track or source is missing")
+        }
+    }
+    project.playlist.clips.sort_by { a, b => (a.start, a.id).cmp((b.start, b.id)) }
+}
+
+priv fn check_takes(takes: [core.TakeGroup]) fails { ProjectError } {
+    for group in takes {
+        if group.active.to_u64() >= group.len() { fail invalid("active take is out of range") }
+        if group.source is .Notes { takes: passes, .. } {
+            for pass in passes {
+                for lane in pass.lanes {
+                    for note in lane.notes { check_curves(note)? }
+                }
+            }
+        }
+    }
+    let _ = require_unique([group.id for group in takes], "duplicate take group id")?
+}
