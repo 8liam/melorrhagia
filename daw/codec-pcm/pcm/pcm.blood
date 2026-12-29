@@ -1,0 +1,160 @@
+/// Samples stored one by one or in small blocks of equal size, whatever file
+/// they come in.
+namespace pcm
+
+/// How the samples are stored.
+@derive(Copy, Eq, Show)
+pub enum Coding {
+    Plain(codec.Layout),
+    /// Eight bits on a curve (ITU-T G.711).
+    Alaw,
+    Mulaw,
+    /// Four bits for each step from the last sample, in three layouts.
+    MsAdpcm,
+    ImaWav,
+    ImaQuickTime,
+}
+
+/// Where the samples of a file are and how to read them.
+pub struct Stream {
+    pub coding: Coding
+    pub sample_rate: u32
+    pub channels: u64
+    /// Bytes and sample frames of the smallest piece that can be decoded.
+    pub block_bytes: u64
+    pub block_frames: u64
+    parts: Vec<mp4.Packet>
+    part: u64
+    /// Bytes of the part already read.
+    used: u64
+    fault: Option<codec.Error>
+}
+
+priv const MOST_CHANNELS: u64 = 255
+/// Bytes of an IMA ADPCM block of a QuickTime file, for each channel, and the
+/// samples in it.
+priv const QUICKTIME_BYTES: u64 = 34
+priv const QUICKTIME_FRAMES: u64 = 64
+
+/// `block_bytes` only matters for the ADPCM layouts of WAV files.
+pub fn Stream.new(coding: Coding, sample_rate: u32, channels: u64, block_bytes: u64) -> Stream fails { codec.Error } {
+    if sample_rate == 0 || channels == 0 { fail .Malformed }
+    if channels > MOST_CHANNELS { fail .Unsupported }
+    let s = Stream {
+        coding
+        sample_rate
+        channels
+        block_bytes: channels
+        block_frames: 1
+        parts: []
+        part: 0
+        used: 0
+        fault: .None
+    }
+    match coding {
+        .Plain(layout) => {
+            if !is_known(layout) { fail .Unsupported }
+            s.block_bytes = channels * layout.bits.to_u64() / 8
+        },
+        .Alaw | .Mulaw => {},
+        .MsAdpcm => {
+            if channels > 2 { fail .Unsupported }
+            if block_bytes < MS_HEAD_BYTES * channels { fail .Malformed }
+            s.block_bytes = block_bytes
+            s.block_frames = 2 + (block_bytes - MS_HEAD_BYTES * channels) * 2 / channels
+        },
+        .ImaWav => {
+            if block_bytes < IMA_HEAD_BYTES * channels { fail .Malformed }
+            s.block_bytes = block_bytes
+            let rest = block_bytes - IMA_HEAD_BYTES * channels
+            // Several channels take turns in groups of four bytes.
+            s.block_frames = 1 + if channels == 1 { 2 * rest } else { rest / (4 * channels) * 8 }
+        },
+        .ImaQuickTime => {
+            s.block_bytes = QUICKTIME_BYTES * channels
+            s.block_frames = QUICKTIME_FRAMES
+        },
+    }
+    s
+}
+
+priv fn is_known(l: codec.Layout) -> bool {
+    if l.is_float { l.bits == 32 || l.bits == 64 } else { l.bits == 8 || l.bits == 16 || l.bits == 24 || l.bits == 32 }
+}
+
+/// Adds `size` bytes of samples at `at`, or as many as the file has.
+pub fn Stream.add(mut s: Stream, data: [u8], at: u64, size: u64) {
+    let from = std.num.min(at, data.len())
+    let there = std.num.min(size, data.len() - from)
+    if there < size { s.fault = .Some(.Truncated) }
+    s.parts.push(mp4.Packet { at: from, size: there })
+}
+
+/// Why part of the audio is missing.
+pub fn Stream.fault(s: Stream) -> Option<codec.Error> { s.fault }
+
+/// Sample frames in the whole stream.
+pub fn Stream.frames(s: Stream) -> u64 {
+    let blocks: u64 = 0
+    for part in s.parts { blocks += part.size / s.block_bytes }
+    blocks * s.block_frames
+}
+
+/// Appends about `wanted` sample frames, interleaved, to `out`: whole blocks,
+/// and one at least. `data` is the file. False when there are no more.
+pub fn Stream.next(mut s: Stream, data: [u8], wanted: u64, mut out: Vec<f32>) -> bool {
+    while s.part < s.parts.len() {
+        let part = s.parts[s.part]
+        let left = (part.size - s.used) / s.block_bytes
+        if left == 0 {
+            s.part += 1
+            s.used = 0
+            continue
+        }
+        let blocks = std.num.min(left, std.num.max(wanted / s.block_frames, 1))
+        let from = part.at + s.used
+        let size = blocks * s.block_bytes
+        s.used += size
+        if from + size > data.len() { return false }
+        unpack(mut s, data[from..from + size], mut out)
+        return true
+    }
+    false
+}
+
+/// Decodes the whole stream, if it has no more than `max_frames`.
+pub fn decode(move s: Stream, data: [u8], max_frames: u64) -> codec.Audio fails { codec.Error } {
+    let frames = s.frames()
+    if frames > max_frames { fail .OutputTooLarge }
+    let samples = Vec.with_capacity<f32>(frames * s.channels)
+    while s.next(data, frames, mut samples) {}
+    codec.Audio { sample_rate: s.sample_rate, channels: s.channels, samples: move samples, fault: s.fault }
+}
+
+/// Reads the plain samples of an MP4 or QuickTime file.
+pub fn read_track(data: [u8], track: mp4.Track) -> Stream fails { codec.Error } {
+    let .Pcm(layout) = track.codec else { fail .Unsupported }
+    let s = Stream.new(.Plain(layout), track.sample_rate, track.channels.to_u64(), 0)?
+    for packet in track.packets { s.add(data, packet.at, packet.size) }
+    if !track.complete { s.fault = .Some(.Truncated) }
+    s
+}
+
+priv fn unpack(mut s: Stream, bytes: [u8], mut out: Vec<f32>) {
+    match s.coding {
+        .Plain(layout) => unpack_plain(layout, bytes, mut out),
+        .Alaw => { for byte in bytes { out.push(from_alaw(byte).to_f32() * SCALE_16) } },
+        .Mulaw => { for byte in bytes { out.push(from_mulaw(byte).to_f32() * SCALE_16) } },
+        _ => {
+            for b in 0..bytes.len() / s.block_bytes {
+                let from = out.len()
+                for _ in 0..s.block_frames * s.channels { out.push(0.0) }
+                let block = bytes[b * s.block_bytes..(b + 1) * s.block_bytes]
+                if !unpack_block(s.coding, block, s.channels, mut out[from..]) {
+                    out.truncate(from)
+                    s.fault = .Some(.Malformed)
+                }
+            }
+        },
+    }
+}

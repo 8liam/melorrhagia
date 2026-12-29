@@ -1,0 +1,182 @@
+/// Core Audio Format files (Apple's CAF specification).
+namespace caf
+
+priv const HEAD_BYTES: u64 = 8
+priv const CHUNK_HEAD_BYTES: u64 = 12
+priv const DESCRIPTION_BYTES: u64 = 32
+/// Numbers before the packet sizes.
+priv const TABLE_HEAD_BYTES: u64 = 24
+/// The data chunk starts with a count of edits.
+priv const EDIT_COUNT_BYTES: u64 = 4
+/// Size of a data chunk that goes on to the end of the file.
+priv const OPEN_SIZE: u64 = std.u64.MAX
+
+/// Flags of plain samples.
+priv const IS_FLOAT: u32 = 1
+priv const IS_LITTLE_ENDIAN: u32 = 2
+
+/// What a file holds.
+pub enum Contents {
+    Plain(pcm.Stream),
+    /// Packets that a decoder has to turn into samples.
+    Packed(mp4.Track),
+}
+
+/// The description chunk.
+@derive(Copy)
+priv struct Description {
+    sample_rate: u32
+    kind: [u8; 4]
+    flags: u32
+    packet_bytes: u64
+    packet_frames: u64
+    channels: u64
+    bits: u32
+}
+
+/// Finds the samples or packets of a file.
+pub fn open(data: [u8]) -> Contents fails { codec.Error } {
+    if data.len() < HEAD_BYTES { fail .Truncated }
+    if !std.bytes.eq(data[..4], b"caff") { fail .WrongFormat }
+    if std.bytes.load_u16_be(data, 4) != 1 { fail .Unsupported }
+    let description: Option<Description> = .None
+    let cookie: [u8] = []
+    let table: [u8] = []
+    let sound: Option<(u64, u64)> = .None
+    let at = HEAD_BYTES
+    while at + CHUNK_HEAD_BYTES <= data.len() {
+        let kind = data[at..at + 4]
+        let size = std.bytes.load_u64_be(data, at + 4)
+        at += CHUNK_HEAD_BYTES
+        let there = std.num.min(size, data.len() - at)
+        let body = data[at..at + there]
+        if std.bytes.eq(kind, b"desc") {
+            description = .Some(read_description(body)?)
+        } else if std.bytes.eq(kind, b"kuki") {
+            cookie = body
+        } else if std.bytes.eq(kind, b"pakt") {
+            table = body
+        } else if std.bytes.eq(kind, b"data") {
+            if there < EDIT_COUNT_BYTES { fail .Truncated }
+            let bytes = if size == OPEN_SIZE { there } else { size }
+            sound = .Some((at + EDIT_COUNT_BYTES, bytes - EDIT_COUNT_BYTES))
+        }
+        at += there
+    }
+    let .Some(d) = description else { fail .Truncated }
+    let .Some((from, size)) = sound else { fail .Truncated }
+    if coding_of(d)? is .Some(coding) {
+        let stream = pcm.Stream.new(coding, d.sample_rate, d.channels, d.packet_bytes)?
+        stream.add(data, from, size)
+        return .Plain(stream)
+    }
+    .Packed(read_packets(d, cookie, table, from, size, data.len())?)
+}
+
+/// Decodes a whole file of at most `max_frames` sample frames.
+pub fn decode(data: [u8], max_frames: u64) -> codec.Audio fails { codec.Error } {
+    match move open(data)? {
+        .Plain(stream) => pcm.decode(move stream, data, max_frames)?,
+        .Packed(track) => m4a.decode_all(move m4a.open_track(move track)?, data, max_frames)?,
+    }
+}
+
+priv fn read_description(body: [u8]) -> Description fails { codec.Error } {
+    if body.len() < DESCRIPTION_BYTES { fail .Truncated }
+    let rate = std.f64.from_bits(std.bytes.load_u64_be(body, 0))
+    if !(rate >= 1.0 && rate <= std.u32.MAX.to_f64()) { fail .Malformed }
+    Description {
+        sample_rate: rate.to_u32()
+        kind: [body[8], body[9], body[10], body[11]]
+        flags: std.bytes.load_u32_be(body, 12)
+        packet_bytes: std.bytes.load_u32_be(body, 16).to_u64()
+        packet_frames: std.bytes.load_u32_be(body, 20).to_u64()
+        channels: std.bytes.load_u32_be(body, 24).to_u64()
+        bits: std.bytes.load_u32_be(body, 28)
+    }
+}
+
+/// None for codecs with packets.
+priv fn coding_of(d: Description) -> Option<pcm.Coding> fails { codec.Error } {
+    if std.bytes.eq(d.kind, b"lpcm") {
+        if d.bits == 0 || d.bits > 64 || d.bits % 8 != 0 { fail .Unsupported }
+        return .Some(.Plain(codec.Layout {
+            bits: d.bits.to_u8()
+            is_float: d.flags & IS_FLOAT != 0
+            is_signed: true
+            big_endian: d.flags & IS_LITTLE_ENDIAN == 0
+        }))
+    }
+    if std.bytes.eq(d.kind, b"alaw") { return .Some(.Alaw) }
+    if std.bytes.eq(d.kind, b"ulaw") { return .Some(.Mulaw) }
+    if std.bytes.eq(d.kind, b"ima4") { return .Some(.ImaQuickTime) }
+    .None
+}
+
+/// Lists the packets, one after another in the data chunk.
+priv fn read_packets(d: Description, cookie: [u8], table: [u8], from: u64, size: u64, file_size: u64) -> mp4.Track fails { codec.Error } {
+    if d.channels == 0 || d.channels > std.u16.MAX.to_u64() { fail .Malformed }
+    let track = mp4.Track.new(.Other, d.sample_rate, d.channels.to_u32())
+    if std.bytes.eq(d.kind, b"aac ") {
+        track.codec = .Aac
+        mp4.read_stream_descriptor(cookie, mut track)
+    } else {
+        track.codec = if std.bytes.eq(d.kind, b"alac") { .Alac } else if std.bytes.eq(d.kind, b".mp3") { .Mp3 } else if std.bytes.eq(d.kind, b"flac") { .Flac } else { .Other }
+        track.config = cookie.to_vec()
+    }
+    let end = std.num.min(from + std.num.min(size, file_size), file_size)
+    let count = std.u64.MAX
+    let sizes = Sizes { bytes: table, at: TABLE_HEAD_BYTES }
+    if table.len() >= TABLE_HEAD_BYTES {
+        count = std.bytes.load_u64_be(table, 0)
+        track.edit = .Some(mp4.Edit {
+            skip: std.bytes.load_u32_be(table, 16).to_u64()
+            frames: std.bytes.load_u64_be(table, 8)
+        })
+    } else if d.packet_bytes == 0 {
+        // Nothing says where the packets end.
+        fail .Truncated
+    }
+    let at = from
+    for _ in 0..count {
+        if d.packet_bytes != 0 && at >= end { break }
+        let bytes = d.packet_bytes
+        if bytes == 0 {
+            let .Some(listed) = next_size(mut sizes) else {
+                track.complete = false
+                break
+            }
+            bytes = listed
+        }
+        // The length in frames. The decoder finds out by itself.
+        if d.packet_frames == 0 { let _ = next_size(mut sizes) }
+        if bytes > end - at {
+            track.complete = false
+            break
+        }
+        track.packets.push(mp4.Packet { at, size: bytes })
+        at += bytes
+    }
+    if end - from < size { track.complete = false }
+    track
+}
+
+@derive(Copy)
+priv struct Sizes {
+    bytes: [u8]
+    at: u64
+}
+
+/// Seven bits in each byte, and the top bit set when another follows. None at
+/// the end of the table.
+priv fn next_size(mut s: Sizes) -> Option<u64> {
+    let size: u64 = 0
+    for _ in 0..9 {
+        if s.at >= s.bytes.len() { return .None }
+        let byte = s.bytes[s.at]
+        s.at += 1
+        size = size << 7 | (byte & 0x7f).to_u64()
+        if byte & 0x80 == 0 { return .Some(size) }
+    }
+    .None
+}
