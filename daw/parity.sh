@@ -8,7 +8,13 @@
 #                            pieces (kit.voices), Rust next to Blood
 #   daw/parity.sh media-speed  milliseconds for decoding, stretching, pitch, edits and search
 #
+# The speed of a busy machine changes from second to second, so the programs run in turns of a
+# fraction of a second and the fastest run of each counts.
+#
 # GOLDENS  Folder for the golden data. Defaults to target/goldens, which git ignores.
+# BEFORE   Another build of the Blood program, such as a copy of target/parity from before a
+#          change. It joins the speed comparison.
+# ROUNDS   Turns each program takes in the speed comparison. Defaults to 12.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -27,10 +33,26 @@ blood build parity.main --release -o "$blood"
 
 if [[ ${1:-} == speed ]]; then
     shift
-    echo "Rust:"
-    "$rust" --speed "$@"
-    echo "Blood:"
-    "$blood" speed "$goldens" "$@"
+    if [[ ! -d $goldens/audio ]]; then "$rust" "$goldens"; fi
+    for ((round = 0; round < ${ROUNDS:-12}; round++)); do
+        "$rust" --speed "$@" | sed 's/^/rust /'
+        if [[ -n ${BEFORE:-} ]]; then "$BEFORE" speed "$goldens" "$@" | sed 's/^/before /'; fi
+        "$blood" speed "$goldens" "$@" | sed 's/^/blood /'
+    done | awk '
+        !($2 in seen) { seen[$2]; ids[++count] = $2 }
+        !(($1, $2) in best) || $3 < best[$1, $2] { best[$1, $2] = $3 }
+        $1 == "before" { compared = 1 }
+        END {
+            printf "%-32s %7s", "ns per frame", "Rust"
+            if (compared) printf " %7s", "before"
+            printf " %7s %11s\n", "Blood", "Blood/Rust"
+            for (i = 1; i <= count; i++) {
+                id = ids[i]
+                printf "%-32s %7.2f", id, best["rust", id]
+                if (compared) printf " %7.2f", best["before", id]
+                printf " %7.2f %11.2f\n", best["blood", id], best["blood", id] / best["rust", id]
+            }
+        }'
     exit
 fi
 if [[ ${1:-} == media-speed ]]; then

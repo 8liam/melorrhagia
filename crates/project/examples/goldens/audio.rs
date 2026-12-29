@@ -26,8 +26,9 @@ const TEMPO: f64 = 128.0;
 pub const INPUT_FILE: &str = "input.f32";
 /// Every built-in id starts with this.
 const PREFIX: &str = "openstudio.";
-/// Frames rendered for one speed measurement: ten seconds.
-const SPEED_FRAMES: usize = SAMPLE_RATE as usize * 10;
+/// Frames of one speed run: one second. A short run is more likely to finish without being
+/// interrupted, and `daw/parity.sh` makes many.
+const SPEED_FRAMES: usize = SAMPLE_RATE as usize;
 const SPEED_RUNS: usize = 21;
 /// Marks a kit piece among the ids to measure.
 const KIT_PREFIX: &str = "kit.";
