@@ -1,0 +1,231 @@
+/// The live display of the Visualizer and the Spectrum Analyzer: scope, spectrum, spectrogram and meters.
+namespace param_editor
+
+/// Which display a plugin gets.
+@derive(Copy, Eq)
+enum Sight { None, Visualizer, Spectrum }
+
+/// What the display keeps between reports.
+struct Vision {
+    analyzer: Option<visual.SpectrumAnalyzer> = .None
+    mono: Vec<f32> = []
+    bands: Vec<f32> = []
+    /// Newest frames of both sides, as many as the scope shows.
+    scope: [Vec<f32>; 2] = [[], []]
+    levels: visual.Levels = visual.Levels {}
+    /// Columns of the spectrogram, `VISUAL_BANDS` levels each, in a ring.
+    history: Vec<f32> = []
+    /// Columns written so far.
+    columns: u64 = 0
+    /// Columns in a row that were silent.
+    quiet: u64 = 0
+    /// Parts of a column owed, from the speed.
+    owed: f64 = 0.0
+}
+
+/// How often the display of Rust took a column at full speed.
+const COLUMN_NS: f64 = 16_666_667.0
+/// Longest time between two reports that still draws columns, after a stop.
+const COLUMN_PAUSE: f64 = 10.0
+
+fn ParamEditor.sight(e: ParamEditor) -> Sight {
+    let id = e.own.config.processor.text
+    if id == plugin.VISUALIZER_ID { .Visualizer } else if id == plugin.SPECTRUM_ID { .Spectrum } else { .None }
+}
+
+/// Height of the display with the distance to the next row.
+fn ParamEditor.sight_height(e: ParamEditor) -> f32 {
+    match e.sight() {
+        .None => 0.0,
+        .Visualizer => VISUAL_HEIGHT + GAP,
+        .Spectrum => VISUAL_HEIGHT + SPECTROGRAM_HEIGHT + GAP * 2.0,
+    }
+}
+
+/// Takes a report, `past` nanoseconds after the one before. Returns whether the display looks different.
+fn ParamEditor.see(mut e: ParamEditor, live: plugin.Live, past: u64) -> bool {
+    let sight = e.sight()
+    if sight == .None || live.sample_rate == 0 { return false }
+    let rate = live.sample_rate
+    let scope_ms = e.saved(plugin.visualizer.SCOPE_TIME, plugin.visualizer.SCOPE_TIME_DEFAULT)
+    let frames = std.num.clamp((scope_ms / 1_000.0 * rate.to_f64()).to_u64(), 2, visual.TAP_FRAMES)
+    let tilt = e.saved(plugin.visualizer.TILT, plugin.visualizer.TILT_DEFAULT).to_f32()
+    let speed = e.saved(plugin.visualizer.SPEED, plugin.visualizer.SPEED_DEFAULT)
+    let before = e.vision.bands.clone()
+    let was = e.vision.levels
+    e.vision.analyze(live, rate)
+    if sight == .Spectrum {
+        tilt_bands(mut e.vision.bands, tilt, rate)
+        let scrolled = e.vision.scroll(speed * (past.to_f64() / COLUMN_NS).min(COLUMN_PAUSE))
+        return scrolled || before != e.vision.bands
+    }
+    let moved = e.vision.take_scope(live, frames)
+    e.vision.levels = live.levels
+    moved || before != e.vision.bands || was.peak != live.levels.peak || was.rms != live.levels.rms
+}
+
+priv fn Vision.analyze(mut x: Vision, live: plugin.Live, rate: u32) {
+    if x.analyzer is .None { x.analyzer = .Some(visual.SpectrumAnalyzer.new()) }
+    x.mono.clear()
+    for i in 0..std.num.min(live.left.len(), live.right.len()) { x.mono.push(0.5 * (live.left[i] + live.right[i])) }
+    let analyzer = std.mem.replace(mut x.analyzer, .None) ?? visual.SpectrumAnalyzer.new()
+    analyzer.analyze(x.mono, rate, VISUAL_BANDS, mut x.bands)
+    x.analyzer = .Some(analyzer)
+}
+
+/// Adds `tilt` dB for each octave around 1 kHz.
+fn tilt_bands(mut bands: Vec<f32>, tilt: f32, rate: u32) {
+    if tilt == 0.0 { return }
+    let count = std.num.max(bands.len(), 1).to_f32()
+    let low = visual.SPECTRUM_MIN_HZ.to_f32()
+    let octaves = (visual.SPECTRUM_MAX_HZ.to_f32().min(rate.to_f32() * 0.5) / low).log2()
+    for i in 0..bands.len() {
+        let hz = low * std.f32.pow(2.0, octaves * (i.to_f32() + 0.5) / count)
+        bands[i] += tilt * (hz / TILT_PIVOT_HZ).log2()
+    }
+}
+
+/// Pushes the columns that are due. False when nothing moved, because all of them are as silent as the
+/// ones on screen.
+priv fn Vision.scroll(mut x: Vision, due: f64) -> bool {
+    x.owed += due
+    let silent = !x.bands.any({ db => db > visual.SILENCE_DB * 0.5 })
+    let moved = false
+    while x.owed >= 1.0 {
+        x.owed -= 1.0
+        if silent && x.quiet >= SPECTROGRAM_COLUMNS && x.columns > 0 { continue }
+        x.quiet = if silent { x.quiet + 1 } else { 0 }
+        let at = (x.columns % SPECTROGRAM_COLUMNS) * VISUAL_BANDS
+        if x.history.len() < at + VISUAL_BANDS { for db in x.bands { x.history.push(db) } } else {
+            for i in 0..VISUAL_BANDS { x.history[at + i] = x.bands[i] }
+        }
+        x.columns += 1
+        moved = true
+    }
+    moved
+}
+
+/// Keeps the newest `frames` of both sides.
+priv fn Vision.take_scope(mut x: Vision, live: plugin.Live, frames: u64) -> bool {
+    let left = live.left[live.left.len().saturating_sub(frames)..live.left.len()].to_vec()
+    let right = live.right[live.right.len().saturating_sub(frames)..live.right.len()].to_vec()
+    if x.scope[0] == left && x.scope[1] == right { return false }
+    x.scope = [left, right]
+    true
+}
+
+fn ParamEditor.sight_view(e: ParamEditor, mut v: ui.View<Msg>, theme: bloodkit.Theme) {
+    let face = v.style(ui.Style {
+        bg: .Some(theme.background.color()), border: .Some(theme.border.color()), border_w: SECTION_BORDER, radius: SECTION_CORNER,
+    })
+    match e.sight() {
+        .None => {}
+        .Visualizer => v.row("visual", ui.Box { w: .Fill, h: pt(VISUAL_HEIGHT), gap: GAP }) { mut v =>
+            e.sight_panel(mut v, 0, .Fill, .Fill, face)
+            e.sight_panel(mut v, 1, .Fill, .Fill, face)
+            e.sight_panel(mut v, 2, pt(LEVEL_METER_WIDTH), .Fill, face)
+        },
+        .Spectrum => v.col("visual", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+            e.sight_panel(mut v, 1, .Fill, pt(VISUAL_HEIGHT), face)
+            e.sight_panel(mut v, 3, .Fill, pt(SPECTROGRAM_HEIGHT), face)
+        },
+    }
+}
+
+/// Scope, spectrum, meters or spectrogram.
+priv fn ParamEditor.sight_panel(e: ParamEditor, mut v: ui.View<Msg>, index: u64, w: ui.Sizing, h: ui.Sizing, face: ui.StyleId) {
+    let rev = bloodkit.Rev {}.int(e.live.count + 1).num(e.sight_range())
+    let count = rev.count()
+    v.stack_at("panel", index, ui.Box { style: face, w, h }) { mut v =>
+        v.painted_sized("face", .Fill, .Fill, canvas(VISUAL, index), count)
+        v.describe_image(SIGHT_NAMES[index])
+    }
+}
+
+const SIGHT_NAMES: [str; 4] = ["Scope", "Spectrum", "Meters", "Spectrogram"]
+
+/// Decibels from the top to the bottom of the display.
+priv fn ParamEditor.sight_range(e: ParamEditor) -> f32 {
+    e.saved(plugin.visualizer.RANGE, plugin.visualizer.RANGE_DEFAULT).to_f32().max(1.0)
+}
+
+fn ParamEditor.paint_sight(
+    e: ParamEditor, mut b: bloodkit.Brush, spot: ui.CanvasSpot, theme: bloodkit.Theme, seed: bloodkit.Seed,
+) {
+    let whole = bloodkit.whole(spot)
+    let area = ui.Rect.new(SECTION_BORDER, SECTION_BORDER, whole.w - 2.0 * SECTION_BORDER, whole.h - 2.0 * SECTION_BORDER)
+    let range = e.sight_range()
+    match spot.id.index {
+        0 => paint_scope(mut b, area, e.vision.scope, theme, seed),
+        1 => paint_bands(mut b, area, e.vision.bands, range, theme, seed),
+        2 => paint_levels(mut b, area, e.vision.levels, range, theme),
+        _ => e.vision.paint_history(mut b, area, range, theme),
+    }
+}
+
+/// 0 at the floor of the range, 1 at full scale.
+priv fn level_of(db: f32, range: f32) -> f32 { (1.0 + db / range).clamp(0.0, 1.0) }
+
+priv fn paint_scope(mut b: bloodkit.Brush, area: ui.Rect, scope: [Vec<f32>; 2], theme: bloodkit.Theme, seed: bloodkit.Seed) {
+    let middle = area.y + area.h * 0.5
+    b.fill(area.x, middle, area.w, 1.0, theme.grid_beat)
+    for side in 0..2u64 {
+        let count = scope[side].len()
+        if count < 2 { continue }
+        let last = count - 1
+        let columns = std.num.clamp(area.w.to_u64(), 2, count)
+        b.line.clear()
+        for i in 0..columns {
+            let sample = scope[side][i * last / (columns - 1)]
+            let x = area.x + area.w * i.to_f32() / (columns - 1).to_f32()
+            b.line.push([x, middle - area.h * 0.5 * sample.clamp(-1.0, 1.0)])
+        }
+        b.trace(LINE_WIDTH, if side == 0 { theme.accent } else { theme.clip_audio }, seed.part(side))
+    }
+}
+
+priv fn paint_bands(mut b: bloodkit.Brush, area: ui.Rect, bands: [f32], range: f32, theme: bloodkit.Theme, seed: bloodkit.Seed) {
+    let db = -LEVEL_GUIDE_DB
+    while db > -range {
+        b.fill(area.x, area.y + area.h * (1.0 - level_of(db, range)), area.w, 1.0, theme.grid_beat)
+        db -= LEVEL_GUIDE_DB
+    }
+    if bands.len() < 2 { return }
+    b.line.clear()
+    for i in 0..bands.len() {
+        let x = area.x + area.w * i.to_f32() / (bands.len() - 1).to_f32()
+        b.line.push([x, area.y + area.h * (1.0 - level_of(bands[i], range))])
+    }
+    b.trace(LINE_WIDTH, theme.accent, seed)
+}
+
+priv fn paint_levels(mut b: bloodkit.Brush, area: ui.Rect, levels: visual.Levels, range: f32, theme: bloodkit.Theme) {
+    let bar = (area.w - METER_GAP * 3.0) * 0.5
+    let faint = theme.accent.veil(PEAK_ALPHA, theme.background).matt()
+    let peaks = [levels.peak.0, levels.peak.1]
+    let means = [levels.rms.0, levels.rms.1]
+    for side in 0..2u64 {
+        let x = area.x + METER_GAP + (bar + METER_GAP) * side.to_f32()
+        let peak = area.h * level_of(visual.to_db(peaks[side]), range)
+        let mean = area.h * level_of(visual.to_db(means[side]), range)
+        b.fill(x, area.y + area.h - peak, bar, peak, faint)
+        b.fill(x, area.y + area.h - mean, bar, mean, theme.accent)
+    }
+}
+
+/// The spectrogram, the newest column at the right.
+priv fn Vision.paint_history(x: Vision, mut b: bloodkit.Brush, area: ui.Rect, range: f32, theme: bloodkit.Theme) {
+    let shown = std.num.min(x.columns, SPECTROGRAM_COLUMNS)
+    let wide = area.w / SPECTROGRAM_COLUMNS.to_f32()
+    let tall = area.h / VISUAL_BANDS.to_f32()
+    for column in 0..shown {
+        let at = ((x.columns - shown + column) % SPECTROGRAM_COLUMNS) * VISUAL_BANDS
+        let left = area.x + wide * (SPECTROGRAM_COLUMNS - shown + column).to_f32()
+        for band in 0..VISUAL_BANDS {
+            let level = level_of(x.history[at + band], range)
+            if level <= 0.0 { continue }
+            let y = area.y + area.h - tall * (band + 1).to_f32()
+            b.fill(left, y, wide, tall, theme.accent.veil(level, theme.background).matt())
+        }
+    }
+}
