@@ -59,6 +59,9 @@ daw/media/edit        what the audio editor does to samples (package media.edit)
 daw/media/pitch       following and changing the pitch of a voice (package media.pitch)
 daw/codec-*           the file formats
 daw/engine            the audio engine: renderer, voices, mixer, and the handle that controls them
+daw/engine/driver     the engine on a device: opening, faults, inputs, recording, MIDI input
+daw/engine/export     songs and stems to files, faster than real time
+daw/engine/hosted     hosted plugins as `engine.Guests`
 daw/library           sample folders: scan, index, search, favorites
 daw/library/packs     installed sample packs and `pack:/` references
 daw/project           reading, checking and writing `.osp` files
@@ -443,11 +446,12 @@ Seen with Blood 0.0.26. The compiler already runs `clang -O3` for the same proce
 | controllers | 20.4 | 21.8 | +7% | 3.4 / 3.6 | 4.1 / 4.3 | 12.1 / 10.6 |
 | launch | 22.1 | 23.7 | +7% | 3.8 / 4.0 | 4.8 / 5.0 | 12.6 / 10.8 |
 | live | 13.8 | 14.7 | +7% | 2.1 / 2.3 | 3.7 / 4.0 | 32.3 / 9.8 |
-| night-drive | 1113.8 | 1091.8 | -2% | 17.7 / 17.4 | 19.6 / 19.8 | 31.2 / 35.2 |
-| black-ice | 3041.0 | 3168.7 | +4% | 30.5 / 31.9 | 34.3 / 36.3 | 71.3 / 98.7 |
-| night-drive-swing | 1099.3 | 1086.0 | -1% | 17.5 / 17.3 | 19.0 / 19.2 | 35.1 / 37.7 |
+| night-drive | 1556.8 | 1543.6 | -1% | 24.3 / 23.7 | 30.9 / 33.4 | 43.7 / 47.5 |
+| black-ice | 6654.5 | 4517.6 | -32% | 67.6 / 45.7 | 72.8 / 50.9 | 104.1 / 72.0 |
 
-Two numbers are more than 15% behind. The 99th percentile of `automation` is, because those callbacks are cut where a curve is read again, and each part costs a little more than in Rust. The longest callback of `black-ice` is one of the first two of the song. All later ones stay below 55 µs. The cause was not traced.
+The two demos were measured later than the rest, with the instruments and effects of B2, B3, B10 and B13 in them. `automation` is more than 15% behind in its 99th percentile, because those callbacks are cut where a curve is read again, and each part costs a little more than in Rust.
+
+The longest callback of `black-ice` was its second, at 242 µs where the ones after it took 75. By then the interface thread has sent the bigger pool of delay lines that the latency of the soft clippers needs, and the callback moved the history of every line into it frame by frame, with two divisions for each. The empty pages of the new pool were also touched for the first time there. The history now moves in slices and the interface thread touches the pages, which left 97 µs.
 
 What brought the engine from 20% behind to this:
 
@@ -572,10 +576,12 @@ The songs of the `engine` part:
 | plain, tempo, automation, glides, voices, controllers, launch, live | bit equal | |
 | clips, latency, routing | -150.5 dBFS | `sinf` and `cosf` in the fades, `tanhf` and `powf` in the effects |
 | transport | -144.5 dBFS | the 64-bit sine of the metronome |
-| night-drive, with and without swing | -117.8 dBFS | the effects |
-| black-ice | -119.6 dBFS | the effects |
+| night-drive, with and without swing | -122.9 dBFS | the instruments and effects |
+| black-ice | -120.4 dBFS | the instruments and effects |
 
-The demos are exceptions, in `SONG_EXCEPTIONS` of `engine_report.blood`. The proof is a small library that was loaded into the Rust program and answers `sinf`, `cosf`, `tanhf`, `expf`, `powf` and the `f32` logarithms with the 64-bit result, rounded. With it black-ice was at -122.4 dBFS and night-drive at -120.5 and -120.3, measured before the effects of B2 and B13 joined the songs. Latency and routing become bit equal. macOS loads such a library through `DYLD_INSERT_LIBRARIES` and an `__interpose` section, and the Rust code needs no change for it.
+No song needs an exception. The proof that the maths functions are the cause is a small library that was loaded into the Rust program and answers `sinf`, `cosf`, `tanhf`, `expf`, `powf` and the `f32` logarithms with the 64-bit result, rounded. With it black-ice was at -124.5 dBFS and night-drive at -130.1, measured before the effects of B2 and B13 joined the songs. Latency and routing become bit equal. macOS loads such a library through `DYLD_INSERT_LIBRARIES` and an `__interpose` section, and the Rust code needs no change for it.
+
+The `export` part writes two of the songs in 12 ways each: every format and bit depth, a range, a wrapped tail, both kinds of normalising. `tempo` gives the same bytes in every WAV, and FLAC and Ogg decode to the same samples. `latency` differs where the song itself does: -150.5 dBFS in float, -138.5 in 24 bits, -141.0 normalised, nothing in 16 bits. MP3 differs by -25.2 dBFS because Rust uses another encoder, and Ogg by up to -57.9 dBFS, where a small step in the input changes what the encoder decides. FLAC files never have the same bytes, because the two encoders pack the samples in other ways.
 
 In the demos, an instrument that is not ported plays as the synth and an effect that is not ported is left out. When you port a processor, add its id to `PORTED` in `crates/project/examples/goldens/engine.rs`. Compiled songs have no freezing: a frozen channel is an audio clip, which `clips` covers.
 

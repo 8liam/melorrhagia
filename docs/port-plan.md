@@ -32,8 +32,10 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
-| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. A layer of `engine.Guests` for `hosting.Processor` belongs to C2 |
-| `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. Missing are the device driver and the export (C2). Tests that need a processor of another task are named in their files |
+| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C3. `daw/engine/hosted` plays its processors in the engine |
+| `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. Three tests wait for Weave and Slackline and are named in their files |
+| `crates/engine/src/driver` | `daw/engine/driver`, the layer for hosted plugins in `daw/engine/hosted` | Done. Only the output of a Mac played for real. Inputs, MIDI and lost devices ran on made-up devices |
+| `crates/engine/src/export` | `daw/engine/export` | Done for a compiled song. Compiling a project for it belongs to C3 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
@@ -86,6 +88,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | B2, B13 | `port/effects-b` |
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
+| C2 | `port/engine-driver` |
 
 ## Order
 
