@@ -1,0 +1,143 @@
+/// Backups of the project, and the mark that tells whether the last session ended well.
+namespace app
+
+const AUTOSAVE_FOLDER: str = "autosave"
+const MINUTES_FILE: str = "autosave-minutes"
+const MARKER_FILE: str = "session"
+const MARKER_LOCK: str = "session.lock"
+const RUNNING: str = "running"
+const CLEAN: str = "clean"
+const BACKUPS_KEPT: u64 = 10
+const STAMP_DIGITS: u64 = 20
+const NOT_IN_A_NAME: str = "/\\<>:\"|?*"
+const NS_PER_MINUTE: u64 = 60 * NS_PER_SECOND
+const NS_PER_MICRO: u64 = 1000
+
+fn autosave_folder(config: str) -> str { std.path.join(config, AUTOSAVE_FOLDER) }
+
+/// Minutes between two backups. Writes the usual number when there is no file yet.
+fn autosave_minutes(config: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(config, MINUTES_FILE)
+    let text = std.sys.Fs.read_text(path) catch { _ => {
+        keep_autosave_minutes(config, dialogs.AUTOSAVE_USUAL)?
+        return dialogs.AUTOSAVE_USUAL
+    } }
+    let minutes = std.text.parse_u64(text.trim()) catch { std.Malformed | std.Overflow => return dialogs.AUTOSAVE_USUAL }
+    if minutes == 0 { dialogs.AUTOSAVE_USUAL } else { minutes.to_u32() }
+}
+
+/// The next launch goes by it.
+fn keep_autosave_minutes(config: str, minutes: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(config, MINUTES_FILE), "$minutes\n")?
+}
+
+/// The mark of a session that runs. End it with [[Session.end]].
+linear struct Session {
+    lock: std.sys.Fs.Lock
+    marker: str
+    /// The last session did not end well.
+    crashed: bool
+}
+
+/// Marks the start of a session. None when another copy of the app has the mark, which then keeps its
+/// backups to itself.
+fn Session.begin(folder: str) -> Option<Session> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let marker = std.path.join(folder, MARKER_FILE)
+    let lock = std.sys.Fs.try_lock_path(std.path.join(folder, MARKER_LOCK))?
+    let .Some(held) = move lock else { return .None }
+    // A mark that cannot be read tells nothing, and no mark means the first session.
+    let before = std.sys.Fs.read_text(marker) catch { std.sys.IoError { .. } | std.Malformed => CLEAN }
+    std.sys.write_text(marker, RUNNING) catch { why => {
+        held.release()
+        fail why
+    } }
+    .Some(Session { lock: held, marker, crashed: before != CLEAN })
+}
+
+/// Marks that the session ended well.
+fn Session.end(move s: Session) needs { std.Log, std.sys.Fs } {
+    let Session { lock, marker, .. } = move s
+    std.sys.write_text(marker, CLEAN) catch { why => std.Log.warn("could not mark a clean exit: $why") }
+    lock.release()
+}
+
+/// The backups in a folder, oldest first.
+fn backups(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(str, str)> = []
+    for entry in std.sys.Fs.list(folder) ?? return [] {
+        let name = entry.name.strip_suffix(".$PROJECT_EXTENSION") ?? continue
+        let parts = std.text.rsplit_once(name, "-") catch { std.NotFound { .. } => continue }
+        let stamp = parts.after
+        let time: Option<u64> = try std.text.parse_u64(stamp)
+        if stamp.len() != STAMP_DIGITS || time is .None { continue }
+        found.push((stamp.clone(), std.path.join(folder, entry.name)))
+    }
+    found.sort()
+    [path.clone() for (_, path) in found]
+}
+
+/// Writes a backup named after the project and the time, and removes the oldest ones over the limit. The
+/// file the project came from is left alone, also when it is a backup itself.
+fn write_backup(folder: str, model: core.Project, origin: Option<str>, packs: Option<str>, stamp: u64)
+    needs { std.sys.Fs } fails { project.ProjectError } {
+    let name = if origin is .Some(path) { stem(path) } else { model.meta.name.clone() }
+    let safe = ""
+    for c in name.chars() {
+        let letter = std.text.from_scalar(c)
+        safe.push(if NOT_IN_A_NAME.contains(letter) { "_" } else { letter })
+    }
+    let digits = "$stamp"
+    while digits.len() < STAMP_DIGITS { digits = "0$digits" }
+    project.save_project(model, std.path.join(folder, "$safe-$digits.$PROJECT_EXTENSION"), packs)?
+    let all = backups(folder)
+    let extra = all.len().saturating_sub(BACKUPS_KEPT)
+    for path in all {
+        if extra == 0 { break }
+        if origin == .Some(path.clone()) { continue }
+        std.sys.Fs.remove(path) catch { source => fail .Io { path: path.clone(), source } }
+        extra -= 1
+    }
+}
+
+/// Begins the backups of this window and marks the session. After a crash it offers the latest backup.
+fn App.start_backups(mut a: App) -> Option<Session> needs { std.Log, std.sys.Env, std.sys.Fs } {
+    let config = config_folder()?
+    let folder = autosave_folder(config)
+    let session = Session.begin(folder) catch { why => {
+        std.Log.warn("no backups: $why")
+        return .None
+    } }
+    let .Some(running) = move session else { return .None }
+    let minutes = autosave_minutes(config) catch { why => {
+        std.Log.warn("could not keep the autosave interval: $why")
+        dialogs.AUTOSAVE_USUAL
+    } }
+    a.backup_every_ns = minutes.to_u64() * NS_PER_MINUTE
+    a.backup_due_ns = std.perf.now_ns() + a.backup_every_ns
+    if running.crashed {
+        let found = backups(folder)
+        if !found.is_empty() {
+            a.backup = .Some(found[found.len() - 1].clone())
+            a.panels.dialogs.offer_backup()
+        }
+    }
+    a.backups = .Some(folder)
+    .Some(move running)
+}
+
+/// How long until the next backup is due.
+fn App.backup_rest_ns(a: App, now_ns: u64) -> u64 {
+    if a.backups is .None { NS_PER_MINUTE } else { a.backup_due_ns.saturating_sub(now_ns) }
+}
+
+/// Writes a backup when one is due, unless nothing changed or a dialog is open.
+fn App.back_up(mut a: App, mut rig: state.rig.Rig, now_ns: u64) needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs } {
+    let folder = a.backups.clone() ?? return
+    if now_ns < a.backup_due_ns { return }
+    a.backup_due_ns = now_ns + a.backup_every_ns
+    if a.panels.dialogs.is_open() || !a.studio.is_dirty() { return }
+    let model = a.snapshot(mut rig)
+    let stamp = std.time.wall_ns().to_u64() / NS_PER_MICRO
+    write_backup(folder, model, a.studio.path(), a.packs, stamp) catch { why => std.Log.warn("autosave failed: $why") }
+}

@@ -13,7 +13,7 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
-| `unsaved.blood` | the question about unsaved changes |
+| `autosave.blood`, `files.blood`, `patterns.blood` | backups, the commands for files, and those for patterns |
 | `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
 | `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
