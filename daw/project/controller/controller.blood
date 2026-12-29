@@ -1,0 +1,187 @@
+/// Controller links: turning a MIDI message into a project edit.
+namespace project.controller
+
+/// The knob position, 0 to 1, of a controller value 0 to 127.
+pub fn controller_position(value: u8) -> f64 {
+    std.num.min(value, core.MIDI_DATA_MAX).to_f64() / core.MIDI_DATA_MAX.to_f64()
+}
+
+/// The links that a control change on `channel` with number `cc` drives.
+pub fn links_for(model: core.Project, channel: u8, cc: u8) -> Vec<core.ControllerLink> {
+    [link for link in model.controller_links if link.matches(channel, cc)]
+}
+
+/// The links of the project that `input` drives.
+pub fn links_hearing(model: core.Project, input: core.ControlInput) -> Vec<core.ControllerLink> {
+    [link for link in model.controller_links if link.hears(input)]
+}
+
+/// How knob positions map to a link target's plain value. `param` describes a processor parameter;
+/// other targets ignore it. `.None` for transport buttons and for processor targets without a
+/// descriptor.
+pub fn link_scale(target: core.LinkTarget, param: Option<plugin.ParamDescriptor>) -> Option<core.AutomationScale> {
+    match target {
+        .Value(value) => project.compile.automation_scale(value, param),
+        .Action(.MixerSend { .. }) => .Some(.Linear { min: 0.0, max: core.MIXER_SEND_LEVEL_MAX.to_f64() }),
+        .Action(.Transport(_)) => .None,
+    }
+}
+
+/// The plain value `target` has now. `.None` when it is gone, is a transport button, or is not saved
+/// (channel pitch).
+pub fn link_plain(
+    model: core.Project,
+    target: core.LinkTarget,
+    param: Option<plugin.ParamDescriptor>,
+) -> Option<f64> {
+    match target {
+        .Value(value) => value_plain(model, value, param),
+        .Action(.MixerSend { track, to }) => send_level(model, track, to),
+        .Action(.Transport(_)) => .None,
+    }
+}
+
+priv fn value_plain(
+    model: core.Project,
+    target: core.AutomationTarget,
+    param: Option<plugin.ParamDescriptor>,
+) -> Option<f64> {
+    match target {
+        .Channel { channel: id, param: setting } => {
+            let channel = model.channel(id)?
+            match setting {
+                .Volume => .Some(channel.volume.to_f64()),
+                .Pan => .Some(channel.pan.to_f64()),
+                .Pitch => .None,
+            }
+        }
+        .MixerTrack { track, param: setting } => {
+            let strip = model.mixer_track(track)?
+            match setting {
+                .Volume => .Some(strip.volume.to_f64()),
+                .Pan => .Some(strip.pan.to_f64()),
+            }
+        }
+        .Processor { owner, param: id } => {
+            if model.processor(owner)?.state.param(id) is .Some(value) { return .Some(value) }
+            let .Some(descriptor) = param else { return .None }
+            .Some(descriptor.default)
+        }
+        .Tempo => .Some(model.tempo.raw),
+        .EffectSlot { slot, param: setting } => {
+            let effect = model.effect(slot)?
+            match setting {
+                .Mix => .Some(effect.mix.to_f64()),
+                .Enabled => .Some(if effect.enabled { 1.0 } else { 0.0 }),
+            }
+        }
+        .SendLevel { track, to } => send_level(model, track, to),
+    }
+}
+
+/// The level of the send from `track` to `to`, 0 without one. `.None` when the track is gone.
+priv fn send_level(model: core.Project, track: core.MixerTrackIndex, to: core.MixerTrackIndex) -> Option<f64> {
+    for send in model.mixer_track(track)?.sends { if send.to == to { return .Some(send.level.to_f64()) } }
+    .Some(0.0)
+}
+
+/// The knob position, 0 to 1, `target` has now.
+pub fn link_current(
+    model: core.Project,
+    target: core.LinkTarget,
+    param: Option<plugin.ParamDescriptor>,
+) -> Option<f64> {
+    let scale = link_scale(target, param)?
+    .Some(scale.to_normalized(link_plain(model, target, param)?))
+}
+
+/// The plain value a controller value gives `target`. `param` describes a processor parameter; other
+/// targets ignore it. `.None` when a processor target has no descriptor.
+pub fn controller_plain(
+    target: core.AutomationTarget,
+    value: u8,
+    param: Option<plugin.ParamDescriptor>,
+) -> Option<f64> {
+    .Some(project.compile.automation_scale(target, param)?.to_plain(controller_position(value)))
+}
+
+/// The edit that sets `target` to the plain value of knob `position`, and that plain value. `.None`
+/// when the target is gone, is a transport button, is a processor's without a descriptor, or is not
+/// saved in the project (channel pitch).
+pub fn link_edit(
+    model: core.Project,
+    target: core.LinkTarget,
+    position: f64,
+    param: Option<plugin.ParamDescriptor>,
+) -> Option<(core.Edit, f64)> {
+    let plain = link_scale(target, param)?.to_plain(position.clamp(0.0, 1.0))
+    let edit = match target {
+        .Value(value) => value_edit(model, value, plain)?,
+        .Action(.MixerSend { track, to }) => send_edit(model, track, to, plain.to_f32())?,
+        .Action(.Transport(_)) => return .None,
+    }
+    .Some((edit, plain))
+}
+
+priv fn value_edit(model: core.Project, target: core.AutomationTarget, plain: f64) -> Option<core.Edit> {
+    let level = plain.to_f32()
+    match target {
+        .Channel { channel: id, param: setting } => {
+            let _ = model.channel_index(id)?
+            let field: core.ChannelField = match setting {
+                .Volume => .Volume(level),
+                .Pan => .Pan(level),
+                .Pitch => return .None,
+            }
+            .Some(.SetChannel { id, field })
+        }
+        .MixerTrack { track, param: setting } => {
+            let _ = model.mixer_track(track)?
+            let field: core.MixerTrackField = match setting {
+                .Volume => .Volume(level),
+                .Pan => .Pan(level),
+            }
+            .Some(.SetMixerTrack { index: track, field })
+        }
+        .Processor { owner, param: id } => {
+            let _ = model.processor(owner)?
+            .Some(.SetProcessorParam { target: owner, param: id, value: .Some(plain) })
+        }
+        .Tempo => .Some(.SetTempo { tempo: core.Bpm { raw: plain }.clamped() }),
+        .EffectSlot { slot, param: setting } => {
+            let _ = model.effect_position(slot)?
+            let field: core.EffectField = match setting {
+                .Mix => .Mix(level),
+                .Enabled => .Enabled(plain >= core.EFFECT_SWITCH_ON),
+            }
+            .Some(.SetEffect { id: slot, field })
+        }
+        .SendLevel { track, to } => send_edit(model, track, to, level),
+    }
+}
+
+/// Sets the level of the send from `track` to `to`, and adds the send when there is none.
+priv fn send_edit(
+    model: core.Project,
+    track: core.MixerTrackIndex,
+    to: core.MixerTrackIndex,
+    level: f32,
+) -> Option<core.Edit> {
+    let sends = model.mixer_track(track)?.sends.clone()
+    match sends.find_index({ send => send.to == to }) {
+        .Some(at) => sends[at].level = level,
+        .None => sends.push(core.MixerSend.audio(to, level)),
+    }
+    .Some(.SetMixerSends { index: track, sends })
+}
+
+/// The edit that sets `target` to where controller value `value` puts it. `.None` as for `link_edit`.
+pub fn controller_edit(
+    model: core.Project,
+    target: core.AutomationTarget,
+    value: u8,
+    param: Option<plugin.ParamDescriptor>,
+) -> Option<core.Edit> {
+    let (edit, _) = link_edit(model, .Value(target), controller_position(value), param)?
+    .Some(edit)
+}

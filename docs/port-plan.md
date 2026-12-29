@@ -27,18 +27,21 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `builtin/weave` | `daw/plugin/weave`, and `chain.blood` in `daw/plugin/builtins` | Done for chains of built-in processors. A chain cannot run a hosted plugin yet: that belongs to C2 |
 | `builtin/tideline` | `daw/plugin/tideline` | Done. It shares a partitioned convolution with the convolver, `daw/plugin/dsp/convolution.blood` |
-| `builtin/prism`, `builtin/wavetable_file.rs` | `daw/plugin/prism`, `daw/plugin/wavetable_file` | Done. `plugin.files` reads the imported files. Presets are B14 |
+| `builtin/prism`, `builtin/wavetable_file.rs` | `daw/plugin/prism`, `daw/plugin/wavetable_file` | Done. `plugin.files` reads the imported files, for Wavetable too. Presets are B14 |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
+| `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except the layer that hosts plugins, and changes of a chain or a drawn curve in a running instance, with their six tests: C5. Until then the host makes the instance again |
 | `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except the tests of chains and the layer that hosts plugins |
+| `controller`, `midi`, `package`, `presets`, `settings` and `templates` of `crates/project` | `daw/project/{controller,midi,package,presets,settings,templates}`, the preset format in `daw/plugin/preset`, zip archives in `daw/utils/zip` | Done. The tags of factory presets come from B14, and FL Studio import is B18 |
+| `io/flp` of `crates/project` | `daw/project/flp` | Done. No project saved by a real FL Studio was at hand, so parity runs on made-up ones |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
-| Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders. B6 adds Wavetable's ids to `file_params` in `wavetable_file/state.blood`, the file reader is done |
+| `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. Presets are B14. What instances have to share is listed [below](#tables-that-instances-have-to-share) |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
-| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C3. `daw/engine/hosted` plays its processors in the engine |
+| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which is C5. `daw/engine/hosted` plays its processors in the engine |
 | `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. |
 | `crates/engine/src/driver` | `daw/engine/driver`, the layer for hosted plugins in `daw/engine/hosted` | Done. Only the output of a Mac played for real. Inputs, MIDI and lost devices ran on made-up devices |
 | `crates/engine/src/export` | `daw/engine/export` | Done for a compiled song. Compiling a project for it belongs to C3 |
@@ -70,6 +73,31 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `compile_offline`, `compile_offline_hosted` | `load_offline(model, pool, packs, setup, mut renderer, mut handle)` |
 | `host.defer_analysis`, `take_pending`, `analyze_resynthesis(path, ..)` | the same, and `keep_analysis` takes what `analyze_resynthesis` returns: the host owns the list of analyzed files |
 | `Registry` with hosted plugins | the service `project.processors.Plugins`. `NoPlugins` refuses them all |
+
+### What changed in the other files of users
+
+The files, their names and their folders are the same. What Rust kept in a global is a value that the app owns.
+
+| Rust | Blood |
+|---|---|
+| `update_settings(change)` with a global lock | `project.settings.update_settings(gate, change)`. The app owns one `SettingsGate` |
+| `list_presets(id)`, `list_user_presets()` with a global cache | `PresetLibrary.new(factory)`, then `presets.list(id, factory_tags)` and `presets.list_user()`. The app keeps one `PresetLibrary` |
+| `builtin::factory_tags(id)` | the function that `list` takes, until B14 lands |
+| `save_user_preset` returns a path and a preset | a `SavedPreset` |
+| `preset_key(path)` | `preset_key(path, factory)`, with the folder of the factory presets |
+| `ProjectError` for everything | `ProjectError` for the file, and `PresetFileError`, `TemplateError`, `MidiFileError` or `PackageError` for the rest, with the same messages |
+| `ScoreLog` with `Instant` | the same, with `std.time.Instant` |
+| `save_user_template(project, dir, name)`, `load_user_template(dir, name)` | both take the folder of the packs last |
+
+### What changed in the FL Studio import
+
+| Rust | Blood |
+|---|---|
+| `import_flp(path)`, which finds the packs by itself | `import_flp(path, packs)`: the caller names the folder of the packs |
+| `import_flp_with_library(path, library)` | the same, with `packs` before the library folders |
+| `FlpError` | `FlpError` for what is wrong inside the file. `FlpFileError` adds the path |
+| | `import_flp_bytes(bytes, folder, name, packs)` for a file that is in memory |
+| warnings as long as the file makes them | names above 1,000 characters are cut in warnings about parameters and in the names of envelopes, 32 refused settings are listed and the rest counted, and warnings end at 4 MiB. A damaged file could otherwise ask for far more text than it holds |
 
 ### What changed in media and library
 
@@ -103,11 +131,13 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | B4 | `port/reverbs` |
 | B3, B10 | `port/instruments-a` |
 | B2, B13 | `port/effects-b` |
+| B6, B7 | `port/synths-a` |
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
 | C2 | `port/engine-driver` |
 | C3 | `port/project` |
 | B8, B5 | `port/synths-b` |
+| B18 | `port/flp` |
 
 ## Order
 
@@ -174,8 +204,8 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B3 | sampler, pads, slicer, drums, kick (done) | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
 | B5, done | prism | 6,532 | 49 |
-| B6 | wavetable with its file reader, xenology | 7,348 | 45 |
-| B7 | atlas, stack | 7,147 | 41 |
+| B6, done | wavetable with its file reader, xenology | 7,348 | 45 |
+| B7, done | atlas, stack | 7,147 | 41 |
 | B8, done | weave, tideline | 4,933 | 45 |
 | B9, done | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze (done) | 4,991 | 42 |
@@ -186,6 +216,18 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 
 B14 is mostly tables. Convert them with a script, and compare the count and a hash of every preset with the Rust code. It needs the parameters of all families, so it starts last.
 
+### Tables that instances have to share
+
+Rust makes these once and hands every instance a reference. In Blood each instance owns a copy, which costs memory and the time to make it. The job on `port/hosted` shares them:
+
+- Atlas, patches from files: the samples decoded from an SFZ file or a preset of an SF2 file, with their zones. Rust keeps them by path and preset for as long as an instance plays them (`atlas/load.rs`), so four layers or ten instances with one patch hold it once. Here `Files.patches` moves a copy into each instance. This is the largest one, as big as the files.
+- Atlas, built-in patches: the samples generated for each name (`atlas/builtin_patches.rs`). Rust keeps each from its first use on.
+- Wavetable: the built-in tables, 16 MB (`wavetable/tables.rs`). Tables of imported files belong to one instance in Rust too.
+- Prism: the built-in tables, 8 MB (`prism/tables.rs`).
+- Xenology: the wave bank (`xenology/waves.rs`).
+
+The audio thread only reads them, so a shared one needs no lock there. It must not be the audio thread that drops the last reference.
+
 ### Wave B, beside the processors
 
 These need only `core`.
@@ -195,7 +237,7 @@ These need only `core`.
 | B15 | `media`: decode, encode, stretch, peaks, pitch, edit | 6,329 | 81 | A1 |
 | B16 | `compose` | 6,674 | 59 | A1 |
 | B17 | `ui`: blood kit, theme, controls, icons | 12,575 | 53 | A1 |
-| B18 | `project/io/flp`: FL Studio import | 5,543 | 40 | A2 |
+| B18, done | `project/io/flp`: FL Studio import | 5,543 | 29 | A2 |
 | B19 | `host-common`, `host-clap`, `host-vst3`, `host-au` | 7,515 | 27 | plugin |
 
 How a gpui view becomes a Blood view is in [porting-ui.md](porting-ui.md).

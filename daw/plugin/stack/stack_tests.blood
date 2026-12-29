@@ -1,0 +1,376 @@
+/// Tests of Stack, one for each of the Rust code. Rust's test of the factory presets waits for the presets
+/// (task B14), and its CPU budget is the case `openstudio.stack@high` of `daw/parity.sh speed`.
+namespace plugin.stack
+
+/// How far a pitch may be off, as a share of it.
+priv const PITCH_TOLERANCE: f64 = 0.03
+
+/// One sine oscillator, no filter, a flat envelope and no effects.
+priv const SINE: [(str, f64); 6] = [
+    ("Osc 1 Wave", 0.0),
+    ("Osc 2 On", 0.0),
+    ("Filter 1 Type", 0.0),
+    ("Env 1 Attack", 0.5),
+    ("Env 1 Sustain", 1.0),
+    ("Env 1 Release", 1.0),
+]
+
+/// The defaults with the values of `base` and then `more`, by name.
+priv fn patch_of(base: [(str, f64)], more: [(str, f64)]) -> testkit.Rig<Stack> {
+    let rig = testkit.Rig.new(new(), params())
+    for (name, value) in base { turn(mut rig, name, value) }
+    for (name, value) in more { turn(mut rig, name, value) }
+    rig
+}
+
+priv fn turn(mut rig: testkit.Rig<Stack>, name: str, value: f64) {
+    let all = params()
+    let at = all.find_index({ param => param.name == name }) ?? all.len()
+    rig.change(all[at].id.raw, value)
+}
+
+/// Lets the song play from its start at `tempo`.
+priv fn start_song(mut rig: testkit.Rig<Stack>, tempo: f64) {
+    rig.transport = plugin.TransportInfo { playing: true, tempo, position_beats: 0.0, beats_per_bar: 4 }
+}
+
+priv fn play(mut rig: testkit.Rig<Stack>, seconds: f64, events: [plugin.Event]) -> testkit.Audio {
+    let audio = rig.play(testkit.frames(seconds), events)
+    assert testkit.is_finite(audio.left) && testkit.is_finite(audio.right)
+    audio
+}
+
+priv fn loudest(audio: testkit.Audio) -> f32 { testkit.peak(audio.left).max(testkit.peak(audio.right)) }
+
+priv fn window(samples: [f32], from: f64, to: f64) -> Vec<f32> {
+    samples[testkit.frames(from)..testkit.frames(to)].to_vec()
+}
+
+priv fn is_near(samples: [f32], expected: f64) -> bool {
+    (testkit.pitch(samples, expected) / expected - 1.0).abs() < PITCH_TOLERANCE
+}
+
+priv fn is_silent(samples: [f32]) -> bool { testkit.peak(samples) == 0.0 }
+
+test "default patch renders finite audio without allocating" {
+    let rig = patch_of([], [])
+    let audio = play(mut rig, 0.5, [testkit.on(60, 17), testkit.off(60, testkit.frames(0.3))])
+    assert is_silent(audio.left[..17]) && is_silent(audio.right[..17])
+    assert loudest(audio) > 0.02 && loudest(audio) < 1.0 && testkit.rms(audio.left) > 0.002
+    // The spread of the hyper saw is stereo.
+    assert audio.left != audio.right
+    // The default release is 300 ms, so the tail has ended a second later.
+    let tail = play(mut rig, 1.0, [])
+    assert is_silent(tail.left[testkit.frames(0.8)..])
+    let _ = play(mut rig, 0.01, [testkit.on(64, 0)])
+    rig.reset()
+    assert loudest(play(mut rig, 0.01, [])) == 0.0
+}
+
+test "a sine patch plays in tune and bends" {
+    let rig = patch_of(SINE, [])
+    assert is_near(window(play(mut rig, 0.2, [testkit.on(69, 0)]).left, 0.05, 0.18), 440.0)
+    rig.reset()
+    let bend = plugin.Event { offset: 0, kind: .PitchBend { channel: 0, value: 1.0 } }
+    let bent = play(mut rig, 0.2, [bend, testkit.on(69, 0)])
+    assert is_near(window(bent.left, 0.05, 0.18), 440.0 * std.f64.pow(2.0, 2.0 / 12.0))
+}
+
+test "legato glide moves between keys" {
+    let rig = patch_of(SINE, [("Voice Mode", 2.0), ("Glide", 60.0)])
+    let events =
+        [testkit.on(69, 0), testkit.on(81, testkit.frames(0.15)), testkit.off(81, testkit.frames(0.36))]
+    let left = play(mut rig, 0.65, events).left
+    assert is_near(window(left, 0.05, 0.14), 440.0)
+    assert is_near(window(left, 0.25, 0.34), 880.0)
+    assert is_near(window(left, 0.48, 0.62), 440.0)
+}
+
+/// Plays `wave` with every filter, and with pair modes, LFOs and matrix destinations that change with it.
+priv fn try_wave(wave: u64) {
+    for filter in 0..FILTER_TYPES.len() {
+        let rig = patch_of(
+            [
+                ("Osc 1 Wave", wave.to_f64()),
+                ("Osc 2 Wave", wave.to_f64()),
+                ("Osc 3 On", 1.0),
+                ("Osc 4 On", 1.0),
+                ("Osc 1>2 Mode", (filter % 4).to_f64()),
+                ("Osc 3>4 Mode", ((filter + 1) % 4).to_f64()),
+                ("Osc 1>2 Amount", 1.0),
+                ("Filter 1 Type", filter.to_f64()),
+                ("Filter 1 Resonance", 1.0),
+                ("Filter 1 Drive", 1.0),
+                ("Filter 2 Type", ((filter + 2) % 6).to_f64()),
+                ("Filter Routing", (filter % 2).to_f64()),
+                ("LFO 1 Wave", filter.to_f64()),
+                ("LFO 2 Sync", ((wave + filter) % 12).to_f64()),
+                ("Unison Voices", 2.0),
+            ],
+            [],
+        )
+        for slot in 0..MOD_SLOTS {
+            let destination = 1 + (slot * 3 + wave + filter) % (MOD_DESTINATIONS.len() - 1)
+            turn(mut rig, "Mod ${slot + 1} Source", (1 + (slot + filter) % 9).to_f64())
+            turn(mut rig, "Mod ${slot + 1} Destination", destination.to_f64())
+            turn(mut rig, "Mod ${slot + 1} Amount", if slot % 2 == 0 { 1.0 } else { -1.0 })
+        }
+        start_song(mut rig, 140.0)
+        assert loudest(play(mut rig, 0.15, [testkit.on(36, 0), testkit.on(96, 5)])) < 1.0
+    }
+}
+
+test "a sine or triangle with every filter and destination stays finite" {
+    try_wave(0)
+    try_wave(1)
+}
+
+test "a saw or square with every filter and destination stays finite" {
+    try_wave(2)
+    try_wave(3)
+}
+
+test "noise or a hyper saw with every filter and destination stays finite" {
+    try_wave(4)
+    try_wave(5)
+}
+
+test "every parameter sets at its limits without allocating" {
+    let rig = patch_of([], [])
+    for param in params() {
+        for value in [param.min, param.max, param.default, std.f64.NAN, 1.0e9] { rig.change(param.id.raw, value) }
+    }
+    let _ = play(mut rig, 0.1, [testkit.on(60, 0)])
+}
+
+priv fn settings(mode: u64, octaves: u64, swing: f64) -> ArpSettings {
+    ArpSettings { mode, step: 0.25, octaves, gate: 0.5, swing }
+}
+
+priv fn holding(keys: [u8]) -> Arp {
+    let arp = Arp.new()
+    for key in keys { arp.press(plugin.NoteEvent { key, velocity: 1.0 }, false) }
+    arp
+}
+
+/// Plays `steps` arpeggio steps and returns the frames where each one fired.
+priv fn fire_times(tempo: f64, settings: ArpSettings, steps: u64) -> Vec<u64> {
+    let per_frame = tempo / 60.0 / testkit.SAMPLE_RATE.to_f64()
+    let arp = holding([60, 64, 67])
+    assert arp.held.count == 3
+    let now = 0
+    let fired: Vec<u64> = []
+    while fired.len() < steps {
+        match arp.poll(settings, per_frame) {
+            .Fire => {
+                fired.push(now)
+                let _ = arp.fire(settings)
+            }
+            .Release => { let _ = arp.release() }
+            .Wait(wait) => {
+                now += wait
+                arp.beats += per_frame * wait.to_f64()
+            }
+            .Idle => assert false,
+        }
+    }
+    fired
+}
+
+test "arp steps follow the tempo and swing" {
+    let straight = settings(ARP_UP, 1, 0.0)
+    // A sixteenth is 6000 frames at 120 BPM and 4800 at 150.
+    assert fire_times(120.0, straight, 4) == [0, 6_000, 12_000, 18_000]
+    assert fire_times(150.0, straight, 4) == [0, 4_800, 9_600, 14_400]
+    // Full swing delays every second step by half a step.
+    assert fire_times(120.0, settings(ARP_UP, 1, 1.0), 4) == [0, 9_000, 12_000, 21_000]
+}
+
+/// The keys of each of `steps` steps.
+priv fn sequence(mode: u64, octaves: u64, steps: u64) -> Vec<Vec<u8>> {
+    let how = settings(mode, octaves, 0.0)
+    let arp = holding([64, 60, 67])
+    let played: Vec<Vec<u8>> = []
+    for _ in 0..steps {
+        let (_, started) = arp.fire(how)
+        arp.beats += how.step
+        played.push([note.key for note in started.notes[..started.count]])
+    }
+    played
+}
+
+/// `sequence` for the modes that play one note at a time.
+priv fn melody(mode: u64, octaves: u64, steps: u64) -> Vec<u8> {
+    let played = sequence(mode, octaves, steps)
+    assert played.all({ step => step.len() == 1 })
+    [step[0] for step in played]
+}
+
+test "arp modes order the held keys" {
+    assert melody(ARP_UP, 2, 7) == [60, 64, 67, 72, 76, 79, 60]
+    assert melody(ARP_DOWN, 1, 4) == [67, 64, 60, 67]
+    assert melody(ARP_UP_DOWN, 1, 6) == [60, 64, 67, 64, 60, 64]
+    assert sequence(ARP_CHORD, 2, 3) == [[60, 64, 67], [72, 76, 79], [60, 64, 67]]
+    let random = melody(3, 1, 32)
+    assert random.all({ key => key == 60 || key == 64 || key == 67 })
+    for key in [60u8, 64, 67] { assert random.any({ played => played == key }) }
+}
+
+/// Frames where the sound starts after at least 200 frames of silence.
+priv fn onsets(samples: [f32]) -> Vec<u64> {
+    let quiet: u64 = 0
+    let found: Vec<u64> = []
+    for n in 0..samples.len() {
+        if samples[n].abs() <= 1.0e-3 {
+            quiet += 1
+            continue
+        }
+        if quiet >= 200 { found.push(n) }
+        quiet = 0
+    }
+    found
+}
+
+test "arp audio follows the song tempo" {
+    for (tempo, step) in [(120.0f64, 6_000u64), (150.0, 4_800)] {
+        let values: [(str, f64); 5] =
+            [("Arp On", 1.0), ("Arp Gate", 0.5), ("Env 1 Attack", 0.5), ("Env 1 Sustain", 1.0), ("Env 1 Release", 1.0)]
+        let rig = patch_of(values, [])
+        start_song(mut rig, tempo)
+        let audio = rig.play(step * 8 + 100, [testkit.on(60, 0), testkit.on(64, 0), testkit.on(67, 0)])
+        // The first step starts at frame 0 with no silence before it, so only the steps after it are timed,
+        // onset to onset. The DC blocker's fading tail from the step before moves each threshold crossing by
+        // up to 3 frames (0.06 ms), hence 4 frames of slack.
+        let starts = onsets(audio.left)
+        assert starts.len() >= 7
+        for n in 1..starts.len() {
+            let gap = starts[n] - starts[n - 1]
+            assert gap <= step + 4 && step <= gap + 4
+        }
+    }
+}
+
+test "the arp plays steps where a held chord sustains" {
+    let chord = [testkit.on(60, 0), testkit.on(64, 0), testkit.on(67, 0)]
+    let held = patch_of([], [])
+    let arp = patch_of([], [("Arp On", 1.0)])
+    let plain = play(mut held, 0.5, chord)
+    let stepped = play(mut arp, 0.5, chord)
+    assert plain.left != stepped.left && loudest(stepped) > 0.02
+    // Lifting every key stops the arpeggio.
+    let lifted = play(mut arp, 1.0, [testkit.off(60, 0), testkit.off(64, 0), testkit.off(67, 0)])
+    assert is_silent(lifted.left[testkit.frames(0.7)..])
+}
+
+/// What sounds from 0.3 s after a note of 0.1 s.
+priv fn tail_with(reverb: f64) -> f32 {
+    let rig = patch_of([("Env 1 Release", 1.0), ("Reverb On", reverb)], [])
+    let audio = play(mut rig, 0.6, [testkit.on(60, 0), testkit.off(60, testkit.frames(0.1))])
+    testkit.rms(audio.left[testkit.frames(0.3)..])
+}
+
+test "effects reach their units and the reverb rings on" {
+    assert tail_with(0.0) == 0.0
+    assert tail_with(1.0) > 1.0e-4
+    let all: [(str, f64); 6] =
+        [("Chorus On", 1.0), ("Phaser On", 1.0), ("Delay On", 1.0), ("EQ On", 1.0), ("Reverb On", 1.0), ("EQ Low", 12.0)]
+    let rig = patch_of(all, [])
+    start_song(mut rig, 128.0)
+    let audio = play(mut rig, 0.3, [testkit.on(48, 0)])
+    assert loudest(audio) < 1.0 && testkit.rms(audio.left) > 0.002
+}
+
+/// Correlation of the two channels: 1 is mono, lower is wider.
+priv fn correlation(audio: testkit.Audio) -> f64 {
+    let (lr, ll, rr) = (0.0f64, 0.0f64, 0.0f64)
+    for n in testkit.frames(0.1)..audio.left.len() {
+        let (l, r) = (audio.left[n].to_f64(), audio.right[n].to_f64())
+        lr += l * r
+        ll += l * l
+        rr += r * r
+    }
+    lr / (ll * rr).sqrt()
+}
+
+/// A plain saw (no hyper saw) through an open filter, held for `seconds`.
+priv fn saw_unison(more: [(str, f64)], seconds: f64) -> testkit.Audio {
+    let rig = patch_of(SINE, [("Osc 1 Wave", 2.0), ("Unison Width", 1.0), ("Unison Detune (cents)", 20.0)])
+    for (name, value) in more { turn(mut rig, name, value) }
+    play(mut rig, seconds, [testkit.on(57, 0)])
+}
+
+test "eight unison voices widen the stereo image" {
+    let one = correlation(saw_unison([("Unison Voices", 1.0)], 1.0))
+    let eight = correlation(saw_unison([("Unison Voices", 8.0)], 1.0))
+    let narrow = correlation(saw_unison([("Unison Voices", 8.0), ("Unison Width", 0.2)], 1.0))
+    assert one > 0.999
+    assert eight < 0.6
+    assert narrow > eight
+}
+
+test "unison mix trades the centre copy against the sides" {
+    let centre = correlation(saw_unison([("Unison Voices", 5.0), ("Unison Mix", 0.0)], 1.0))
+    let even = correlation(saw_unison([("Unison Voices", 5.0)], 1.0))
+    let sides = correlation(saw_unison([("Unison Voices", 5.0), ("Unison Mix", 1.0)], 1.0))
+    assert centre > 0.999
+    assert sides < even
+}
+
+test "drift wanders the pitch by a few cents" {
+    let steady = saw_unison([], 2.0)
+    let drifting = saw_unison([("Unison Drift", 1.0)], 2.0)
+    assert steady.left != drifting.left
+    let (lowest, highest) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for part in 0u64..7 {
+        let from = 0.1 + part.to_f64() * 0.25
+        let cents = testkit.cents(testkit.pitch(window(drifting.left, from, from + 0.25), 220.0), 220.0)
+        assert cents.abs() < 8.0
+        lowest = lowest.min(cents)
+        highest = highest.max(cents)
+    }
+    assert highest - lowest > 0.5
+}
+
+/// The peak of eight copies of a saw at the attack.
+priv fn attack_with(random: f64) -> f32 {
+    let values: [(str, f64); 6] = [
+        ("Osc 1 Wave", 2.0),
+        ("Unison Voices", 8.0),
+        ("Unison Detune (cents)", 0.0),
+        ("Unison Width", 0.0),
+        ("Random Phase", random),
+        ("Level", 0.05),
+    ]
+    let rig = patch_of(SINE, values)
+    loudest(play(mut rig, 0.05, [testkit.on(57, 0)]))
+}
+
+test "random phase scatters the unison copies at the attack" {
+    // Copies in phase add up to eight times one saw; scattered ones do not.
+    assert attack_with(1.0) < attack_with(0.0) * 0.7
+}
+
+/// Power two semitones above a hyper saw at full detune.
+priv fn width_with(curve: f64) -> f64 {
+    let values: [(str, f64); 4] =
+        [("Osc 1 Wave", 5.0), ("Osc 1 Hyper Detune", 1.0), ("Osc 1 Hyper Spread", 0.0), ("Hyper Curve", curve)]
+    let rig = patch_of(SINE, values)
+    let audio = play(mut rig, 1.0, [testkit.on(57, 0)])
+    testkit.tone_power(audio.left[testkit.frames(0.1)..], 220.0 * std.f64.pow(2.0, 2.0 / 12.0))
+}
+
+test "the wide hyper curve spreads the saws further" {
+    // The outermost saw sits 1 semitone up on the classic curve and 2 on the wide one.
+    assert width_with(1.0) > width_with(0.0) * 10.0
+}
+
+test "stopping the transport ends an arp whose note off was lost" {
+    let rig = patch_of([], [("Arp On", 1.0)])
+    start_song(mut rig, 120.0)
+    let playing = play(mut rig, 0.5, [testkit.on(60, 0), testkit.on(64, 0), testkit.on(67, 0)])
+    assert loudest(playing) > 0.02
+    // Stopped, and the note offs of the chord never arrive.
+    rig.transport = plugin.TransportInfo {}
+    let stopped = play(mut rig, 10.0, [])
+    assert is_silent(stopped.left[testkit.frames(1.0)..])
+}
