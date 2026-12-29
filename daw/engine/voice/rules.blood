@@ -1,0 +1,237 @@
+/// Starting a note under its channel's voice rules: cut groups, mono, portamento and the
+/// arpeggiator. Scheduled notes, arpeggio steps and live notes all start here.
+namespace engine
+
+/// Per-channel state the voice rules keep between notes.
+struct VoiceRules {
+    /// The key each channel played last, where portamento glides from.
+    priv last_key: Vec<Option<u8>>
+    arps: Arpeggiator
+    /// The last note each channel started, for envelope and keyboard controllers.
+    taps: Vec<NoteTap>
+}
+
+/// The last note a channel started.
+@derive(Copy, Default, Eq, Show)
+struct NoteTap {
+    /// Notes started so far; a change restarts envelope controllers.
+    count: u32 = 0
+    key: u8 = 0
+    velocity: f32 = 0.0
+    /// Whether the note is still held.
+    held: bool = false
+    /// Frames until a scheduled note ends; `.None` for a live note.
+    remaining: Option<u64> = .None
+}
+
+/// Counts down a scheduled note by `frames`, ending it when it runs out.
+fn NoteTap.advance(mut tap: NoteTap, frames: u64) {
+    if tap.remaining is .Some(remaining) {
+        let left = remaining.saturating_sub(frames)
+        tap.remaining = .Some(left)
+        if left == 0 { tap.held = false }
+    }
+}
+
+/// A note to start.
+@derive(Copy)
+struct NotePlay {
+    channel: u32
+    key: u8
+    velocity: f32
+    /// Note-off velocity of a scheduled note.
+    release: f32 = 0.0
+    pan: f32 = 0.0
+    /// Frames until the note off. `.None` is a live note, ended by a command.
+    length: Option<u64> = .None
+    /// Frame in the block where the note starts.
+    offset: u64
+    /// The note's Porta or Slide flag.
+    glide: core.Glide = .Off
+    /// Playlist track that launched it in performance mode.
+    owner: Option<core.PlaylistTrackId> = .None
+    /// Detune in cents. Sampler voices play it; instruments get the key.
+    fine_pitch: f32 = 0.0
+    /// Expression curves of a scheduled note. Only instruments follow them.
+    curve: Option<core.CurveKey> = .None
+}
+
+fn VoiceRules.new() -> VoiceRules {
+    VoiceRules {
+        last_key: Vec.filled(core.MAX_CHANNELS, Option.None),
+        arps: Arpeggiator.new(),
+        taps: Vec.filled(core.MAX_CHANNELS, NoteTap {}),
+    }
+}
+
+/// Forgets held arpeggio keys and glide origins, for stop, seek and song changes, after which
+/// channel indices may differ.
+fn VoiceRules.reset(mut rules: VoiceRules) {
+    rules.arps.clear()
+    for i in 0..rules.last_key.len() {
+        rules.last_key[i] = .None
+        rules.taps[i].held = false
+    }
+}
+
+/// Records a note start on channel `index` for controllers.
+fn VoiceRules.tap(mut rules: VoiceRules, index: u32, key: u8, velocity: f32, length: Option<u64>) {
+    let at = index.to_u64()
+    if at >= rules.taps.len() { return }
+    let count = rules.taps[at].count.wrapping_add(1)
+    rules.taps[at] = NoteTap { count, key, velocity, held: true, remaining: length }
+}
+
+/// Ends the held live note `key` of channel `index`, if it is the last one.
+fn VoiceRules.release_tap(mut rules: VoiceRules, index: u32, key: u8) {
+    let at = index.to_u64()
+    if at >= rules.taps.len() { return }
+    if rules.taps[at].key == key && rules.taps[at].remaining is .None { rules.taps[at].held = false }
+}
+
+/// Everything that sounds: what a scheduler or a command drives. The song is passed beside it.
+struct Stage {
+    voices: VoicePool
+    processors: ProcessorRack
+    rules: VoiceRules
+    metronome: Metronome
+    /// Rates of the buffers a note or clip may start.
+    rates: SampleRates
+    sample_rate: u32
+    /// Frame inside the block where the current segment starts.
+    offset: u64 = 0
+}
+
+/// Starts a scheduled note, or hands it to the channel's arpeggiator.
+fn Stage.schedule(mut stage: Stage, song: core.RenderSong, note: NotePlay) {
+    let index = note.channel.to_u64()
+    if index >= song.channels.len() { return }
+    if note.length is .Some(frames) {
+        if song.channels[index].voice.arp.enabled() {
+            let held = ArpNote {
+                key: note.key,
+                velocity: note.velocity,
+                release: note.release,
+                pan: note.pan,
+                owner: note.owner,
+            }
+            stage.rules.arps.hold(note.channel, held, frames)
+            return
+        }
+    }
+    stage.play(song, note)
+}
+
+/// Starts a note now, after its cut group and mono rule release what they silence.
+fn Stage.play(mut stage: Stage, song: core.RenderSong, note: NotePlay) {
+    let index = note.channel.to_u64()
+    if index >= song.channels.len() { return }
+    let voice = song.channels[index].voice
+    let glide_frames = (voice.slide_ms.to_f64() * stage.sample_rate.to_f64() / MILLIS_PER_SECOND.to_f64())
+        .round()
+        .to_u32()
+    let from = stage.glide_origin(note, voice, glide_frames)
+    // A slide on an instrument bends what already sounds, so nothing is cut for it. A sampler slide
+    // starts a new gliding voice, and a slide with nowhere to glide from is a plain note: both obey
+    // cut and mono.
+    let bends = note.glide == .Slide && from is .Some(_) && song.channels[index].instrument is .Some(_)
+    if voice.cut > 0 && !bends {
+        for other in 0..song.channels.len() {
+            if song.channels[other].voice.cut_by == voice.cut { stage.silence(song, other, note.offset) }
+        }
+    }
+    if voice.mono && !bends { stage.silence(song, index, note.offset) }
+    stage.rules.tap(note.channel, note.key, note.velocity, note.length)
+    if index < stage.rules.last_key.len() { stage.rules.last_key[index] = .Some(note.key) }
+    if song.channels[index].instrument is .Some(slot) {
+        stage.play_instrument(slot, note, from, glide_frames)
+    } else {
+        stage.play_sample(song.channels[index], note, from, glide_frames)
+    }
+}
+
+/// Where a portamento starts: the channel's previous key, for a note flagged Porta or Slide or any
+/// note on a porta channel.
+priv fn Stage.glide_origin(stage: Stage, note: NotePlay, voice: core.ChannelVoice, glide_frames: u32) -> Option<u8> {
+    let at = note.channel.to_u64()
+    if at >= stage.rules.last_key.len() { return .None }
+    let previous = stage.rules.last_key[at]?
+    if previous != note.key && glide_frames > 0 && (voice.porta || note.glide != .Off) { .Some(previous) } else { .None }
+}
+
+/// Queues a note for an instrument. Instruments glide themselves; the event says from where.
+priv fn Stage.play_instrument(mut stage: Stage, slot: u32, note: NotePlay, from: Option<u8>, frames: u32) {
+    let glide: plugin.NoteGlide = .Off
+    if from is .Some(key) {
+        glide = if note.glide == .Slide { .Slide { frames } } else { .Portamento { from: key, frames } }
+    }
+    let start = NoteStart {
+        key: note.key,
+        velocity: note.velocity,
+        release: note.release,
+        length: note.length,
+        glide,
+        fine_pitch: note.fine_pitch,
+        owner: note.owner,
+    }
+    if stage.processors.note_on(slot, note.offset, start) {
+        if note.curve is .Some(key) { stage.processors.attach_curve(key) }
+    }
+}
+
+/// Starts a sampler voice.
+priv fn Stage.play_sample(
+    mut stage: Stage,
+    channel: core.RenderChannel,
+    note: NotePlay,
+    from: Option<u8>,
+    frames: u32,
+) {
+    let .Some(sample) = channel.sample else { return }
+    let .Some(rate) = stage.rates.of(sample) else { return }
+    let glide: Option<VoiceGlide> = .None
+    if from is .Some(previous) { glide = .Some(VoiceGlide { from: pitch_ratio(previous, note.key), frames }) }
+    let step = pitch_ratio(note.key, channel.root_key) * cents_ratio(note.fine_pitch) * rate.to_f64()
+        / stage.sample_rate.to_f64()
+    let start = VoiceStart {
+        buffer: sample.raw,
+        origin: if note.length is .Some(_) { .Note } else { .Live },
+        owner: note.owner,
+        channel: note.channel,
+        key: note.key,
+        step,
+        velocity: note.velocity,
+        note_pan: note.pan,
+        release_in: note.length,
+        glide,
+    }
+    stage.voices.start(start, channel)
+}
+
+/// Releases every note a channel plays.
+priv fn Stage.silence(mut stage: Stage, song: core.RenderSong, index: u64, offset: u64) {
+    stage.voices.release_notes(index.to_u32())
+    if song.channels[index].instrument is .Some(slot) { stage.processors.release_slot(slot, offset) }
+}
+
+/// Plays the arpeggio steps due now.
+fn Stage.fire_arps(mut stage: Stage, song: core.RenderSong, frames_per_tick: f64) {
+    if !stage.rules.arps.active() { return }
+    for index in 0..song.channels.len() {
+        let settings = song.channels[index].voice.arp
+        if !settings.enabled() { continue }
+        let step_frames = (settings.time_ticks.to_f64() * frames_per_tick).round().to_u64()
+        let .Some(step) = stage.rules.arps.fire(index.to_u32(), settings, step_frames) else { continue }
+        let note = NotePlay {
+            channel: index.to_u32(),
+            key: step.note.key,
+            velocity: step.note.velocity,
+            release: step.note.release,
+            pan: step.note.pan,
+            length: .Some(step.frames),
+            offset: stage.offset,
+            owner: step.note.owner,
+        }
+        stage.play(song, note)
+    }
+}

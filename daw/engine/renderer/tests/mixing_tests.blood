@@ -1,0 +1,210 @@
+/// Pan, mute, solo, live changes, meters, previews and sends.
+namespace engine
+
+const SETTLED: u64 = 2_000
+
+/// The last frame of a stretch long enough for every ramp to finish.
+fn Rig.sides(mut rig: Rig) -> (f32, f32) {
+    let out = rig.stereo(SETTLED)
+    (out[SETTLED * 2 - 2], out[SETTLED * 2 - 1])
+}
+
+fn same_sides(actual: (f32, f32), left: f32, right: f32) -> bool {
+    near(actual.0, left, 1e-5) && near(actual.1, right, 1e-5)
+}
+
+/// Two channels on inserts 1 and 2, both holding a note: insert 1 on the left, insert 2 on the
+/// right.
+fn split_inserts() -> core.RenderSong {
+    let two = song([note(0, 300, 0), note(0, 300, 1)])
+    two.channels = [core.RenderChannel { pan: -1.0, ..channel(1) }, core.RenderChannel { pan: 1.0, ..channel(2) }]
+    two
+}
+
+test "center pan is minus three dB" {
+    let rig = Rig.playing(song([note(0, 300, 0)]))
+    defer rig.close()
+    let (left, right) = rig.sides()
+    assert near(utils.linear_to_db(left / LEVEL), -3.0103, 0.1)
+    assert near(utils.linear_to_db(right / LEVEL), -3.0103, 0.1)
+}
+
+test "note pan adds to channel pan" {
+    let panned = song([core.RenderNote { pan: 0.5, ..note(0, 300, 0) }])
+    panned.channels[0].pan = 0.5
+    let rig = Rig.playing(panned)
+    defer rig.close()
+    let (left, right) = rig.sides()
+    assert left.abs() < 1e-6
+    assert near(right, LEVEL, 1e-4)
+}
+
+test "mute silences one insert" {
+    let rig = Rig.playing(split_inserts())
+    defer rig.close()
+    assert same_sides(rig.sides(), LEVEL, LEVEL)
+    rig.send(.SetMixerParam { track: 1, param: .Mute, value: 1.0 })
+    assert same_sides(rig.sides(), 0.0, LEVEL)
+}
+
+test "solo silences the others" {
+    let rig = Rig.playing(split_inserts())
+    defer rig.close()
+    rig.send(.SetMixerParam { track: 2, param: .Solo, value: 1.0 })
+    assert same_sides(rig.sides(), 0.0, LEVEL)
+    rig.send(.SetMixerParam { track: 2, param: .Solo, value: 0.0 })
+    assert same_sides(rig.sides(), LEVEL, LEVEL)
+}
+
+test "solo keeps a feeding track" {
+    let chained = split_inserts()
+    chained.mixer = [track(0), track(2), core.RenderMixerTrack { solo: true, ..track(0) }]
+    let rig = Rig.playing(chained)
+    defer rig.close()
+    assert same_sides(rig.sides(), LEVEL, LEVEL)
+}
+
+test "volume changes ramp" {
+    let rig = Rig.playing(song([note(0, 300, 0)]))
+    defer rig.close()
+    let before = rig.last(SETTLED)
+    rig.send(.SetMixerParam { track: 0, param: .Volume, value: 0.0 })
+    let out = rig.left(SETTLED)
+    // 10 ms at 48 kHz.
+    assert near(out[239], before / 2.0, 0.01)
+    assert out[480] == 0.0
+}
+
+test "channel params apply live" {
+    let rig = Rig.playing(song([note(0, 300, 0)]))
+    defer rig.close()
+    let _ = rig.left(SETTLED)
+    rig.send(.SetChannelParam { channel: 0, param: .Mute, value: 1.0 })
+    assert rig.last(SETTLED) == 0.0
+}
+
+test "meters and activity rise and fall" {
+    let rig = Rig.playing(song([note(0, 24, 0)]))
+    defer rig.close()
+    let _ = rig.left(1_000)
+    let loud = rig.state()
+    assert loud.meters[1].left > 0.3 && loud.meters[0].right > 0.3
+    assert loud.meters[2].left == 0.0
+    assert loud.channel_activity[0] > 0.3
+    rig.send(.Stop)
+    let _ = rig.left(3 * SECOND)
+    let quiet = rig.state()
+    assert quiet.meters[0].left == 0.0
+    assert quiet.channel_activity[0] == 0.0
+}
+
+test "rms follows the output and loudness ignores dc" {
+    let rig = Rig.playing(song([note(0, 96, 0)]))
+    defer rig.close()
+    let _ = rig.left(SECOND / 2)
+    let loud = rig.state()
+    // A constant signal: RMS climbs towards its level under the peak, while K-weighting's high pass
+    // leaves no loudness.
+    assert loud.rms[1].left > 0.3 && loud.rms[1].left <= loud.meters[1].left
+    assert loud.rms[2].left == 0.0
+    assert loud.loudness == .None
+    rig.send(.Stop)
+    let _ = rig.left(3 * SECOND)
+    let quiet = rig.state()
+    // About 43 dB down after 3 s with the 300 ms time constant.
+    assert quiet.rms[0].left < 0.01
+    assert quiet.loudness == .None
+}
+
+test "notes can be auditioned while stopped" {
+    let rig = Rig.new(song([]))
+    defer rig.close()
+    rig.send(.NoteOn { channel: 0, key: 60, velocity: 1.0 })
+    assert rig.left(256)[0] > 0.1
+    rig.send(.NoteOff { channel: 0, key: 60 })
+    assert first_sound(rig.left(256)[declick_frames(RATE).to_u64()..]) == .None
+}
+
+test "panic silences within the declick" {
+    let rig = Rig.playing(song([note(0, 300, 0)]))
+    defer rig.close()
+    rig.send(.Preview { sample: STEADY, max_frames: .None })
+    let _ = rig.left(1_000)
+    rig.send(.Panic)
+    let out = rig.left(1_000)
+    // The fade starts from the signal.
+    assert out[0] > 0.0
+    assert first_sound(out[declick_frames(RATE).to_u64()..]) == .None
+}
+
+test "a preview stops at its limit or on request" {
+    let rig = Rig.new(song([]))
+    defer rig.close()
+    rig.send(.Preview { sample: STEADY, max_frames: .Some(1_000) })
+    let out = rig.left(2_000)
+    assert near(out[999], LEVEL, 1e-5)
+    assert first_sound(out[1_000 + declick_frames(RATE).to_u64()..]) == .None
+
+    rig.send(.Preview { sample: STEADY, max_frames: .None })
+    let _ = rig.left(1_000)
+    rig.send(.StopPreview)
+    assert first_sound(rig.left(1_000)[200..]) == .None
+}
+
+/// Insert 1 holds a hard-left note and sends to insert 2.
+fn sent_to_bus(level: f32, sidechain: bool) -> core.RenderSong {
+    let sent = song([note(0, 300, 0)])
+    sent.channels[0].pan = -1.0
+    sent.mixer[1].sends[0] = .Some(core.RenderSend { to: 2, level, sidechain })
+    sent
+}
+
+test "a send adds a post-fader copy" {
+    let rig = Rig.playing(sent_to_bus(0.5, false))
+    defer rig.close()
+    // Direct route plus half of it through the bus.
+    assert same_sides(rig.sides(), LEVEL * 1.5, 0.0)
+    rig.send(.SetMixerParam { track: 1, param: .Volume, value: 0.5 })
+    assert same_sides(rig.sides(), LEVEL * 0.75, 0.0)
+    rig.send(.SetMixerSendLevel { track: 1, to: 2, level: 1.0 })
+    assert same_sides(rig.sides(), LEVEL, 0.0)
+    rig.send(.SetMixerParam { track: 2, param: .Mute, value: 1.0 })
+    assert same_sides(rig.sides(), LEVEL * 0.5, 0.0)
+}
+
+test "muting the source silences its sends" {
+    let rig = Rig.playing(sent_to_bus(1.0, false))
+    defer rig.close()
+    rig.send(.SetMixerParam { track: 1, param: .Mute, value: 1.0 })
+    assert same_sides(rig.sides(), 0.0, 0.0)
+}
+
+test "soloing a send bus keeps its source" {
+    let sent = sent_to_bus(1.0, false)
+    sent.mixer[2].solo = true
+    let rig = Rig.playing(sent)
+    defer rig.close()
+    assert same_sides(rig.sides(), LEVEL * 2.0, 0.0)
+}
+
+test "a sidechain send carries no audio to its destination" {
+    let rig = Rig.playing(sent_to_bus(1.0, true))
+    defer rig.close()
+    // Only the direct route reaches master; insert 2 stays silent.
+    assert same_sides(rig.sides(), LEVEL, 0.0)
+    assert rig.renderer.mixer.level(2) == 0.0
+    assert rig.renderer.mixer.level(1) > 0.0
+}
+
+test "only effects with a sidechain input hear the key" {
+    for declares in [true, false] {
+        let sent = sent_to_bus(1.0, true)
+        sent.mixer[2].effects[0] = effect(0)
+        let rig = Rig.new(sent)
+        defer rig.close()
+        let _ = rig.install(0, Mock.key_echo(declares))
+        rig.send(.Play)
+        // The echo puts the key, the hard-left note, back on insert 2.
+        assert same_sides(rig.sides(), if declares { LEVEL * 2.0 } else { LEVEL }, 0.0)
+    }
+}

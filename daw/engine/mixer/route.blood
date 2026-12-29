@@ -1,0 +1,159 @@
+/// The order of the mixer tracks, and which of them solo leaves audible.
+namespace engine
+
+/// The tracks a strip feeds, one after the other: its route, then its sends, sidechain sends
+/// included, so a key is ready before the track it keys. Master feeds nothing. `.None` past the end.
+fn Mixer.destination(mixer: Mixer, track: u64, index: u64) -> Option<u64> {
+    if track == MASTER_TRACK || index > core.MAX_MIXER_SENDS { return .None }
+    if index == 0 { return .Some(mixer.strips[track].settings.route_to.to_u64()) }
+    if mixer.strips[track].settings.sends[index - 1] is .Some(send) { .Some(send.to.to_u64()) } else { .None }
+}
+
+/// Whether `destination` with the same index carries audio. Sidechain sends only key effects, so
+/// solo does not follow them.
+priv fn Mixer.carries_audio(mixer: Mixer, track: u64, index: u64) -> bool {
+    if index == 0 { return true }
+    if mixer.strips[track].settings.sends[index - 1] is .Some(send) { !send.sidechain } else { false }
+}
+
+/// Orders tracks so each one runs before every destination, master last. A route that is missing or
+/// part of a loop is replaced by master, and sends that point nowhere valid or close a loop are
+/// dropped.
+fn Mixer.route(mut mixer: Mixer) {
+    for track in 1..mixer.count {
+        if !mixer.reaches_master(track) { mixer.strips[track].settings.route_to = MASTER_TRACK.to_u16() }
+    }
+    // Every route now ends at master.
+    for track in 0..mixer.strips.len() { mixer.keep_valid_sends(track) }
+    let placed = mixer.sort_tracks()
+    if placed < mixer.count {
+        // A send closes a loop. Routes alone cannot, so drop the sends of the tracks that could not
+        // be placed and sort again.
+        let sorted: u64 = 0
+        for position in 0..placed { sorted = sorted | (1 << mixer.order[position]) }
+        for track in 0..mixer.count {
+            if (sorted >> track) & 1 == 0 { mixer.strips[track].settings.sends = [.None; 32] }
+        }
+        let _ = mixer.sort_tracks()
+    }
+    mixer.keyed = 0
+    for track in 0..mixer.count {
+        for send in mixer.strips[track].settings.sends {
+            if send is .Some(s) { if s.sidechain { mixer.keyed = mixer.keyed | (1 << s.to.to_u64()) } }
+        }
+    }
+}
+
+/// Whether a track has a route of its own that ends at master.
+priv fn Mixer.reaches_master(mixer: Mixer, track: u64) -> bool {
+    if mixer.strips[track].settings.route_to.to_u64() >= mixer.count { return false }
+    let at = track
+    for _ in 0..mixer.count {
+        if at == MASTER_TRACK { return true }
+        at = mixer.bus_index(mixer.strips[at].settings.route_to)
+    }
+    at == MASTER_TRACK
+}
+
+/// Drops the sends of a track that point to itself or nowhere, and packs the rest at the front.
+priv fn Mixer.keep_valid_sends(mut mixer: Mixer, track: u64) {
+    let kept: [Option<core.RenderSend>; 32] = [.None; 32]
+    let count: u64 = 0
+    if track != MASTER_TRACK && track < mixer.count {
+        for entry in mixer.strips[track].settings.sends {
+            if entry is .Some(send) {
+                if send.to.to_u64() == track || send.to.to_u64() >= mixer.count { continue }
+                kept[count] = entry
+                count += 1
+            }
+        }
+    }
+    mixer.strips[track].settings.sends = kept
+}
+
+/// Kahn's sort into `order`. Returns how many tracks were placed, fewer than all when the graph has
+/// a loop.
+priv fn Mixer.sort_tracks(mut mixer: Mixer) -> u64 {
+    let incoming: [u64; 33] = [0; 33]
+    for track in 0..mixer.count {
+        for index in 0..core.MAX_MIXER_SENDS + 1 {
+            let .Some(to) = mixer.destination(track, index) else { break }
+            incoming[to] += 1
+        }
+    }
+    let ready: [u64; 33] = [0; 33]
+    let waiting: u64 = 0
+    for back in 1..mixer.count + 1 {
+        let track = mixer.count - back
+        if incoming[track] == 0 {
+            ready[waiting] = track
+            waiting += 1
+        }
+    }
+    let placed: u64 = 0
+    mixer.order = [MASTER_TRACK; 33]
+    while waiting > 0 {
+        waiting -= 1
+        let track = ready[waiting]
+        mixer.order[placed] = track
+        placed += 1
+        for index in 0..core.MAX_MIXER_SENDS + 1 {
+            let .Some(to) = mixer.destination(track, index) else { break }
+            incoming[to] -= 1
+            if incoming[to] == 0 {
+                ready[waiting] = to
+                waiting += 1
+            }
+        }
+    }
+    placed
+}
+
+/// For each track, the set of tracks its output reaches, itself included: through every edge, or
+/// only through audio when `audio`.
+priv fn Mixer.reach(mixer: Mixer, audio: bool) -> [u64; 33] {
+    let reach: [u64; 33] = [0; 33]
+    // Destinations come later in `order`, so walk it backwards.
+    for back in 1..mixer.count + 1 {
+        let track = mixer.order[mixer.count - back]
+        let set: u64 = 1 << track
+        for index in 0..core.MAX_MIXER_SENDS + 1 {
+            let .Some(to) = mixer.destination(track, index) else { break }
+            if !audio || mixer.carries_audio(track, index) { set = set | reach[to] }
+        }
+        reach[track] = set
+    }
+    reach
+}
+
+/// FL solo: soloed inserts stay audible, along with everything that feeds them and everything they
+/// feed, through routes and sends. A track that keys a soloed one through a sidechain send stays
+/// live so the key survives, but a soloed track does not wake the tracks it keys.
+fn Mixer.audible(mixer: Mixer) -> [bool; 33] {
+    if !mixer.soloing() { return [true; 33] }
+    let feeds = mixer.reach(false)
+    let reach = mixer.reach(true)
+    let soloed: u64 = 0
+    let downstream: u64 = 0
+    for track in 1..mixer.count {
+        if mixer.strips[track].settings.solo {
+            soloed = soloed | (1 << track)
+            downstream = downstream | reach[track]
+        }
+    }
+    let audible: [bool; 33] = [false; 33]
+    for track in 0..mixer.count { audible[track] = feeds[track] & soloed != 0 || (downstream >> track) & 1 == 1 }
+    audible[MASTER_TRACK] = true
+    audible
+}
+
+/// Whether any insert is soloed.
+fn Mixer.soloing(mixer: Mixer) -> bool {
+    for track in 1..mixer.count { if mixer.strips[track].settings.solo { return true } }
+    false
+}
+
+fn Mixer.update_targets(mut mixer: Mixer, snap: bool) {
+    let audible = mixer.audible()
+    for track in 0..mixer.strips.len() { mixer.strips[track].retarget(audible[track], mixer.ramp, snap) }
+}

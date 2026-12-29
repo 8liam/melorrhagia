@@ -1,0 +1,228 @@
+/// The UI thread's end of the queues.
+namespace engine
+
+/// Sends commands to a [[Renderer]] and reads back its state.
+pub linear struct EngineHandle {
+    priv links: std.sync.Shared<Links>
+    priv feeder: DelayFeeder
+    priv reader: realtime.LatestReader
+    priv words: Vec<u64>
+    priv state: core.EngineState
+    /// Sample slots nobody uses, the next one last.
+    priv free_samples: Vec<u32>
+    /// Live values that came back filled and wait for `next_live`.
+    priv filled: Vec<LiveValues>
+    priv non_finite_reported: bool = false
+}
+
+/// What an open editor shows of the processor in `slot`.
+pub struct LiveValues {
+    pub slot: u32
+    pub live: plugin.Live
+}
+
+fn EngineHandle.new(move links: std.sync.Shared<Links>, move feeder: DelayFeeder) -> EngineHandle {
+    let free_samples: Vec<u32> = Vec.with_capacity(MAX_SAMPLE_SLOTS)
+    for back in 1..MAX_SAMPLE_SLOTS + 1 { free_samples.push((MAX_SAMPLE_SLOTS - back).to_u32()) }
+    EngineHandle {
+        links,
+        feeder,
+        reader: realtime.LatestReader.new(),
+        words: Vec.filled(STATE_WORDS, 0u64),
+        state: core.EngineState {},
+        free_samples,
+        filled: [],
+    }
+}
+
+/// Gives up the handle. The renderer keeps playing without it.
+pub fn EngineHandle.close(move handle: EngineHandle) needs { Guests } {
+    let EngineHandle { links, .. } = move handle
+    release_links(links)
+}
+
+/// Sends a command. False when the queue is full and the command was dropped.
+pub fn EngineHandle.send(mut handle: EngineHandle, command: EngineCommand) -> bool {
+    handle.links.with { links => links.commands.push(command.to_words()) }
+}
+
+/// Sends a box, or frees it when the queue is full.
+priv fn EngineHandle.send_cell(mut handle: EngineHandle, message: [u64; 4]) -> bool needs { Guests } {
+    let sent = handle.links.with { links => links.commands.push(message) }
+    if !sent { let _ = free_cell(message[0], message[1]) }
+    sent
+}
+
+/// Replaces the song. Load the samples and install the processors it names first. False when the
+/// queue is full and the song was dropped.
+pub fn EngineHandle.swap_song(mut handle: EngineHandle, move song: core.RenderSong) -> bool needs { Guests } {
+    match new_cell<core.RenderSong>(move song) {
+        .Ok(cell) => handle.send_cell([SONG_CELL, cell, 0, 0]),
+        .Err(_) => false,
+    }
+}
+
+/// Puts a prepared processor in an engine slot. The one already there comes back as garbage. Send it
+/// before the song that uses the slot. False when it was dropped.
+pub fn EngineHandle.install_processor(mut handle: EngineHandle, slot: u32, move processor: EngineProcessor) -> bool
+    needs { Guests } {
+    handle.send_processor(slot, .Some(processor))
+}
+
+/// Empties an engine slot. Its processor comes back as garbage.
+pub fn EngineHandle.remove_processor(mut handle: EngineHandle, slot: u32) -> bool needs { Guests } {
+    handle.send_processor(slot, .None)
+}
+
+priv fn EngineHandle.send_processor(mut handle: EngineHandle, slot: u32, move content: Option<EngineProcessor>)
+    -> bool needs { Guests } {
+    match new_cell<Option<EngineProcessor>>(move content) {
+        .Ok(cell) => handle.send_cell([PROCESSOR_CELL, cell, slot.to_u64(), 0]),
+        .Err(back) => {
+            if move back is .Some(processor) { processor.close() }
+            false
+        }
+    }
+}
+
+/// Lets the engine play a buffer, under the slot it returns. Commands and songs sent after this may
+/// name the slot. `.None` when no slot is free or the queue is full; the buffer is released then.
+pub fn EngineHandle.load_sample(mut handle: EngineHandle, move sample: std.sync.Shared<core.SampleBuffer>)
+    -> Option<core.SampleSlot> needs { Guests } {
+    let rate = std.num.max(sample.with { buffer => buffer.sample_rate }, 1)
+    let count = handle.free_samples.len()
+    if count == 0 {
+        sample.release()
+        return .None
+    }
+    let slot = handle.free_samples[count - 1]
+    match new_cell<Option<std.sync.Shared<core.SampleBuffer>>>(.Some(sample)) {
+        .Ok(cell) => {
+            if !handle.send_cell([SAMPLE_CELL, cell, slot.to_u64(), rate.to_u64()]) { return .None }
+            handle.free_samples.truncate(count - 1)
+            .Some(core.SampleSlot { raw: slot })
+        }
+        .Err(back) => {
+            match move back {
+                .Some(buffer) => buffer.release(),
+                .None => {},
+            }
+            .None
+        }
+    }
+}
+
+/// Takes a buffer back. Swap out every song that names it first. Voices that play it finish, then
+/// the buffer comes back as garbage and its slot is free again. False when the queue is full.
+pub fn EngineHandle.drop_sample(mut handle: EngineHandle, slot: core.SampleSlot) -> bool needs { Guests } {
+    match new_cell<Option<std.sync.Shared<core.SampleBuffer>>>(.None) {
+        .Ok(cell) => handle.send_cell([SAMPLE_CELL, cell, slot.raw.to_u64(), 0]),
+        .Err(empty) => {
+            match move empty {
+                .Some(buffer) => buffer.release(),
+                .None => {},
+            }
+            false
+        }
+    }
+}
+
+/// Replaces the live input source. The old one comes back as garbage. False when it was dropped.
+pub fn EngineHandle.set_monitor_input(mut handle: EngineHandle, move input: Option<MonitorInput>) -> bool
+    needs { Guests } {
+    match new_cell<Option<MonitorInput>>(move input) {
+        .Ok(cell) => handle.send_cell([INPUT_CELL, cell, 0, 0]),
+        .Err(back) => {
+            match move back {
+                .Some(source) => source.close(),
+                .None => {},
+            }
+            false
+        }
+    }
+}
+
+/// Sets which mixer tracks hear which live input pairs.
+pub fn EngineHandle.set_monitor_routes(mut handle: EngineHandle, routes: core.MonitorRoutes) -> bool
+    needs { Guests } {
+    match new_cell<core.MonitorRoutes>(routes.clone()) {
+        .Ok(cell) => handle.send_cell([ROUTES_CELL, cell, 0, 0]),
+        .Err(_) => false,
+    }
+}
+
+/// Starts or stops printing a track while recording. The old capture comes back as garbage. False
+/// when it was dropped.
+pub fn EngineHandle.set_print_capture(mut handle: EngineHandle, move capture: Option<PrintCapture>) -> bool
+    needs { Guests } {
+    match new_cell<Option<PrintCapture>>(move capture) {
+        .Ok(cell) => handle.send_cell([PRINT_CELL, cell, 0, 0]),
+        .Err(back) => {
+            match move back {
+                .Some(print) => print.close(),
+                .None => {},
+            }
+            false
+        }
+    }
+}
+
+/// Asks for what the processor in `slot` shows. `live` comes back filled through `next_live` after
+/// the next block, so an editor sends the same one round and round. False when it was dropped.
+pub fn EngineHandle.lend_live(mut handle: EngineHandle, slot: u32, move live: plugin.Live) -> bool
+    needs { Guests } {
+    match new_cell<plugin.Live>(move live) {
+        .Ok(cell) => handle.send_cell([LIVE_CELL, cell, slot.to_u64(), 0]),
+        .Err(_) => false,
+    }
+}
+
+/// Live values that came back since the last `collect_garbage`, the oldest first.
+pub fn EngineHandle.next_live(mut handle: EngineHandle) -> Option<LiveValues> {
+    if handle.filled.is_empty() { return .None }
+    .Some(handle.filled.remove(0) ?? return .None)
+}
+
+/// Counts underruns the audio device reported.
+pub fn EngineHandle.add_device_xruns(mut handle: EngineHandle, count: u64) {
+    handle.links.with { links =>
+        let _ = links.device_xruns.fetch_add(count, .Relaxed)
+    }
+}
+
+/// The state after the last callback.
+pub fn EngineHandle.latest_state(mut handle: EngineHandle) -> view core.EngineState from { handle } {
+    if take_words(handle.links, mut handle.reader, mut handle.words) { read_state(handle.words, mut handle.state) }
+    handle.state
+}
+
+/// Frees what the audio thread let go of and returns how many things that was. Also frees delay line
+/// memory it no longer uses and allocates the size it asks for; neither counts. Call it now and then,
+/// a few times a second.
+pub fn EngineHandle.collect_garbage(mut handle: EngineHandle) -> u64 needs { Guests } {
+    service_delays(handle.links, mut handle.feeder)
+    let freed: u64 = 0
+    while handle.links.with({ links => links.garbage.pop() }) is .Some(message) {
+        let (kind, cell, slot) = (message[0], message[1], message[2].to_u32())
+        if kind == LIVE_CELL {
+            if std.hot.try_box_into_inner<plugin.Live>(cell) is .Some(live) {
+                handle.filled.push(LiveValues { slot, live })
+            }
+            continue
+        }
+        let held = free_cell(kind, cell)
+        if held { freed += 1 }
+        // A box of a new buffer comes back empty, one of a buffer taken back comes back full.
+        if held && kind == SAMPLE_CELL { handle.free_samples.push(slot) }
+    }
+    freed
+}
+
+/// Whether a processor put out something that is not a number since the engine started. True once, so
+/// the caller can tell the user.
+pub fn EngineHandle.take_non_finite_warning(mut handle: EngineHandle) -> bool {
+    let seen = handle.links.with { links => links.non_finite_output.load(.Relaxed) }
+    let warn = seen && !handle.non_finite_reported
+    if seen { handle.non_finite_reported = true }
+    warn
+}
