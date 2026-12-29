@@ -35,8 +35,9 @@ pub(super) const PATTERN_ICON_STEPS: [[f32; 4]; 3] = [
 pub(super) const PATTERN_ICON_BAR: f32 = 3.0;
 /// Left part of the caption the type icon takes. The name follows it.
 pub(crate) const CLIP_ICON_ZONE: f32 = 16.0;
-/// Darkest caption strip, so every project color stands out from the grid.
-pub(super) const CAPTION_LIGHTNESS: f32 = 0.40;
+/// Lightness of the darkest and the brightest caption: light enough to stand
+/// out from the grid, dark enough for a pale name to read on wet blood.
+pub(super) const CAPTION_LIGHTNESS: (f32, f32) = (0.30, 0.43);
 /// How far the caption's smear runs past the clip, in caption heights.
 pub(super) const CAPTION_OVERRUN: f32 = 1.3;
 /// Part of a clip's seed that shapes its caption.
