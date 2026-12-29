@@ -1,0 +1,136 @@
+/// MIDI file import and controller link commands.
+namespace control.apply
+
+/// Where an import puts its notes.
+struct ImportInto {
+    channel: Option<core.ChannelId>
+    pattern: Option<core.PatternId>
+    processor: Option<str>
+    replace: bool
+    set_tempo: Option<bool>
+}
+
+priv fn imported_notes(mut model: core.Project, notes: [project.midi.MidiNote]) -> Vec<core.Note> {
+    [
+        core.Note {
+            id: model.allocate_note_id(),
+            start: note.start,
+            length: note.length,
+            key: note.key,
+            velocity: note.velocity.clamp(0.0, 1.0),
+            pan: 0.0,
+            muted: false,
+        }
+        for note in notes
+    ]
+}
+
+/// The notes and tempo of a MIDI file.
+priv fn read_song(path: str) -> project.midi.MidiSong needs { std.sys.Fs } fails { control.ControlError } {
+    project.midi.load_midi(path) catch {
+        project.midi.MidiFileError { path: file, source } => {
+            fail control.outside.of_midi(project.midi.MidiFileError { path: file.clone(), source })
+        }
+        project.ProjectError.Io { path: file, source } => {
+            fail control.outside.of_project(.Io { path: file.clone(), source: source.clone() })
+        }
+        _ => fail .Invalid(.MidiPath(path.clone()))
+    }
+}
+
+fn import_midi(mut model: core.Project, path: str, into: ImportInto) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    if !is_absolute(path) { fail .MidiPath(path.clone()) }
+    if into.channel is .Some(id) {
+        let .Some(channel) = model.channel(id) else { fail .ChannelNotFound(id) }
+        if channel.kind is .AudioClip { .. } { fail control.Invalid.NoPianoRoll }
+    }
+    if into.pattern is .Some(pattern) { check_pattern(model, pattern)? }
+    let song = read_song(path)?
+    let edits: Vec<core.Edit> = []
+    let pattern = if into.pattern is .Some(pattern) {
+        pattern
+    } else {
+        let id = model.allocate_pattern_id()
+        let made = core.Pattern.numbered(id, model.patterns.len() + 1)
+        made.name = file_stem(path)
+        edits.push(.AddPattern { pattern: made, index: model.patterns.len() })
+        id
+    }
+    let channels: Vec<core.ChannelId> = []
+    let added = 0u64
+    if into.channel is .Some(channel) {
+        if into.replace { clear_lane(model, pattern, channel, mut edits) }
+        let merged: Vec<project.midi.MidiNote> = []
+        for part in song.parts { for note in part.notes { merged.push(note) } }
+        merged.sort_by_key { note => (note.start, note.key) }
+        let notes = imported_notes(mut model, merged)
+        added = notes.len()
+        edits.push(.AddNotes { pattern, channel, notes })
+        channels.push(channel)
+    } else {
+        let processor = if into.processor is .Some(id) { id.clone() } else { control.DEFAULT_MIDI_INSTRUMENT }
+        for part in song.parts {
+            let id = model.allocate_channel_id()
+            edits.push(.AddChannel {
+                channel: core.Channel.instrument(id, part.name, plugin.ProcessorConfig.new(processor)),
+                index: model.channels.len() + channels.len(),
+            })
+            let notes = imported_notes(mut model, part.notes)
+            added += notes.len()
+            edits.push(.AddNotes { pattern, channel: id, notes })
+            channels.push(id)
+        }
+    }
+    let tempo_bpm = model.tempo.raw
+    if into.set_tempo ?? into.channel.is_none() {
+        let tempo = song.tempo().clamped()
+        tempo_bpm = tempo.raw
+        edits.push(.SetTempo { tempo })
+        if song.time_signature is .Some(signature) && signature.is_valid() {
+            edits.push(.SetTimeSignature { signature })
+        }
+    }
+    Built { edits, response: .MidiImported { pattern, channels, notes: added, tempo_bpm } }
+}
+
+/// Removes the notes that a channel has in a pattern.
+priv fn clear_lane(model: core.Project, pattern: core.PatternId, channel: core.ChannelId, mut edits: Vec<core.Edit>) {
+    let .Some(found) = model.pattern(pattern) else { return }
+    let .Some(lane) = found.lane(channel) else { return }
+    if lane.notes.is_empty() { return }
+    edits.push(.RemoveNotes { pattern, channel, ids: [note.id for note in lane.notes] })
+}
+
+priv fn check_control(cc: u8, midi_channel: Option<u8>) fails { control.Invalid } {
+    if cc > core.MIDI_DATA_MAX { fail .ControllerNumber(cc) }
+    if midi_channel is .Some(channel) && channel >= core.MIDI_CHANNELS { fail .MidiChannel(channel) }
+}
+
+fn link_knob(model: core.Project, link: core.ControllerLink) -> Built fails { control.Invalid, core.EditError } {
+    check_control(link.cc, link.midi_channel)?
+    if !link.is_valid() { fail .ControllerLinkSettings }
+    match link.target {
+        .Value(target) => check_target(model, target)?,
+        .Action(.MixerSend { track, to }) => {
+            check_mixer_track(model, track)?
+            check_mixer_track(model, to)?
+        }
+        .Action(.Transport(_)) => {}
+    }
+    Built.one(.SetControllerLinks { links: core.with_link(model.controller_links, link) })
+}
+
+fn unlink_knob(model: core.Project, cc: u8, midi_channel: Option<u8>, source: core.LinkSource) -> Built
+    fails { control.Invalid } {
+    check_control(cc, midi_channel)?
+    let links = [
+        link for link in model.controller_links
+        if link.source != source || link.cc != cc || link.midi_channel != midi_channel
+    ]
+    if links.len() == model.controller_links.len() {
+        let channel = if midi_channel is .Some(channel) { "on channel $channel" } else { "on every channel" }
+        fail .NoControllerLink { cc, channel }
+    }
+    Built.one(.SetControllerLinks { links })
+}

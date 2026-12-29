@@ -39,15 +39,25 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. What instances share is in [porting.md](porting.md#what-instances-share) |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
-| `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `rich_responses_round_trip` waits for `apply` (D3) and the snapshot (D4). `control` has no capabilities, so conversions to types of `engine.export` and `analysis` belong to D4 |
+| `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `rich_responses_round_trip` waits for the snapshot (D4). `control` has no capabilities, so conversions to types of `engine.export` and `analysis` belong to D4 |
+| `apply` of `crates/control`, with the cutting of slices that `chop` shares | `daw/control/apply` | Done. The tests compare whole projects where Rust compared snapshots, which are D4 |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
+| `crates/editors/src/shared`, `playlist`, `piano_roll` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits). `pitch_editor`, `audio_editor` and `automation` are open |
 | `crates/hosting` | `daw/hosting` | Done. `daw/engine/hosted` plays its processors in the engine. `tests/export_render.rs` is `daw/project/hosted/real_plugin_tests.blood` |
 | `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. |
 | `crates/engine/src/driver` | `daw/engine/driver`, the layer for hosted plugins in `daw/engine/hosted` | Done. Only the output of a Mac played for real. Inputs, MIDI and lost devices ran on made-up devices |
 | `crates/engine/src/export` | `daw/engine/export` | Done for a compiled song. Compiling a project for it belongs to C3 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
+
+### What changed in control
+
+| Rust | Blood |
+|---|---|
+| `apply` and `apply_batch`, each with a second form that takes `AudioProbes` | one form with a `Files` argument, which holds the packs folder and what was read ahead |
+| Filament's analyses in a cache inside `studio_plugin` | the app keeps the analyses, and `Files.analyzed` names the files that are known to work |
+| `chop`'s cutting of slices | `cut_file` and `cut_buffer` in `daw/control/apply`, because `chop` depends on `apply` |
 
 ### What changed in core
 
@@ -251,15 +261,15 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 |---|---|---:|---:|---|
 | D1, done, with the first panels in `daw/app` | `state` | 7,977 | 55 | C3 |
 | D2, done | `control`: command, view, model, protocol, error, library, hints | 6,900 | 20 | C3, C4 |
-| D3 | `control`: apply | 8,445 | 53 | D2 |
+| D3, done | `control`: apply | 8,445 | 53 | D2 |
 | D4 | `control`: session, render, chop, query, catalog | 8,500 | 73 | D2 |
 
 ### Wave E: views and tools
 
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
-| E1 | `editors/shared` | 11,542 | 70 | B17, D1 |
-| E2 | `editors`: playlist, pitch_editor, piano_roll, audio_editor, automation | 11,200 | 81 | E1 |
+| E1, done | `editors/shared` | 11,542 | 70 | B17, D1 |
+| E2, playlist and piano_roll done | `editors`: playlist, pitch_editor, piano_roll, audio_editor, automation | 11,200 | 81 | E1 |
 | E3 | `panels/param_editor` | 12,255 | 42 | B17, D1, A4 |
 | E4 | `panels/channel_rack`, `mixer` | 10,528 | 60 | B17, D1 |
 | E5 | `panels`: browser, toolbar, controllers, performance, presets, dialogs | 9,600 | 36 | B17, D1 |

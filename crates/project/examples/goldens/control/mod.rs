@@ -2,6 +2,7 @@
 
 mod errors;
 mod schemas;
+mod scripts;
 mod wire;
 
 use std::error::Error;
@@ -14,5 +15,6 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
     schemas::write(folder)?;
     wire::write(folder)?;
     errors::write(folder)?;
+    scripts::write(folder)?;
     Ok(())
 }
