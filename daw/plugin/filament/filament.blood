@@ -1,0 +1,159 @@
+/// The Filament processor.
+namespace plugin.filament
+
+pub struct Filament {
+    priv rate: f64
+    priv tempo: f64 = 0.0
+    priv values: Vec<f64>
+    /// The sources in value order: the generated ones, then the file, which is the first generated one
+    /// again without a file.
+    priv maps: Vec<PartialMap>
+    priv shop: Workshop
+    priv voices: Vec<Voice>
+    priv age: u64 = 0
+    /// Pitch bend of each MIDI channel, in semitones.
+    priv bends: [f64; 16] = [0.0; 16]
+    priv last_key: Option<f64> = .None
+    /// Phases of the LFOs that do not restart with each note.
+    priv free_lfo: [f64; 2] = [0.0; 2]
+}
+
+/// Filament with the sound of its file, `.None` when it has none or it cannot be read. The File
+/// source then plays the first generated one. The state blob keeps naming the file, so a project
+/// survives a missing one.
+pub fn new(move file: Option<PartialMap>) -> Filament {
+    let maps = [generated(index) for index in 0..GENERATED]
+    match move file {
+        .Some(map) => maps.push(move map),
+        .None => maps.push(generated(0)),
+    }
+    let shop = Workshop.new(kit.DEFAULT_RATE)
+    let voices = [Voice.new(shop.synth.hop()) for _ in 0..VOICES]
+    Filament { rate: kit.DEFAULT_RATE, values: kit.defaults(SPECS), maps, shop, voices }
+}
+
+/// The bend a note on `channel` hears: the master channel's, plus its own when it plays on another, as
+/// MPE does.
+priv fn Filament.bend(p: Filament, channel: u8) -> f64 {
+    let master = p.bends[MASTER_CHANNEL]
+    let own = channel.to_u64()
+    if own == MASTER_CHANNEL || own >= MIDI_CHANNELS { master } else { master + p.bends[own] }
+}
+
+/// Straight up to the knee, then bent so it never passes 1.
+@inline(always)
+priv fn soft_limit(sample: f32) -> f32 {
+    let level = sample.abs().to_f64()
+    let limited = if level <= LIMIT_KNEE { level.to_f32() } else {
+        let room = 1.0 - LIMIT_KNEE
+        let over = (level - LIMIT_KNEE) / room
+        (LIMIT_KNEE + room * over / (1.0 + over)).to_f32()
+    }
+    if limited < std.f32.MIN_POSITIVE { 0.0 } else { limited.copysign(sample) }
+}
+
+/// The voice for a new note: an idle one, else the oldest released one, else the oldest.
+priv fn Filament.free_voice(p: Filament) -> u64 {
+    let limit = std.num.clamp(p.values[POLYPHONY].to_u64(), 1, VOICES)
+    let best = 0
+    for i in 1..limit {
+        let (a, b) = (p.voices[i].amp, p.voices[best].amp)
+        let sooner = if a.active() != b.active() { !a.active() } else if a.released() != b.released() {
+            a.released()
+        } else {
+            p.voices[i].age < p.voices[best].age
+        }
+        if sooner { best = i }
+    }
+    best
+}
+
+priv fn Filament.note_on(mut p: Filament, note: plugin.NoteEvent) {
+    let patch = Patch.new(p.values, p.rate, p.tempo)
+    let voice = p.free_voice()
+    p.age = p.age.saturating_add(1)
+    let key = note.pitch()
+    let start = Start {
+        note,
+        age: p.age,
+        glide: if p.last_key is .Some(last) { (last - key) / SEMITONES } else { 0.0 },
+        glide_frames: p.values[GLIDE] * 0.001 * p.rate,
+        free_lfo: p.free_lfo,
+    }
+    p.last_key = .Some(key)
+    let bend = p.bend(note.channel)
+    p.voices[voice].start(start, patch, p.maps[patch.source], bend, mut p.shop)
+}
+
+/// Releases the voices of the note that `end` ends, or every voice.
+priv fn Filament.note_off(mut p: Filament, end: Option<plugin.NoteEvent>) {
+    for i in 0..p.voices.len() {
+        if end is .Some(off) && !(p.voices[i].note is .Some(start) && start.is_ended_by(off)) { continue }
+        p.voices[i].amp.release()
+    }
+}
+
+impl kit.Segmented for Filament {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.note_on(note),
+            .NoteOff(note) => p.note_off(.Some(note)),
+            .AllNotesOff => p.note_off(.None),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(event) => {
+                for i in 0..p.voices.len() {
+                    if p.voices[i].note is .Some(note) && event.is_for(note) { p.voices[i].expression.apply(event) }
+                }
+            }
+            .PitchBend { channel, value } => {
+                let own = channel.to_u64()
+                if own < MIDI_CHANNELS { p.bends[own] = kit.bend_semitones(value) }
+            }
+        }
+    }
+
+    fn render(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let patch = Patch.new(p.values, p.rate, p.tempo)
+        for i in 0..LFOS { p.free_lfo[i] = (p.free_lfo[i] + patch.lfos[i].step * block.frames.to_f64()).fract() }
+        for i in 0..p.voices.len() {
+            let note = p.voices[i].note ?? continue
+            let bend = p.bend(note.channel)
+            p.voices[i].render(patch, p.maps[patch.source], bend, mut p.shop, mut left, mut right)
+        }
+        let level = p.values[LEVEL].to_f32()
+        for i in 0..left.len() { left[i] = soft_limit(left[i] * level) }
+        for i in 0..right.len() { right[i] = soft_limit(right[i] * level) }
+    }
+}
+
+impl plugin.Processor for Filament {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        let rate = std.num.max(setup.sample_rate, 1).to_f64()
+        if rate == p.rate { return }
+        p.rate = rate
+        let noise = p.shop.noise
+        p.shop = Workshop.new(rate)
+        p.shop.noise = noise
+        p.voices = [Voice.new(p.shop.synth.hop()) for _ in 0..VOICES]
+    }
+
+    fn reset(mut p: Self) {
+        for i in 0..p.voices.len() {
+            p.voices[i].note = .None
+            p.voices[i].amp = kit.Envelope.new()
+        }
+        p.bends = [0.0; 16]
+        p.last_key = .None
+        p.free_lfo = [0.0; 2]
+        p.shop.noise = kit.Noise.new()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        p.tempo = block.transport.tempo
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) { kit.set(SPECS, mut p.values, id, value) }
+}

@@ -1,0 +1,136 @@
+/// Tests of Floorline.
+namespace plugin.floorline
+
+const SECOND: u64 = 48_000
+/// Measurements skip the first half second, past the filters' settling.
+const SETTLED: u64 = 24_000
+
+priv fn rig(saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Floorline>> {
+    testkit.Rig.with_state(new(), params(), saved)
+}
+
+/// The left output of a fresh rig with `saved`.
+priv fn played(saved: [(u32, f64)], input: [f32]) -> Vec<f32> {
+    let fresh = rig(saved)
+    fresh.mono(input)
+}
+
+/// `a` minus `b`, up to the end of the shorter one.
+priv fn difference(a: [f32], b: [f32]) -> Vec<f32> { [a[i] - b[i] for i in 0..std.num.min(a.len(), b.len())] }
+
+/// How far `output` nulls against `reference` once settled, in dB.
+priv fn null_db(output: [f32], reference: [f32]) -> f32 {
+    testkit.gain_db(reference[SETTLED..], difference(output, reference)[SETTLED..])
+}
+
+test "a tone well under the split nulls against the undriven path" {
+    // 40 Hz is two and a half octaves under a 230 Hz split, where the LR4
+    // high-pass leaks about -60 dB into the shaper.
+    let input = testkit.sine(40.0, 0.5, SECOND)
+    let reference = played([(SPLIT, 230.0), (SHAPE, HARD.to_f64()), (DRIVE, 0.0)], input)
+    let output = played([(SPLIT, 230.0), (SHAPE, HARD.to_f64()), (DRIVE, 18.0)], input)
+    assert null_db(output, reference) < -30.0
+    assert testkit.gain_db(input[SETTLED..], output[SETTLED..]).abs() < 0.2
+}
+
+test "the upper band gains harmonics" {
+    let input = testkit.sine(1000.0, 0.5, SECOND)
+    let output = played([(DRIVE, 24.0)], input)
+    let fundamental = testkit.tone_power(output[SETTLED..], 1000.0)
+    assert testkit.tone_power(output[SETTLED..], 3000.0) > fundamental * 1.0e-2
+    assert testkit.tone_power(input[SETTLED..], 3000.0) < fundamental * 1.0e-8
+}
+
+test "every shape adds harmonics and stays bounded" {
+    let input = testkit.sine(500.0, 0.5, SECOND)
+    for kind in [SOFT, HARD, FOLD, ASYM, TUBE, BITTY] {
+        let output = played([(SHAPE, kind.to_f64()), (DRIVE, 30.0)], input)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < 2.0
+        let second = testkit.tone_power(output[SETTLED..], 1000.0)
+        assert second + testkit.tone_power(output[SETTLED..], 1500.0) > 1.0e-4
+    }
+}
+
+test "the sub is summed to mono" {
+    // A pure side signal under the split cancels in a mono sub.
+    let left = testkit.sine(45.0, 0.5, SECOND)
+    let right = [-sample for sample in left]
+    let input = plugin.Stereo { left, right }
+    // Undriven, with the split well above the tone, so the high band leaks
+    // next to nothing.
+    let mono = rig([(SPLIT, 200.0), (DRIVE, 0.0)])
+    let out = mono.run(input, [])
+    assert testkit.rms(out.left[SETTLED..]) < 0.01
+    assert testkit.rms(difference(out.left, out.right)[SETTLED..]) < 0.02
+    let wide = rig([(SPLIT, 200.0), (DRIVE, 0.0), (MONO_SUB, 0.0)])
+    assert testkit.rms(wide.run(input, []).left[SETTLED..]) > 0.3
+}
+
+test "zero width folds the upper band to mono" {
+    let left = testkit.sine(1000.0, 0.5, SECOND)
+    let right = testkit.sine(1500.0, 0.5, SECOND)
+    let input = plugin.Stereo { left, right }
+    let folded = rig([(WIDTH, 0.0)])
+    let out = folded.run(input, [])
+    assert testkit.peak(difference(out.left, out.right)) < 1.0e-5
+    let open = rig([])
+    let apart = open.run(input, [])
+    assert testkit.rms(difference(apart.left, apart.right)[SETTLED..]) > 0.1
+}
+
+test "zero mix and no oversampling sum flat" {
+    // With the shaper blended out the bands add back to an allpass: noise
+    // keeps its level.
+    let input = testkit.noise(0.5, SECOND, 4)
+    let output = played([(MIX, 0.0), (OVERSAMPLING, 0.0)], input)
+    assert testkit.gain_db(input[SETTLED..], output[SETTLED..]).abs() < 0.3
+}
+
+test "latency follows the oversampling and lines the bands up" {
+    assert rig([(OVERSAMPLING, 0.0)]).latency() == 0
+    // Kept under the halfband filters' roll-off near Nyquist.
+    let input = testkit.sweep(150.0, 12_000.0, 0.1, SECOND)
+    let reference = played([(OVERSAMPLING, 0.0), (DRIVE, 0.0)], input)
+    for choice in [1.0f64, 2.0] {
+        let over = rig([(OVERSAMPLING, choice), (DRIVE, 0.0)])
+        let latency = over.latency().to_u64()
+        assert latency > 0
+        // Small signals pass the tanh almost linearly, so the oversampled
+        // path is the plain one shifted by its latency.
+        let output = over.mono(input)
+        assert null_db(output[latency..], reference[..SECOND - latency]) < -30.0
+    }
+}
+
+test "silence after a burst stays clean" {
+    let burst = testkit.noise(0.8, SECOND / 4, 3)
+    let input = [if i < burst.len() { burst[i] } else { 0.0 } for i in 0..burst.len() + SECOND * 4]
+    for kind in [SOFT, ASYM, TUBE, BITTY] {
+        let driven = rig([(SHAPE, kind.to_f64()), (BIAS, 0.7), (DRIVE, 36.0)])
+        let out = driven.run(plugin.Stereo { left: input, right: input }, [])
+        assert testkit.has_no_subnormals(out.left)
+        assert testkit.has_no_subnormals(out.right)
+        assert testkit.peak(out.left[out.left.len() - SECOND..]) < 1.0e-6
+    }
+}
+
+/// Power at 3 kHz of a hard clipped 9 kHz tone. Its fifth harmonic is 45 kHz and folds down there.
+priv fn aliased(choice: f64) -> f64 {
+    let input = testkit.sine(9000.0, 0.5, SECOND)
+    let output = played([(SHAPE, HARD.to_f64()), (DRIVE, 24.0), (OVERSAMPLING, choice)], input)
+    testkit.tone_power(output[SETTLED..], 3000.0)
+}
+
+test "oversampling cuts aliasing" { assert aliased(2.0) < aliased(0.0) * 0.1 }
+
+/// The worked example in the `set_peak_controller` docs: controllers drive
+/// knob positions, so a peak controller base of 0.667 rests Output at 0 dB
+/// and a volume of -0.25 dips it to -9 dB at full level.
+test "peak controller knob positions map onto the output range" {
+    let all = params()
+    let output = all[OUTPUT.to_u64()].clone()
+    assert output.id.raw == OUTPUT
+    assert output.from_normalized(0.667).abs() < 0.05
+    assert (output.from_normalized(0.667 - 0.25) + 9.0).abs() < 0.05
+}

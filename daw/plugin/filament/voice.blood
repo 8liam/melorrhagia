@@ -1,0 +1,475 @@
+/// One Filament voice: where it is in the source, its envelopes and LFOs, and the partials of its
+/// next synthesis frame. A frame is worked out every hop from the voice's own start, so notes begin
+/// on their exact sample.
+namespace plugin.filament
+
+/// What the voices share while they render, one entry per partial in each list.
+struct Workshop {
+    synth: Synth
+    noise: kit.Noise = kit.Noise.new()
+    priv pitch: Vec<f32>
+    priv amp: Vec<f32>
+    /// The partials that sound: their slots and steps. Their levels and phases are in `partials`.
+    priv slots: Vec<u32>
+    priv step: Vec<f32>
+    /// Cycles each moves in a hop.
+    priv moved: Vec<f32>
+    /// The partials of one unison copy.
+    priv partials: Partials
+}
+
+/// The workshop for `rate`. Allocates.
+fn Workshop.new(rate: f64) -> Workshop {
+    Workshop {
+        synth: .new(rate),
+        pitch: Vec.filled(MAX_PARTIALS, 0.0),
+        amp: Vec.filled(MAX_PARTIALS, 0.0),
+        slots: Vec.filled(MAX_PARTIALS, 0),
+        step: Vec.filled(MAX_PARTIALS, 0.0),
+        moved: Vec.filled(MAX_PARTIALS, 0.0),
+        partials: Partials {
+            step: Vec.filled(MAX_PARTIALS, 0.0),
+            amp: Vec.filled(MAX_PARTIALS, 0.0),
+            phase: Vec.filled(MAX_PARTIALS, 0.0),
+        },
+    }
+}
+
+/// The buffers a voice keeps from one frame to the next.
+struct Buffers {
+    /// Phase of every partial of every unison copy, in cycles.
+    phase: Vec<f32>
+    /// Step of each partial at the last frame, in cycles per sample.
+    step: Vec<f32>
+    /// Pitch each slot last sounded at, for levels that outlive it.
+    pitch: Vec<f32>
+    /// Smeared level of each partial and noise band.
+    level: Vec<f32>
+    bands: [f32; 73] = [0.0; 73]
+    ready_left: Vec<f32>
+    ready_right: Vec<f32>
+    overlap_left: Vec<f32>
+    overlap_right: Vec<f32>
+}
+
+/// Values that change with every note.
+@derive(Copy)
+struct Playing {
+    velocity: f64 = 0.0
+    random: f64 = 0.0
+    env2: kit.Envelope = kit.Envelope.new()
+    env2_level: f64 = 0.0
+    lfo_phase: [f64; 2] = [0.0; 2]
+    lfo_held: [f64; 2] = [0.0; 2]
+    /// Seconds of the source played past the scan position.
+    travel: f64 = 0.0
+    ripple: f64 = 0.0
+    /// Octaves left to glide, and their change per hop.
+    glide: f64 = 0.0
+    glide_step: f64 = 0.0
+    noise_frame: u64 = 0
+}
+
+struct Voice {
+    note: Option<plugin.NoteEvent> = .None
+    amp: kit.Envelope = kit.Envelope.new()
+    age: u64 = 0
+    /// The note's own bend, pressure and timbre.
+    expression: kit.VoiceExpression = kit.VoiceExpression.new()
+    priv playing: Playing = Playing {}
+    /// Frames of `ready` already played. The hop once it is used up.
+    priv cursor: u64
+    priv buffers: Buffers
+}
+
+/// How a note starts.
+@derive(Copy)
+struct Start {
+    note: plugin.NoteEvent
+    age: u64
+    /// Octaves from the new key to the last one, and the frames to cross them.
+    glide: f64
+    glide_frames: f64
+    /// Phases of the LFOs that run on through notes.
+    free_lfo: [f64; 2]
+}
+
+/// An LFO at `phase`; `held` is the value of the random shape.
+fn LfoPatch.at(lfo: LfoPatch, phase: f64, held: f64) -> f64 {
+    match lfo.shape {
+        LFO_SINE => (phase * std.f64.TAU).sin(),
+        LFO_TRIANGLE => 1.0 - 4.0 * ((phase + 0.25).fract() - 0.5).abs(),
+        LFO_SAW => 2.0 * phase - 1.0,
+        LFO_SQUARE => if phase < 0.5 { 1.0 } else { -1.0 },
+        _ => held,
+    }
+}
+
+/// Equal-power gains of a -1 to 1 pan, 1 in the middle.
+priv fn pan_gains(pan: f64, level: f64) -> (f32, f32) {
+    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * (std.f64.PI / 4.0)
+    let (sin, cos) = angle.sin_cos()
+    ((cos * ROOT_TWO * level).to_f32(), (sin * ROOT_TWO * level).to_f32())
+}
+
+/// Frames a voice of `hop` renders at a time. Allocates.
+fn Voice.new(hop: u64) -> Voice {
+    Voice {
+        cursor: hop,
+        buffers: Buffers {
+            phase: Vec.filled(MAX_PARTIALS * MAX_UNISON, 0.0),
+            step: Vec.filled(MAX_PARTIALS, 0.0),
+            pitch: Vec.filled(MAX_PARTIALS, 0.0),
+            level: Vec.filled(MAX_PARTIALS, 0.0),
+            ready_left: Vec.filled(hop, 0.0),
+            ready_right: Vec.filled(hop, 0.0),
+            overlap_left: Vec.filled(hop, 0.0),
+            overlap_right: Vec.filled(hop, 0.0),
+        },
+    }
+}
+
+/// Starts a note. `bend` is the pitch bend of its channel, in semitones.
+fn Voice.start(mut v: Voice, start: Start, patch: Patch, map: PartialMap, bend: f64, mut shop: Workshop) {
+    v.note = .Some(start.note)
+    v.age = start.age
+    v.expression = kit.VoiceExpression.new()
+    v.amp = kit.Envelope.new()
+    v.amp.trigger()
+    let hop = shop.synth.hop()
+    let playing = Playing { velocity: start.note.velocity.clamp(0.0, 1.0).to_f64(), random: shop.noise.next() }
+    playing.env2.trigger()
+    for index in 0..LFOS { playing.lfo_phase[index] = if patch.lfos[index].retrigger { 0.0 } else { start.free_lfo[index] } }
+    for index in 0..LFOS { playing.lfo_held[index] = shop.noise.next() }
+    playing.glide = if start.glide_frames > 0.0 { start.glide } else { 0.0 }
+    playing.glide_step = start.glide * hop.to_f64() / start.glide_frames.max(1.0)
+    playing.noise_frame = ((shop.noise.next() * 0.5 + 0.5) * shop.synth.noise_count.to_f64()).to_u64()
+    v.playing = playing
+    // The first copy keeps its partials near a sine start; the others are scattered, or they would all
+    // begin as one loud copy.
+    for index in 0..v.buffers.phase.len() {
+        let spread = if index < MAX_PARTIALS { patch.phase_random } else { 1.0 }
+        v.buffers.phase[index] = (0.5 * shop.noise.next() * spread).to_f32() - 0.25
+    }
+    std.slice.fill(mut v.buffers.overlap_left, 0.0)
+    std.slice.fill(mut v.buffers.overlap_right, 0.0)
+    v.cursor = 0
+    // The frame centred on the first sample, then the one a hop later: between them they make the
+    // first hop.
+    v.frame(patch, map, bend, true, mut shop)
+    v.advance(patch, hop, mut shop.noise)
+    v.frame(patch, map, bend, false, mut shop)
+}
+
+/// Adds the voice to the outputs.
+fn Voice.render(
+    mut v: Voice,
+    patch: Patch,
+    map: PartialMap,
+    bend: f64,
+    mut shop: Workshop,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let hop = shop.synth.hop()
+    let level = 1.0 - patch.velocity * (1.0 - v.playing.velocity)
+    let done = 0
+    while done < left.len() {
+        if v.cursor == hop {
+            v.advance(patch, hop, mut shop.noise)
+            v.frame(patch, map, bend, false, mut shop)
+            v.cursor = 0
+        }
+        let count = std.num.min(hop - v.cursor, left.len() - done)
+        let from_left = v.buffers.ready_left[v.cursor..v.cursor + count]
+        let from_right = v.buffers.ready_right[v.cursor..v.cursor + count]
+        let (amp, expression) = (v.amp, v.expression)
+        for i in 0..count {
+            let gain = (amp.next(patch.amp) * level * expression.next_gain()).to_f32() * VOICE_GAIN
+            left[done + i] += from_left[i] * gain
+            right[done + i] += from_right[i] * gain
+        }
+        v.amp = amp
+        v.expression = expression
+        v.cursor += count
+        done += count
+        if !v.amp.active() {
+            v.note = .None
+            return
+        }
+    }
+}
+
+/// Moves the envelopes, LFOs, scan and glide on by a hop.
+priv fn Voice.advance(mut v: Voice, patch: Patch, hop: u64, mut noise: kit.Noise) {
+    if v.amp.released() { v.playing.env2.release() }
+    let (env2, level) = (v.playing.env2, v.playing.env2_level)
+    for _ in 0..hop { level = env2.next(patch.env2) }
+    v.playing.env2 = env2
+    v.playing.env2_level = level
+    for index in 0..LFOS {
+        let next = v.playing.lfo_phase[index] + patch.lfos[index].step * hop.to_f64()
+        if next >= 1.0 { v.playing.lfo_held[index] = noise.next() }
+        v.playing.lfo_phase[index] = next.fract()
+    }
+    let seconds = hop.to_f64() / patch.rate
+    v.playing.travel += patch.speed * seconds
+    v.playing.ripple = (v.playing.ripple + patch.ripple_rate * seconds).rem_euclid(1.0)
+    let arrived = v.playing.glide.abs() <= v.playing.glide_step.abs()
+    v.playing.glide = if arrived { 0.0 } else { v.playing.glide - v.playing.glide_step }
+    v.playing.noise_frame += 1
+}
+
+/// The sum the matrix sends to each destination.
+priv fn Playing.modulation(playing: Playing, patch: Patch, key: f64) -> [f64; 14] {
+    // In the order of `MOD_SOURCES`.
+    let sources: [f64; 7] = [
+        0.0,
+        playing.env2_level,
+        patch.lfos[0].at(playing.lfo_phase[0], playing.lfo_held[0]),
+        patch.lfos[1].at(playing.lfo_phase[1], playing.lfo_held[1]),
+        playing.velocity,
+        ((key - KEY_PIVOT) / KEY_SPAN).clamp(-1.0, 1.0),
+        playing.random,
+    ]
+    let sums: [f64; 14] = [0.0; 14]
+    for row in 0..MOD_SLOTS {
+        let route = patch.routes[row]
+        if route.dest < sums.len() && route.source < sources.len() {
+            sums[route.dest] += sources[route.source] * route.amount
+        }
+    }
+    sums
+}
+
+/// Where the source is read, 0 to 1, `shift` past the scan position.
+priv fn Playing.position(playing: Playing, patch: Patch, map: PartialMap, shift: f64) -> f64 {
+    let at = (patch.scan + shift).clamp(0.0, 1.0) + playing.travel / map.seconds
+    match patch.scan_mode {
+        SCAN_ONCE => at.clamp(0.0, 1.0),
+        SCAN_PING_PONG => 1.0 - (at.rem_euclid(2.0) - 1.0).abs(),
+        // The very end still plays the end, not the start.
+        _ => if at >= 0.0 && at <= 1.0 { at } else { at.rem_euclid(1.0) },
+    }
+}
+
+/// How the copies of one frame are laid out.
+@derive(Copy)
+struct Spread {
+    /// Cents.
+    detune: f64
+    amp: f64
+    pan: f64
+}
+
+priv fn octaves(semitones: f64) -> f64 { semitones / SEMITONES }
+
+/// Works out the spectrum for the voice's present, and finishes a hop.
+priv fn Voice.frame(mut v: Voice, patch: Patch, map: PartialMap, bend: f64, first: bool, mut shop: Workshop) {
+    let note = v.note ?? return
+    let key = note.pitch()
+    let mods = v.playing.modulation(patch, key)
+    let semitones = key - A4_KEY + bend + v.expression.bend() + mods[DEST_PITCH] * MOD_PITCH_SEMITONES
+    let pitch = octaves(semitones) + patch.transpose + v.playing.glide + A4_OCTAVES
+    let cutoff = patch.cutoff
+        + patch.key_track * octaves(key - KEY_PIVOT)
+        + patch.filter_env * v.playing.env2_level
+        + octaves(mods[DEST_CUTOFF] * MOD_CUTOFF_SEMITONES + v.expression.brightness())
+    let noise = (patch.noise + mods[DEST_NOISE]).clamp(-1.0, 1.0).to_f32()
+    let blur = patch.blur_ms + mods[DEST_BLUR] * MOD_BLUR_MS
+    let hop = shop.synth.hop()
+    let retune = if patch.root is .Some(root) { map.root.to_f64() - root } else { 0.0 }
+    let settings = FramePatch {
+        position: v.playing.position(patch, map, mods[DEST_SCAN]).to_f32(),
+        base: (pitch + retune).to_f32(),
+        formant_shift: (patch.formant_shift + octaves(mods[DEST_FORMANT] * MOD_PITCH_SEMITONES)).to_f32(),
+        stretch: (1.0 + MAX_STRETCH * (patch.stretch + mods[DEST_STRETCH]).clamp(-1.0, 1.0)).to_f32(),
+        partials: (1.0 - noise).min(1.0),
+        noise: (1.0 + noise).min(1.0),
+        follow_levels: if first || blur <= 0.0 { 1.0 } else {
+            (1.0 - (-(hop.to_f64()) / (blur * 0.001 * patch.rate)).exp()).to_f32()
+        },
+        cutoff: cutoff.to_f32(),
+        shape_amount: (patch.shape_amount + mods[DEST_SHAPE]).clamp(0.0, 1.0).to_f32(),
+        ripple_depth: (patch.ripple_depth + mods[DEST_RIPPLE_DEPTH]).clamp(0.0, 1.0).to_f32(),
+        ripple_phase: (patch.ripple_offset + v.playing.ripple + mods[DEST_RIPPLE_OFFSET]).to_f32(),
+    }
+    let spread = Spread {
+        detune: (patch.detune + mods[DEST_DETUNE] * MOD_DETUNE_CENTS).max(0.0),
+        amp: (1.0 + mods[DEST_AMP]).max(0.0),
+        pan: patch.pan + mods[DEST_PAN],
+    }
+    shop.synth.clear()
+    v.read_partials(patch, settings, map, first, mut shop)
+    v.lay_copies(patch, spread, first, mut shop)
+    if map.noisy {
+        let (left, right) = pan_gains(spread.pan, spread.amp)
+        // Half the loop apart, the channels have nothing in common.
+        let apart = shop.synth.noise_count / 2
+        shop.synth.add_noise(0, v.playing.noise_frame, v.buffers.bands, left)
+        shop.synth.add_noise(1, v.playing.noise_frame + apart, v.buffers.bands, right)
+    }
+    shop.synth.finish(0, mut v.buffers.ready_left, mut v.buffers.overlap_left)
+    shop.synth.finish(1, mut v.buffers.ready_right, mut v.buffers.overlap_right)
+}
+
+/// Reads the source and runs the spectral tools, leaving the partials that sound at the front of the
+/// workshop's lists.
+priv fn Voice.read_partials(
+    mut v: Voice,
+    patch: Patch,
+    settings: FramePatch,
+    map: PartialMap,
+    first: bool,
+    mut shop: Workshop,
+) {
+    let slots = map.slots
+    let reading = map.read(settings.position, mut shop.pitch[0..slots], mut shop.amp[0..slots])
+    // A silent slot has no pitch of its own: what still rings there keeps the last one.
+    hold_pitches(mut shop.pitch[0..slots], shop.amp[0..slots], mut v.buffers.pitch[0..slots], first)
+    let base = settings.base + reading.drift * patch.follow
+    shape_partials(mut shop.pitch[0..slots], mut shop.amp[0..slots], patch, settings, reading, map.root, base)
+    let share = settings.follow_levels
+    let count = 0
+    for slot in 0..slots {
+        let held = v.buffers.level[slot]
+        let level = held + (shop.amp[slot] - held) * share
+        if level < FLUSH { level = 0.0 }
+        v.buffers.level[slot] = level
+        if level > SILENT && shop.pitch[slot] < MAX_STEP {
+            shop.slots[count] = slot.to_u32()
+            shop.step[count] = shop.pitch[slot]
+            shop.partials.amp[count] = level
+            count += 1
+        }
+    }
+    shop.partials.count = count
+    if map.noisy {
+        // Noise moves with the key as the partials' formants do.
+        let shift = settings.formant_shift + (base - map.root - reading.drift) * (1.0 - patch.formant_keep)
+        let bands = settings.noise_bands(patch, reading.noise, shift)
+        for i in 0..GRID {
+            let level = v.buffers.bands[i] + (bands[i] - v.buffers.bands[i]) * share
+            v.buffers.bands[i] = if level < FLUSH { 0.0 } else { level }
+        }
+    }
+}
+
+priv fn hold_pitches(mut pitch: [f32], amp: [f32], mut held: [f32], first: bool) {
+    let count = pitch.len()
+    if first {
+        for i in 0..count { held[i] = pitch[i] }
+        return
+    }
+    for i in 0..count {
+        let kept = if amp[i] > 0.0 { pitch[i] } else { held[i] }
+        held[i] = kept
+        pitch[i] = kept
+    }
+}
+
+/// Turns each partial's pitch into its step in cycles per sample at the key `base`, and its level
+/// into what the spectral tools leave of it. The maths runs over whole blocks, one kind at a time, so
+/// the compiler can use vector operations.
+priv fn shape_partials(
+    mut pitch: [f32],
+    mut amp: [f32],
+    patch: Patch,
+    settings: FramePatch,
+    reading: Reading,
+    root: f32,
+    base: f32,
+) {
+    let limit = patch.harmonics + 1.0e-3
+    let formants = patch.formant_keep > 0.0 || settings.formant_shift != 0.0
+    let lifted = formants || (patch.shaped && settings.shape_amount > 0.0)
+    let rate = -(patch.rate.log2().to_f32())
+    let start = 0
+    while start < pitch.len() {
+        let count = std.num.min(pitch.len() - start, BLOCK)
+        let place: [f32; 32] = [0.0; 32]
+        let level: [f32; 32] = [0.0; 32]
+        for i in 0..count { place[i] = pitch[start + i] }
+        for i in 0..count { level[i] = amp[start + i] }
+        let moved: [f32; 32] = [0.0; 32]
+        let hz: [f32; 32] = [0.0; 32]
+        let gain: [f32; 32] = [0.0; 32]
+        for i in 0..BLOCK {
+            moved[i] = (place[i] - reading.drift) * settings.stretch
+            hz[i] = base + moved[i]
+        }
+        for i in 0..BLOCK { gain[i] = settings.partials * patch.filter(hz[i] - settings.cutoff) }
+        if settings.ripple_depth > 0.0 {
+            for i in 0..BLOCK { gain[i] *= settings.ripple(patch, moved[i]) }
+        }
+        for i in 0..BLOCK { gain[i] = if place[i] - reading.drift > limit { 0.0 } else { gain[i] } }
+        if lifted {
+            let lift: [f32; 32] = [0.0; 32]
+            for i in 0..count {
+                if !(level[i] > 0.0) { continue }
+                if formants { lift[i] = formant_lift(patch, settings, reading, place[i] + root, hz[i]) }
+                if patch.shaped { lift[i] += settings.shape(patch, moved[i]) }
+            }
+            for i in 0..BLOCK { gain[i] *= exp2(lift[i]) }
+        }
+        for i in 0..BLOCK { level[i] *= gain[i] }
+        for i in 0..BLOCK { hz[i] = exp2(hz[i] + rate) }
+        for i in 0..count { amp[start + i] = level[i] }
+        for i in 0..count { pitch[start + i] = hz[i] }
+        start += count
+    }
+}
+
+/// How far the envelope moves a partial that sat at `from` and plays at `hz`, both log2 hertz, as log2
+/// gain.
+@inline(always)
+priv fn formant_lift(patch: Patch, settings: FramePatch, reading: Reading, from: f32, hz: f32) -> f32 {
+    let to = from + (hz - from) * patch.formant_keep - settings.formant_shift
+    let now = read_grid(reading.envelope, grid_position(from))
+    (read_grid(reading.envelope, grid_position(to)) - now).clamp(FORMANT_CUT, FORMANT_LIFT)
+}
+
+/// Turns the phases of every unison copy and adds it to the spectrum.
+priv fn Voice.lay_copies(mut v: Voice, patch: Patch, spread: Spread, first: bool, mut shop: Workshop) {
+    let hop = shop.synth.hop().to_f32()
+    let last = std.num.max(patch.unison.saturating_sub(1), 1).to_f64()
+    let level = spread.amp / patch.unison.to_f64().sqrt()
+    let count = shop.partials.count
+    // Cycles since the last frame, at the average of its step and this one. A partial that was silent
+    // starts at its own step.
+    for i in 0..count {
+        let before = v.buffers.step[shop.slots[i].to_u64()]
+        let from = if before > 0.0 { before } else { shop.step[i] }
+        shop.moved[i] = 0.5 * (from + shop.step[i]) * hop
+    }
+    std.slice.fill(mut v.buffers.step, 0.0)
+    for i in 0..count { v.buffers.step[shop.slots[i].to_u64()] = shop.step[i] }
+    for copy in 0..patch.unison {
+        let side = if patch.unison > 1 { 2.0 * copy.to_f64() / last - 1.0 } else { 0.0 }
+        let ratio = (0.5 * side * spread.detune / CENTS_PER_OCTAVE).exp2().to_f32()
+        let from = copy * MAX_PARTIALS
+        for i in 0..count { shop.partials.phase[i] = v.buffers.phase[from + shop.slots[i].to_u64()] }
+        if !first {
+            turn(mut shop.partials.phase[0..count], shop.moved[0..count], ratio)
+            for i in 0..count { v.buffers.phase[from + shop.slots[i].to_u64()] = shop.partials.phase[i] }
+        }
+        tune(mut shop.partials.step[0..count], shop.step[0..count], ratio)
+        let (left, right) = pan_gains(spread.pan + side * patch.spread, level)
+        shop.synth.add(shop.partials, left, right)
+    }
+}
+
+/// Moves each phase on by its cycles times `ratio`.
+priv fn turn(mut phases: [f32], moved: [f32], ratio: f32) {
+    let count = std.num.min(phases.len(), moved.len())
+    for i in 0..count { phases[i] = wrap(phases[i] + wrap(moved[i] * ratio)) }
+}
+
+/// The steps of a copy detuned by `ratio`.
+priv fn tune(mut out: [f32], steps: [f32], ratio: f32) {
+    let count = std.num.min(out.len(), steps.len())
+    for i in 0..count {
+        let tuned = steps[i] * ratio
+        out[i] = if tuned > MAX_STEP { MAX_STEP } else { tuned }
+    }
+}
