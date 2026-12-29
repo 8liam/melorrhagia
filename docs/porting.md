@@ -781,7 +781,7 @@ The factory presets are tables in [packs](../daw/plugin/preset/factory/packs), o
 atlas("Frost Music Box", ["Music Box"], [("Level", 0.6), ("Layer 1 Transpose", 12.0), ("Reverb Mix", 0.3)])
 ```
 
-`plugin.preset.factory` turns a row into a `Preset`. A misspelled parameter or a value out of range is an error with the name in it. The name of an Atlas patch is checked when the preset is played: an unknown one is refused, where Rust falls back to its default patch.
+`plugin.preset.factory` turns a row into a `Preset`. A misspelled parameter or a value out of range is an error with the name in it. An unknown Atlas patch is refused too, where Rust falls back to its default patch.
 
 To add or change a preset:
 
