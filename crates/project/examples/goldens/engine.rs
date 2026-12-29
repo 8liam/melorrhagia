@@ -3,6 +3,7 @@
 //! audio and its processors, next to what Rust made of it as raw little-endian `f32`.
 
 mod actions;
+mod exports;
 mod songs;
 mod words;
 
@@ -26,6 +27,8 @@ use studio_project::{compile_offline, load_project};
 use words::Words;
 
 use crate::audio::bytes;
+
+pub use exports::write as write_exports;
 
 const SAMPLE_RATE: u32 = 48_000;
 /// Longer than one block of the engine, so a callback is split.
@@ -159,56 +162,72 @@ fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
 pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(folder)?;
     for case in cases()? {
-        let mut words = Words::default();
-        words.count(case.frames);
-        words.count(CALLBACK);
-        words.song(&case.song);
-        words.list(&case.script, |words, (at, action)| {
-            words.count(*at);
-            action.write(words);
-        });
-        let samples = words.samples.clone();
-        words.list(&samples, |words, sample| {
-            words.int(sample.sample_rate);
-            words.int(sample.channels);
-            words.count(sample.frames);
-        });
-        let song: Vec<u8> = words
-            .words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
-        let audio: Vec<u8> = samples
-            .iter()
-            .flat_map(|sample| sample.data.iter().flat_map(|value| value.to_le_bytes()))
-            .collect();
-        let installed: Vec<Installed<'_>> = case
-            .processors
-            .iter()
-            .map(|(slot, config)| Installed {
-                slot: *slot,
-                config,
-            })
-            .collect();
-        let file = |suffix: &str| folder.join(format!("{}.{suffix}", case.name));
-        fs::write(file("song"), song)?;
-        fs::write(file("samples"), audio)?;
-        fs::write(file("json"), serde_json::to_vec_pretty(&installed)?)?;
-        fs::write(file("f32"), bytes(&render(&case)?))?;
+        write_song(folder, &case)?;
+        let file = folder.join(format!("{}.f32", case.name));
+        fs::write(file, bytes(&render(&case)?))?;
     }
     println!("engine cases in {}", folder.display());
     Ok(())
 }
 
-fn start(case: &Case) -> Result<(Renderer, EngineHandle), Box<dyn Error>> {
-    let (renderer, mut handle) = Renderer::new(SAMPLE_RATE, MAX_BLOCK_FRAMES);
+/// Writes what `case` plays: the song, its audio and its processors.
+fn write_song(folder: &Path, case: &Case) -> Result<(), Box<dyn Error>> {
+    let mut words = Words::default();
+    words.count(case.frames);
+    words.count(CALLBACK);
+    words.song(&case.song);
+    words.list(&case.script, |words, (at, action)| {
+        words.count(*at);
+        action.write(words);
+    });
+    let samples = words.samples.clone();
+    words.list(&samples, |words, sample| {
+        words.int(sample.sample_rate);
+        words.int(sample.channels);
+        words.count(sample.frames);
+    });
+    let song: Vec<u8> = words
+        .words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let audio: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.data.iter().flat_map(|value| value.to_le_bytes()))
+        .collect();
+    let installed: Vec<Installed<'_>> = case
+        .processors
+        .iter()
+        .map(|(slot, config)| Installed {
+            slot: *slot,
+            config,
+        })
+        .collect();
+    let file = |suffix: &str| folder.join(format!("{}.{suffix}", case.name));
+    fs::write(file("song"), song)?;
+    fs::write(file("samples"), audio)?;
+    fs::write(file("json"), serde_json::to_vec_pretty(&installed)?)?;
+    Ok(())
+}
+
+/// The commands that install the processors of `case`.
+fn processors(case: &Case) -> Result<Vec<EngineCommand>, Box<dyn Error>> {
     let registry = Registry::with_builtins();
+    let mut commands = Vec::new();
     for (slot, config) in &case.processors {
         let made = registry.instantiate(config, &setup())?;
-        handle.send(EngineCommand::InstallProcessor {
+        commands.push(EngineCommand::InstallProcessor {
             slot: *slot,
             processor: ProcessorBox(made.processor),
-        })?;
+        });
+    }
+    Ok(commands)
+}
+
+fn start(case: &Case) -> Result<(Renderer, EngineHandle), Box<dyn Error>> {
+    let (renderer, mut handle) = Renderer::new(SAMPLE_RATE, MAX_BLOCK_FRAMES);
+    for command in processors(case)? {
+        handle.send(command)?;
     }
     handle.send(EngineCommand::SwapSong(Box::new(case.song.clone())))?;
     Ok((renderer, handle))

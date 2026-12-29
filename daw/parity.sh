@@ -3,7 +3,8 @@
 # the Blood program reproduce it. Exits with an error when a ported part differs too much.
 #
 #   daw/parity.sh            every comparison
-#   daw/parity.sh audio      one of them: maths, kit, audio, engine, project, edits or media
+#   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, project,
+#                            edits or media
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -85,7 +86,7 @@ fi
 export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/config
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio engine project edits media
+    set -- maths kit audio engine export project edits media
 fi
 "$rust" "$goldens" "$@"
 failed=0

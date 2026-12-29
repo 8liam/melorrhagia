@@ -21,7 +21,7 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 7] = [
+const PARTS: [(&str, Part); 8] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
@@ -29,6 +29,7 @@ const PARTS: [(&str, Part); 7] = [
     ("edits", edits::write),
     ("media", media::write),
     ("engine", engine::write),
+    ("export", engine::write_exports),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
