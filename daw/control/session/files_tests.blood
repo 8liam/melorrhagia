@@ -1,0 +1,209 @@
+/// Packages, templates and presets through the session.
+namespace control.session
+
+/// Renders the song to `path` and returns the bytes of the file and its peak.
+priv fn render_bytes(mut session: Session, path: str) -> (Vec<u8>, f32)
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError, std.sys.IoError } {
+    let answer = ask(mut session, "{'session':{'op':'render','path':'$path'}}")?
+    let .Rendered(report) = answer else { fail control.ControlError.LiveOnly }
+    assert report.skipped_samples.is_empty()
+    (std.sys.Fs.read(path)?, report.peak)
+}
+
+/// A song with a sampler channel, an audio clip and a convolver on the master that plays an impulse
+/// file, all from `/work/lib`.
+priv fn build_song(mut session: Session)
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError, std.sys.IoError } {
+    write_tone("/work/lib/drums/kick.wav", 0.3, 60.0)?
+    write_tone("/work/lib/loops/tone.wav", 1.0, 330.0)?
+    write_tone("/work/lib/irs/room.wav", 0.2, 1000.0)?
+    let sampler = "'op':'add_sampler_channel','sample':'/work/lib/drums/kick.wav'"
+    let added = ask(mut session, "{'command':{$sampler}}")?
+    let .ChannelAdded { channel, .. } = added else { fail control.ControlError.LiveOnly }
+    let pattern = session.project().patterns[0].id.raw
+    let bar = "true,false,false,false"
+    let steps = "'steps':[$bar,$bar,$bar,$bar],'velocity':1.0"
+    let lane = "'pattern':$pattern,'channel':${channel.raw}"
+    let _ = ask(mut session, "{'command':{'op':'set_steps',$lane,$steps}}")?
+    let track = session.project().playlist.tracks[0].id.raw
+    let other = session.project().playlist.tracks[1].id.raw
+    let clip = "{'track':$track,'pattern':$pattern,'start':0}"
+    let _ = ask(mut session, "{'command':{'op':'place_pattern_clips','clips':[$clip]}}")?
+    let audio = "'track':$other,'sample':'/work/lib/loops/tone.wav','start':$BAR"
+    let _ = ask(mut session, "{'command':{'op':'place_audio_clip',$audio}}")?
+    let convolver = plugin.CONVOLVER_ID
+    let effect = ask(mut session, "{'command':{'op':'add_effect','track':0,'processor':'$convolver'}}")?
+    let .EffectAdded { slot } = effect else { fail control.ControlError.LiveOnly }
+    let impulse = "'slot':${slot.raw},'file':'/work/lib/irs/room.wav'"
+    let _ = ask(mut session, "{'command':{'op':'set_effect_impulse',$impulse}}")?
+}
+
+test "a package renders the same after the originals moved" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let original = new_session()
+        build_song(mut original)?
+        let (before, peak) = render_bytes(mut original, "/work/before.wav")?
+        assert peak > 0.01
+        let out = ask(mut original, "{'session':{'op':'export_package','path':'/work/song.zip'}}")?
+        let .PackageExported { files, missing, .. } = out else { fail control.ControlError.LiveOnly }
+        assert files == 3 && missing.is_empty()
+
+        std.sys.Fs.rename("/work/lib", "/work/moved")?
+        let reopened = new_session()
+        let open = "{'session':{'op':'open_package','path':'/work/song.zip'}}"
+        let answer = ask(mut reopened, open)?
+        let .Opened { path, missing_samples } = answer else { fail control.ControlError.LiveOnly }
+        assert path == "/work/song/song.osp" && missing_samples.is_empty()
+        assert reopened.path() == .Some(path)
+        let (after, _) = render_bytes(mut reopened, "/work/after.wav")?
+        assert before == after
+
+        // A second unpack into the same folder is refused.
+        let again = new_session()
+        assert refusal(mut again, open).code() == .InvalidArgument
+    }
+}
+
+test "package paths must be absolute zips" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        for path in ["song.zip", "/tmp/song.osp"] {
+            let error = refusal(mut session, "{'session':{'op':'export_package','path':'$path'}}")
+            assert error is .Invalid(.PackagePath(_))
+        }
+        let open = "{'session':{'op':'open_package','path':'/tmp/song.zip','dir':'relative'}}"
+        assert refusal(mut session, open) is .Invalid(.PackageFolder(_))
+    }
+}
+
+test "templates list, open and save" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        session.use_templates("/work/templates")
+        let listed = ask(mut session, "{'session':{'op':'list_templates'}}")?
+        let .Templates { builtin, user } = listed else { fail control.ControlError.LiveOnly }
+        assert builtin.len() == 5 && builtin[2].id == .Trap && user.is_empty()
+
+        let house = "{'kind':'builtin','name':'house'}"
+        let _ = ask(mut session, "{'session':{'op':'new_from_template','template':$house}}")?
+        assert session.project().tempo.raw == 124.0
+        assert session.path() == .None && !session.is_dirty()
+
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':126}}")?
+        let saved = ask(mut session, "{'session':{'op':'save_template','name':'Deep house'}}")?
+        let .TemplateSaved { path, .. } = saved else { fail control.ControlError.LiveOnly }
+        assert path == "/work/templates/Deep house.osp"
+        // Saving a template leaves the project's own file and its unsaved mark alone.
+        assert session.is_dirty()
+        assert refusal(mut session, "{'session':{'op':'new_from_template','template':$house}}") is .UnsavedNew
+
+        let fresh = new_session()
+        fresh.use_templates("/work/templates")
+        let deep = "{'kind':'user','name':'Deep house'}"
+        let _ = ask(mut fresh, "{'session':{'op':'new_from_template','template':$deep}}")?
+        assert fresh.project().tempo.raw == 126.0
+        assert refusal(mut fresh, "{'session':{'op':'save_template','name':'../x'}}").code() == .InvalidArgument
+        let missing = "{'kind':'user','name':'Nope'}"
+        let error = refusal(mut fresh, "{'session':{'op':'new_from_template','template':$missing}}")
+        assert error.code() == .NotFound
+    }
+}
+
+test "a user preset is saved, starred, renamed and deleted" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        let fm = plugin.FM_ID
+        let added = ask(mut session, "{'command':{'op':'add_instrument_channel','processor':'$fm'}}")?
+        let .ChannelAdded { channel, .. } = added else { fail control.ControlError.LiveOnly }
+        let owner = "'owner':{'owner':'channel','channel':${channel.raw}}"
+        let save = "'op':'save_preset',$owner,'name':'Session Bell','tags':['Bell']"
+        let saved = ask(mut session, "{'session':{$save}}")?
+        let .PresetSaved { name, path } = saved else { fail control.ControlError.LiveOnly }
+        assert name == "Session Bell"
+        assert project.presets.load_preset(path)?.tags == ["bell"]
+
+        let file = "'op':'edit_preset','preset':{'kind':'file','path':'$path'}"
+        let star = "'change':{'action':'favourite','favourite':true}"
+        assert project.presets.preset_key(path, .None).is_some()
+        assert ask(mut session, "{'session':{$file,$star}}")? is .Done
+        let rename = "'change':{'action':'rename','name':'Session Bell 2'}"
+        let moved = ask(mut session, "{'session':{$file,$rename}}")?
+        let .PresetSaved { path: renamed, .. } = moved else { fail control.ControlError.LiveOnly }
+        let .Some(key) = project.presets.preset_key(renamed, .None) else { fail control.ControlError.LiveOnly }
+        assert project.presets.load_favourites().contains(key)
+
+        let factory = "'op':'edit_preset','preset':{'kind':'factory','id':'Instruments/Synth/Clean Sine Sub'}"
+        let delete = "'change':{'action':'delete'}"
+        let error = refusal(mut session, "{'session':{$factory,$delete}}")
+        assert error.code() == .InvalidProject
+        let unstar = "'change':{'action':'favourite','favourite':false}"
+        assert ask(mut session, "{'session':{$factory,$unstar}}")? is .Done
+        let gone = "'op':'edit_preset','preset':{'kind':'file','path':'$renamed'}"
+        assert ask(mut session, "{'session':{$gone,$delete}}")? is .Done
+        assert !exists(renamed)
+    }
+}
+
+test "sampler channels show and take sampler parameters" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/kick.wav", 0.01, 440.0)?
+        let session = new_session()
+        let add = "'op':'add_sampler_channel','sample':'/work/kick.wav','root_key':48"
+        let added = ask(mut session, "{'command':{$add}}")?
+        let .ChannelAdded { channel, .. } = added else { fail control.ControlError.LiveOnly }
+        let owner = "'owner':{'owner':'channel','channel':${channel.raw}}"
+        let read = "{'catalog':{'query':'owner_params',$owner}}"
+        let first = ask(mut session, read)?
+        let .Params { params } = first else { fail control.ControlError.LiveOnly }
+        for (name, value) in [("Root Key (MIDI)", 48.0f64), ("Sustain", 1.0), ("Level", 1.0)] {
+            assert params.any({ one => one.name == name && one.value == value })
+        }
+        let reverse: u32 = 0
+        for one in params { if one.name == "Reverse" { reverse = one.id } }
+        let set = "'op':'set_processor_param',$owner,'param':$reverse,'value':1.0"
+        let _ = ask(mut session, "{'command':{$set}}")?
+        let .Some(config) = session.project().processor(.Channel(channel)) else {
+            fail control.ControlError.LiveOnly
+        }
+        assert config.processor.text == plugin.SAMPLER_ID
+        assert config.state.param(plugin.ParamId { raw: reverse }) == .Some(1.0)
+        let second = ask(mut session, read)?
+        let .Params { params: now } = second else { fail control.ControlError.LiveOnly }
+        assert now.any({ one => one.id == reverse && one.value == 1.0 })
+        assert session.history.undo_len() == 2
+        let _ = ask(mut session, "{'session':{'op':'undo'}}")?
+        let .Some(back) = session.project().channel(channel) else { fail control.ControlError.LiveOnly }
+        assert back.kind is .Sampler { root_key: 48, .. }
+    }
+}

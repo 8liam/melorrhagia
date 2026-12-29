@@ -20,9 +20,9 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
 | `builtin/{sampler,pads,slicer,drums,kick}` | `daw/plugin/{sampler,pads,slicer,drums,kick}`, `daw/plugin/files` | Done. `plugin.files` reads and decodes the files a saved processor names |
-| `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done. |
+| `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done |
 | `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. Shift uses the shape too |
-| `builtin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | `daw/plugin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | Done. |
+| `builtin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | `daw/plugin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | Done |
 | `builtin/{slackline,drawbar,bellwood,tines}` | `daw/plugin/{slackline,drawbar,bellwood,tines}` | Done. How a curve drawn while it plays reaches Slackline is in [porting.md](porting.md#a-curve-drawn-while-the-song-plays) |
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `builtin/weave` | `daw/plugin/weave`, and `chain.blood` in `daw/plugin/builtins` | Done, with hosted plugins as nodes |
@@ -39,7 +39,8 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. What instances share is in [porting.md](porting.md#what-instances-share) |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
-| `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `rich_responses_round_trip` waits for `apply` (D3) and the snapshot (D4). `control` has no capabilities, so conversions to types of `engine.export` and `analysis` belong to D4 |
+| `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `rich_responses_round_trip` waits for the snapshot (D4). `control` has no capabilities, so conversions to types of `engine.export` and `analysis` belong to D4 |
+| `apply` of `crates/control`, with the cutting of slices that `chop` shares | `daw/control/apply` | Done. The tests compare whole projects where Rust compared snapshots, which are D4 |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
 | `crates/editors/src/shared`, `playlist`, `piano_roll` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits). `pitch_editor`, `audio_editor` and `automation` are open |
@@ -49,6 +50,14 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/engine/src/export` | `daw/engine/export` | Done for a compiled song. Compiling a project for it belongs to C3 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
+
+### What changed in control
+
+| Rust | Blood |
+|---|---|
+| `apply` and `apply_batch`, each with a second form that takes `AudioProbes` | one form with a `Files` argument, which holds the packs folder and what was read ahead |
+| Filament's analyses in a cache inside `studio_plugin` | the app keeps the analyses, and `Files.analyzed` names the files that are known to work |
+| `chop`'s cutting of slices | `cut_file` and `cut_buffer` in `daw/control/apply`, because `chop` depends on `apply` |
 
 ### What changed in core
 
@@ -252,7 +261,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 |---|---|---:|---:|---|
 | D1, done, with the first panels in `daw/app` | `state` | 7,977 | 55 | C3 |
 | D2, done | `control`: command, view, model, protocol, error, library, hints | 6,900 | 20 | C3, C4 |
-| D3 | `control`: apply | 8,445 | 53 | D2 |
+| D3, done | `control`: apply | 8,445 | 53 | D2 |
 | D4 | `control`: session, render, chop, query, catalog | 8,500 | 73 | D2 |
 
 ### Wave E: views and tools

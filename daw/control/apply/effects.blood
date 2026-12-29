@@ -1,0 +1,196 @@
+/// Effect slot commands, and the parameters of any processor.
+namespace control.apply
+
+fn add_effect(mut model: core.Project, track: core.MixerTrackIndex, processor: str, index: Option<u64>) -> Built
+    fails { control.Invalid, core.EditError } {
+    let .Some(strip) = model.mixer_track(track) else { fail .MixerTrackOutOfRange(track) }
+    let count = strip.effects.len()
+    let at = index ?? count
+    if at > count { fail .EffectIndex(at, count) }
+    let id = model.allocate_effect_slot_id()
+    let slot = core.EffectSlot.new(id, plugin.ProcessorConfig.new(processor))
+    Built { edits: [.AddEffect { track, slot, index: at }], response: .EffectAdded { slot: id } }
+}
+
+fn remove_effect(model: core.Project, id: core.EffectSlotId) -> Built fails { core.EditError } {
+    check_effect(model, id)?
+    Built.one(.RemoveEffect { id })
+}
+
+fn set_effect(model: core.Project, id: core.EffectSlotId, setting: control.EffectSetting) -> Built
+    fails { control.Invalid, core.EditError } {
+    check_effect(model, id)?
+    let field: core.EffectField = match setting {
+        .Enabled(enabled) => .Enabled(enabled),
+        .Mix(mix) => .Mix(check_mix(mix)?),
+        .Name(name) => {
+            let shown = name.trim()
+            .Name(if shown.is_empty() { .None } else { .Some(shown.clone()) })
+        }
+    }
+    Built.one(.SetEffect { id, field })
+}
+
+fn move_effect(model: core.Project, id: core.EffectSlotId, index: u64) -> Built
+    fails { control.Invalid, core.EditError } {
+    let .Some((track, _)) = model.effect_position(id) else { fail .EffectNotFound(id) }
+    let .Some(strip) = model.mixer_track(track) else { fail .EffectNotFound(id) }
+    if index >= strip.effects.len() { fail .EffectIndex(index, strip.effects.len()) }
+    Built.one(.MoveEffect { id, to: index })
+}
+
+fn replace_effect(model: core.Project, id: core.EffectSlotId, processor: str) -> Built fails { core.EditError } {
+    check_effect(model, id)?
+    Built.one(.SetProcessor { target: .Effect(id), config: plugin.ProcessorConfig.new(processor) })
+}
+
+fn set_param(model: core.Project, owner: control.ProcessorOwner, param: u32, value: Option<f64>, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.Invalid, core.EditError } {
+    let target = owner.key()
+    let edits: Vec<core.Edit> = []
+    if model.processor(target) is .None {
+        let .Some(processor) = converted_sampler(model, target, files) else { fail .NoProcessor(target) }
+        let .Channel(id) = target else { fail .NoProcessor(target) }
+        edits.push(.SetChannel { id, field: .Kind(.Instrument { processor }) })
+    }
+    if value is .Some(given) && !given.is_finite() { fail .NonFinite }
+    edits.push(.SetProcessorParam { target, param: plugin.ParamId { raw: param }, value })
+    Built { edits }
+}
+
+/// The key of an owner that plays a CLAP, VST3 or Audio Unit plugin.
+pub fn hosted_plugin(model: core.Project, owner: control.ProcessorOwner) -> core.ProcessorKey
+    fails { control.Invalid, core.EditError } {
+    let key = owner.key()
+    let .Some(config) = model.processor(key) else { fail .NoProcessor(key) }
+    let id = config.processor.text
+    let is_hosted = id.starts_with(plugin.CLAP_PREFIX) || id.starts_with(plugin.VST3_PREFIX)
+        || id.starts_with(plugin.AU_PREFIX)
+    if !is_hosted { fail .NotHosted(id.clone()) }
+    key
+}
+
+/// The processor in effect slot `id`.
+priv fn effect_config(model: core.Project, id: core.EffectSlotId) -> plugin.ProcessorConfig
+    fails { core.EditError } {
+    if model.effect(id) is .Some(slot) { slot.processor.clone() } else { fail .EffectNotFound(id) }
+}
+
+fn set_impulse(
+    model: core.Project,
+    id: core.EffectSlotId,
+    file: Option<str>,
+    stretch: Option<f64>,
+) -> Built needs { std.sys.Fs } fails { control.ControlError } {
+    Built.one(.SetProcessor { target: .Effect(id), config: impulse_config(model, id, file, stretch)? })
+}
+
+/// The convolver config an effect slot gets from a new impulse file, a new stretch, or both. Other
+/// parameters keep their values.
+pub fn impulse_config(
+    model: core.Project,
+    id: core.EffectSlotId,
+    file: Option<str>,
+    stretch: Option<f64>,
+) -> plugin.ProcessorConfig needs { std.sys.Fs } fails { control.ControlError } {
+    let config = effect_config(model, id) catch { error => fail .Edit(error.clone()) }
+    if config.processor.text != plugin.CONVOLVER_ID {
+        fail .Invalid(.NotAConvolver(config.processor.text.clone()))
+    }
+    if file.is_none() && stretch.is_none() { fail .Invalid(.NoImpulseChange) }
+    // A blob the convolver cannot read is replaced, as the convolver would.
+    let settings = plugin.convolver.ImpulseSettings.from_blob(config.state.blob) ?? plugin.convolver.ImpulseSettings {}
+    if stretch is .Some(factor) {
+        if !(factor >= plugin.convolver.STRETCH_MIN && factor <= plugin.convolver.STRETCH_MAX) {
+            fail .Invalid(.Stretch(factor))
+        }
+        settings.stretch = factor
+    }
+    if file is .Some(path) {
+        control.outside.check_sample_path(path)?
+        settings.file = .Some(path.clone())
+        let shape = plugin.ParamId { raw: plugin.convolver.IMPULSE }
+        let _ = config.state.set_param(shape, .Some(plugin.convolver.IMPULSE_FILE.to_f64()))
+    }
+    config.state.blob = settings.blob()
+    config.sandbox = .None
+    config
+}
+
+/// Curves of `set_stutter_pattern`. `.None` keeps the curve.
+struct CurveChange {
+    volume: Option<Vec<Vec<f32>>>
+    time: Option<Vec<Vec<f32>>>
+}
+
+/// Replaces the curves given for one pattern of a Reelcut slot or one slot number of Slackline's two
+/// banks. Every other curve and every parameter keeps its value.
+fn set_stutter_pattern(model: core.Project, id: core.EffectSlotId, pattern: u8, change: CurveChange) -> Built
+    fails { control.Invalid, core.EditError } {
+    let config = effect_config(model, id)?
+    let is_stutter = config.processor.text == plugin.STUTTER_ID
+    if !is_stutter && config.processor.text != plugin.SLACKLINE_ID {
+        fail .NotAStutter(config.processor.text.clone())
+    }
+    let max = if is_stutter { plugin.stutter.PATTERN_COUNT } else { plugin.slackline.SLOT_COUNT }
+    if pattern == 0 || pattern.to_u64() > max { fail .StutterPattern { pattern, max } }
+    if change.volume.is_none() && change.time.is_none() { fail .NoStutterChange }
+    let index = pattern.to_u64() - 1
+    let blob = config.state.blob.clone()
+    config.state.blob = if is_stutter {
+        draw_stutter(blob, index, change)?
+    } else {
+        draw_slackline(blob, index, change)?
+    }
+    config.sandbox = .None
+    Built.one(.SetProcessor { target: .Effect(id), config })
+}
+
+priv fn curve_fault(lane: str, move problem: str) -> control.Invalid { .StutterCurve { lane: lane.clone(), problem } }
+
+/// Checks that a point has 2 to `most` numbers.
+priv fn check_point(lane: str, given: [f32], most: u64, shape: str) fails { control.Invalid } {
+    if given.len() >= 2 && given.len() <= most { return }
+    let numbers = std.text.join([utils.debug_f32(number) for number in given], ", ")
+    fail curve_fault(lane, "a point is $shape, got [$numbers]")
+}
+
+priv fn stutter_curve(lane: str, given: Option<Vec<Vec<f32>>>) -> Option<Vec<[f32; 2]>> fails { control.Invalid } {
+    let .Some(rows) = given else { return .None }
+    let points: Vec<[f32; 2]> = Vec.with_capacity(rows.len())
+    for row in rows {
+        check_point(lane, row, 2, "[x, y]")?
+        points.push([row[0], row[1]])
+    }
+    if plugin.stutter.curve_problem(points) is .Some(problem) { fail curve_fault(lane, problem.clone()) }
+    .Some(points)
+}
+
+priv fn slackline_curve(lane: str, rows: [Vec<f32>]) -> Vec<[f32; 3]> fails { control.Invalid } {
+    let points: Vec<[f32; 3]> = Vec.with_capacity(rows.len())
+    for row in rows {
+        check_point(lane, row, 3, "[x, y] or [x, y, tension]")?
+        points.push([row[0], row[1], if row.len() > 2 { row[2] } else { 0.0 }])
+    }
+    if plugin.slackline.curve_problem(points) is .Some(problem) { fail curve_fault(lane, problem.clone()) }
+    points
+}
+
+/// Draws the given curves over pattern `index` of a saved bank. A blob Reelcut cannot read is replaced
+/// by the factory bank, as Reelcut would refuse it.
+priv fn draw_stutter(blob: plugin.StateBlob, index: u64, change: CurveChange) -> plugin.StateBlob
+    fails { control.Invalid } {
+    let volume = stutter_curve("volume", change.volume)?
+    let time = stutter_curve("time", change.time)?
+    let bank = plugin.stutter.StutterPatterns.from_blob(blob) ?? plugin.stutter.StutterPatterns.factory()
+    let _ = bank.set(index, volume, time)
+    bank.blob()
+}
+
+priv fn draw_slackline(blob: plugin.StateBlob, index: u64, change: CurveChange) -> plugin.StateBlob
+    fails { control.Invalid } {
+    let bank = plugin.slackline.SlacklineBank.from_blob(blob) ?? plugin.slackline.SlacklineBank.factory()
+    if change.volume is .Some(rows) { let _ = bank.set(.Volume, index, slackline_curve("volume", rows)?) }
+    if change.time is .Some(rows) { let _ = bank.set(.Time, index, slackline_curve("time", rows)?) }
+    bank.blob()
+}

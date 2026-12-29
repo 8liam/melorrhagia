@@ -1,0 +1,239 @@
+/// Pitch editing note by note, which the headless session and the app share.
+///
+/// `PitchJob.plan` reads the project, `PitchJob.run` does the slow work without it, and `PitchResult.finish`
+/// applies the outcome as one undo step.
+namespace control.session
+
+/// A checked pitch request with its paths known.
+@derive(Eq)
+pub struct PitchJob {
+    priv spec: control.PitchSpec
+    priv source: str
+    /// Note edits saved with the clip, which the new edits add to.
+    priv saved: Option<core.PitchSheet>
+    /// Folder of the render, `.None` for the other operations.
+    priv dir: Option<str>
+}
+
+/// A file that a pitch request wrote.
+@derive(Eq)
+priv struct PitchRender {
+    path: str
+    report: media.edit.EditReport
+}
+
+/// What a pitch request found or wrote.
+@derive(Eq)
+pub struct PitchResult {
+    priv spec: control.PitchSpec
+    priv source: str
+    priv doc: media.pitch.PitchDoc
+    priv rendered: Option<PitchRender>
+}
+
+/// Finds the source and the output folder of `spec` for the open project.
+pub fn PitchJob.plan(model: core.Project, project_path: Option<str>, spec: control.PitchSpec) -> PitchJob
+    needs { std.sys.Fs } fails { control.ControlError } {
+    let (source, saved) = voice_of(model, spec)?
+    control.outside.check_sample_path(source)?
+    let dir: Option<str> = if spec.op == .Render { .Some(render_dir(spec.dir, project_path)?) } else { .None }
+    PitchJob { spec: spec.clone(), source, saved, dir }
+}
+
+priv fn voice_of(model: core.Project, spec: control.PitchSpec) -> (str, Option<core.PitchSheet>)
+    needs { std.sys.Fs } fails { control.ControlError } {
+    if spec.clip.is_some() == spec.source.is_some() { fail .Invalid(.PitchSource) }
+    if spec.source is .Some(source) { return (source.clone(), .None) }
+    let .Some(clip) = spec.clip else { fail .Invalid(.PitchSource) }
+    media.clip_voice(model, clip) catch { error => fail control.explain(model, .Edit(error.clone())) }
+}
+
+/// Finds the notes, applies the edits and writes the render when one is asked for. Slow: run it away from
+/// the UI thread.
+pub fn PitchJob.run(job: PitchJob) -> PitchResult needs { std.sys.Fs } fails { control.ControlError } {
+    let (audio, doc) = media.open_voice(job.source) catch { error => fail control.outside.of_audio_file(error) }
+    // Notes that no longer fit the recording are left out: the answer then lists the notes as found, which
+    // the edits count from.
+    let restored = false
+    if job.saved is .Some(sheet) { restored = (try doc.restore(sheet)).is_ok() }
+    edit_doc(mut doc, job.spec)?
+    let rendered: Option<PitchRender> = .None
+    if job.dir is .Some(dir) {
+        // With saved edits, a clean render takes them all back.
+        if !restored && !doc.is_edited() { fail .Invalid(.NoPitchEdits) }
+        std.sys.Fs.make_dir_all(dir) catch { error => fail .Io { path: dir.clone(), source: error } }
+        let .Some(output) = media.free_output(dir, job.source) else {
+            fail .Io { path: dir.clone(), source: std.sys.IoError { kind: .Exists, path: "" } }
+        }
+        let report = media.save_render(audio, doc, job.source, output) catch {
+            error => fail control.outside.of_audio_file(error)
+        }
+        rendered = .Some(PitchRender { path: output, report })
+    }
+    PitchResult { spec: job.spec.clone(), source: job.source.clone(), doc, rendered }
+}
+
+/// Points the clip at the render, or adds the pattern. On error the project is unchanged; call `discard`
+/// then.
+pub fn PitchResult.finish(result: PitchResult, mut model: core.Project) -> control.apply.Applied
+    fails { control.ControlError } {
+    let ids = model.id_counter()
+    let placed: Result<control.apply.Applied, control.ControlError> = try result.place(mut model)
+    match move placed {
+        .Ok(applied) => applied,
+        .Err(error) => {
+            model.restore_id_counter(ids)
+            fail control.explain(model, error)
+        }
+    }
+}
+
+priv fn PitchResult.place(result: PitchResult, mut model: core.Project) -> control.apply.Applied
+    fails { control.ControlError } {
+    let channel: Option<core.ChannelId> = .None
+    let pattern: Option<core.PatternId> = .None
+    let midi_notes: Option<u64> = .None
+    let label = control.PITCH_RENDER_LABEL
+    let edits: Vec<core.Edit> = []
+    let path: Option<str> = .None
+    let peak: Option<f32> = .None
+    if result.rendered is .Some(rendered) {
+        path = .Some(rendered.path.clone())
+        peak = .Some(rendered.report.peak)
+        if result.spec.clip is .Some(clip) {
+            let (swaps, played) = core.swap_clip_file(
+                mut model,
+                clip,
+                rendered.path,
+                result.source,
+                result.doc.sheet(),
+            ) catch { error => fail .Edit(error.clone()) }
+            edits = swaps
+            channel = .Some(played)
+        }
+    } else if result.spec.op == .ToMidi {
+        let built = result.pattern(mut model)?
+        label = control.PITCH_NOTES_LABEL
+        channel = .Some(built.channel)
+        pattern = .Some(built.pattern)
+        midi_notes = .Some(built.notes)
+        edits = built.edits.clone()
+    }
+    control.apply.apply_edits(mut model, label, move edits, .Pitch {
+        source: result.source.clone(),
+        duration_secs: result.seconds(result.doc.out_frames()),
+        notes: result.notes(),
+        path,
+        peak,
+        clip: result.spec.clip,
+        channel,
+        pattern,
+        midi_notes,
+    })?
+}
+
+priv fn PitchResult.pattern(result: PitchResult, mut model: core.Project) -> core.HeardPattern
+    fails { control.ControlError } {
+    let name = if result.spec.name is .Some(chosen) {
+        chosen.clone()
+    } else if utils.file_stem(result.source) is .Some(stem) {
+        stem.to_owned()
+    } else {
+        ""
+    }
+    let rate = result.doc.track.sample_rate
+    let heard = result.doc.sung_notes()
+    core.heard_pattern(mut model, name, result.spec.clip, rate, heard, result.spec.channel) catch {
+        error => fail .Edit(error.clone())
+    }
+}
+
+priv fn PitchResult.seconds(result: PitchResult, frames: u64) -> f64 {
+    rounded(frames.to_f64() / std.num.max(result.doc.track.sample_rate, 1).to_f64())
+}
+
+priv fn PitchResult.notes(result: PitchResult) -> Vec<control.PitchNoteView> {
+    [
+        control.PitchNoteView {
+            start: result.seconds(note.out_start),
+            end: result.seconds(note.out_end),
+            sung: rounded(note.center.to_f64()),
+            pitch: rounded(result.doc.target(note).to_f64()),
+        }
+        for note in result.doc.notes
+    ]
+}
+
+/// Removes the render after `finish` failed. The file was new.
+pub fn PitchResult.discard(result: PitchResult) needs { std.sys.Fs } {
+    if result.rendered is .Some(rendered) { control.render.remove_quietly(rendered.path) }
+}
+
+priv fn rounded(value: f64) -> f64 { (value * PITCH_STEPS).round() / PITCH_STEPS }
+
+/// Applies the settings, then each edit in order.
+priv fn edit_doc(mut doc: media.pitch.PitchDoc, spec: control.PitchSpec) fails { control.ControlError } {
+    let sung = doc.settings
+    let kind = if spec.scale is .Some(scale) { control.apply.scale_kind(scale) } else { sung.scale.kind }
+    let root = spec.root ?? sung.scale.root
+    if root >= core.KEYS_PER_OCTAVE {
+        fail .Invalid(.NoteTool {
+            name: "root",
+            value: root.to_f64(),
+            min: 0.0,
+            max: (core.KEYS_PER_OCTAVE - 1).to_f64(),
+        })
+    }
+    doc.set_settings(core.PitchSettings {
+        scale: core.Scale { root, kind },
+        correction: spec.correction ?? sung.correction,
+        transition_ms: spec.transition_ms ?? sung.transition_ms,
+    }) catch { error => fail control.outside.of_pitch(error) }
+    for index in 0..spec.edits.len() {
+        apply_one(mut doc, spec.edits[index]) catch {
+            error => fail .Invalid(.PitchEdit { index, message: "$error" })
+        }
+    }
+}
+
+priv fn apply_one(mut doc: media.pitch.PitchDoc, edit: control.PitchEditSpec) fails { control.ControlError } {
+    if edit.note is .Some(note) {
+        if note >= doc.notes.len() {
+            fail control.outside.of_pitch(.NoNote { index: note, notes: doc.notes.len() })
+        }
+        change_note(mut doc, note, edit)?
+        return
+    }
+    if edit.split_at.is_some() || edit.join || edit.start.is_some() || edit.end.is_some() {
+        fail .Invalid(.PitchNoteNeeded)
+    }
+    for index in 0..doc.notes.len() { change_note(mut doc, index, edit)? }
+}
+
+priv fn change_note(mut doc: media.pitch.PitchDoc, index: u64, edit: control.PitchEditSpec)
+    fails { control.ControlError } {
+    let rate = doc.track.sample_rate.to_f64()
+    if edit.reset { doc.reset(index) catch { error => fail control.outside.of_pitch(error) } }
+    if edit.join { doc.join(index) catch { error => fail control.outside.of_pitch(error) } }
+    if edit.start.is_some() || edit.end.is_some() {
+        let start = if edit.start is .Some(at) { frame_at(at, rate) } else { doc.notes[index].out_start }
+        let end = if edit.end is .Some(at) { frame_at(at, rate) } else { doc.notes[index].out_end }
+        doc.stretch(index, start, end) catch { error => fail control.outside.of_pitch(error) }
+    }
+    if edit.key.is_some() && edit.semitones.is_some() { fail .Invalid(.PitchTarget) }
+    let shift: Option<f32> = if edit.key is .Some(key) { .Some(key - doc.notes[index].center) } else { edit.semitones }
+    doc.change(index, media.pitch.NoteChange {
+        shift,
+        correction: edit.correction,
+        drift: edit.drift,
+        vibrato: edit.vibrato,
+        formant: edit.formant,
+        gain_db: edit.gain_db,
+    }) catch { error => fail control.outside.of_pitch(error) }
+    if edit.split_at is .Some(at) {
+        doc.split(index, frame_at(at, rate)) catch { error => fail control.outside.of_pitch(error) }
+    }
+}
+
+/// Seconds as frames. Negative seconds give the start of the file.
+priv fn frame_at(seconds: f64, rate: f64) -> u64 { (seconds * rate).round().to_u64() }

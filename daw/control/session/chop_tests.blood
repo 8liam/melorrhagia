@@ -1,0 +1,178 @@
+/// Chopping audio through the session, on a voice made here.
+namespace control.session
+
+test "analysis finds the syllables and their notes" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let source = "'source':{'from':'file','path':'/work/Voice.wav'}"
+        let request = "{'session':{'op':'analyze_audio',$source,'slicing':{'mode':'syllables'}}}"
+        let answer = ask(mut session, request)?
+        let .AudioAnalyzed(found) = answer else { fail control.ControlError.LiveOnly }
+        assert found.sample_rate == TEST_RATE && found.start == 0.0 && found.end == 2.0
+        assert found.peak_db < 0.0 && found.lufs.is_some() && found.onsets.len() >= 4
+        let sung = syllables()
+        assert found.segments.len() == sung.len()
+        for n in 0..sung.len() {
+            let segment = found.segments[n].clone()
+            assert segment.note == .Some(sung[n].key) && segment.db > -30.0
+            assert (segment.start - sung[n].start).abs() < 0.03
+            assert (segment.end - sung[n].start - sung[n].length).abs() < 0.03
+        }
+        assert session.project().playlist.clips.is_empty()
+    }
+}
+
+test "chopping sets slices up, and reloading starts them over" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let second = "{'slice':1,'reverse':true,'semitones':-5,'fade_out_ms':40}"
+        let (channel, slices) = chop(mut session, ",'slices':[{'gain':0.8},$second]")?
+        assert [slice.key for slice in slices] == [.Some(60), .Some(61), .Some(62), .Some(63)]
+        let first = slicer_of(session, channel)
+        assert first.processor.text == plugin.SLICER_ID
+        // Four slices with a gain of 0.8 each; the second also has three more.
+        assert first.state.params.len() == 4 + 3
+        let .Some(made) = session.project().channel(channel) else { fail control.ControlError.LiveOnly }
+        assert made.name == "Voice chops"
+
+        let ranges = "'slicing':{'mode':'ranges','ranges_secs':[[0.4,0.65],[0.1,0.3]]}"
+        let _ = chop(mut session, ",'channel':${channel.raw},$ranges,'keep_formants':true")?
+        let now = slicer_of(session, channel)
+        // Only Chop Mode is left.
+        assert now.state.params.len() == 1
+        let .Some(layout) = plugin.slicer.SlicerLoop.from_blob(now.state.blob) else {
+            fail control.ControlError.LiveOnly
+        }
+        assert layout.starts == [4_800, 19_200] && layout.ends == [14_400, 31_200]
+        undo(mut session)?
+        assert slicer_of(session, channel) == first
+        undo(mut session)?
+        assert session.project().channel(channel).is_none()
+    }
+}
+
+test "slices land on their own notes" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let (channel, slices) = chop(mut session, ",'keys':'pitch'")?
+        assert slices[0].key == .Some(48) && slices[1].key == .Some(52) && slices[2].key == .Some(55)
+        // The second E3 takes a free neighbour.
+        assert slices[3].key == .Some(51) || slices[3].key == .Some(53)
+        let config = slicer_of(session, channel)
+        let .Some(layout) = plugin.slicer.SlicerLoop.from_blob(config.state.blob) else {
+            fail control.ControlError.LiveOnly
+        }
+        for key in layout.keys {
+            if key.slice == 3 { assert (key.cents.to_f64().abs() - 100.0).abs() < 10.0 }
+        }
+    }
+}
+
+test "bad chop requests change nothing" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        for (extra, message) in [
+            (",'slices':[{'slice':9}]", "slice 9 does not exist"),
+            (",'slices':[{},{'stretch':9}]", "slices[1]: slicing stretch 9"),
+            (",'mixer_track':900", "900"),
+            (",'slicing':{'mode':'ranges','ranges_secs':[[1.0,0.5]]}", "slice 1..0.5 s"),
+            (",'slicing':{'mode':'ranges','ranges_secs':[[0.5,1.0],[0.5,0.7]]}", "two slices start at 0.5"),
+        ] {
+            let error = refusal(mut session, chop_of("/work/Voice.wav", extra))
+            assert "$error".contains(message)
+        }
+        let (channel, _) = chop(mut session, "")?
+        for (extra, message) in [
+            (",'rhythm':[0,96,48]", "rhythm tick 48"),
+            (",'rhythm':[0],'grid':24", "either grid or rhythm"),
+            (",'rolls':[{'hit':4,'repeats':2}]", "hit 4 does not exist"),
+            (",'order':{'mode':'sequence','slices':[7]}", "slice 7"),
+            (",'order':{'mode':'sequence','slices':[]}", "at least one slice"),
+            (",'pitches':[40]", "pitches 40"),
+        ] {
+            let error = refusal(mut session, pattern_of(channel, extra))
+            assert "$error".contains(message)
+        }
+    }
+}
+
+test "a chop pattern makes its own pattern" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let (channel, _) = chop(mut session, "")?
+        let order = "'order':{'mode':'sequence','slices':[2,0,3]}"
+        let rolls = "'rolls':[{'hit':7,'repeats':4,'step':12,'semitones':2}]"
+        let (pattern, slices) = write_chops(mut session, channel, ",$order,'length':$BAR,$rolls")?
+        assert slices == [2, 0, 3, 2, 0, 3, 2, 0]
+        let .Some(written) = session.project().pattern(pattern) else { fail control.ControlError.LiveOnly }
+        assert written.length_ticks(session.project().time_signature).raw == BAR
+        let .Some(lane) = written.lane(channel) else { fail control.ControlError.LiveOnly }
+        assert lane.notes.len() == 7 + 4
+        // The roll climbs, so its repeats get keys of their own.
+        assert [lane.notes[n].key for n in 7..11u64] == [60, 64, 65, 66]
+        undo(mut session)?
+        assert session.project().pattern(pattern).is_none()
+    }
+}
+
+test "a clip is read only where it plays" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let track = session.project().playlist.tracks[0].id.raw
+        let audio = "'op':'place_audio_clip','track':$track,'sample':'/work/Voice.wav','start':0"
+        let placed = ask(mut session, "{'command':{$audio}}")?
+        let .AudioClipPlaced { clip, .. } = placed else { fail control.ControlError.LiveOnly }
+        // The first second: two syllables and most of the third.
+        let resize = "{'clip':${clip.raw},'length':192}"
+        let _ = ask(mut session, "{'command':{'op':'resize_clips','resizes':[$resize]}}")?
+        let source = "'source':{'from':'clip','clip':${clip.raw}}"
+        let answer = ask(mut session, "{'session':{'op':'chop_audio',$source}}")?
+        let .AudioChopped { slices, .. } = answer else { fail control.ControlError.LiveOnly }
+        assert slices.len() == 3 && slices.all({ slice => slice.end <= 1.0 })
+    }
+}
+
+test "a voice splits into tones and noise" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let edit = "'op':'edit_audio_file','source':'/work/Voice.wav'"
+        let tonal = "'output':'/work/Tones.wav','ops':[{'op':'isolate','part':'harmonic'}]"
+        let answer = ask(mut session, "{'session':{$edit,$tonal}}")?
+        assert answer is .AudioFileEdited { frames: 96_000, .. }
+        // Held tones are nearly all there is.
+        let tones = read_sound("/work/Tones.wav")?
+        let voice = read_sound("/work/Voice.wav")?
+        assert tones.len() == voice.len() && rms(tones) > 0.8 * rms(voice)
+        let side = "'output':'/work/Side.wav','ops':[{'op':'isolate','part':'side'}]"
+        let error = refusal(mut session, "{'session':{$edit,$side}}")
+        assert "$error".contains("stereo") && !exists("/work/Side.wav")
+    }
+}

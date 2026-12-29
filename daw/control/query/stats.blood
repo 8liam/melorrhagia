@@ -1,0 +1,195 @@
+/// Groove density of patterns: hits per bar, velocity and stacked hits.
+namespace control.query
+
+/// Hit density of one pattern or every pattern, and of every song section.
+fn pattern_stats(model: core.Project, only: Option<core.PatternId>, drum_only: bool) -> control.PatternStatsView
+    needs { std.Log } fails { core.EditError } {
+    let lanes = LaneFilter { drums: drum_channels(model), drum_only }
+    let patterns: Vec<control.PatternStats> = []
+    if only is .Some(id) {
+        let .Some(pattern) = model.pattern(id) else { fail .PatternNotFound(id) }
+        patterns.push(one_pattern(model, pattern, lanes))
+    } else {
+        for pattern in model.patterns { patterns.push(one_pattern(model, pattern, lanes)) }
+    }
+    control.PatternStatsView {
+        ticks_per_bar: core.ticks_per_bar(model.time_signature),
+        ticks_per_step: core.ticks_per_step(),
+        drum_only,
+        patterns,
+        sections: sections(model, lanes),
+    }
+}
+
+/// Which lanes the statistics count.
+struct LaneFilter {
+    /// Channels that look like drums.
+    drums: Set<core.ChannelId>
+    drum_only: bool
+}
+
+fn LaneFilter.counts(lanes: LaneFilter, channel: core.ChannelId) -> bool {
+    !lanes.drum_only || lanes.drums.contains(channel)
+}
+
+/// The channels that look like a drum: a drum word in the name or in the sample's file name. A layer is
+/// a drum when one of its children has one.
+priv fn drum_channels(model: core.Project) -> Set<core.ChannelId> {
+    let named: Set<core.ChannelId> = Set.new()
+    for channel in model.channels { if names_drum(model, channel) { let _ = named.insert(channel.id) } }
+    let drums: Set<core.ChannelId> = Set.new()
+    for channel in model.channels {
+        let is_drum = match channel.kind {
+            .Layer { children } => named.contains(channel.id) || children.any({ child => named.contains(child) }),
+            .AudioClip { .. } => false,
+            _ => named.contains(channel.id),
+        }
+        if is_drum { let _ = drums.insert(channel.id) }
+    }
+    drums
+}
+
+priv fn names_drum(model: core.Project, channel: core.Channel) -> bool {
+    if has_drum_word(channel.name) { return true }
+    let .Sampler { sample: .Some(id), .. } = channel.kind else { return false }
+    let .Some(sample) = model.sample(id) else { return false }
+    let .Some(stem) = utils.file_stem(sample.path) else { return false }
+    has_drum_word(stem)
+}
+
+priv fn has_drum_word(text: str) -> bool {
+    let lower = std.text.lower(text)
+    DRUM_WORDS.any({ word => lower.contains(word) })
+}
+
+fn channel_name(model: core.Project, id: core.ChannelId) -> str {
+    if model.channel(id) is .Some(channel) { channel.name.clone() } else { "" }
+}
+
+/// One hit of a lane.
+@derive(Copy)
+struct Hit {
+    start: u64
+    velocity: f32
+}
+
+/// Every hit a lane plays in one pass of a pattern `length` long, with its start. A channel with
+/// `loop_steps` shorter than the pattern repeats its first steps, and its notes past the loop stay
+/// silent, as in playback.
+fn hits(model: core.Project, lane: core.PatternLane, length: core.Tick) -> Vec<Hit> {
+    let every: Option<core.Tick> =
+        if model.channel(lane.channel) is .Some(channel) { core.channel_loop(channel, length) } else { .None }
+    let found: Vec<Hit> = Vec.with_capacity(lane.notes.len())
+    for note in lane.notes {
+        if note.muted || note.start >= length { continue }
+        if every.is_none() {
+            found.push(Hit { start: note.start.raw, velocity: note.velocity })
+            continue
+        }
+        for start in core.loop_starts(note.start, every, length) {
+            found.push(Hit { start: start.raw, velocity: note.velocity })
+        }
+    }
+    found
+}
+
+priv fn per_bar(counts: [u32]) -> control.HitsPerBar {
+    let total = 0u32
+    let low = counts[0]
+    let high = counts[0]
+    for count in counts {
+        total += count
+        low = std.num.min(low, count)
+        high = std.num.max(high, count)
+    }
+    control.HitsPerBar { mean: ratio(total, counts.len().to_f64()), min: low, max: high }
+}
+
+fn ratio(count: u32, bars: f64) -> f32 { if bars <= 0.0 { 0.0 } else { (count.to_f64() / bars).to_f32() } }
+
+priv fn velocity(played: [Hit]) -> Option<control.VelocityStats> {
+    if played.is_empty() { return .None }
+    let count = played.len().to_f32()
+    let sum = 0.0f32
+    for hit in played { sum += hit.velocity }
+    let mean = sum / count
+    let squares = 0.0f32
+    let low = std.f32.MAX
+    let high = -std.f32.MAX
+    for hit in played {
+        let off = hit.velocity - mean
+        squares += off * off
+        low = std.num.min(low, hit.velocity)
+        high = std.num.max(high, hit.velocity)
+    }
+    .Some(control.VelocityStats { mean, spread: (squares / count).sqrt(), min: low, max: high })
+}
+
+priv fn one_pattern(model: core.Project, pattern: core.Pattern, filter: LaneFilter) -> control.PatternStats {
+    let length = pattern.length_ticks(model.time_signature)
+    let bar = std.num.max(core.ticks_per_bar(model.time_signature).raw, 1)
+    let bars = std.num.max(div_ceil(length.raw, bar), 1)
+    let all_bars: Vec<u32> = Vec.filled(bars, 0)
+    // How many lanes hit each tick.
+    let lanes_at: Map<u64, u32> = Map.new()
+    let lanes: Vec<control.LaneStats> = []
+    for lane in pattern.lanes {
+        if !filter.counts(lane.channel) { continue }
+        let played = hits(model, lane, length)
+        let lane_bars: Vec<u32> = Vec.filled(bars, 0)
+        let starts: Set<u64> = Set.with_capacity(played.len())
+        for hit in played {
+            let index = hit.start / bar
+            if index < bars { lane_bars[index] += 1 }
+            if starts.insert(hit.start) { lanes_at.insert(hit.start, (lanes_at.lookup(hit.start) ?? 0) + 1) }
+        }
+        for i in 0..bars { all_bars[i] += lane_bars[i] }
+        lanes.push(control.LaneStats {
+            channel: lane.channel,
+            name: channel_name(model, lane.channel),
+            drum: filter.drums.contains(lane.channel),
+            hits: played.len().to_u32(),
+            hits_per_bar: per_bar(lane_bars),
+            velocity: velocity(played),
+            common_steps: common_steps(played, bar),
+        })
+    }
+    let total = 0u32
+    for count in all_bars { total += count }
+    control.PatternStats {
+        id: pattern.id,
+        name: pattern.name.clone(),
+        length,
+        bars: bars.to_u32(),
+        hits: total,
+        hits_per_bar: per_bar(all_bars),
+        overlaps: overlaps(lanes_at, bars),
+        lanes,
+    }
+}
+
+/// The steps of a bar that hits fall on most, most hits first.
+priv fn common_steps(played: [Hit], bar: u64) -> Vec<control.StepCount> {
+    let step = std.num.max(core.ticks_per_step().raw, 1)
+    let counts: Vec<u32> = Vec.filled(div_ceil(bar, step), 0)
+    for hit in played { counts[hit.start % bar / step] += 1 }
+    let common = [
+        control.StepCount { step: i.to_u32(), hits: counts[i] } for i in 0..counts.len() if counts[i] > 0
+    ]
+    common.sort_by { (a: control.StepCount, b: control.StepCount) -> std.Ordering =>
+        b.hits.cmp(a.hits).then(a.step.cmp(b.step))
+    }
+    common.truncate(COMMON_STEPS_SHOWN)
+    common
+}
+
+priv fn overlaps(lanes_at: Map<u64, u32>, bars: u64) -> control.OverlapStats {
+    let stacked_ticks = 0u32
+    let max_lanes = 0u32
+    for lanes in lanes_at.values_view() {
+        if lanes < 2 { continue }
+        stacked_ticks += 1
+        max_lanes = std.num.max(max_lanes, lanes)
+    }
+    control.OverlapStats { stacked_ticks, per_bar: ratio(stacked_ticks, bars.to_f64()), max_lanes }
+}

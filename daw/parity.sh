@@ -119,7 +119,8 @@ fi
 
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio engine export compile project edits files media compose analysis flp presets preset-sound control
+    set -- maths kit audio engine export compile project edits files media compose analysis flp \
+        presets preset-sound control
 fi
 "$rust" "$goldens" "$@"
 failed=0
