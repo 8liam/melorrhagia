@@ -8,7 +8,7 @@ The premise: someone alone in a dark room ran out of ink and kept writing the so
 
 1. **One pigment.** Every colored pixel is blood: hue between 340 and 20 degrees. That includes focus rings, links, success messages, selection, drag previews and colors stored in a project. `scripts/blood/check-hue.py` reads a window capture and fails on any other hue.
 2. **Nothing is ruled.** Everything is drawn by hand: uneven edges, and ends that run thin or pool. A mark the eye can follow has no straight machine edge. Surfaces behind marks may be plain rectangles, and so may marks under 5 px high, where the wobble would be noise.
-3. **All text is written.** The interface uses the app's own typeface, made for this. The system font is a fallback for characters it lacks, never a choice.
+3. **Text is type.** Labels, values and messages use the same interface font as FeatherDAW, in blood colors. There is no custom typeface: words are read, and everything around them is drawn. The logo's letters are a drawing.
 4. **State is wetness.** Without hue to tell things apart, use how fresh the blood is. Anything active or lit is wet: bright, and it drips. Anything off is dried: brown, matt and cracked. A difference that matters also has a difference in shape or lightness.
 5. **It must still be a tool.** Text keeps WCAG AA (4.5:1) and shapes that carry meaning keep 3:1, on every theme. The tests in `crates/ui/src/theme/tests.rs` hold that and are not loosened. If a drip covers a value, the drip moves.
 6. **No function goes away.** Same controls, same places, same shortcuts, same MCP tools. Hit areas do not change.
@@ -42,24 +42,6 @@ A color stored in a project keeps its value in the file. On screen it is mapped 
 
 Settings and MCP calls with the old names keep working.
 
-## The typeface
-
-Two families, drawn by `scripts/blood/build-fonts.py` from our own stroke skeletons. They contain no outline from another typeface and are under the repository's licence.
-
-- **Melorrhagia Hand**, for the interface. Written with a fingertip, in Regular, SemiBold and Bold. It must read at 11 px, so its strokes are even in weight, its counters open and its widths close to the system font's. Digits have one width. Now and then a short run hangs off a foot. Each letter has at least three drawings, swapped by `calt`, so a word never shows the same letter twice.
-- **Melorrhagia Gush**, for display from 20 px up: titles, the song position, empty states, the site. The same hand with pools, runs and drips. The runs hang below the line without making it taller, so leave room under it.
-
-Name them with `studio_ui::HAND` and `studio_ui::GUSH`. The theme sets Hand for every window with a `Root`. A drag preview is drawn outside of it and names the font itself.
-
-A character the app shows needs a skeleton in `scripts/blood/skeletons.py`. A test in `studio-ui` names the ones that are missing. After a change, build the fonts and look at them:
-
-```sh
-python3 -m venv /tmp/blood-venv
-/tmp/blood-venv/bin/pip install -r scripts/blood/requirements.txt
-/tmp/blood-venv/bin/python scripts/blood/build-fonts.py
-/tmp/blood-venv/bin/python scripts/blood/specimen.py /tmp/specimen
-```
-
 ## Moving blood
 
 One clock, in `studio_ui::blood`, tells every widget how hard to bleed. It follows the output level and the beat, and it stops with the transport. The setting Options > Appearance > Bleeding picks how much:
@@ -79,7 +61,7 @@ Names of tools, panels, menus and parameters stay plain, so the manual, the shor
 Melorrhagia is finished when, on all four themes:
 
 - `check-hue.py` passes on captures of the main window, the mixer, every dialog and every plugin editor
-- no text renders in a system font where our typeface has the character
+- all text is set in the interface font, in a blood color
 - the contrast tests pass as they were written
 - `frame_bench` is within its limit and an idle window draws nothing
 - the icon, installers, website, README and docs are Melorrhagia's own

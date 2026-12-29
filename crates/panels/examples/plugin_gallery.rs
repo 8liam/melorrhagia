@@ -71,7 +71,6 @@ impl Render for Frame {
         let colors = studio_ui::theme(cx).colors;
         div()
             .size_full()
-            .font_family(studio_ui::HAND)
             .bg(colors.background)
             .text_color(colors.text)
             .child(
