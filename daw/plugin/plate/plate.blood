@@ -1,0 +1,157 @@
+/// The plate processor. The input is summed to mono, held back by the predelay, band limited and
+/// smeared by four all-passes, then fed into a tank of two halves that feed each other in a
+/// figure-8. Each half swings its first all-pass with a slow LFO, so the tail never rings on fixed
+/// modes. Taps spread over both halves give each side its own blend.
+///
+/// The decay gain of a stretch of the tank follows from its length, so the tail falls 60 dB over
+/// the decay time at any rate. Damping is a one-pole low-pass in each half.
+namespace plugin.plate
+
+pub struct Plate {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv predelay_ms: f64 = PREDELAY_DEFAULT
+    priv predelay: u64 = 0
+    priv decay_ms: f64 = DECAY_DEFAULT
+    priv damping: f32
+    priv modulation: f32
+    /// Swing in frames at full modulation, at the current rate.
+    priv swing: f32 = 0.0
+    priv width: f32
+    priv mix: dsp.SmoothedParam
+    priv lfo: dsp.Lfo
+    priv pre: dsp.DelayLine
+    priv band: f32 = 0.0
+    priv diffusers: Vec<dsp.Allpass>
+    priv diffuser_lengths: [u64; 4] = [1, 1, 1, 1]
+    priv first: Half
+    priv second: Half
+    /// Last output of each half, fed into the other.
+    priv returns: (f32, f32)
+    /// Output taps in frames at the current rate.
+    priv taps: [Taps; 2] = TAPS
+}
+
+/// The plate as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Plate> { kit.EffectProcessor.metered(Plate.new()) }
+
+priv fn Plate.new() -> Plate {
+    Plate {
+        damping: DAMPING_DEFAULT.to_f32() * DAMPING_MAX_COEF,
+        modulation: MODULATION_DEFAULT.to_f32(),
+        width: WIDTH_DEFAULT.to_f32(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        lfo: dsp.Lfo.default(),
+        pre: .new(),
+        diffusers: [dsp.Allpass.default() for _ in 0..INPUT_DIFFUSERS.len()],
+        first: .new(),
+        second: .new(),
+        returns: (0.0, 0.0),
+    }
+}
+
+priv fn Plate.update(mut e: Plate) {
+    let seconds = e.decay_ms / dsp.MS_PER_SECOND
+    e.first.set_decay(e.rate, seconds)
+    e.second.set_decay(e.rate, seconds)
+    let room = e.pre.capacity().saturating_sub(1)
+    e.predelay = std.num.min(dsp.ms_to_frames(e.predelay_ms, e.rate), room)
+}
+
+/// Smears one chunk of the input into `out`. The input side never hears the tank, so it runs one
+/// diffuser at a time.
+priv fn Plate.smear(mut e: Plate, left: [f32], right: [f32], mut out: [f32]) {
+    let band = e.band
+    for i in 0..out.len() {
+        e.pre.push((left[i] + right[i]) * 0.5)
+        let held = e.pre.read(e.predelay + 1)
+        band = dsp.flush_denormal(band + BANDWIDTH * (held - band))
+        out[i] = band
+    }
+    e.band = band
+    for stage in 0..INPUT_DIFFUSERS.len() {
+        let gain = INPUT_DIFFUSERS[stage].1
+        let length = e.diffuser_lengths[stage]
+        for i in 0..out.len() { out[i] = e.diffusers[stage].process_at(out[i], gain, length) }
+    }
+}
+
+impl kit.Effect for Plate {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        let scale = sample_rate / TUNING_RATE
+        let swing = SWING_FRAMES * scale
+        e.swing = swing.to_f32()
+        e.first.allocate(HALVES[0], scale, swing)
+        e.second.allocate(HALVES[1], scale, swing)
+        for stage in 0..INPUT_DIFFUSERS.len() {
+            e.diffuser_lengths[stage] = scaled(INPUT_DIFFUSERS[stage].0, scale)
+            e.diffusers[stage].allocate(e.diffuser_lengths[stage])
+        }
+        for side in 0..TAPS.len() { e.taps[side] = TAPS[side].scaled(scale) }
+        e.pre.allocate(dsp.ms_to_frames(PREDELAY_RANGE.1, sample_rate) + 2)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.pre.clear()
+        e.lfo.reset()
+        e.band = 0.0
+        e.returns = (0.0, 0.0)
+        for stage in 0..e.diffusers.len() { e.diffusers[stage].clear() }
+        e.first.clear()
+        e.second.clear()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            PREDELAY => e.predelay_ms = kit.within(value, PREDELAY_RANGE),
+            DECAY => e.decay_ms = kit.within(value, DECAY_RANGE),
+            DAMPING => e.damping = kit.within(value, DAMPING_RANGE).to_f32() * DAMPING_MAX_COEF,
+            MODULATION => e.modulation = kit.within(value, MODULATION_RANGE).to_f32(),
+            WIDTH => e.width = kit.within(value, WIDTH_RANGE).to_f32(),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let swing = e.swing * e.modulation
+        let step = (SWING_HZ / e.rate).to_f32()
+        // What moves with every frame lives in locals until the end.
+        let (lfo, returns) = (e.lfo, e.returns)
+        let (damping, width, mix) = (e.damping, e.width, e.mix)
+        let (taps_left, taps_right) = (e.taps[0], e.taps[1])
+        let smeared: [f32; 64] = [0.0; 64]
+        let start = 0
+        while start < block.frames {
+            let count = std.num.min(CHUNK, block.frames - start)
+            let from_left = block.input.left[start..start + count]
+            let from_right = block.input.right[start..start + count]
+            e.smear(from_left, from_right, mut smeared[..count])
+            for i in 0..count {
+                let input = smeared[i]
+                let (sin, cos) = lfo.sin_cos()
+                returns = (
+                    e.first.process(input + returns.1, swing * sin, damping),
+                    e.second.process(input + returns.0, swing * cos, damping),
+                )
+                lfo.advance(step)
+                let wet_left = taps_left.sum(e.first, e.second)
+                let wet_right = taps_right.sum(e.second, e.first)
+                let mid = (wet_left + wet_right) * 0.5
+                let side = (wet_left - wet_right) * 0.5 * width
+                let wet = mix.peek(start + i)
+                left[start + i] = from_left[i] * (1.0 - wet) + (mid + side) * wet
+                right[start + i] = from_right[i] * (1.0 - wet) + (mid - side) * wet
+            }
+            start += count
+        }
+        e.lfo = lfo
+        e.returns = returns
+        e.mix.advance(block.frames)
+    }
+}

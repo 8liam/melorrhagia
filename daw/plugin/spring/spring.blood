@@ -1,0 +1,135 @@
+/// The spring processor. Each spring is a delay loop: the wave travels the spring and back (the
+/// delay), spreads out on the way (a cascade of first-order all-passes) and loses a little at each
+/// end (the loop gain). The all-passes have negative coefficients, which delay low frequencies more
+/// than high ones, so every echo is a falling chirp, and each round trip smears it further. Drip
+/// sets the coefficient: at zero the cascade is a plain delay and the spring a flat echo.
+///
+/// The loop gain follows from the loop's mean length: the delay plus one frame per stage, the mean
+/// group delay of a first-order all-pass. The input is scaled so the wet level does not move with
+/// the decay.
+namespace plugin.spring
+
+pub struct Spring {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv springs: u64
+    priv tension: f64 = TENSION_DEFAULT
+    priv decay_ms: f64 = DECAY_DEFAULT
+    priv coef: f32
+    priv tone: f64 = TONE_DEFAULT
+    priv stages: u64 = STAGES
+    priv mix: dsp.SmoothedParam
+    priv tank: Tank
+    priv filters: [dsp.Biquad; 2]
+}
+
+/// The spring as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Spring> { kit.EffectProcessor.metered(Spring.new()) }
+
+priv fn Spring.new() -> Spring {
+    Spring {
+        springs: SPRINGS_DEFAULT.to_u64(),
+        coef: (-DRIP_MAX_COEF * DRIP_DEFAULT).to_f32(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        tank: .new(),
+        filters: [.new(), .new()],
+    }
+}
+
+/// Transit time of the first spring at `tension`, in ms.
+fn transit_ms(tension: f64) -> f64 { TRANSIT_SLACK_MS + (TRANSIT_TIGHT_MS - TRANSIT_SLACK_MS) * tension }
+
+/// Cutoff of the wet low-pass at `tone`.
+fn tone_hz(tone: f64) -> f64 { TONE_LOW_HZ * std.f64.pow(TONE_HIGH_HZ / TONE_LOW_HZ, tone) }
+
+priv fn Spring.update(mut e: Spring) {
+    let transit = transit_ms(e.tension)
+    let seconds = e.decay_ms / dsp.MS_PER_SECOND
+    for side in 0..SPRING_LENGTHS.len() {
+        for spring in 0..MAX_SPRINGS {
+            let index = coil(side, spring)
+            let room = std.num.max(e.tank.delays[index].capacity().saturating_sub(1), 1)
+            let frames = dsp.ms_to_frames(transit * SPRING_LENGTHS[side][spring], e.rate)
+            let length = std.num.clamp(frames, 1, room)
+            e.tank.lengths[index] = length
+            let mean = (length + e.stages).to_f64() / e.rate
+            let feedback = (-dsp.LN_1000 * mean / seconds.max(std.f64.EPSILON)).exp()
+            e.tank.feedback[index] = feedback.to_f32()
+            e.tank.gain[index] = (1.0 - feedback * feedback).max(0.0).sqrt().to_f32()
+        }
+    }
+    let tone = dsp.Coeffs.low_pass(tone_hz(e.tone), TONE_Q, e.rate)
+    for side in 0..e.filters.len() { e.filters[side].set(tone) }
+}
+
+impl kit.Effect for Spring {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.stages = std.num.clamp((STAGES.to_f64() * sample_rate / STAGE_RATE).round().to_u64(), 1, MAX_STAGES)
+        let longest = 1.0f64
+        for side in SPRING_LENGTHS {
+            for scale in side { longest = longest.max(scale) }
+        }
+        let frames = dsp.ms_to_frames(TRANSIT_SLACK_MS.max(TRANSIT_TIGHT_MS) * longest, sample_rate) + 2
+        e.tank.allocate(frames, e.stages)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.tank.clear()
+        for side in 0..e.filters.len() { e.filters[side].reset() }
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            SPRINGS => e.set_springs(kit.within(value, SPRINGS_RANGE).round().to_u64()),
+            TENSION => e.tension = kit.within(value, TENSION_RANGE),
+            DECAY => e.decay_ms = kit.within(value, DECAY_RANGE),
+            DRIP => e.coef = (-DRIP_MAX_COEF * kit.within(value, DRIP_RANGE)).to_f32(),
+            TONE => e.tone = kit.within(value, TONE_RANGE),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let springs = std.num.clamp(e.springs, 1, MAX_SPRINGS)
+        let norm = 1.0 / springs.to_f32().sqrt()
+        let stages = std.num.min(e.stages, e.tank.stages.len() / LANES)
+        for frame in 0..block.frames {
+            let in_left = block.input.left[frame]
+            let in_right = block.input.right[frame]
+            let mono = (in_left + in_right) * 0.5
+            // Springs past the count get silence and fall quiet.
+            let second = if springs > 1 { mono } else { 0.0 }
+            let third = if springs > 2 { mono } else { 0.0 }
+            let waves = e.tank.process([mono, second, third, mono, second, third], e.coef, stages)
+            let wet_left = e.side(waves, 0, springs, norm)
+            let wet_right = e.side(waves, 1, springs, norm)
+            let mix = e.mix.peek(frame)
+            left[frame] = in_left * (1.0 - mix) + wet_left * mix
+            right[frame] = in_right * (1.0 - mix) + wet_right * mix
+        }
+        for side in 0..e.filters.len() { e.filters[side].flush(FILTER_FLOOR.to_f64()) }
+        e.mix.advance(block.frames)
+    }
+}
+
+/// The wet signal of one side: its springs in `waves`, summed and filtered.
+priv fn Spring.side(mut e: Spring, waves: [f32; 6], side: u64, springs: u64, norm: f32) -> f32 {
+    let sum: f32 = 0.0
+    for spring in 0..springs { sum += waves[coil(side, spring)] }
+    dsp.flush_denormal(e.filters[side].process(sum * norm))
+}
+
+priv fn Spring.set_springs(mut e: Spring, springs: u64) {
+    if springs == e.springs { return }
+    // A spring coming in starts silent.
+    for side in 0..SPRING_LENGTHS.len() {
+        for spring in std.num.min(e.springs, springs)..MAX_SPRINGS { e.tank.clear_coil(coil(side, spring)) }
+    }
+    e.springs = springs
+}
