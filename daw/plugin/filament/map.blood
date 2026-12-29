@@ -1,0 +1,178 @@
+/// A partial map: how the pitch and level of every partial of a sound move over time, with its
+/// spectral envelope and its noise. The generated sources, analyzed files and pictures all become one.
+namespace plugin.filament
+
+/// Points of the band grid the envelope and noise are kept on.
+const GRID: u64 = 73
+/// Lowest point of the grid, as log2 hertz (45 Hz), and points per octave.
+priv const GRID_LOW: f32 = 5.5
+priv const GRID_PER_OCTAVE: f32 = 8.0
+/// Level of silence on the envelope, as log2 amplitude (-120 dB).
+priv const ENVELOPE_FLOOR: f32 = -20.0
+/// Half-width, in octaves, of the least stretch one envelope point covers.
+priv const ENVELOPE_REACH: f32 = 0.09
+
+/// The place of a log2 frequency on the grid, held inside it.
+@inline(always)
+fn grid_position(log_hz: f32) -> f32 {
+    let place = (log_hz - GRID_LOW) * GRID_PER_OCTAVE
+    let last = (GRID - 1).to_f32()
+    if place < 0.0 { 0.0 } else if place > last { last } else { place }
+}
+
+/// The log2 frequency of grid point `index`.
+@inline(always)
+fn grid_log_hz(index: u64) -> f32 { GRID_LOW + index.to_f32() / GRID_PER_OCTAVE }
+
+/// The value of `points` between its grid points.
+@inline(always)
+fn read_grid(points: [f32; 73], position: f32) -> f32 {
+    let index = std.num.min(position.to_u32().to_u64(), GRID - 2)
+    points[index] + (points[index + 1] - points[index]) * (position - index.to_f32())
+}
+
+/// One moment of a sound.
+struct Moment {
+    /// Octaves from the map's root, one per slot.
+    pitch: Vec<f32>
+    /// Amplitude of each slot.
+    amp: Vec<f32>
+    /// Octaves the melody sits from the root.
+    drift: f32 = 0.0
+    /// Noise amplitude per root hertz at each grid point.
+    noise: [f32; 73] = [0.0; 73]
+}
+
+/// A whole sound as partials.
+pub struct PartialMap {
+    /// Partials that can sound at once. Every row below is this long.
+    slots: u64
+    frames: u64
+    seconds: f64
+    /// Log2 hertz the sound plays at on its own key.
+    root: f32
+    priv pitch: Vec<f32>
+    priv amp: Vec<f32>
+    priv drift: Vec<f32>
+    priv envelope: Vec<[f32; 73]>
+    priv noise: Vec<[f32; 73]>
+    /// Some moment has noise.
+    noisy: bool
+}
+
+/// A map read between two of its frames.
+struct Reading {
+    drift: f32 = 0.0
+    envelope: [f32; 73] = [0.0; 73]
+    noise: [f32; 73] = [0.0; 73]
+}
+
+/// A map of `moments` spread evenly over `seconds`. Allocates.
+fn PartialMap.new(root_hz: f64, seconds: f64, moments: [Moment]) -> PartialMap {
+    let slots = if moments.is_empty() { 0 } else { MAX_PARTIALS }
+    let noisy = false
+    for moment in moments {
+        slots = std.num.min(slots, std.num.min(moment.pitch.len(), moment.amp.len()))
+        noisy = noisy || moment.noise.any({ level => level > 0.0 })
+    }
+    let root = root_hz.log2().to_f32()
+    let map = PartialMap {
+        slots,
+        frames: moments.len(),
+        seconds,
+        root,
+        pitch: Vec.filled(slots * moments.len(), 0.0),
+        amp: Vec.filled(slots * moments.len(), 0.0),
+        drift: Vec.with_capacity(moments.len()),
+        envelope: Vec.with_capacity(moments.len()),
+        noise: Vec.with_capacity(moments.len()),
+        noisy,
+    }
+    for frame in 0..moments.len() {
+        for slot in 0..slots {
+            map.pitch[frame * slots + slot] = moments[frame].pitch[slot]
+            map.amp[frame * slots + slot] = moments[frame].amp[slot]
+        }
+        map.drift.push(moments[frame].drift)
+        map.envelope.push(envelope_of(moments[frame], slots, root))
+        map.noise.push(moments[frame].noise)
+    }
+    map
+}
+
+/// Reads the map at `position`, 0 to 1 across it, writing each slot's pitch and level.
+fn PartialMap.read(map: PartialMap, position: f32, mut pitch: [f32], mut amp: [f32]) -> Reading {
+    let last = map.frames.saturating_sub(1)
+    let place = position.clamp(0.0, 1.0) * last.to_f32()
+    let first = std.num.min(place.to_u64(), last)
+    let second = std.num.min(first + 1, last)
+    let mix = place - first.to_f32()
+    let (a, b) = (first * map.slots, second * map.slots)
+    blend(mut pitch, map.pitch[a..a + map.slots], map.pitch[b..b + map.slots], mix)
+    blend(mut amp, map.amp[a..a + map.slots], map.amp[b..b + map.slots], mix)
+    let reading = Reading { drift: map.drift[first] + (map.drift[second] - map.drift[first]) * mix }
+    blend(mut reading.envelope, map.envelope[first], map.envelope[second], mix)
+    if map.noisy { blend(mut reading.noise, map.noise[first], map.noise[second], mix) }
+    reading
+}
+
+priv fn blend(mut out: [f32], a: [f32], b: [f32], mix: f32) {
+    let count = std.num.min(out.len(), std.num.min(a.len(), b.len()))
+    for i in 0..count { out[i] = a[i] + (b[i] - a[i]) * mix }
+}
+
+/// One partial on the way to an envelope: log2 hertz and log2 amplitude.
+@derive(Copy)
+struct Partial {
+    hz: f32
+    level: f32
+}
+
+/// The spectral envelope of a moment: at each grid point the loudest partial near it, with the gaps
+/// between partials bridged, in log2 amplitude.
+priv fn envelope_of(moment: Moment, slots: u64, root: f32) -> [f32; 73] {
+    let peaks: Vec<Partial> = Vec.with_capacity(slots)
+    let sorted = true
+    for slot in 0..slots {
+        if !(moment.amp[slot] > 0.0) { continue }
+        let peak = Partial { hz: moment.pitch[slot] + root, level: moment.amp[slot].log2().max(ENVELOPE_FLOOR) }
+        if !peaks.is_empty() && peaks[peaks.len() - 1].hz > peak.hz { sorted = false }
+        peaks.push(peak)
+    }
+    if peaks.is_empty() { return [ENVELOPE_FLOOR; 73] }
+    if !sorted { peaks.sort_by({ a, b => order(a.hz.to_f64(), b.hz.to_f64()) }) }
+    // Wide enough to see past the valleys between two harmonics.
+    let melody = (moment.drift + root).exp2()
+    let out: [f32; 73] = [0.0; 73]
+    // The point known last, and how many points are filled in.
+    let known: Option<u64> = .None
+    for index in 0..GRID {
+        let centre = grid_log_hz(index)
+        let reach = ENVELOPE_REACH.max((1.0 + 0.5 * melody / centre.exp2()).log2().min(0.5))
+        let from = peaks.view_of().partition_point({ peak => peak.hz < centre - reach })
+        if from == peaks.len() || !(peaks[from].hz <= centre + reach) { continue }
+        let level = peaks[from].level
+        for at in from + 1..peaks.len() {
+            if !(peaks[at].hz <= centre + reach) { break }
+            level = level.max(peaks[at].level)
+        }
+        out[index] = level
+        if known is .Some(before) {
+            for between in before + 1..index {
+                let mix = (between - before).to_f32() / (index - before).to_f32()
+                out[between] = out[before] + (level - out[before]) * mix
+            }
+        } else {
+            for between in 0..index { out[between] = level }
+        }
+        known = .Some(index)
+    }
+    match known {
+        .Some(end) => for index in end + 1..GRID { out[index] = out[end] },
+        .None => for index in 0..GRID { out[index] = peaks[0].level },
+    }
+    out
+}
+
+/// How two numbers sort. Neither is a NaN here.
+fn order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

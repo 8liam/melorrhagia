@@ -1,0 +1,148 @@
+/// The vocal rider. A 40 ms mean-square detector reads the stereo level.
+/// While it sits over Gate, the gain heads for the move that puts the level
+/// on Target, limited to Range either way; under Gate (breaths, gaps) the
+/// gain holds where it is. The gain glides in decibels at a time Speed
+/// sets, so it rides phrases instead of pumping on syllables. No
+/// lookahead, so no latency.
+namespace plugin.rider
+
+/// The rider as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Rider> { kit.EffectProcessor.metered(Rider.new()) }
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.RIDER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.db_param(TARGET, TARGET_NAME, TARGET_RANGE, TARGET_DEFAULT),
+        kit.db_param(RANGE, RANGE_NAME, RANGE_RANGE, RANGE_DEFAULT),
+        kit.percent_param(SPEED, SPEED_NAME, SPEED_RANGE, SPEED_DEFAULT),
+        kit.db_param(GATE, GATE_NAME, GATE_RANGE, GATE_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+    ]
+}
+
+/// The gain move, in dB, that brings `level_db` to the target within the
+/// range, or `None` under the gate (hold the gain).
+@inline(always)
+priv fn ride_db(level_db: f64, target: f64, range: f64, gate: f64) -> Option<f64> {
+    if level_db > gate { .Some((target - level_db).clamp(-range, range)) } else { .None }
+}
+
+/// Frames worked on at a time: the decibel conversions get loops of their own.
+priv const STAGE: u64 = 32
+
+pub struct Rider {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv target_db: f32
+    priv range_db: f32
+    priv speed: f64 = SPEED_DEFAULT
+    priv gate_db: f32
+    priv output: dsp.SmoothedParam
+    priv window: f32 = 0.0
+    priv glide: f32 = 0.0
+    /// Mean-square level.
+    priv power: f32 = 0.0
+    /// Gain now, in dB.
+    priv gain_db: f32 = 0.0
+    /// Most cut since the editor last read it, in dB.
+    priv cut_db: f32 = 0.0
+}
+
+priv fn Rider.new() -> Rider {
+    let rider = Rider {
+        target_db: TARGET_DEFAULT.to_f32(),
+        range_db: RANGE_DEFAULT.to_f32(),
+        gate_db: GATE_DEFAULT.to_f32(),
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+    }
+    rider.update()
+    rider
+}
+
+priv fn Rider.update(mut e: Rider) {
+    e.window = dsp.time_coef(WINDOW_MS, e.rate)
+    e.glide = dsp.time_coef(SLOWEST_MS * std.f64.pow(FASTEST_MS / SLOWEST_MS, e.speed), e.rate)
+}
+
+impl kit.Effect for Rider {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.update()
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.power = 0.0
+        e.gain_db = 0.0
+        e.cut_db = 0.0
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            TARGET => e.target_db = kit.within(value, TARGET_RANGE).to_f32(),
+            RANGE => {
+                e.range_db = kit.within(value, RANGE_RANGE).to_f32()
+                e.gain_db = e.gain_db.clamp(-e.range_db, e.range_db)
+            }
+            SPEED => {
+                e.speed = kit.within(value, SPEED_RANGE)
+                e.update()
+            }
+            GATE => e.gate_db = kit.within(value, GATE_RANGE).to_f32(),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (target, range, gate) = (e.target_db.to_f64(), e.range_db.to_f64(), e.gate_db.to_f64())
+        let (window, glide, output) = (e.window, e.glide, e.output)
+        let (power, gain_db, cut) = (e.power, e.gain_db, e.cut_db)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        // The level, then the gain, of each frame of a stage.
+        let moves: [f32; 32] = [1.0; 32]
+        let (rides, holds): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+        let start = 0
+        while start < block.frames {
+            let end = std.num.min(start + STAGE, block.frames)
+            for frame in start..end {
+                let square = 0.5 * (in_left[frame] * in_left[frame] + in_right[frame] * in_right[frame])
+                power = square + (power - square) * window
+                moves[frame - start] = power
+            }
+            dsp.levels_to_db(mut moves)
+            for n in 0..STAGE {
+                // Half, because the detector holds a power and not an amplitude.
+                let ride = ride_db((0.5 * moves[n]).to_f64(), target, range, gate)
+                rides[n] = (ride ?? 0.0).to_f32()
+                // Under the gate the gain keeps all of itself.
+                holds[n] = if ride is .Some(_) { glide } else { 1.0 }
+            }
+            for n in 0..end - start {
+                gain_db = rides[n] + (gain_db - rides[n]) * holds[n]
+                cut = dsp.larger(cut, -gain_db)
+                moves[n] = gain_db
+            }
+            dsp.gains_to_lin(mut moves)
+            for frame in start..end {
+                let gain = moves[frame - start] * output.peek(frame)
+                left[frame] = in_left[frame] * gain
+                right[frame] = in_right[frame] * gain
+            }
+            start = end
+        }
+        e.output.advance(block.frames)
+        e.power = power
+        e.gain_db = gain_db
+        e.cut_db = cut.max(0.0)
+    }
+
+    fn take_reduction_db(mut e: Self) -> f32 {
+        let cut = e.cut_db
+        e.cut_db = 0.0
+        cut
+    }
+}
