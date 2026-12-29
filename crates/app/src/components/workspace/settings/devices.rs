@@ -1,5 +1,6 @@
 //! Audio device lists, numeric choices and the settings file.
 
+#[cfg(not(test))]
 use cpal::traits::{DeviceTrait, HostTrait};
 use gpui::component::IndexPath;
 use gpui::component::select::SelectState;
@@ -8,20 +9,66 @@ use studio_project::{AudioSettings, update_settings};
 
 use super::config::*;
 use super::types::{Choice, Devices};
+use crate::audio;
+#[cfg(not(test))]
 use crate::audio::midi::{Backend as _, Midir};
-use crate::audio::{self, input};
+
+/// The names of the devices to choose from.
+struct Names {
+    output: Vec<String>,
+    input: Vec<String>,
+    output_default: SharedString,
+    input_default: SharedString,
+    /// MIDI inputs by id and name.
+    midi: Vec<(String, String)>,
+}
+
+impl Names {
+    /// The devices of this computer. Tests get made-up ones, so a picture of
+    /// the window is the same everywhere and shows nobody's hardware.
+    #[cfg(not(test))]
+    fn read() -> Self {
+        let host = cpal::default_host();
+        Self {
+            output: studio_engine::AudioEngine::output_devices()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|device| device.name)
+                .collect(),
+            input: crate::audio::input::input_devices().unwrap_or_default(),
+            output_default: default_label(host.default_output_device()),
+            input_default: default_label(host.default_input_device()),
+            midi: Midir
+                .inputs()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|port| (port.id, port.name))
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn read() -> Self {
+        let name = |name: &str| name.to_owned();
+        Self {
+            output: vec![name("Interface"), name("Speakers")],
+            input: vec![name("Interface"), name("Microphone")],
+            output_default: SYSTEM_DEFAULT.into(),
+            input_default: SYSTEM_DEFAULT.into(),
+            midi: vec![(name("keys"), name("Keys")), (name("pads"), name("Pads"))],
+        }
+    }
+}
 
 /// Device, rate and buffer choices for the current audio settings.
 pub(super) fn devices(current: &AudioSettings, window: &mut Window, cx: &mut App) -> Devices {
-    let host = cpal::default_host();
-    let output = studio_engine::AudioEngine::output_devices()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|device| device.name)
-        .collect();
-    let input = input::input_devices().unwrap_or_default();
-    let output_default = default_label(host.default_output_device());
-    let input_default = default_label(host.default_input_device());
+    let Names {
+        output,
+        input,
+        output_default,
+        input_default,
+        ..
+    } = Names::read();
     let latency = f64::from(current.record_offset_us) / MICROS_PER_MS;
     Devices {
         latency: cx.new(|cx| {
@@ -50,12 +97,7 @@ pub(super) fn devices(current: &AudioSettings, window: &mut Window, cx: &mut App
 
 /// MIDI ports by id and name. Chosen ports that are gone stay listed.
 pub(super) fn midi_ports(current: &AudioSettings) -> Vec<(String, String)> {
-    let mut ports: Vec<(String, String)> = Midir
-        .inputs()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|port| (port.id, port.name))
-        .collect();
+    let mut ports = Names::read().midi;
     for id in current.midi_inputs.iter().flatten() {
         if !ports.iter().any(|(port, _)| port == id) {
             ports.push((id.clone(), format!("{id} {MIDI_DISCONNECTED}")));
@@ -82,6 +124,7 @@ pub(super) fn persist(audio: &AudioSettings) -> Result<(), studio_project::Proje
     update_settings(|settings| settings.audio = audio.clone())
 }
 
+#[cfg(not(test))]
 fn default_label(device: Option<cpal::Device>) -> SharedString {
     device
         .and_then(|device| device.description().ok())
