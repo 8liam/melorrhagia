@@ -43,6 +43,9 @@ mod instrument;
 #[cfg(test)]
 mod instrument_tests;
 mod kick;
+#[cfg(feature = "goldens")]
+#[doc(hidden)]
+pub mod kit_goldens;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
