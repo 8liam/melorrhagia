@@ -1,0 +1,175 @@
+namespace mp4
+
+priv const STSZ: u32 = kind_of("stsz")
+priv const STSC: u32 = kind_of("stsc")
+priv const STCO: u32 = kind_of("stco")
+priv const CO64: u32 = kind_of("co64")
+
+/// Lists the packets of an unfragmented track: each chunk holds a number of
+/// packets in a row, and runs of chunks share that number.
+priv fn read_table(data: [u8], stbl: Atom, mut track: Track) {
+    let .Some(sizes_atom) = find(data, stbl, STSZ) else { return }
+    let .Some(runs_atom) = find(data, stbl, STSC) else { return }
+    let wide: u64 = 4
+    let found = find(data, stbl, STCO)
+    if found is .None {
+        found = find(data, stbl, CO64)
+        wide = 8
+    }
+    let .Some(chunks_atom) = found else { return }
+    let sizes = fields(data, sizes_atom)
+    sizes.at = 4
+    let one_size = number(mut sizes, 4)
+    let packets_left = number(mut sizes, 4)
+    let runs = fields(data, runs_atom)
+    runs.at = 4
+    let runs_left = number(mut runs, 4)
+    let chunks = fields(data, chunks_atom)
+    chunks.at = 4
+    let chunk_count = number(mut chunks, 4)
+    let per_chunk: u64 = 0
+    let next_run: u64 = 1
+    for chunk in 1..=chunk_count {
+        if packets_left == 0 { return }
+        if left(chunks) < wide { break }
+        while runs_left > 0 && left(runs) >= 12 && chunk >= next_run {
+            // The first number of a run is where it starts.
+            f_skip(mut runs, 4)
+            per_chunk = number(mut runs, 4)
+            f_skip(mut runs, 4)
+            runs_left -= 1
+            next_run = if runs_left > 0 { peek(runs) } else { std.u64.MAX }
+        }
+        let at = number(mut chunks, wide)
+        for _ in 0..per_chunk {
+            if packets_left == 0 { return }
+            if one_size == 0 && left(sizes) < 4 {
+                track.complete = false
+                return
+            }
+            let size = if one_size != 0 { one_size } else { number(mut sizes, 4) }
+            packets_left -= 1
+            if !add_packet(data, at, size, mut track) { return }
+            at += size
+        }
+    }
+    if packets_left > 0 { track.complete = false }
+}
+
+priv fn f_skip(mut f: Fields, bytes: u64) { f.at += bytes }
+
+/// The next 32 bit number, left in place.
+priv fn peek(f: Fields) -> u64 {
+    let copy = f
+    number(mut copy, 4)
+}
+
+/// Adds a packet. False when it does not lie in the file: what follows it is
+/// missing as well.
+priv fn add_packet(data: [u8], at: u64, size: u64, mut track: Track) -> bool {
+    if at > data.len() || size > data.len() - at || size > track.budget {
+        track.complete = false
+        return false
+    }
+    if size == 0 { return true }
+    track.budget -= size
+    if track.codec is .Pcm(_) && track.packets.len() > 0 {
+        let last = track.packets.len() - 1
+        if track.packets[last].at + track.packets[last].size == at {
+            track.packets[last].size += size
+            return true
+        }
+    }
+    track.packets.push(Packet { at, size })
+    true
+}
+
+priv const TRAF: u32 = kind_of("traf")
+priv const TFHD: u32 = kind_of("tfhd")
+priv const TRUN: u32 = kind_of("trun")
+
+/// Flags of `tfhd`.
+priv const HAS_BASE: u64 = 1
+priv const HAS_DESCRIPTION: u64 = 2
+priv const HAS_DURATION: u64 = 8
+priv const HAS_SIZE: u64 = 0x10
+priv const STARTS_AT_MOOF: u64 = 0x20000
+
+/// Flags of `trun`: two for the whole run and four for each packet.
+priv const RUN_HAS_OFFSET: u64 = 1
+priv const RUN_HAS_FIRST_FLAGS: u64 = 4
+priv const EACH_HAS_DURATION: u64 = 0x100
+priv const EACH_HAS_SIZE: u64 = 0x200
+priv const EACH_HAS_FLAGS: u64 = 0x400
+priv const EACH_HAS_OFFSET: u64 = 0x800
+
+/// Takes the packet size that the fragments of the track share.
+priv fn read_defaults(data: [u8], mvex: Atom, mut track: Track) {
+    let at = mvex.at
+    while next_atom(data, mut at, mvex.end) is .Some(atom) {
+        if atom.kind != TREX { continue }
+        let f = fields(data, atom)
+        f.at = 4
+        if number(mut f, 4) != track.id.to_u64() { continue }
+        f.at += 8
+        track.fragment_size = number(mut f, 4)
+    }
+}
+
+/// Adds the packets of a `moof` atom.
+priv fn read_fragment(data: [u8], moof: Atom, mut track: Track) {
+    let at = moof.at
+    // Without other information a track starts where the one before ends.
+    let base = moof.start
+    while next_atom(data, mut at, moof.end) is .Some(traf) {
+        if traf.kind != TRAF { continue }
+        let .Some(tfhd) = find(data, traf, TFHD) else { continue }
+        let f = fields(data, tfhd)
+        let flags = number(mut f, 4) & 0xff_ffff
+        let ours = number(mut f, 4) == track.id.to_u64()
+        if flags & HAS_BASE != 0 { base = number(mut f, 8) } else if flags & STARTS_AT_MOOF != 0 { base = moof.start }
+        if flags & HAS_DESCRIPTION != 0 { f.at += 4 }
+        if flags & HAS_DURATION != 0 { f.at += 4 }
+        let size = if flags & HAS_SIZE != 0 { number(mut f, 4) } else { track.fragment_size }
+        let next = base
+        let child = traf.at
+        while next_atom(data, mut child, traf.end) is .Some(atom) {
+            if atom.kind == TRUN { next = read_run(data, atom, base, next, size, ours, mut track) }
+        }
+        base = next
+    }
+}
+
+/// Reads one run of packets and returns where the next one starts.
+@overflow(wrap)
+priv fn read_run(data: [u8], atom: Atom, base: u64, next: u64, shared_size: u64, ours: bool, mut track: Track) -> u64 {
+    let f = fields(data, atom)
+    let flags = number(mut f, 4) & 0xff_ffff
+    let count = number(mut f, 4)
+    let at = next
+    // Signed, and a place before the file fails later like one after it.
+    if flags & RUN_HAS_OFFSET != 0 { at = base + number(mut f, 4).to_u32().to_i32().to_i64().cast_unsigned() }
+    if flags & RUN_HAS_FIRST_FLAGS != 0 { f.at += 4 }
+    let entry: u64 = 0
+    for flag in [EACH_HAS_DURATION, EACH_HAS_SIZE, EACH_HAS_FLAGS, EACH_HAS_OFFSET] {
+        if flags & flag != 0 { entry += 4 }
+    }
+    let sized = flags & EACH_HAS_SIZE != 0
+    if !sized && shared_size == 0 { return at }
+    let size_at: u64 = if flags & EACH_HAS_DURATION != 0 { 4 } else { 0 }
+    for _ in 0..count {
+        if left(f) < entry {
+            track.complete = false
+            break
+        }
+        let copy = f
+        copy.at += size_at
+        let size = if sized { number(mut copy, 4) } else { shared_size }
+        f.at += entry
+        if ours && !add_packet(data, at, size, mut track) { break }
+        // Another track's sizes only move the place, so stop once it is outside.
+        if at > data.len() { break }
+        at += size
+    }
+    at
+}

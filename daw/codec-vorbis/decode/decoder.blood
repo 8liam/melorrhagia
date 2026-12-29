@@ -1,0 +1,142 @@
+namespace vorbis
+
+/// How far a stream's headers have been read.
+priv enum Stage {
+    /// Waiting for a stream that starts with an identification header.
+    Search,
+    Comment(Ident),
+    Setup(Ident),
+    Audio(Synthesis),
+}
+
+/// Decodes an Ogg Vorbis file handed over in pieces of any size.
+pub struct Decoder {
+    priv stage: Stage
+    /// Bytes not yet part of a complete page.
+    priv pending: Vec<u8>
+    priv packets: ogg.Packets
+    priv serial: u32
+    priv format: Option<Format>
+    /// Position after the last page, once a page has told it.
+    priv position: Option<i64>
+    priv frames: u64
+    priv max_frames: u64
+    priv saw_page: bool
+    /// The current link has read its closing page.
+    priv closed: bool
+}
+
+/// A decoder that fails rather than return more than `max_frames` sample frames.
+pub fn Decoder.new(max_frames: u64) -> Decoder {
+    Decoder {
+        stage: .Search
+        pending: []
+        packets: ogg.Packets.new()
+        serial: 0
+        format: .None
+        position: .None
+        frames: 0
+        max_frames
+        saw_page: false
+        closed: false
+    }
+}
+
+/// Rate and channels, known once the first header has been read.
+pub fn Decoder.format(d: Decoder) -> Option<Format> { d.format }
+
+/// Whether the stream read last has ended properly.
+pub fn Decoder.is_complete(d: Decoder) -> bool { d.closed }
+
+/// Takes the next bytes of the file and appends the samples they complete.
+pub fn Decoder.push(mut d: Decoder, bytes: [u8], mut out: Vec<f32>) fails { Error } {
+    d.pending.push_bytes(bytes)
+    let data = std.mem.take(mut d.pending)
+    let at: u64 = 0
+    while ogg.next_page(data, mut at) is .Some(page) {
+        d.saw_page = true
+        read_page(mut d, data, page, mut out)?
+    }
+    data.consume(at)
+    d.pending = move data
+}
+
+/// Ends the file. Fails when it held no Vorbis stream with complete headers.
+pub fn Decoder.finish(d: Decoder) -> Format fails { Error } {
+    if !d.saw_page { fail .NotOgg }
+    let .Some(format) = d.format else { fail .NotVorbis }
+    if d.frames == 0 && !(d.stage is .Audio(_)) { fail .Truncated }
+    format
+}
+
+priv fn read_page(mut d: Decoder, data: [u8], page: ogg.Page, mut out: Vec<f32>) fails { Error } {
+    let idle = d.stage is .Search || d.closed || d.stage is .Audio(_)
+    if page.first && idle && data[page.body_at..page.end].len() >= IDENT_BYTES
+        && is_header(data[page.body_at..page.end], KIND_IDENT) {
+        start_link(mut d, data[page.body_at..page.end], page.serial)?
+        return
+    }
+    if d.stage is .Search || d.closed || page.serial != d.serial { return }
+    let start = out.len()
+    let packets = std.mem.replace(mut d.packets, ogg.Packets.new())
+    packets.read(data, page) { packet => read_packet(mut d, packet, mut out)? }?
+    d.packets = move packets
+    settle_page(mut d, page, start, mut out)
+    if page.last { d.closed = true }
+    if d.frames > d.max_frames { fail .OutputTooLarge }
+}
+
+priv fn start_link(mut d: Decoder, packet: [u8], serial: u32) fails { Error } {
+    let ident = read_ident(packet)?
+    if d.format is .Some(format) && format != ident.format { fail .FormatChanged }
+    d.format = .Some(ident.format)
+    d.stage = .Comment(ident)
+    d.serial = serial
+    d.packets = ogg.Packets.new()
+    d.position = .None
+    d.closed = false
+}
+
+priv fn read_packet(mut d: Decoder, packet: [u8], mut out: Vec<f32>) fails { Error } {
+    match move std.mem.replace(mut d.stage, .Search) {
+        .Search => (),
+        .Comment(ident) => {
+            if !is_header(packet, KIND_COMMENT) { fail .Malformed }
+            d.stage = .Setup(ident)
+        }
+        .Setup(ident) => {
+            let setup = read_setup(packet, ident)?
+            d.stage = .Audio(build_synthesis(ident, move setup))
+        }
+        .Audio(synthesis) => {
+            // One damaged packet does not spoil the rest.
+            let _ = try decode_packet(mut synthesis, packet, mut out)
+            d.stage = .Audio(move synthesis)
+        }
+    }
+}
+
+/// Uses the page's end position to trim the samples it added after `start`.
+priv fn settle_page(mut d: Decoder, page: ogg.Page, start: u64, mut out: Vec<f32>) {
+    let .Some(format) = d.format else { return }
+    let channels = format.channels.to_u64()
+    let added = (out.len() - start) / channels
+    let kept = added
+    if page.granule != ogg.NO_GRANULE && d.stage is .Audio(_) {
+        let end = (d.position ?? 0).wrapping_add(added.to_i64())
+        let extra = if end > page.granule { std.num.min(end.wrapping_sub(page.granule).to_u64(), added) } else { 0u64 }
+        if extra > 0 && page.last {
+            out.truncate(out.len() - extra * channels)
+            kept -= extra
+        } else if extra > 0 && d.position is .None {
+            // The stream starts before time zero.
+            out.copy_within(start, start + extra * channels, (added - extra) * channels)
+            out.truncate(out.len() - extra * channels)
+            kept -= extra
+        }
+        d.position = .Some(page.granule)
+    } else if d.position is .Some(position) {
+        d.position = .Some(position.wrapping_add(added.to_i64()))
+    }
+    d.frames += kept
+}

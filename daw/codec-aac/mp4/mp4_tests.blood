@@ -1,0 +1,154 @@
+namespace mp4
+
+priv fn atom(kind: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be((body.len() + HEAD_BYTES).to_u32())
+    out.push_bytes(std.bytes.of_str(kind))
+    out.push_bytes(body)
+    out
+}
+
+/// Numbers of four bytes each.
+priv fn words(list: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in list { out.push_u32_be(word.to_u32()) }
+    out
+}
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// A sample entry for two channels at 48000 Hz with `inside` after its fields.
+priv fn entry(kind: str, bits: u64, inside: [u8]) -> Vec<u8> {
+    atom(kind, join([words([0, 1, 0, 0, 2 << 16 | bits, 0, 48000 << 16]), inside.to_vec()]))
+}
+
+/// An `esds` atom for AAC-LC at 48000 Hz.
+priv fn esds() -> Vec<u8> {
+    let body: Vec<u8> = [0, 0, 0, 0, 3, 0x80, 0x80, 22, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x11, 0x90]
+    atom("esds", body)
+}
+
+priv const TRACK_ID: u64 = 7
+
+/// A track with the given sample entry and tables.
+priv fn track(handler: str, described: [u8], tables: [u8], edits: [u8]) -> Vec<u8> {
+    let stsd = atom("stsd", join([words([0, 1]), described.to_vec()]))
+    let stbl = atom("stbl", join([stsd, tables.to_vec()]))
+    let hdlr = atom("hdlr", join([words([0, 0]), std.bytes.of_str(handler), words([0, 0, 0])]))
+    let mdhd = atom("mdhd", words([0, 0, 0, 48000, 0, 0]))
+    let mdia = atom("mdia", join([mdhd, hdlr, atom("minf", stbl)]))
+    atom("trak", join([atom("tkhd", words([0, 0, 0, TRACK_ID, 0, 0])), edits.to_vec(), mdia]))
+}
+
+priv fn movie(inside: [u8]) -> Vec<u8> {
+    let mvhd = atom("mvhd", words([0, 0, 0, 1000, 0]))
+    join([atom("ftyp", words([0x4d344120, 0])), atom("moov", join([mvhd, inside.to_vec()]))])
+}
+
+/// Five packets of 10 to 14 bytes: two in each of the first two chunks and one
+/// in the last. The offsets have to lie in the file.
+priv fn tables(first: u64, second: u64, third: u64) -> Vec<u8> {
+    join([
+        atom("stsz", words([0, 0, 5, 10, 11, 12, 13, 14]))
+        atom("stsc", words([0, 2, 1, 2, 1, 3, 1, 1]))
+        atom("stco", words([0, 3, first, second, third]))
+    ])
+}
+
+test "chunks and runs of chunks give the place of every packet" {
+    let file = movie(track("soun", entry("mp4a", 16, esds()), tables(40, 100, 200), []))
+    let t = read_track(file)?
+    assert t.codec == .Aac
+    assert t.config == [0x11u8, 0x90]
+    assert t.sample_rate == 48000
+    assert t.channels == 2
+    assert t.complete
+    assert t.edit is .None
+    assert t.packets == [
+        Packet { at: 40, size: 10 }, Packet { at: 50, size: 11 },
+        Packet { at: 100, size: 12 }, Packet { at: 112, size: 13 }, Packet { at: 200, size: 14 },
+    ]
+}
+
+test "packets outside the file end the list" {
+    let t = read_track(movie(track("soun", entry("mp4a", 16, esds()), tables(40, 100000, 200), [])))?
+    assert t.packets.len() == 2
+    assert !t.complete
+}
+
+test "the edit list tells the encoder's delay" {
+    // Half a second of silence first, then two seconds from frame 2112.
+    let edits = atom("edts", atom("elst", words([0, 2, 500, 0xffff_ffff, 1 << 16, 2000, 2112, 1 << 16])))
+    let t = read_track(movie(track("soun", entry("mp4a", 16, esds()), tables(40, 100, 200), edits)))?
+    assert t.edit == .Some(Edit { skip: 2112, frames: 96000 })
+}
+
+test "the first audio track with a known codec is taken" {
+    let video = track("vide", entry("avc1", 0, []), tables(40, 100, 200), [])
+    let strange = track("soun", entry("ac-3", 16, []), tables(40, 100, 200), [])
+    let lossless = track("soun", entry("alac", 16, atom("alac", words([0, 4096, 1]))), tables(50, 100, 200), [])
+    let t = read_track(movie(join([video, strange.clone(), lossless])))?
+    assert t.codec == .Alac
+    assert t.config == [0u8, 0, 0x10, 0, 0, 0, 0, 1]
+    assert t.packets[0].at == 50
+    assert read_track(movie(strange))?.codec == .Other
+}
+
+test "plain samples in a row become one packet" {
+    let sizes = atom("stsz", words([0, 4, 20]))
+    let runs = atom("stsc", words([0, 1, 1, 10, 1]))
+    let chunks = atom("stco", words([0, 2, 60, 100]))
+    let t = read_track(movie(track("soun", entry("sowt", 16, []), join([sizes, runs, chunks]), [])))?
+    assert t.codec == .Pcm(codec.Layout { bits: 16, is_float: false, is_signed: true, big_endian: false })
+    assert t.packets == [Packet { at: 60, size: 80 }]
+}
+
+test "fragments add their packets" {
+    let extends = atom("mvex", atom("trex", words([0, TRACK_ID, 1, 0, 9, 0])))
+    let empty = join([atom("stsz", words([0, 0, 0])), atom("stsc", words([0, 0])), atom("stco", words([0, 0]))])
+    let head = movie(join([track("soun", entry("mp4a", 16, esds()), empty, []), extends]))
+    // One run with sizes and a place after the start of the fragment, then one
+    // that goes on behind it with the size all share.
+    let tfhd = atom("tfhd", words([STARTS_AT_MOOF, TRACK_ID]))
+    let sized = atom("trun", words([RUN_HAS_OFFSET | EACH_HAS_SIZE | EACH_HAS_DURATION, 2, 200, 1024, 30, 1024, 31]))
+    let plain = atom("trun", words([0, 2]))
+    let moof = atom("moof", atom("traf", join([tfhd, sized, plain])))
+    let at = head.len() + 200
+    let file = join([head, moof, atom("mdat", Vec.filled(300, 0u8))])
+    let t = read_track(file)?
+    assert t.complete
+    assert t.packets == [
+        Packet { at, size: 30 }, Packet { at: at + 30, size: 31 },
+        Packet { at: at + 61, size: 9 }, Packet { at: at + 70, size: 9 },
+    ]
+}
+
+priv fn failure(data: [u8]) -> Option<codec.Error> {
+    try {
+        let _ = read_track(data)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "files without audio are refused" {
+    assert failure([]) == .Some(.WrongFormat)
+    assert failure(Vec.filled(100, 0u8)) == .Some(.WrongFormat)
+    let whole = movie(track("soun", entry("mp4a", 16, esds()), tables(40, 100, 200), []))
+    assert failure(whole[..16]) == .Some(.Truncated)
+    assert failure(movie([])) == .Some(.Unsupported)
+    for size in 0..whole.len() { if failure(whole[..size]) is .Some(e) { assert e != .InvalidInput } }
+}
+
+test "overlapping packets cannot ask for more than the file has" {
+    let sizes = atom("stsz", words([0, 1, 0xffff_ffff]))
+    let runs = atom("stsc", words([0, 1, 1, 0xffff_ffff, 1]))
+    let chunks = atom("stco", words([0, 4, 0, 0, 0, 0]))
+    let file = movie(track("soun", entry("mp4a", 16, esds()), join([sizes, runs, chunks]), []))
+    let t = read_track(file)?
+    assert t.packets.len() <= file.len()
+    assert !t.complete
+}

@@ -1,0 +1,195 @@
+namespace vorbis
+
+/// A floor as the tables describe it. Book numbers count from `first_book`,
+/// and -1 stands for none.
+priv struct FloorShape {
+    partitions: u64
+    partition_class: [u64; 8]
+    dimensions: [u64; 5]
+    choice_bits: [u64; 5]
+    masters: [i64; 5]
+    books: [[i64; 4]; 5]
+    multiplier: u64
+    points: u64
+    xs: [u64; 29]
+    fit_weight: f32
+    first_book: u64
+    book_count: u64
+}
+
+/// Limits that sort partitions into classes.
+@derive(Copy)
+priv struct ResidueBase {
+    classes: u64
+    peaks: [i32; 12]
+    totals: [i32; 12]
+}
+
+@derive(Copy)
+priv struct ResidueChoice {
+    kind: ResidueKind
+    /// Codes the lowest 250 Hz only, for the bass channel.
+    narrow: bool
+    partition: u64
+    base: u64
+    class_book: u64
+    stages: u64
+}
+
+priv struct FloorPlan {
+    shape: Floor1
+    fit_weight: f32
+}
+
+priv struct ResiduePlan {
+    /// Place in the setup header.
+    number: u64
+    layout: Residue
+    base: ResidueBase
+}
+
+/// What the setup header says, in the form the encoder needs.
+priv struct Plan {
+    /// Codebooks by their number in the tables.
+    ids: Vec<u64>
+    floors: Vec<FloorPlan>
+    residues: Vec<ResiduePlan>
+    /// One mapping for each block size, or a single one.
+    mappings: Vec<Mapping>
+}
+
+/// Lowest frequency range a narrow residue covers, in hertz.
+priv const NARROW_HZ: f64 = 250.0
+priv const BAND_FLOORS: [[[u64; 11]; 2]; 4] = [
+    [[1, 0, 0, 2, 2, 4, 5, 5, 5, 5, 5], [8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]],
+    [[9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]],
+    [[6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6], [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]],
+    [[6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6], [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]],
+]
+/// The floor of the bass channel: silence outside a dozen lines.
+priv const BASS_FLOOR: u64 = 10
+priv const SURROUND_CHANNELS: u64 = 6
+/// Steps of quality below which surround channels are coupled.
+priv const COUPLED_SURROUND_STEPS: u64 = 6
+
+priv fn build_plan(p: Profile, rate: u32, channels: u64) -> Plan {
+    let c = p.choice
+    let plan = Plan { ids: [], floors: [], residues: [], mappings: [] }
+    let sizes: u64 = if p.blocks[0] == p.blocks[1] { 1 } else { 2 }
+    let surround = c.preset.channels is .Some(SURROUND_CHANNELS)
+    // The tables for the lowest rates have no floor for long blocks.
+    let floors: u64 = if band_index(c.preset.band) >= 2 { 1 } else { 2 }
+    for size in 0..floors { add_floor(mut plan, BAND_FLOORS[band_index(c.preset.band)][size][c.step]) }
+    if surround { add_floor(mut plan, BASS_FLOOR) }
+    let set = RESIDUE_SETS[c.preset.first_residue + c.step]
+    for size in 0..sizes {
+        let mapping = build_mapping(c, size, channels, surround)
+        for i in 0..mapping.submaps.len() {
+            let choice = set[mapping.submaps[i].residue]
+            let lanes = if choice.kind == .Mixed { members(mapping, i) } else { 1u64 }
+            let end = residue_end(choice, p, rate, (1u64 << p.blocks[size]) / 2, lanes)
+            add_residue(mut plan, mapping.submaps[i].residue, choice, end)
+        }
+        plan.mappings.push(move mapping)
+    }
+    plan.residues.sort_by { a, b => a.number.cmp(b.number) }
+    plan
+}
+
+priv fn members(m: Mapping, submap: u64) -> u64 {
+    let count: u64 = 0
+    for own in m.submap_of { if own == submap { count += 1 } }
+    count
+}
+
+priv fn build_mapping(c: Choice, size: u64, channels: u64, surround: bool) -> Mapping {
+    let submap_of = Vec.filled(channels, 0u64)
+    let submaps: Vec<Submap> = [Submap { floor: size, residue: size }]
+    let couplings: Vec<Coupling> = []
+    if surround {
+        submap_of[channels - 1] = 1
+        submaps.push(Submap { floor: 2, residue: 2 })
+        if c.step < COUPLED_SURROUND_STEPS {
+            couplings = [
+                Coupling { magnitude: 0, angle: 2 },
+                Coupling { magnitude: 3, angle: 4 },
+                Coupling { magnitude: 0, angle: 1 },
+                Coupling { magnitude: 0, angle: 3 },
+            ]
+        }
+    } else if c.preset.channels is .Some(_) {
+        couplings.push(Coupling { magnitude: 0, angle: 1 })
+    }
+    Mapping { couplings: move couplings, submap_of: move submap_of, submaps: move submaps }
+}
+
+priv fn add_floor(mut plan: Plan, number: u64) {
+    let shape = FLOORS[number]
+    let before = plan.ids.len()
+    for i in 0..shape.book_count { plan.ids.push(shape.first_book + i) }
+    let partitions: Vec<u64> = [shape.partition_class[i] for i in 0..shape.partitions]
+    let class_count: u64 = 0
+    for class in partitions { class_count = std.num.max(class_count, class + 1) }
+    let classes: Vec<FloorClass> = []
+    for k in 0..class_count {
+        let class = EMPTY_CLASS
+        class.dimensions = shape.dimensions[k]
+        class.choice_bits = shape.choice_bits[k]
+        if class.choice_bits > 0 { class.master = before + shape.masters[k].to_u64() }
+        for i in 0..1u64 << class.choice_bits {
+            let book = shape.books[k][i]
+            if book >= 0 { class.books[i] = .Some(before + book.to_u64()) }
+        }
+        classes.push(class)
+    }
+    let xs: Vec<u64> = [shape.xs[i] for i in 0..shape.points]
+    let floor = lay_out_floor1(move partitions, move classes, shape.multiplier, move xs)
+    plan.floors.push(FloorPlan { shape: move floor, fit_weight: shape.fit_weight })
+}
+
+/// Where the coded lines end: at the lowpass, on a whole partition.
+priv fn residue_end(choice: ResidueChoice, p: Profile, rate: u32, lines: u64, lanes: u64) -> u64 {
+    let top = rate.to_f64() / 2.0
+    let limit = if choice.narrow { NARROW_HZ } else { (p.lowpass_khz * 1000.0).min(top) }
+    let all = lines * lanes
+    let share = limit / top * lines.to_f64() * lanes.to_f64()
+    let end = (share / choice.partition.to_f64() + 0.9).to_u64() * choice.partition
+    if end > all { end = all / choice.partition * choice.partition }
+    if end == 0 { choice.partition } else { end }
+}
+
+priv fn add_residue(mut plan: Plan, number: u64, choice: ResidueChoice, end: u64) {
+    let base = RESIDUE_BASES[choice.base]
+    let class_book = book_number(mut plan.ids, choice.class_book)
+    let classes: Vec<ResidueClass> = []
+    let passes: u64 = 0
+    for k in 0..base.classes {
+        let class = ResidueClass { books: [.None, .None, .None, .None, .None, .None, .None, .None] }
+        for pass in 0..4 {
+            let id = STAGE_BOOKS[choice.stages][k][pass]
+            if id == NO_BOOK { continue }
+            class.books[pass] = .Some(book_number(mut plan.ids, id))
+            passes = std.num.max(passes, pass + 1)
+        }
+        classes.push(class)
+    }
+    let layout = Residue {
+        kind: choice.kind
+        begin: 0
+        end
+        partition: choice.partition
+        class_book
+        classes: move classes
+        passes
+    }
+    // Both block sizes share the bass residue, and the second one sets it anew.
+    plan.residues.retain { old => old.number != number }
+    plan.residues.push(ResiduePlan { number, layout: move layout, base })
+}
+
+/// The place of codebook `id` in the header, added at the end when it is new.
+priv fn book_number(mut ids: Vec<u64>, id: u64) -> u64 {
+    for i in 0..ids.len() { if ids[i] == id { return i } }
+    ids.push(id)
+    ids.len() - 1
+}

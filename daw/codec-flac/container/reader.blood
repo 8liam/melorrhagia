@@ -1,0 +1,155 @@
+namespace flac_file
+
+/// Where the frames are.
+priv enum Source {
+    /// One after another, to the end of the file.
+    Native,
+    /// In packets, listed when the file was opened.
+    Packets(Vec<mp4.Packet>),
+    /// In the packets of one stream of Ogg pages.
+    Ogg(u32),
+}
+
+/// Decodes a file frame by frame.
+pub struct Reader {
+    pub info: Info
+    source: Source
+    /// Next byte, or next packet.
+    at: u64
+    ogg: ogg.Packets
+    decoder: Decoder
+    frames: u64
+    failures: u64
+    fault: Option<codec.Error>
+}
+
+/// Places that look like a frame and are none, before the rest of a file is
+/// given up. A random one has a chance of 1 in 10 million for each byte.
+priv const MOST_FAILURES: u64 = 1000
+
+/// The first packet in Ogg: a mark, a version, the number of packets with
+/// metadata, then the start of a FLAC file.
+priv const OGG_MARK: [u8; 5] = b"\x7fFLAC"
+priv const OGG_INFO_AT: u64 = 9
+
+/// Opens a FLAC, Ogg, MP4 or CAF file. The caller passes the same `data` to
+/// `Reader.next`.
+pub fn open(data: [u8]) -> Reader fails { codec.Error } {
+    let at = codec.id3_length(data)
+    let rest = data[at..]
+    if std.bytes.starts_with(rest, MAGIC) {
+        at += MAGIC.len()
+        let info = read_blocks(data, mut at)?
+        return make_reader(info, .Native, at, true)
+    }
+    if std.bytes.starts_with(rest, b"OggS") { return open_ogg(data, at)? }
+    let track = if std.bytes.starts_with(data, b"caff") {
+        match move caf.open(data)? { .Packed(t) => t, .Plain(_) => fail .Unsupported }
+    } else { mp4.read_track(data)? }
+    if track.codec != .Flac { fail .Unsupported }
+    make_reader(read_dfla(track.config)?, .Packets(move track.packets), 0, track.complete)
+}
+
+priv fn make_reader(info: Info, move source: Source, at: u64, complete: bool) -> Reader {
+    Reader {
+        info
+        source: move source
+        at
+        ogg: ogg.Packets.new()
+        decoder: Decoder { info, samples: [] }
+        frames: 0
+        failures: 0
+        fault: if complete { .None } else { .Some(.Truncated) }
+    }
+}
+
+priv fn open_ogg(data: [u8], from: u64) -> Reader fails { codec.Error } {
+    let at = from
+    while ogg.next_page(data, mut at) is .Some(page) {
+        let body = data[page.body_at..page.end]
+        if !page.first || !std.bytes.starts_with(body, OGG_MARK) { continue }
+        if body.len() < OGG_INFO_AT || !std.bytes.eq(body[OGG_INFO_AT..OGG_INFO_AT + 4], MAGIC) { fail .Malformed }
+        let info = read_info(body[OGG_INFO_AT + MAGIC.len() + BLOCK_HEAD_BYTES..])?
+        return make_reader(info, .Ogg(page.serial), at, true)
+    }
+    fail .WrongFormat
+}
+
+/// Appends the interleaved samples of the next frame to `out`. False when
+/// there are no more. Damaged parts are skipped.
+pub fn Reader.next(mut r: Reader, data: [u8], mut out: Vec<f32>) -> bool {
+    let from = out.len()
+    let found = match r.source {
+        .Native => next_native(mut r, data, mut out),
+        .Packets(list) => next_packet(mut r, data, mut out),
+        .Ogg(serial) => next_ogg(mut r, data, serial, mut out),
+    }
+    r.frames += (out.len() - from) / r.info.format.channels.to_u64()
+    if !found && r.fault is .None && r.frames < r.info.frames { r.fault = .Some(.Truncated) }
+    found
+}
+
+/// Why part of the audio is missing.
+pub fn Reader.fault(r: Reader) -> Option<codec.Error> { r.fault }
+
+priv fn next_native(mut r: Reader, data: [u8], mut out: Vec<f32>) -> bool {
+    while r.at + LEAST_FRAME_BYTES <= data.len() && r.failures < MOST_FAILURES {
+        if decode_frame(mut r.decoder, data, mut r.at, mut out) { return true }
+        // A tag may follow the last frame. Anything else is damage.
+        if r.info.frames == 0 || r.frames < r.info.frames { r.fault = .Some(.Malformed) }
+        r.failures += 1
+        r.at += 1
+        while r.at < data.len() && !looks_like_frame(r.info, data, r.at) { r.at += 1 }
+    }
+    false
+}
+
+priv fn looks_like_frame(info: Info, data: [u8], at: u64) -> bool {
+    if data[at] != 0xff || at + 1 >= data.len() || data[at + 1] & 0xfe != 0xf8 { return false }
+    let r = bits.BitReader.new(data)
+    r.skip(8 * at)
+    read_head(info, data, mut r) is .Some(_)
+}
+
+priv fn next_packet(mut r: Reader, data: [u8], mut out: Vec<f32>) -> bool {
+    loop {
+        let .Packets(list) = r.source else { return false }
+        if r.at >= list.len() { return false }
+        let p = list[r.at]
+        r.at += 1
+        if p.at > data.len() || p.size > data.len() - p.at { return false }
+        let at: u64 = 0
+        if decode_frame(mut r.decoder, data[p.at..p.at + p.size], mut at, mut out) { return true }
+        r.fault = .Some(.Malformed)
+    }
+}
+
+priv fn next_ogg(mut r: Reader, data: [u8], serial: u32, mut out: Vec<f32>) -> bool {
+    let from = out.len()
+    while out.len() == from {
+        let .Some(page) = ogg.next_page(data, mut r.at) else { return false }
+        if page.serial != serial { continue }
+        let d = std.mem.replace(mut r.decoder, Decoder { info: r.info, samples: [] })
+        let damaged = false
+        r.ogg.read(data, page) { packet =>
+            let at: u64 = 0
+            // The other packets hold metadata.
+            if packet.len() > 0 && packet[0] == 0xff && !decode_frame(mut d, packet, mut at, mut out) { damaged = true }
+        }
+        r.decoder = move d
+        if damaged { r.fault = .Some(.Malformed) }
+    }
+    true
+}
+
+/// Decodes a whole file of at most `max_frames` sample frames.
+pub fn decode(data: [u8], max_frames: u64) -> codec.Audio fails { codec.Error } {
+    let r = open(data)?
+    let channels = r.info.format.channels.to_u64()
+    if r.info.frames > max_frames { fail .OutputTooLarge }
+    let samples: Vec<f32> = []
+    while r.next(data, mut samples) {
+        if samples.len() / channels > max_frames { fail .OutputTooLarge }
+    }
+    codec.Audio { sample_rate: r.info.format.sample_rate, channels, samples: move samples, fault: r.fault }
+}

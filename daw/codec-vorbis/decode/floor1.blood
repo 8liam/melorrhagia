@@ -1,0 +1,205 @@
+namespace vorbis
+
+/// Most points a floor may have (Vorbis I section 7.2.2).
+priv const MAX_POINTS: u64 = 65
+
+@derive(Copy)
+priv struct FloorClass {
+    dimensions: u64
+    /// Base 2 logarithm of the number of books to choose from.
+    choice_bits: u64
+    master: u64
+    books: [Option<u64>; 8]
+}
+
+/// Line of points that the interpolation of point `i` starts from.
+@derive(Copy)
+priv struct Neighbors {
+    low: u64
+    high: u64
+}
+
+/// A spectral envelope drawn as straight lines in decibels (Vorbis I section 7).
+priv struct Floor1 {
+    partitions: Vec<u64>
+    classes: Vec<FloorClass>
+    multiplier: u64
+    xs: Vec<u64>
+    /// Point numbers by ascending x.
+    order: Vec<u64>
+    neighbors: Vec<Neighbors>
+}
+
+priv const EMPTY_CLASS: FloorClass = FloorClass {
+    dimensions: 0
+    choice_bits: 0
+    master: 0
+    books: [.None, .None, .None, .None, .None, .None, .None, .None]
+}
+
+priv fn read_floor1(mut r: BitReader, books: Vec<Codebook>) -> Floor1 fails { Error } {
+    let partitions: Vec<u64> = []
+    let class_count: u64 = 0
+    for _ in 0..read_bits(mut r, 5)? {
+        let class = read_bits(mut r, 4)?
+        partitions.push(class)
+        class_count = std.num.max(class_count, class + 1)
+    }
+    let classes: Vec<FloorClass> = []
+    for _ in 0..class_count { classes.push(read_floor_class(mut r, books.len())?) }
+    let multiplier = read_bits(mut r, 2)? + 1
+    let range_bits = read_bits(mut r, 4)?
+    let xs: Vec<u64> = [0, 1u64 << range_bits]
+    for class in partitions {
+        for _ in 0..classes[class].dimensions { xs.push(read_bits(mut r, range_bits)?) }
+    }
+    if xs.len() > MAX_POINTS { fail .Malformed }
+    let floor = lay_out_floor1(move partitions, move classes, multiplier, move xs)
+    for i in 1..floor.order.len() {
+        if floor.xs[floor.order[i - 1]] == floor.xs[floor.order[i]] { fail .Malformed }
+    }
+    floor
+}
+
+/// Works out the order and the neighbors of the points.
+priv fn lay_out_floor1(
+    move partitions: Vec<u64>,
+    move classes: Vec<FloorClass>,
+    multiplier: u64,
+    move xs: Vec<u64>,
+) -> Floor1 {
+    let order: Vec<u64> = [i for i in 0..xs.len()]
+    order.sort_by { a, b => xs[a].cmp(xs[b]) }
+    let neighbors: Vec<Neighbors> = [find_neighbors(xs, i) for i in 0..xs.len()]
+    Floor1 {
+        partitions: move partitions
+        classes: move classes
+        multiplier
+        xs: move xs
+        order: move order
+        neighbors: move neighbors
+    }
+}
+
+priv fn read_floor_class(mut r: BitReader, books: u64) -> FloorClass fails { Error } {
+    let class = EMPTY_CLASS
+    class.dimensions = read_bits(mut r, 3)? + 1
+    class.choice_bits = read_bits(mut r, 2)?
+    if class.choice_bits != 0 {
+        class.master = read_bits(mut r, 8)?
+        if class.master >= books { fail .Malformed }
+    }
+    for i in 0..1u64 << class.choice_bits {
+        let book = read_bits(mut r, 8)?
+        if book > books { fail .Malformed }
+        class.books[i] = if book == 0 { .None } else { .Some(book - 1) }
+    }
+    class
+}
+
+/// The nearest earlier points on both sides of point `i`.
+priv fn find_neighbors(xs: Vec<u64>, i: u64) -> Neighbors {
+    let found = Neighbors { low: 0, high: 1 }
+    for j in 2..std.num.max(i, 2) {
+        if xs[j] < xs[i] && xs[j] > xs[found.low] { found.low = j }
+        if xs[j] > xs[i] && xs[j] < xs[found.high] { found.high = j }
+    }
+    found
+}
+
+priv const FLOOR1_RANGES: [u64; 4] = [256, 128, 86, 64]
+
+/// Reads one channel's envelope into `curve`. Returns false when the channel
+/// is silent in this packet.
+priv fn decode_floor1(f: Floor1, books: Vec<Codebook>, mut r: BitReader, mut curve: [f32]) -> bool fails { Error } {
+    if !read_flag(mut r)? { return false }
+    let raw: [u64; 65] = [0; 65]
+    let width = ilog(FLOOR1_RANGES[f.multiplier - 1] - 1)
+    raw[0] = read_bits(mut r, width)?
+    raw[1] = read_bits(mut r, width)?
+    let at: u64 = 2
+    for number in f.partitions {
+        let class = f.classes[number]
+        let choices: u64 = 0
+        if class.choice_bits != 0 { choices = read_entry(books[class.master].huffman, mut r)? }
+        for _ in 0..class.dimensions {
+            if class.books[choices & ((1u64 << class.choice_bits) - 1)] is .Some(book) {
+                raw[at] = read_entry(books[book].huffman, mut r)?
+            }
+            choices >>= class.choice_bits
+            at += 1
+        }
+    }
+    draw_floor1(f, mut raw, mut curve)
+    true
+}
+
+/// Turns the corrections in `ys` into heights, then draws the lines.
+@overflow(wrap)
+priv fn draw_floor1(f: Floor1, mut ys: [u64], mut curve: [f32]) {
+    let range = FLOOR1_RANGES[f.multiplier - 1].to_i64()
+    let used: [bool; 65] = [false; 65]
+    used[0] = true
+    used[1] = true
+    for i in 2..f.xs.len() {
+        let n = f.neighbors[i]
+        let guess = point_on_line(f.xs[n.low], ys[n.low], f.xs[n.high], ys[n.high], f.xs[i])
+        let step = ys[i].to_i64()
+        if step == 0 {
+            ys[i] = guess.to_u64()
+            continue
+        }
+        used[n.low] = true
+        used[n.high] = true
+        used[i] = true
+        ys[i] = std.num.clamp(guess + unfold_step(step, guess, range - guess), 0, range - 1).to_u64()
+    }
+    let x0: u64 = 0
+    let y0 = ys[0] * f.multiplier
+    for i in f.order {
+        if i == 0 || !used[i] { continue }
+        let y1 = ys[i] * f.multiplier
+        draw_line(x0, y0, f.xs[i], y1, mut curve)
+        x0 = f.xs[i]
+        y0 = y1
+    }
+    if x0 < curve.len() { std.slice.fill(mut curve[x0..], FLOOR1_DB[std.num.min(y0, 255)]) }
+}
+
+/// Signed distance from the guess that a stored step stands for.
+@inline(always)
+priv fn unfold_step(step: i64, below: i64, above: i64) -> i64 {
+    let room = std.num.min(below, above) * 2
+    if step >= room {
+        return if above > below { step - below } else { above - step - 1 }
+    }
+    if (step & 1) != 0 { -((step + 1) / 2) } else { step / 2 }
+}
+
+@inline(always)
+priv fn point_on_line(x0: u64, y0: u64, x1: u64, y1: u64, x: u64) -> i64 {
+    let rise = y1.to_i64() - y0.to_i64()
+    let offset = rise.abs() * (x - x0).to_i64() / (x1 - x0).to_i64()
+    if rise < 0 { y0.to_i64() - offset } else { y0.to_i64() + offset }
+}
+
+/// Integer line from `x0` up to but not including `x1` (Vorbis I section 9.2.7).
+@overflow(wrap)
+priv fn draw_line(x0: u64, y0: u64, x1: u64, y1: u64, mut curve: [f32]) {
+    let width = (x1 - x0).to_i64()
+    let rise = y1.to_i64() - y0.to_i64()
+    let base = rise / width
+    let turn = if rise < 0 { -1i64 } else { 1i64 }
+    let extra = rise.abs() - base.abs() * width
+    let y = y0.to_i64()
+    let error: i64 = 0
+    for x in x0..std.num.min(x1, curve.len()) {
+        curve[x] = FLOOR1_DB[(y & 255).to_u64()]
+        y += base
+        error += extra
+        if error >= width {
+            error -= width
+            y += turn
+        }
+    }
+}

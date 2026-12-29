@@ -1,0 +1,193 @@
+namespace vorbis
+
+/// Most lines quantized together.
+priv const MOST_PARTITION: u64 = 32
+/// A line quieter than this share of the floor's energy may be raised to it.
+priv const FAINT: f32 = 0.25
+/// Stands in for the floor of a silent channel.
+priv const SILENT_FLOOR: f32 = 1e-10
+/// Loudness over the floor from which coupled lines keep both channels.
+priv const KEEP_BOTH: [f32; 9] = [0.0, 0.5, 1.0, 1.5, 2.5, 4.5, 8.5, 16.5, 9e10]
+priv const KEEP_BOTH_LONG: [f32; 9] = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 4.5, 8.5, 9e10]
+/// Blocks with more lines than this use `KEEP_BOTH_LONG`.
+priv const LONG_LINES: u64 = 1000
+
+/// One partition of one channel while it is quantized.
+@derive(Copy)
+priv struct Patch {
+    /// Signed and unsigned energy of each line, and that of the floor.
+    raw: [f32; 32]
+    energy: [f32; 32]
+    floor: [f32; 32]
+    /// Lines that are done and must not be quantized again.
+    done: [bool; 32]
+}
+
+priv const EMPTY_PATCH: Patch = Patch { raw: [0.0; 32], energy: [0.0; 32], floor: [0.0; 32], done: [false; 32] }
+
+/// Quantizes the spectrum over its floor and couples channels. `lines` and
+/// `steps` hold `n` values a channel. `steps` starts as the floor's table
+/// numbers and ends as the values to code.
+priv fn quantize(m: Masking, p: Profile, couplings: Vec<Coupling>, lines: [f32], mut patches: Vec<Patch>, mut steps: [i32], mut heard: [bool]) {
+    let n = m.n
+    let channels = heard.len()
+    let limits = p.limits[(if m.profile.long { 1u64 } else { 0u64 })]
+    let after = if n > LONG_LINES { KEEP_BOTH_LONG[p.pulses.post_point] } else { KEEP_BOTH[p.pulses.post_point] }
+    let before = KEEP_BOTH[p.pulses.pre_point]
+    let used: [bool; 256] = [false; 256]
+    let at: u64 = 0
+    while at < n {
+        let count = std.num.min(m.profile.normal_partition, n - at)
+        for c in 0..channels {
+            used[c] = heard[c]
+            let from = c * n + at
+            if heard[c] {
+                load_patch(lines[from..from + count], steps[from..from + count], limits.point - at.to_i64(), before, after, mut patches[c])
+                round_lines(m.profile, patches[c].raw, false, limits.point, at, mut patches[c], mut steps[from..from + count])
+            } else {
+                patches[c] = EMPTY_PATCH
+                patches[c].floor = [SILENT_FLOOR; 32]
+                std.slice.fill(mut steps[from..from + count], 0)
+            }
+        }
+        for pair in couplings {
+            if !used[pair.magnitude] && !used[pair.angle] { continue }
+            used[pair.magnitude] = true
+            used[pair.angle] = true
+            couple_lines(pair, limits, n, at, count, mut patches, mut steps)
+            let from = pair.magnitude * n + at
+            let raw = patches[pair.magnitude].raw
+            round_lines(m.profile, raw, true, limits.point, at, mut patches[pair.magnitude], mut steps[from..from + count])
+        }
+        at += m.profile.normal_partition
+    }
+    for pair in couplings {
+        let either = heard[pair.magnitude] || heard[pair.angle]
+        heard[pair.magnitude] = either
+        heard[pair.angle] = either
+    }
+}
+
+/// Fills `patch` from the spectrum and the drawn floor. Lines from `point` on
+/// need `after` times the floor to stay apart, those before it `before` times.
+@overflow(wrap)
+priv fn load_patch(lines: [f32], floor: [i32], point: i64, before: f32, after: f32, mut patch: Patch) {
+    let n = lines.len()
+    assert floor.len() == n && n <= MOST_PARTITION
+    for j in 0..n {
+        let level = FLOOR1_DB[(floor[j] & 255).to_u64()]
+        let line = lines[j]
+        let least = if j.to_i64() >= point { after } else { before }
+        patch.done[j] = !(line.abs() / level < least)
+        let energy = line * line
+        patch.energy[j] = energy
+        patch.raw[j] = if line < 0.0 { -energy } else { energy }
+        patch.floor[j] = level * level
+    }
+}
+
+/// Rounds each line to a whole multiple of the floor. The faint lines above
+/// `normal_start` share what they lose: the loudest of them become 1 instead.
+priv fn round_lines(p: MaskProfile, raw: [f32; 32], coupled: bool, point: i64, at: u64, mut patch: Patch, mut out: [i32]) {
+    let n = out.len()
+    let start = std.num.min(p.normal_start.saturating_sub(at), n)
+    for j in 0..start {
+        if !(coupled && patch.done[j]) { out[j] = whole_step(raw[j], patch.energy[j] / patch.floor[j]) }
+    }
+    if start == n { return }
+    let lost: f32 = 0.0
+    let faint: [u64; 32] = [0; 32]
+    let count: u64 = 0
+    for j in start..n {
+        if coupled && patch.done[j] { continue }
+        let share = patch.energy[j] / patch.floor[j]
+        if share < FAINT && (!coupled || (j + at).to_i64() >= point) {
+            lost += share
+            // Keeps the lines sorted by energy, first come first.
+            let k = count
+            while k > 0 && patch.energy[faint[k - 1]] < patch.energy[j] {
+                faint[k] = faint[k - 1]
+                k -= 1
+            }
+            faint[k] = j
+            count += 1
+        } else {
+            out[j] = whole_step(raw[j], share)
+            patch.energy[j] = out[j].to_f32() * out[j].to_f32() * patch.floor[j]
+        }
+    }
+    for k in 0..count {
+        let j = faint[k]
+        if lost.to_f64() >= p.normal_threshold {
+            out[j] = if (raw[j].to_bits() >> 31) != 0 { -1 } else { 1 }
+            lost -= 1.0
+            patch.energy[j] = patch.floor[j]
+        } else {
+            out[j] = 0
+            patch.energy[j] = 0.0
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn whole_step(raw: f32, share: f32) -> i32 {
+    let step = share.to_f64().sqrt().round_ties_even().to_i32()
+    if raw < 0.0 { -step } else { step }
+}
+
+/// Folds the angle channel into the magnitude channel, line by line.
+@overflow(wrap)
+priv fn couple_lines(pair: Coupling, limits: StereoLimits, n: u64, at: u64, count: u64, mut patches: Vec<Patch>, mut steps: [i32]) {
+    let m = patches[pair.magnitude]
+    let a = patches[pair.angle]
+    let active = std.num.clamp(limits.lowpass - at.to_i64(), 0, count.to_i64()).to_u64()
+    let m_at = pair.magnitude * n + at
+    let a_at = pair.angle * n + at
+    for j in 0..active {
+        let both = m.done[j] || a.done[j]
+        a.done[j] = true
+        if both {
+            m.raw[j] = m.raw[j].abs() + a.raw[j].abs()
+            m.energy[j] = m.energy[j] + a.energy[j]
+            m.done[j] = true
+            let (magnitude, angle) = fold_channels(steps[m_at + j], steps[a_at + j])
+            steps[m_at + j] = magnitude
+            steps[a_at + j] = angle
+            continue
+        }
+        let sum = m.raw[j] + a.raw[j]
+        if (j + at).to_i64() < limits.point {
+            m.raw[j] = sum
+            m.energy[j] = sum.abs()
+        } else {
+            let size = m.raw[j].abs() + a.raw[j].abs()
+            m.raw[j] = if sum < 0.0 { -size } else { size }
+            m.energy[j] = size
+        }
+        a.raw[j] = 0.0
+        a.energy[j] = 0.0
+        steps[a_at + j] = 0
+    }
+    for j in 0..count {
+        let floor = a.floor[j] + m.floor[j]
+        m.floor[j] = floor
+        a.floor[j] = floor
+    }
+    patches[pair.magnitude] = m
+    patches[pair.angle] = a
+}
+
+/// The absolute value. The least number stays as it is.
+@inline(always)
+@overflow(wrap)
+priv fn size_of(x: i32) -> i32 { if x < 0 { -x } else { x } }
+
+/// Square polar mapping without loss (Vorbis I section 4.3.5, reversed).
+@inline(always)
+@overflow(wrap)
+priv fn fold_channels(left: i32, right: i32) -> (i32, i32) {
+    let magnitude = if size_of(left) > size_of(right) { left } else { right }
+    let angle = if magnitude > 0 { left - right } else { right - left }
+    if angle >= size_of(magnitude) * 2 { (-magnitude, -angle) } else { (magnitude, angle) }
+}

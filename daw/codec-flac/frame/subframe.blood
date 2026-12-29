@@ -1,0 +1,159 @@
+namespace flac_file
+
+/// The bits make no sense.
+priv struct Damaged {}
+
+priv const CONSTANT: u64 = 0
+priv const VERBATIM: u64 = 1
+/// Fixed predictors have the kinds 8 to 12, and linear ones 32 to 63.
+priv const FIXED: u64 = 8
+priv const MOST_FIXED: u64 = 4
+priv const LINEAR: u64 = 32
+
+/// Taps of the fixed predictors, for the newest sample first.
+priv const FIXED_TAPS: [[i64; 32]; 5] = [[0; 32], fixed([1, 0, 0, 0]), fixed([2, -1, 0, 0]), fixed([3, -3, 1, 0]), fixed([4, -6, 4, -1])]
+
+priv fn fixed(first: [i64; 4]) -> [i64; 32] {
+    let taps: [i64; 32] = [0; 32]
+    for i in 0..4u64 { taps[i] = first[i] }
+    taps
+}
+
+/// Reads one channel of a frame, of `depth` bits.
+priv fn read_subframe(mut r: bits.BitReader, depth: u64, mut x: [i64]) fails { Damaged } {
+    if r.flag() { fail Damaged {} }
+    let kind = r.read(6)
+    // Low bits that are zero in every sample.
+    let spare: u64 = 0
+    if r.flag() {
+        spare = r.peek().leading_zeros() + 1
+        r.skip(spare)
+        if spare >= depth { fail Damaged {} }
+    }
+    let width = depth - spare
+    if kind == CONSTANT {
+        std.slice.fill(mut x, read_wide(mut r, width))
+    } else if kind == VERBATIM {
+        if r.left() < width * x.len() { fail Damaged {} }
+        for i in 0..x.len() { x[i] = read_wide(mut r, width) }
+    } else if kind >= FIXED && kind <= FIXED + MOST_FIXED {
+        let order = kind - FIXED
+        read_start(mut r, width, order, mut x)?
+        read_residual(mut r, order, mut x)?
+        predict(FIXED_TAPS[order], order, 0, mut x)
+    } else if kind >= LINEAR {
+        let order = kind - LINEAR + 1
+        read_start(mut r, width, order, mut x)?
+        let precision = r.read(4) + 1
+        let shift = r.signed(5)
+        if precision == 16 || shift < 0 { fail Damaged {} }
+        let taps: [i64; 32] = [0; 32]
+        for i in 0..order { taps[i] = r.signed(precision) }
+        read_residual(mut r, order, mut x)?
+        predict(taps, order, shift, mut x)
+    } else {
+        fail Damaged {}
+    }
+    if spare > 0 { for i in 0..x.len() { x[i] <<= spare.to_i64() } }
+}
+
+/// Reads up to 33 bits.
+priv fn read_wide(mut r: bits.BitReader, width: u64) -> i64 {
+    if width <= 32 { return r.signed(width) }
+    let high = r.signed(width - 32)
+    high << 32 | r.read(32).to_i64()
+}
+
+/// Reads the samples before the predictor has enough of them.
+priv fn read_start(mut r: bits.BitReader, width: u64, order: u64, mut x: [i64]) fails { Damaged } {
+    if order > x.len() { fail Damaged {} }
+    for i in 0..order { x[i] = read_wide(mut r, width) }
+}
+
+/// Reads the differences from the prediction, in partitions with a Rice
+/// parameter each.
+priv fn read_residual(mut r: bits.BitReader, order: u64, mut x: [i64]) fails { Damaged } {
+    let method = r.read(2)
+    if method > 1 { fail Damaged {} }
+    let width = 4 + method
+    let escape = (1u64 << width) - 1
+    let partitions = 1u64 << r.read(4)
+    let size = x.len() / partitions
+    if size * partitions != x.len() || size < order { fail Damaged {} }
+    let from = order
+    for p in 0..partitions {
+        let to = (p + 1) * size
+        let k = r.read(width)
+        if k == escape {
+            let plain = r.read(5)
+            for i in from..to { x[i] = r.signed(plain) }
+        } else {
+            read_rice(mut r, k, mut x[from..to])
+        }
+        // Checked for each partition, so that a short file ends the work.
+        if r.is_overrun() { fail Damaged {} }
+        from = to
+    }
+}
+
+/// Most bits of a codeword that one look ahead is sure to hold.
+priv const AHEAD: u64 = 57
+
+@overflow(wrap)
+priv fn read_rice(mut r: bits.BitReader, k: u64, mut x: [i64]) {
+    for i in 0..x.len() {
+        let ahead = r.peek()
+        let zeros = ahead.leading_zeros()
+        let value: u64 = 0
+        if zeros + 1 + k <= AHEAD {
+            // The one that ends the zeros is taken off again.
+            value = (ahead >> (63 - zeros - k)) + (zeros - 1 << k)
+            r.skip(zeros + 1 + k)
+        } else {
+            value = read_long_rice(mut r, k)
+        }
+        x[i] = (value >> 1).to_i64() ^ -((value & 1).to_i64())
+    }
+}
+
+/// A codeword with many zeros. Ends at the end of the data.
+@inline(never)
+@overflow(wrap)
+priv fn read_long_rice(mut r: bits.BitReader, k: u64) -> u64 {
+    let zeros: u64 = 0
+    while !r.is_overrun() {
+        let more = std.num.min(r.peek().leading_zeros(), AHEAD)
+        zeros += more
+        r.skip(more)
+        if more < AHEAD { break }
+    }
+    r.skip(1)
+    zeros << k | r.read(k)
+}
+
+/// Adds the prediction to each difference.
+priv fn predict(taps: [i64; 32], order: u64, shift: i64, mut x: [i64]) {
+    match order {
+        0 => {},
+        1 => predict_with(taps, 1, shift, mut x),
+        2 => predict_with(taps, 2, shift, mut x),
+        3 => predict_with(taps, 3, shift, mut x),
+        4 => predict_with(taps, 4, shift, mut x),
+        6 => predict_with(taps, 6, shift, mut x),
+        8 => predict_with(taps, 8, shift, mut x),
+        10 => predict_with(taps, 10, shift, mut x),
+        12 => predict_with(taps, 12, shift, mut x),
+        n => predict_with(taps, n, shift, mut x),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn predict_with(taps: [i64; 32], order: u64, shift: i64, mut x: [i64]) {
+    assert order <= 32
+    for i in order..x.len() {
+        let sum: i64 = 0
+        for j in 0..order { sum += taps[j] * x[i - 1 - j] }
+        x[i] += sum >> shift
+    }
+}

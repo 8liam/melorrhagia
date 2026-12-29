@@ -1,0 +1,101 @@
+/// WAV files: RIFF, and RF64 and BW64 for sizes over 4 GB.
+namespace wav
+
+/// Values of the format field.
+priv const PLAIN: u16 = 1
+priv const MS_ADPCM: u16 = 2
+priv const FLOAT: u16 = 3
+priv const ALAW: u16 = 6
+priv const MULAW: u16 = 7
+priv const IMA_ADPCM: u16 = 0x11
+/// The real format is in the first two bytes of a longer id.
+priv const EXTENSIBLE: u16 = 0xfffe
+/// The rest of that id, for the formats above and for ambisonic files.
+priv const ID_TAIL: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
+priv const AMBISONIC_TAIL: [u8; 14] = [0, 0, 0x21, 7, 0xd3, 0x11, 0x86, 0x44, 0xc8, 0xc1, 0xca, 0, 0, 0]
+
+priv const HEAD_BYTES: u64 = 12
+priv const CHUNK_HEAD_BYTES: u64 = 8
+/// Shortest format chunk, and place and end of the longer id.
+priv const FORMAT_BYTES: u64 = 16
+priv const ID_AT: u64 = 24
+priv const ID_END: u64 = 40
+/// Written by programs that did not know the size yet.
+priv const UNKNOWN_SIZE: u64 = 0xffff_ffff
+
+/// Finds the samples of a file. Sizes that are wrong in the usual ways are
+/// put right: samples that go on to the end of a file cut short or never
+/// finished.
+pub fn open(data: [u8]) -> pcm.Stream fails { codec.Error } {
+    if data.len() < HEAD_BYTES { fail .Truncated }
+    let long = std.bytes.eq(data[..4], b"RF64") || std.bytes.eq(data[..4], b"BW64")
+    if !long && !std.bytes.eq(data[..4], b"RIFF") || !std.bytes.eq(data[8..12], b"WAVE") { fail .WrongFormat }
+    let file_size = std.bytes.load_u32_le(data, 4).to_u64()
+    let long_size = UNKNOWN_SIZE
+    let stream: Option<pcm.Stream> = .None
+    let samples: Option<(u64, u64)> = .None
+    let at = HEAD_BYTES
+    while at + CHUNK_HEAD_BYTES <= data.len() && (stream is .None || samples is .None) {
+        let kind = data[at..at + 4]
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        at += CHUNK_HEAD_BYTES
+        let left = data.len() - at
+        let body = data[at..at + std.num.min(size, left)]
+        if std.bytes.eq(kind, b"fmt ") {
+            stream = .Some(read_format(body)?)
+        } else if std.bytes.eq(kind, b"ds64") && body.len() >= 16 {
+            long_size = std.bytes.load_u64_le(body, 8)
+        } else if std.bytes.eq(kind, b"data") {
+            if long && size == UNKNOWN_SIZE { size = long_size }
+            // A size never filled in stays 0 like the one of the whole file.
+            if size == UNKNOWN_SIZE || size == 0 && file_size == 0 { size = left }
+            samples = .Some((at, size))
+        }
+        // Chunks start at even places.
+        at += std.num.min(size, left)
+        at += at % 2
+    }
+    let .Some(found) = stream else { fail .Truncated }
+    let .Some((from, size)) = samples else { fail .Truncated }
+    found.add(data, from, size)
+    found
+}
+
+/// Decodes a whole file of at most `max_frames` sample frames.
+pub fn decode(data: [u8], max_frames: u64) -> codec.Audio fails { codec.Error } {
+    pcm.decode(move open(data)?, data, max_frames)?
+}
+
+priv fn read_format(body: [u8]) -> pcm.Stream fails { codec.Error } {
+    if body.len() < FORMAT_BYTES { fail .Malformed }
+    let format = std.bytes.load_u16_le(body, 0)
+    let channels = std.bytes.load_u16_le(body, 2).to_u64()
+    let rate = std.bytes.load_u32_le(body, 4)
+    let block = std.bytes.load_u16_le(body, 12).to_u64()
+    let bits = std.bytes.load_u16_le(body, 14)
+    if format == EXTENSIBLE {
+        if body.len() < ID_END { fail .Malformed }
+        let tail = body[ID_AT + 2..ID_END]
+        if !std.bytes.eq(tail, ID_TAIL) && !std.bytes.eq(tail, AMBISONIC_TAIL) { fail .Unsupported }
+        format = std.bytes.load_u16_le(body, ID_AT)
+    }
+    let coding: pcm.Coding = match format {
+        // Odd depths fill the top of whole bytes.
+        PLAIN => {
+            if bits == 0 || bits > 32 { fail .Malformed }
+            let whole = ((bits + 7) / 8 * 8).to_u8()
+            .Plain(codec.Layout { bits: whole, is_float: false, is_signed: whole > 8, big_endian: false })
+        },
+        FLOAT => {
+            if bits != 32 && bits != 64 { fail .Unsupported }
+            .Plain(codec.Layout { bits: bits.to_u8(), is_float: true, is_signed: true, big_endian: false })
+        },
+        ALAW => .Alaw,
+        MULAW => .Mulaw,
+        MS_ADPCM => .MsAdpcm,
+        IMA_ADPCM => .ImaWav,
+        _ => fail .Unsupported,
+    }
+    if (coding == .MsAdpcm || coding == .ImaWav) && bits != 4 { fail .Unsupported }
+    pcm.Stream.new(coding, rate, channels, block)?
+}
