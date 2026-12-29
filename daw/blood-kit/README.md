@@ -85,9 +85,9 @@ A release build takes 19.5 s with an empty cache and 2.6 s after a changed const
 
 ## What differs from the Rust kit
 
-- The steps of the ages of blood (`AGES` in `age.blood`) are not those of the unfinished branch `feat/blood-panels`.
 - Accented steps and played keys are blood. In Rust they are candy pink (`step_on_alt`), and so are the channel buttons, whose colors `channel_row.rs` lifts. Use `Theme.project_color` without a lift.
-- Flesh has darker surfaces, wide low pads have no dark line in the middle, and arcs and curves have the edge of a brush.
+- The stains of Flesh are a little darker, or muted text on the lightest spot of one would fall to 3.8:1.
+- Arcs and curves have the edge of a brush.
 
 ## Limits
 
