@@ -3,18 +3,22 @@
 /// The Rust code uses the `realfft` crate. This is a radix-4 Stockham transform in `f64`, for the
 /// detectors that run in `f64` and the ones that run in `f32`: its rounding stays below what an
 /// `f32` holds. Tables and work space are made once, so a transform allocates nothing.
+///
+/// Each pass is a function on slices: "Fast loops" in docs/porting.md says why.
 namespace dsp
 
-/// Values one vector operation handles.
-const LANES: u64 = 4
+/// Values one vector holds.
+const LANES: u64 = 2
 
 /// The transforms of one size.
 pub struct Fft {
     /// Real samples per transform: a power of two from 4.
     priv size: u64
-    /// `cos` and `-sin` of `k` turns over `size`, for `k` below `size`.
+    /// `cos` and `-sin` of `k` turns over `size`, for `k` up to half of `size`.
     priv cos: Vec<f64>
     priv sin: Vec<f64>
+    /// The turns of each pass but the first, one after the other: see `pass_turns`.
+    priv turns: Vec<f64>
     /// The complex signal of half the size, and room for the next pass.
     priv re: Vec<f64>
     priv im: Vec<f64>
@@ -24,23 +28,36 @@ pub struct Fft {
 
 /// Plans transforms of `size` samples. Allocates.
 pub fn Fft.new(size: u64) -> Fft requires size >= 4 && (size & (size - 1)) == 0 {
-    let cos: Vec<f64> = Vec.with_capacity(size)
-    let sin: Vec<f64> = Vec.with_capacity(size)
-    for k in 0..size {
-        let (s, c) = (std.f64.TAU * k.to_f64() / size.to_f64()).sin_cos()
-        cos.push(c)
-        sin.push(-s)
-    }
     let half = size / 2
+    let turns: Vec<f64> = []
+    let length = FOUR
+    while length < half {
+        let ways = std.num.min(half / length, FOUR)
+        for way in 1..ways {
+            for k in 0..length { turns.push(turn(way * k, ways * length).0) }
+            for k in 0..length { turns.push(turn(way * k, ways * length).1) }
+        }
+        length *= FOUR
+    }
     Fft {
         size,
-        cos,
-        sin,
+        cos: [turn(k, size).0 for k in 0..half + 1],
+        sin: [turn(k, size).1 for k in 0..half + 1],
+        turns,
         re: Vec.filled(half, 0.0),
         im: Vec.filled(half, 0.0),
         next_re: Vec.filled(half, 0.0),
         next_im: Vec.filled(half, 0.0),
     }
+}
+
+/// Transforms a pass of radix four joins into one.
+const FOUR: u64 = 4
+
+/// `cos` and `-sin` of `k / size` of a circle.
+priv fn turn(k: u64, size: u64) -> (f64, f64) {
+    let (sin, cos) = sin_cos(std.f64.TAU * k.to_f64() / size.to_f64())
+    (cos, -sin)
 }
 
 /// Samples per transform.
@@ -52,133 +69,301 @@ pub fn Fft.bins(fft: Fft) -> u64 { fft.size / 2 + 1 }
 /// The spectrum of `time`, `size` samples, as `bins` complex values.
 pub fn Fft.forward(mut fft: Fft, time: [f64], mut re: [f64], mut im: [f64]) {
     let half = fft.size / 2
-    for k in 0..half {
-        fft.re[k] = time[2 * k]
-        fft.im[k] = time[2 * k + 1]
-    }
+    take_apart(time[..fft.size], mut fft.re, mut fft.im)
     fft.transform()
-    // Two samples share one complex value. Split the spectrum into the ones of the even and odd
-    // samples and add them, the odd one turned.
-    for k in 0..half + 1 {
-        let near = if k == half { 0 } else { k }
-        let far = if k == 0 { 0 } else { half - k }
-        let (ar, ai) = (fft.re[near], fft.im[near])
-        let (br, bi) = (fft.re[far], -fft.im[far])
-        let (even_re, even_im) = ((ar + br) * 0.5, (ai + bi) * 0.5)
-        let (odd_re, odd_im) = ((ai - bi) * 0.5, (br - ar) * 0.5)
-        let (cos, sin) = (fft.cos[k], fft.sin[k])
-        re[k] = even_re + cos * odd_re - sin * odd_im
-        im[k] = even_im + cos * odd_im + sin * odd_re
-    }
+    unfold(fft.re, fft.im, fft.cos, fft.sin, mut re[..half + 1], mut im[..half + 1])
 }
 
 /// The signal of a spectrum, `size` times too loud, as `realfft` gives it.
 pub fn Fft.inverse(mut fft: Fft, re: [f64], im: [f64], mut time: [f64]) {
-    let half = fft.size / 2
-    for k in 0..half {
-        let (ar, ai) = (re[k], im[k])
-        let (br, bi) = (re[half - k], -im[half - k])
-        let (dr, di) = (ar - br, ai - bi)
-        let (cos, sin) = (fft.cos[k], -fft.sin[k])
-        let (odd_re, odd_im) = (dr * cos - di * sin, dr * sin + di * cos)
-        // Real and imaginary parts swap places, before and after, which runs `transform` backwards.
-        fft.im[k] = ar + br - odd_im
-        fft.re[k] = ai + bi + odd_re
-    }
+    let bins = fft.bins()
+    // Real and imaginary parts swap places, before and after, which runs `transform` backwards.
+    fold(re[..bins], im[..bins], fft.cos, fft.sin, mut fft.im, mut fft.re)
     fft.transform()
-    for k in 0..half {
-        time[2 * k] = fft.im[k]
-        time[2 * k + 1] = fft.re[k]
+    put_together(fft.im, fft.re, mut time[..fft.size])
+}
+
+/// Two samples share one complex value: the even ones are real, the odd ones imaginary.
+priv fn take_apart(time: [f64], mut re: [f64], mut im: [f64]) {
+    let half = re.len()
+    for n in 0..half / LANES {
+        let a = std.simd.f64x2.load_slice(time, 4 * n)
+        let b = std.simd.f64x2.load_slice(time, 4 * n + LANES)
+        std.simd.f64x2.store_slice(firsts(a, b), mut re, 2 * n)
+        std.simd.f64x2.store_slice(seconds(a, b), mut im, 2 * n)
+    }
+}
+
+/// `take_apart` backwards.
+priv fn put_together(re: [f64], im: [f64], mut time: [f64]) {
+    let half = re.len()
+    for n in 0..half / LANES {
+        let a = std.simd.f64x2.load_slice(re, 2 * n)
+        let b = std.simd.f64x2.load_slice(im, 2 * n)
+        std.simd.f64x2.store_slice(firsts(a, b), mut time, 4 * n)
+        std.simd.f64x2.store_slice(seconds(a, b), mut time, 4 * n + LANES)
+    }
+}
+
+/// The first lanes of two vectors, and the second ones.
+@inline(always)
+priv fn firsts(a: simd<f64, 2>, b: simd<f64, 2>) -> simd<f64, 2> {
+    std.simd.f64x2.from_array([a.lane(0), b.lane(0)])
+}
+
+@inline(always)
+priv fn seconds(a: simd<f64, 2>, b: simd<f64, 2>) -> simd<f64, 2> {
+    std.simd.f64x2.from_array([a.lane(1), b.lane(1)])
+}
+
+@inline(always)
+priv fn swapped(a: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.from_array([a.lane(1), a.lane(0)]) }
+
+/// `a + b * c` and `a - b * c` in one operation each.
+@inline(always)
+priv fn plus(a: simd<f64, 2>, b: simd<f64, 2>, c: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.fma(b, c, a) }
+
+@inline(always)
+priv fn less(a: simd<f64, 2>, b: simd<f64, 2>, c: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.fma(-b, c, a) }
+
+/// The spectrum of the real signal from the one of the complex signal that holds it. Splits it into
+/// the spectra of the even and odd samples and adds them, the odd one turned. A bin and its mirror
+/// share that work.
+priv fn unfold(from_re: [f64], from_im: [f64], cos: [f64], sin: [f64], mut re: [f64], mut im: [f64]) {
+    let half = from_re.len()
+    let (first_re, first_im) = (from_re[0], from_im[0])
+    re[0] = first_re + first_im
+    im[0] = 0.0
+    re[half] = first_re - first_im
+    im[half] = 0.0
+    // The middle bin is its own mirror.
+    re[half / 2] = from_re[half / 2]
+    im[half / 2] = -from_im[half / 2]
+    let k = 1
+    while k + LANES <= half / 2 {
+        let far = half - k - 1
+        let (ar, ai) = (std.simd.f64x2.load_slice(from_re, k), std.simd.f64x2.load_slice(from_im, k))
+        let br = swapped(std.simd.f64x2.load_slice(from_re, far))
+        let bi = swapped(std.simd.f64x2.load_slice(from_im, far))
+        let (even_re, even_im) = ((ar + br) * 0.5, (ai - bi) * 0.5)
+        let (odd_re, odd_im) = ((ai + bi) * 0.5, (br - ar) * 0.5)
+        let (c, s) = (std.simd.f64x2.load_slice(cos, k), std.simd.f64x2.load_slice(sin, k))
+        let (turned_re, turned_im) = (less(c * odd_re, s, odd_im), plus(c * odd_im, s, odd_re))
+        std.simd.f64x2.store_slice(even_re + turned_re, mut re, k)
+        std.simd.f64x2.store_slice(even_im + turned_im, mut im, k)
+        std.simd.f64x2.store_slice(swapped(even_re - turned_re), mut re, far)
+        std.simd.f64x2.store_slice(swapped(turned_im - even_im), mut im, far)
+        k += LANES
+    }
+    while k < half / 2 {
+        let (ar, ai, br, bi) = (from_re[k], from_im[k], from_re[half - k], from_im[half - k])
+        let (even_re, even_im) = ((ar + br) * 0.5, (ai - bi) * 0.5)
+        let (odd_re, odd_im) = ((ai + bi) * 0.5, (br - ar) * 0.5)
+        let (turned_re, turned_im) = (cos[k] * odd_re - sin[k] * odd_im, cos[k] * odd_im + sin[k] * odd_re)
+        re[k] = even_re + turned_re
+        im[k] = even_im + turned_im
+        re[half - k] = even_re - turned_re
+        im[half - k] = turned_im - even_im
+        k += 1
+    }
+}
+
+/// `unfold` backwards, twice too loud.
+priv fn fold(from_re: [f64], from_im: [f64], cos: [f64], sin: [f64], mut re: [f64], mut im: [f64]) {
+    let half = re.len()
+    re[0] = from_re[0] + from_re[half] - (from_im[0] + from_im[half])
+    im[0] = from_im[0] - from_im[half] + (from_re[0] - from_re[half])
+    re[half / 2] = 2.0 * from_re[half / 2]
+    im[half / 2] = -2.0 * from_im[half / 2]
+    let k = 1
+    while k + LANES <= half / 2 {
+        let far = half - k - 1
+        let (ar, ai) = (std.simd.f64x2.load_slice(from_re, k), std.simd.f64x2.load_slice(from_im, k))
+        let br = swapped(std.simd.f64x2.load_slice(from_re, far))
+        let bi = swapped(std.simd.f64x2.load_slice(from_im, far))
+        let (sum_re, sum_im, gap_re, gap_im) = (ar + br, ai - bi, ar - br, ai + bi)
+        let (c, s) = (std.simd.f64x2.load_slice(cos, k), std.simd.f64x2.load_slice(sin, k))
+        let (odd_re, odd_im) = (plus(gap_re * c, gap_im, s), less(gap_im * c, gap_re, s))
+        std.simd.f64x2.store_slice(sum_re - odd_im, mut re, k)
+        std.simd.f64x2.store_slice(sum_im + odd_re, mut im, k)
+        std.simd.f64x2.store_slice(swapped(sum_re + odd_im), mut re, far)
+        std.simd.f64x2.store_slice(swapped(odd_re - sum_im), mut im, far)
+        k += LANES
+    }
+    while k < half / 2 {
+        let (ar, ai, br, bi) = (from_re[k], from_im[k], from_re[half - k], from_im[half - k])
+        let (sum_re, sum_im, gap_re, gap_im) = (ar + br, ai - bi, ar - br, ai + bi)
+        let (odd_re, odd_im) = (gap_re * cos[k] + gap_im * sin[k], gap_im * cos[k] - gap_re * sin[k])
+        re[k] = sum_re - odd_im
+        im[k] = sum_im + odd_re
+        re[half - k] = sum_re + odd_im
+        im[half - k] = odd_re - sum_im
+        k += 1
     }
 }
 
 /// The complex transform of `re` and `im` in place.
 priv fn Fft.transform(mut fft: Fft) {
-    let length = fft.size / 2
-    let stride = 1
-    while length >= 4 {
-        // The tables turn once in `size` steps, a pass once in `length` groups of `stride`.
-        pass_four(fft.re, fft.im, fft.cos, fft.sin, stride, mut fft.next_re, mut fft.next_im)
-        std.mem.swap(mut fft.re, mut fft.next_re)
-        std.mem.swap(mut fft.im, mut fft.next_im)
-        length /= 4
-        stride *= 4
+    let half = fft.size / 2
+    if half == LANES {
+        let (ar, ai) = (fft.re[0], fft.im[0])
+        fft.re[0] = ar + fft.re[1]
+        fft.im[0] = ai + fft.im[1]
+        fft.re[1] = ar - fft.re[1]
+        fft.im[1] = ai - fft.im[1]
+        return
     }
-    if length == 2 {
-        pass_two(fft.re, mut fft.next_re)
-        pass_two(fft.im, mut fft.next_im)
-        std.mem.swap(mut fft.re, mut fft.next_re)
-        std.mem.swap(mut fft.im, mut fft.next_im)
+    pass_first(fft.re, fft.im, mut fft.next_re, mut fft.next_im)
+    fft.swap()
+    let length = FOUR
+    let start = 0
+    while length < half {
+        let ways = std.num.min(half / length, FOUR)
+        let turns = fft.turns[start..start + 2 * (ways - 1) * length]
+        if ways == FOUR {
+            pass_four(fft.re, fft.im, turns, length, mut fft.next_re, mut fft.next_im)
+        } else {
+            pass_two(fft.re, fft.im, turns, mut fft.next_re, mut fft.next_im)
+        }
+        fft.swap()
+        start += turns.len()
+        length *= FOUR
     }
 }
 
-/// Four transforms that are `stride` groups wide become one of four times the length.
-priv fn pass_four(re: [f64], im: [f64], cos: [f64], sin: [f64], s: u64, mut to_re: [f64], mut to_im: [f64]) {
-    let quarter = re.len() / 4
-    let groups = quarter / s
-    for p in 0..groups {
-        let turn = 2 * p * s
-        let (c1, s1) = (cos[turn], sin[turn])
-        let (c2, s2) = (cos[2 * turn], sin[2 * turn])
-        let (c3, s3) = (cos[3 * turn], sin[3 * turn])
-        let from = s * p
-        let to = 4 * s * p
-        if s >= LANES {
-            let q = 0
-            while q < s {
-                let i = from + q
-                let ar = std.simd.f64x4.load_slice(re, i)
-                let ai = std.simd.f64x4.load_slice(im, i)
-                let br = std.simd.f64x4.load_slice(re, i + quarter)
-                let bi = std.simd.f64x4.load_slice(im, i + quarter)
-                let cr = std.simd.f64x4.load_slice(re, i + 2 * quarter)
-                let ci = std.simd.f64x4.load_slice(im, i + 2 * quarter)
-                let dr = std.simd.f64x4.load_slice(re, i + 3 * quarter)
-                let di = std.simd.f64x4.load_slice(im, i + 3 * quarter)
-                let (sum_r, sum_i, dif_r, dif_i) = (ar + cr, ai + ci, ar - cr, ai - ci)
-                let (two_r, two_i, jr, ji) = (br + dr, bi + di, di - bi, br - dr)
-                let (xr, xi) = (dif_r - jr, dif_i - ji)
-                let (yr, yi) = (sum_r - two_r, sum_i - two_i)
-                let (zr, zi) = (dif_r + jr, dif_i + ji)
-                let o = to + q
-                std.simd.f64x4.store_slice(sum_r + two_r, mut to_re, o)
-                std.simd.f64x4.store_slice(sum_i + two_i, mut to_im, o)
-                std.simd.f64x4.store_slice(xr * c1 - xi * s1, mut to_re, o + s)
-                std.simd.f64x4.store_slice(xr * s1 + xi * c1, mut to_im, o + s)
-                std.simd.f64x4.store_slice(yr * c2 - yi * s2, mut to_re, o + 2 * s)
-                std.simd.f64x4.store_slice(yr * s2 + yi * c2, mut to_im, o + 2 * s)
-                std.simd.f64x4.store_slice(zr * c3 - zi * s3, mut to_re, o + 3 * s)
-                std.simd.f64x4.store_slice(zr * s3 + zi * c3, mut to_im, o + 3 * s)
-                q += LANES
-            }
-        } else {
-            // Only the first pass: its groups are one wide.
-            let (ar, ai) = (re[from], im[from])
-            let (br, bi) = (re[from + quarter], im[from + quarter])
-            let (cr, ci) = (re[from + 2 * quarter], im[from + 2 * quarter])
-            let (dr, di) = (re[from + 3 * quarter], im[from + 3 * quarter])
-            let (sum_r, sum_i, dif_r, dif_i) = (ar + cr, ai + ci, ar - cr, ai - ci)
-            let (two_r, two_i, jr, ji) = (br + dr, bi + di, di - bi, br - dr)
-            let (xr, xi) = (dif_r - jr, dif_i - ji)
-            let (yr, yi) = (sum_r - two_r, sum_i - two_i)
-            let (zr, zi) = (dif_r + jr, dif_i + ji)
-            to_re[to] = sum_r + two_r
-            to_im[to] = sum_i + two_i
-            to_re[to + 1] = xr * c1 - xi * s1
-            to_im[to + 1] = xr * s1 + xi * c1
-            to_re[to + 2] = yr * c2 - yi * s2
-            to_im[to + 2] = yr * s2 + yi * c2
-            to_re[to + 3] = zr * c3 - zi * s3
-            to_im[to + 3] = zr * s3 + zi * c3
+@inline(always)
+priv fn Fft.swap(mut fft: Fft) {
+    std.mem.swap(mut fft.re, mut fft.next_re)
+    std.mem.swap(mut fft.im, mut fft.next_im)
+}
+
+/// One vector from each of four transforms.
+@derive(Copy)
+struct Vectors {
+    a: simd<f64, 2>
+    b: simd<f64, 2>
+    c: simd<f64, 2>
+    d: simd<f64, 2>
+}
+
+/// Four complex vectors that a transform of four points makes from four.
+@inline(always)
+priv fn butterfly(re: Vectors, im: Vectors) -> (Vectors, Vectors) {
+    let (sum_re, sum_im, gap_re, gap_im) = (re.a + re.c, im.a + im.c, re.a - re.c, im.a - im.c)
+    let (two_re, two_im, side_re, side_im) = (re.b + re.d, im.b + im.d, im.b - im.d, re.d - re.b)
+    (
+        Vectors { a: sum_re + two_re, b: gap_re + side_re, c: sum_re - two_re, d: gap_re - side_re },
+        Vectors { a: sum_im + two_im, b: gap_im + side_im, c: sum_im - two_im, d: gap_im - side_im },
+    )
+}
+
+/// Transforms of four points, each from every quarter of the input. Nothing turns yet.
+priv fn pass_first(re: [f64], im: [f64], mut to_re: [f64], mut to_im: [f64]) {
+    let quarter = re.len() / FOUR
+    let (re0, re1, re2, re3) = quarters(re, 0, quarter, quarter)
+    let (im0, im1, im2, im3) = quarters(im, 0, quarter, quarter)
+    let k = 0
+    while k + LANES <= quarter {
+        let (r, i) = butterfly(vectors((re0, re1, re2, re3), k), vectors((im0, im1, im2, im3), k))
+        spread(r, mut to_re[FOUR * k..FOUR * (k + LANES)])
+        spread(i, mut to_im[FOUR * k..FOUR * (k + LANES)])
+        k += LANES
+    }
+    if k < quarter {
+        // Four points in all.
+        let (sum_re, sum_im, gap_re, gap_im) = (re[0] + re[2], im[0] + im[2], re[0] - re[2], im[0] - im[2])
+        let (two_re, two_im, side_re, side_im) = (re[1] + re[3], im[1] + im[3], im[1] - im[3], re[3] - re[1])
+        to_re[0] = sum_re + two_re
+        to_im[0] = sum_im + two_im
+        to_re[1] = gap_re + side_re
+        to_im[1] = gap_im + side_im
+        to_re[2] = sum_re - two_re
+        to_im[2] = sum_im - two_im
+        to_re[3] = gap_re - side_re
+        to_im[3] = gap_im - side_im
+    }
+}
+
+/// Stores the results of two transforms of four points one after the other.
+@inline(always)
+priv fn spread(v: Vectors, mut to: [f64]) {
+    std.simd.f64x2.store_slice(firsts(v.a, v.b), mut to, 0)
+    std.simd.f64x2.store_slice(firsts(v.c, v.d), mut to, 2)
+    std.simd.f64x2.store_slice(seconds(v.a, v.b), mut to, 4)
+    std.simd.f64x2.store_slice(seconds(v.c, v.d), mut to, 6)
+}
+
+/// `length` values from `start` on in each quarter of `from`.
+@inline(always)
+priv fn quarters(from: [f64], start: u64, quarter: u64, length: u64) -> ([f64], [f64], [f64], [f64]) from { from } {
+    (
+        from[start..start + length],
+        from[start + quarter..start + quarter + length],
+        from[start + 2 * quarter..start + 2 * quarter + length],
+        from[start + 3 * quarter..start + 3 * quarter + length],
+    )
+}
+
+@inline(always)
+priv fn vectors(from: ([f64], [f64], [f64], [f64]), k: u64) -> Vectors {
+    Vectors {
+        a: std.simd.f64x2.load_slice(from.0, k),
+        b: std.simd.f64x2.load_slice(from.1, k),
+        c: std.simd.f64x2.load_slice(from.2, k),
+        d: std.simd.f64x2.load_slice(from.3, k),
+    }
+}
+
+/// Four transforms of `length` points become one of four times the length. `turns` holds, for the
+/// second, third and fourth, the cosines and then the sines they turn by.
+priv fn pass_four(re: [f64], im: [f64], turns: [f64], length: u64, mut to_re: [f64], mut to_im: [f64]) {
+    let quarter = re.len() / FOUR
+    let (cos1, sin1) = (turns[..length], turns[length..2 * length])
+    let (cos2, sin2) = (turns[2 * length..3 * length], turns[3 * length..4 * length])
+    let (cos3, sin3) = (turns[4 * length..5 * length], turns[5 * length..6 * length])
+    for group in 0..quarter / length {
+        let from_re = quarters(re, group * length, quarter, length)
+        let from_im = quarters(im, group * length, quarter, length)
+        let start = FOUR * group * length
+        let k = 0
+        while k + LANES <= length {
+            let (r, i) = (vectors(from_re, k), vectors(from_im, k))
+            let (c1, s1) = (std.simd.f64x2.load_slice(cos1, k), std.simd.f64x2.load_slice(sin1, k))
+            let (c2, s2) = (std.simd.f64x2.load_slice(cos2, k), std.simd.f64x2.load_slice(sin2, k))
+            let (c3, s3) = (std.simd.f64x2.load_slice(cos3, k), std.simd.f64x2.load_slice(sin3, k))
+            let (out_re, out_im) = butterfly(
+                Vectors { a: r.a, b: less(r.b * c1, i.b, s1), c: less(r.c * c2, i.c, s2), d: less(r.d * c3, i.d, s3) },
+                Vectors { a: i.a, b: plus(r.b * s1, i.b, c1), c: plus(r.c * s2, i.c, c2), d: plus(r.d * s3, i.d, c3) },
+            )
+            let to = start + k
+            std.simd.f64x2.store_slice(out_re.a, mut to_re, to)
+            std.simd.f64x2.store_slice(out_im.a, mut to_im, to)
+            std.simd.f64x2.store_slice(out_re.b, mut to_re, to + length)
+            std.simd.f64x2.store_slice(out_im.b, mut to_im, to + length)
+            std.simd.f64x2.store_slice(out_re.c, mut to_re, to + 2 * length)
+            std.simd.f64x2.store_slice(out_im.c, mut to_im, to + 2 * length)
+            std.simd.f64x2.store_slice(out_re.d, mut to_re, to + 3 * length)
+            std.simd.f64x2.store_slice(out_im.d, mut to_im, to + 3 * length)
+            k += LANES
         }
     }
 }
 
-/// The last pass of a length that is no power of four. It turns nothing.
-priv fn pass_two(from: [f64], mut to: [f64]) {
-    let half = from.len() / 2
-    for q in 0..half {
-        to[q] = from[q] + from[half + q]
-        to[half + q] = from[q] - from[half + q]
+/// The last pass of a length that is no power of four: two transforms become one.
+priv fn pass_two(re: [f64], im: [f64], turns: [f64], mut to_re: [f64], mut to_im: [f64]) {
+    let length = re.len() / 2
+    let (cos, sin) = (turns[..length], turns[length..2 * length])
+    let k = 0
+    while k + LANES <= length {
+        let (ar, ai) = (std.simd.f64x2.load_slice(re, k), std.simd.f64x2.load_slice(im, k))
+        let br = std.simd.f64x2.load_slice(re, length + k)
+        let bi = std.simd.f64x2.load_slice(im, length + k)
+        let (c, s) = (std.simd.f64x2.load_slice(cos, k), std.simd.f64x2.load_slice(sin, k))
+        let (turned_re, turned_im) = (less(br * c, bi, s), plus(br * s, bi, c))
+        std.simd.f64x2.store_slice(ar + turned_re, mut to_re, k)
+        std.simd.f64x2.store_slice(ai + turned_im, mut to_im, k)
+        std.simd.f64x2.store_slice(ar - turned_re, mut to_re, length + k)
+        std.simd.f64x2.store_slice(ai - turned_im, mut to_im, length + k)
+        k += LANES
     }
 }

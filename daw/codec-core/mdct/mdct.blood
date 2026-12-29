@@ -13,6 +13,8 @@ pub struct Mdct {
     /// Base 2 logarithm of `n`.
     bits: u64
     trig: Vec<f32>
+    /// Turns of the radix 2 passes, the longest pass first: see `pass_turns`.
+    turns: Vec<f32>
     bitrev: Vec<u32>
     scale: f32
 }
@@ -34,6 +36,7 @@ pub fn build(bits: u64) -> Mdct {
         trig[n + i * 2] = (angle.cos() * 0.5).to_f32()
         trig[n + i * 2 + 1] = (-angle.sin() * 0.5).to_f32()
     }
+    let turns = pass_turns(trig, n / 2)
     let bitrev = Vec.filled(n / 4, 0u32)
     let mask = (1u32 << (bits - 1).to_u32()) - 1
     for i in 0..n / 8 {
@@ -41,7 +44,27 @@ pub fn build(bits: u64) -> Mdct {
         bitrev[i * 2] = (~place & mask) - 1
         bitrev[i * 2 + 1] = place
     }
-    Mdct { n, bits, trig: move trig, bitrev: move bitrev, scale: 4.0 / n.to_f32() }
+    Mdct { n, bits, trig: move trig, turns: move turns, bitrev: move bitrev, scale: 4.0 / n.to_f32() }
+}
+
+/// The turns of `butterfly` in the order in which it needs them. For every four
+/// values of a half block, the cosines of two pairs, each twice, then the sines
+/// of the same pairs, each with both signs.
+priv fn pass_turns(trig: [f32], length: u64) -> Vec<f32> {
+    let turns: Vec<f32> = []
+    let points = length
+    let step: u64 = 4
+    while points > BLOCK {
+        let pairs = points / 4
+        for k in 0..pairs / 2 {
+            let (low, high) = ((pairs - 1 - 2 * k) * step, (pairs - 2 - 2 * k) * step)
+            for c in [trig[low], trig[low], trig[high], trig[high]] { turns.push(c) }
+            for s in [trig[low + 1], -trig[low + 1], trig[high + 1], -trig[high + 1]] { turns.push(s) }
+        }
+        points /= 2
+        step *= 2
+    }
+    turns
 }
 
 /// Inverse transform of `n / 2` spectral lines into `n` samples.
@@ -52,38 +75,34 @@ pub fn inverse(m: Mdct, lines: [f32], mut out: [f32]) {
     let trig: [f32] = m.trig
     assert lines.len() == n2 && out.len() == m.n && trig.len() == m.n + n4
     let middle = n2 + n4
-    for i in 0..n4 / 2 {
-        let a = lines[n2 - 1 - 4 * i]
-        let b = lines[n2 - 3 - 4 * i]
-        let c = trig[n4 + 2 * i]
-        let s = trig[n4 + 1 + 2 * i]
-        out[middle - 1 - 2 * i] = b * s - a * c
-        out[middle - 2 - 2 * i] = -a * s - b * c
+    for k in 0..n4 / LANES {
+        let at = k * LANES
+        let from = n2 - 2 * LANES - 2 * at
+        // Pairs `(b, a)`, the later pair first, and pairs `(a, b)`, the earlier first.
+        let down = load_odds(lines, from)
+        let turn = pairs_swapped(load(trig, n4 + at))
+        store(crossed(down) * firsts_negated(seconds(turn)) - down * firsts(turn), mut out, middle - LANES - at)
+        let up = pairs_swapped(load_evens(lines, from))
+        let turn = pairs_swapped(load(trig, n4 - LANES - at))
+        store(crossed(up) * firsts(turn) + up * seconds_negated(seconds(turn)), mut out, middle + at)
     }
-    for i in 0..n4 / 2 {
-        let a = lines[n2 - 4 - 4 * i]
-        let b = lines[n2 - 2 - 4 * i]
-        let c = trig[n4 - 2 - 2 * i]
-        let s = trig[n4 - 1 - 2 * i]
-        out[middle + 2 * i] = a * s + b * c
-        out[middle + 1 + 2 * i] = a * c - b * s
-    }
-    butterflies(trig, m.bits, mut out[n2..])
+    butterflies(m.turns, mut out[n2..])
     reorder(m, mut out)
-    for i in 0..n4 {
-        let x = out[2 * i]
-        let y = out[2 * i + 1]
-        let c = trig[n2 + 2 * i]
-        let s = trig[n2 + 2 * i + 1]
-        out[middle - 1 - i] = x * s - y * c
-        out[middle + i] = -(x * c + y * s)
+    for k in 0..n4 / LANES {
+        let at = k * LANES
+        let (x, y) = (load_evens(out, 2 * at), load_odds(out, 2 * at))
+        let (c, s) = (load_evens(trig, n2 + 2 * at), load_odds(trig, n2 + 2 * at))
+        store(backwards(x * s - y * c), mut out, middle - LANES - at)
+        store(-(x * c + y * s), mut out, middle + at)
     }
-    for i in 0..n4 {
-        let x = out[middle - 1 - i]
-        out[n4 - 1 - i] = x
-        out[n4 + i] = -x
+    // Each half of the block mirrors itself, the first with the other sign.
+    for k in 0..n4 / LANES {
+        let at = k * LANES
+        let x = load(out, middle - LANES - at)
+        store(x, mut out, n4 - LANES - at)
+        store(-backwards(x), mut out, n4 + at)
+        store(backwards(load(out, middle + at)), mut out, middle - LANES - at)
     }
-    for i in 0..n4 { out[middle - 1 - i] = out[middle + i] }
 }
 
 /// Forward transform of `n` samples into `n / 2` spectral lines. `work` holds
@@ -92,86 +111,147 @@ pub fn inverse(m: Mdct, lines: [f32], mut out: [f32]) {
 pub fn forward(m: Mdct, input: [f32], mut work: [f32], mut lines: [f32]) {
     let n2 = m.n / 2
     let n4 = m.n / 4
-    let n8 = m.n / 8
     let trig: [f32] = m.trig
     assert input.len() == m.n && work.len() == m.n && lines.len() == n2 && trig.len() == m.n + n4
-    for i in 0..n4 {
+    for k in 0..n2 / LANES {
         // The transform folds the four quarters of the input in pairs.
-        let r0: f32 = 0.0
-        let r1: f32 = 0.0
-        let up = 4 * i
-        if i < n8 / 2 {
-            r0 = input[n2 + n4 - 2 - up] + input[n2 + n4 + 1 + up]
-            r1 = input[n2 + n4 - 4 - up] + input[n2 + n4 + 3 + up]
-        } else if i < n4 - n8 / 2 {
-            let k = up - n4
-            r0 = input[n2 - 2 - k] - input[1 + k]
-            r1 = input[n2 - 4 - k] - input[3 + k]
+        let at = 2 * LANES * k
+        let folded = if at < n4 {
+            load_back(input, n2 + n4 - at) + load_odds(input, n2 + n4 + at)
+        } else if at < m.n - n4 {
+            load_back(input, n2 + n4 - at) - load_odds(input, at - n4)
         } else {
-            let k = up - (m.n - n4)
-            r0 = -input[m.n - 2 - k] - input[n2 + 1 + k]
-            r1 = -input[m.n - 4 - k] - input[n2 + 3 + k]
+            -load_back(input, m.n + m.n - n4 - at) - load_odds(input, at + n4 - n2)
         }
-        let c = trig[n2 - 2 - 2 * i]
-        let s = trig[n2 - 1 - 2 * i]
-        work[n2 + 2 * i] = r1 * s + r0 * c
-        work[n2 + 1 + 2 * i] = r1 * c - r0 * s
+        let turn = pairs_swapped(load(trig, n2 - LANES - LANES * k))
+        store(
+            folded * firsts(turn) + crossed(folded) * seconds_negated(seconds(turn)),
+            mut work, n2 + LANES * k,
+        )
     }
-    butterflies(trig, m.bits, mut work[n2..])
+    butterflies(m.turns, mut work[n2..])
     reorder(m, mut work)
-    for i in 0..n4 {
-        let x = work[2 * i]
-        let y = work[2 * i + 1]
-        let c = trig[n2 + 2 * i]
-        let s = trig[n2 + 1 + 2 * i]
-        lines[i] = (x * c + y * s) * m.scale
-        lines[n2 - 1 - i] = (x * s - y * c) * m.scale
+    let scale = std.simd.f32x4.splat(m.scale)
+    for k in 0..n4 / LANES {
+        let at = k * LANES
+        let (x, y) = (load_evens(work, 2 * at), load_odds(work, 2 * at))
+        let (c, s) = (load_evens(trig, n2 + 2 * at), load_odds(trig, n2 + 2 * at))
+        store((x * c + y * s) * scale, mut lines, at)
+        store(backwards((x * s - y * c) * scale), mut lines, n2 - LANES - at)
     }
 }
 
+/// Every second of the eight values before `end`, the last of them first.
+@inline(always)
 @overflow(wrap)
-priv fn butterflies(trig: [f32], bits: u64, mut x: [f32]) {
+priv fn load_back(from: [f32], end: u64) -> simd<f32, 4> { backwards(load_evens(from, end - 2 * LANES)) }
+
+/// Values that `butterfly_32` finishes.
+priv const BLOCK: u64 = 32
+
+@overflow(wrap)
+priv fn butterflies(turns: [f32], mut x: [f32]) {
     let points = x.len()
-    let step: u64 = 4
-    while points > 32 {
+    let from: u64 = 0
+    // Two passes at a time read and write the values half as often.
+    while points > 2 * BLOCK {
         let base: u64 = 0
         while base < x.len() {
-            butterfly(trig, step, mut x[base..base + points])
+            two_passes(turns[from..from + points], turns[from + points..from + points + points / 2], mut x[base..base + points])
             base += points
         }
-        points /= 2
-        step *= 2
+        from += points + points / 2
+        points /= 4
+    }
+    if points > BLOCK {
+        let base: u64 = 0
+        while base < x.len() {
+            butterfly(turns[from..from + points], mut x[base..base + points])
+            base += points
+        }
     }
     let base: u64 = 0
-    while base + 32 <= x.len() {
-        butterfly_32(mut x[base..base + 32])
-        base += 32
+    while base < x.len() {
+        let blocks = std.num.min((x.len() - base) / BLOCK, LANES)
+        butterfly_blocks(blocks, mut x[base..base + blocks * BLOCK])
+        base += blocks * BLOCK
     }
 }
 
-/// One radix 2 pass: the upper half of `x` against the lower, from the top.
+/// One radix 2 pass: the upper half of `x` against the lower.
 @inline(always)
 @overflow(wrap)
-priv fn butterfly(trig: [f32], step: u64, mut x: [f32]) {
+priv fn butterfly(turns: [f32], mut x: [f32]) {
     let half = x.len() / 2
-    let pairs = half / 2
-    assert half % 8 == 0 && x.len() == half * 2 && trig.len() > pairs * step
-    for i in 0..pairs {
-        let lo = half - 2 - 2 * i
-        let hi = lo + half
-        let c = trig[i * step]
-        let s = trig[i * step + 1]
-        let r0 = x[hi] - x[lo]
-        let r1 = x[hi + 1] - x[lo + 1]
-        x[hi] += x[lo]
-        x[hi + 1] += x[lo + 1]
-        x[lo] = r1 * s + r0 * c
-        x[lo + 1] = r1 * c - r0 * s
+    assert half % 8 == 0 && x.len() == half * 2 && turns.len() == x.len()
+    let at: u64 = 0
+    while at + LANES <= half {
+        let low = load(x, at)
+        let high = load(x, at + half)
+        store(high + low, mut x, at + half)
+        store(turned(high - low, turns, 2 * at), mut x, at)
+        at += LANES
+    }
+}
+
+/// `butterfly` on `x`, then on each half of it.
+@inline(always)
+@overflow(wrap)
+priv fn two_passes(first: [f32], second: [f32], mut x: [f32]) {
+    let half = x.len() / 2
+    let quarter = half / 2
+    assert quarter % 8 == 0 && x.len() == quarter * 4 && first.len() == x.len() && second.len() == half
+    let at: u64 = 0
+    while at + LANES <= quarter {
+        let (a, b) = (load(x, at), load(x, at + quarter))
+        let (c, d) = (load(x, at + half), load(x, at + half + quarter))
+        let (low, high) = (turned(c - a, first, 2 * at), turned(d - b, first, 2 * (at + quarter)))
+        store(turned(high - low, second, 2 * at), mut x, at)
+        store(high + low, mut x, at + quarter)
+        let (low, high) = (c + a, d + b)
+        store(turned(high - low, second, 2 * at), mut x, at + half)
+        store(high + low, mut x, at + half + quarter)
+        at += LANES
+    }
+}
+
+/// Turns two pairs by the cosines and sines at `at`.
+@inline(always)
+@overflow(wrap)
+priv fn turned(pairs: simd<f32, 4>, turns: [f32], at: u64) -> simd<f32, 4> {
+    pairs * load(turns, at) + crossed(pairs) * load(turns, at + LANES)
+}
+
+/// Runs `butterfly_32` on up to four blocks at once, one in each lane.
+@overflow(wrap)
+priv fn butterfly_blocks(blocks: u64, mut x: [f32]) {
+    if blocks == LANES { return butterfly_lanes(mut x) }
+    let whole: [f32; 128] = [0.0; 128]
+    let _ = std.slice.copy_from(mut whole[..x.len()], x)
+    butterfly_lanes(mut whole)
+    let _ = std.slice.copy_from(mut x, whole[..x.len()])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn butterfly_lanes(mut x: [f32]) {
+    assert x.len() == LANES * BLOCK
+    let v: [simd<f32, 4>; 32] = [std.simd.f32x4.splat(0.0); 32]
+    for row in 0..8u64 {
+        let at = row * LANES
+        let rows = transpose([load(x, at), load(x, at + BLOCK), load(x, at + 2 * BLOCK), load(x, at + 3 * BLOCK)])
+        for i in 0..LANES { v[at + i] = rows[i] }
+    }
+    butterfly_32(mut v)
+    for row in 0..8u64 {
+        let at = row * LANES
+        let rows = transpose([v[at], v[at + 1], v[at + 2], v[at + 3]])
+        for i in 0..LANES { store(rows[i], mut x, at + i * BLOCK) }
     }
 }
 
 @inline(always)
-priv fn butterfly_8(mut x: [f32], at: u64) {
+priv fn butterfly_8(mut x: [simd<f32, 4>], at: u64) {
     let r0 = x[at + 6] + x[at + 2]
     let r1 = x[at + 6] - x[at + 2]
     let r2 = x[at + 4] + x[at]
@@ -192,7 +272,7 @@ priv fn butterfly_8(mut x: [f32], at: u64) {
 
 /// Differences the pair at `lo` from the pair at `hi` and leaves the sum there.
 @inline(always)
-priv fn fold_pair(mut x: [f32], lo: u64, hi: u64) -> (f32, f32) {
+priv fn fold_pair(mut x: [simd<f32, 4>], lo: u64, hi: u64) -> (simd<f32, 4>, simd<f32, 4>) {
     let r0 = x[hi] - x[lo]
     let r1 = x[hi + 1] - x[lo + 1]
     x[hi] += x[lo]
@@ -201,7 +281,7 @@ priv fn fold_pair(mut x: [f32], lo: u64, hi: u64) -> (f32, f32) {
 }
 
 @inline(always)
-priv fn butterfly_16(mut x: [f32], at: u64) {
+priv fn butterfly_16(mut x: [simd<f32, 4>], at: u64) {
     let a = fold_pair(mut x, at, at + 8)
     x[at] = (-a.1 - a.0) * COS_2_8
     x[at + 1] = (a.0 - a.1) * COS_2_8
@@ -219,8 +299,7 @@ priv fn butterfly_16(mut x: [f32], at: u64) {
 }
 
 @inline(always)
-priv fn butterfly_32(mut x: [f32]) {
-    assert x.len() == 32
+priv fn butterfly_32(mut x: [simd<f32, 4>; 32]) {
     let a = fold_pair(mut x, 14, 30)
     x[14] = a.0
     x[15] = a.1
@@ -257,20 +336,24 @@ priv fn reorder(m: Mdct, mut w: [f32]) {
     let trig: [f32] = m.trig
     let bitrev: [u32] = m.bitrev
     assert w.len() == m.n && trig.len() == m.n + n4 && bitrev.len() == n4
-    for i in 0..n4 / 2 {
-        let x0 = n2 + bitrev[2 * i].to_u64()
-        let x1 = n2 + bitrev[2 * i + 1].to_u64()
-        let c = trig[m.n + 2 * i]
-        let s = trig[m.n + 1 + 2 * i]
-        let d = w[x0 + 1] - w[x1 + 1]
-        let e = w[x0] + w[x1]
-        let r2 = e * c + d * s
-        let r3 = e * s - d * c
-        let r0 = (w[x0 + 1] + w[x1 + 1]) * 0.5
-        let r1 = (w[x0] - w[x1]) * 0.5
-        w[2 * i] = r0 + r2
-        w[2 * i + 1] = r1 + r3
-        w[n2 - 2 - 2 * i] = r0 - r2
-        w[n2 - 1 - 2 * i] = r3 - r1
+    for k in 0..n4 / LANES {
+        let at = k * LANES
+        let a = load_pairs(w[n2..], bitrev[at], bitrev[at + 2])
+        let b = load_pairs(w[n2..], bitrev[at + 1], bitrev[at + 3])
+        let (sum, gap) = (a + b, a - b)
+        let lean = firsts_and_seconds(sum, gap)
+        let half = crossed(firsts_and_seconds(gap, sum)) * 0.5
+        let turn = load(trig, m.n + at)
+        let turned = crossed(lean) * seconds(turn) + lean * seconds_negated(firsts(turn))
+        store(half + turned, mut w, at)
+        store(pairs_swapped(firsts_and_seconds(half - turned, turned - half)), mut w, n2 - LANES - at)
     }
+}
+
+/// The pairs of values at two places.
+@inline(always)
+@overflow(wrap)
+priv fn load_pairs(from: [f32], first: u32, second: u32) -> simd<f32, 4> {
+    let (i, j) = (first.to_u64(), second.to_u64())
+    std.simd.f32x4.from_array([from[i], from[i + 1], from[j], from[j + 1]])
 }
