@@ -26,8 +26,9 @@ const TEMPO: f64 = 128.0;
 pub const INPUT_FILE: &str = "input.f32";
 /// Every built-in id starts with this.
 const PREFIX: &str = "openstudio.";
-/// Frames rendered for one speed measurement: ten seconds.
-const SPEED_FRAMES: usize = SAMPLE_RATE as usize * 10;
+/// Frames of one speed run: one second. A short run is more likely to finish without being
+/// interrupted, and `daw/parity.sh` makes many.
+const SPEED_FRAMES: usize = SAMPLE_RATE as usize;
 const SPEED_RUNS: usize = 21;
 /// Marks a kit piece among the ids to measure.
 const KIT_PREFIX: &str = "kit.";
@@ -183,8 +184,8 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Prints the time each processor in `ids` takes per frame, with its default parameters: the
-/// fastest of several runs, which other work on the machine disturbs least. `kit.voices` measures the
+/// Prints the time each processor in `ids` takes per frame, with its default parameters, or with
+/// those of a case for `openstudio.undertow@high`: the fastest of several runs, which other work on the machine disturbs least. `kit.voices` measures the
 /// kit piece of that name. `daw/parity` measures the Blood code the same way.
 pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
     let registry = Registry::with_builtins();
@@ -200,7 +201,13 @@ pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
             });
             continue;
         }
-        let config = ProcessorConfig::new(ProcessorId::new(id));
+        let (name, case) = id.split_once('@').unwrap_or((id, DEFAULT_CASE));
+        let (params, _) = facts_of(&registry, &ProcessorId::new(name))?;
+        let (_, settings, _) = variations(&params)
+            .into_iter()
+            .find(|(each, ..)| *each == case)
+            .ok_or("no such case")?;
+        let config = config_of(name, &settings);
         let mut processor = registry.instantiate(&config, &setup(128))?.processor;
         let events: Vec<Event> = chord().iter().map(|timed| event(timed, 0)).collect();
         print_fastest(id, || {
@@ -283,6 +290,9 @@ fn keyed(params: &[ParamDescriptor]) -> Vec<Variation> {
     ]
 }
 
+/// The case that changes nothing.
+const DEFAULT_CASE: &str = "default";
+
 /// The parameter sets each processor is played with, and the parameter moves while it plays.
 fn variations(params: &[ParamDescriptor]) -> Vec<Variation> {
     let all = |value: &dyn Fn(&ParamDescriptor) -> f64| {
@@ -314,7 +324,7 @@ fn variations(params: &[ParamDescriptor]) -> Vec<Variation> {
         })
         .collect();
     vec![
-        ("default", Vec::new(), Vec::new()),
+        (DEFAULT_CASE, Vec::new(), Vec::new()),
         ("low", all(&|param| param.min), Vec::new()),
         ("high", all(&|param| param.max), Vec::new()),
         ("mixed", mixed, Vec::new()),
@@ -399,13 +409,18 @@ fn event(timed: &Timed, start: usize) -> Event {
     }
 }
 
-fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<dyn Error>> {
-    let mut config = ProcessorConfig::new(ProcessorId::new(&case.processor));
-    for setting in &case.params {
+fn config_of(processor: &str, settings: &[Setting]) -> ProcessorConfig {
+    let mut config = ProcessorConfig::new(ProcessorId::new(processor));
+    for setting in settings {
         config
             .state
             .set_param(ParamId(setting.id), Some(setting.value));
     }
+    config
+}
+
+fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<dyn Error>> {
+    let config = config_of(&case.processor, &case.params);
     let mut instance = registry.instantiate(&config, &setup(case.block_frames))?;
     let silence = [vec![0.0; case.frames], vec![0.0; case.frames]];
     let input = if case.has_input { input } else { &silence };

@@ -222,64 +222,173 @@ Tests that compared with a literal within a tolerance keep the tolerance. Do not
 - Data for the audio thread arrives by `try_recv` or `drain` on a channel. What it replaces goes back over another one and is freed on the UI thread.
 - An index out of range, an overflow and a failed `requires` stop the program in release builds too. Clamp values from files and from the host before they become an index.
 
-Speed comes close to Rust when the loop is written with care. The synth took 23.8 ns per frame at first and 15.1 ns after one change: state that moves with every frame is copied to locals before the loop and written back after it. Behind a `mut` parameter it is stored and loaded each time. Slices whose length the compiler can see (`let out = left[0..frames]`) also help.
+## Fast loops
 
-The compressor went from 24 to 7 ns with more changes:
+With default settings every ported processor runs within 11 % of the Rust code or faster than it. These rules got them there.
 
-- `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches. In a loop over frames use `dsp.larger(a, b)`, and `dsp.louder(left, right)` for the level of a frame.
-- `dsp.db_to_lin` and `dsp.lin_to_db` skip most of the work of `std.f32.pow` and `log10`, and round to the same `f32` for all but a few of 200,000 inputs. `dsp.sine_near` gives the `f32` of `std.f32.sin`, and `sine_near64`, `exp2_near` and `tan_near` are 1e-16 to 3e-14 off.
-- Mark small functions that run per frame `@inline(always)`. Plain `@inline` is a hint: with many callers the function stays a call, and the synth lost a third of its speed that way. Even `always` stops after three or four levels, so keep the chain short. `otool -tV target/parity` shows each call that is left, if the binary is built with `--symbols`.
-- `std.num.clamp` and `std.f32.sin` are always calls. For whole numbers write the two compares. `f32.clamp` is fine.
-- A `Vec` checks its length and whether it is shared on every access. Take `view_of_mut()` before the loop, or use `line.delayed(sample, frames)` of the delay line for a push and a read in one.
-- `std.f64.fma` is one instruction, a multiplication and an addition are two that wait for each other. It rounds once, so use it only where the result is rounded to an `f32` anyway.
-- A smoothed value or an all-pass stage waits for the frame before. Sines and decibels do not. Work those out for 32 frames first, then run the loop that has to wait: the phaser went from 34 to 25 ns.
-- A slow path that calls a function makes the loop around it give up its registers, even when it never runs. A long inlined path does the same: keep a stage that is mostly off, such as the drive of the delay, a call with `@inline(never)`.
-- `std.f32.tanh` stays a call. `dsp.tanh_near` gives the same `f32` and is inlined.
-- With several pieces of maths in one loop the compiler builds their 64-bit factors again in every frame. Give each piece its own loop over the 32 frames: `dsp.levels_to_db`, `dsp.gains_to_lin` and `dsp.sines` do that for an array. Trisquash went from 35% behind Rust to 5%.
-- Step the phases of all low-frequency oscillators in one loop, since each waits only for its own last value, and take the sines in a second loop.
-- Run a stage that can be off over the whole block and ask once whether it is on, as `stereo` does. A question in every frame costs more than the stage.
+**A shared helper gets its speed fixes in `dsp`, not in a second copy.** Look there before you write a loop, and when a helper is too slow for you, make that one faster and measure the processors that use it. Two jobs once tuned the decibels, `tanh` and the sine apart from each other, and the copies had to be measured and joined again.
 
-The reverbs added these:
+The numbers are nanoseconds per frame on an Apple M6, before and after that change alone.
 
-- Filters that run side by side, such as eight combs, fit in one `f32x8`. Fill it from an array literal: a loop that writes an array first sends every sample through memory. Add the lanes one by one in Rust's order and the result stays bit equal.
-- Mark a function that only moves an index in a ring `@overflow(wrap)`. The bounds check of the slice stays.
-- A `sin` in `f32` costs about 9 ns. The undertow skips its two when the swing is zero, so it is level with Rust at its defaults and about a third slower with wow or flutter on.
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Copy state that moves with every frame to locals before the loop, and back after it | synth | 23.8 | 15.1 |
+| Take maths from `dsp`, not from `std` | `kit.voices` | 47.5 | 33.0 |
+| Work a chunk of 32 frames at a time, one step for all of them before the next | delay, everything on | 46.7 | 24.7 |
+| Ask once for a chunk whether a step can be left out | compressor under its threshold | 6.3 | 3.6 |
+| Leave no call in the loop, not even on a path that never runs | compressor | 6.5 | 5.9 |
+| Call a closure in one place only, and pass lengths as constants | soft clipper | 22.3 | 16.7 |
+| Mark small helpers `@inline(always)`, and keep the chain of them short | allpass | 6.8 | 6.1 |
+| Build with `--lto thin` | allpass | 5.4 | 4.0 |
+| Do not read a small array as a whole right after writing its elements | band engine | 73.5 | 63.5 |
+| Do not make one frame wait for the one before it | oversampler | 71.5 | 39.0 |
+| Give loops slices, not a `Vec` inside a `mut` struct | pitch detector | 102.7 | 84.8 |
+| Write wide sums with `std.simd` | oversampler | 39.5 | 31.8 |
+| Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
 
-Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the fastest of 21 runs for both languages. Repeat it a few times and take the lowest number of each. Keep the binary from before your change and run the two in turn, because other work on the machine moves the numbers by a fifth.
+The codecs follow the same rules, and their output kept every bit. These numbers are milliseconds for a file of 33 seconds in stereo, so 1 ms is 0.7 ns per frame:
 
-| Processor, defaults | Rust, ns per frame | Blood |
-|---|---:|---:|
-| Chorus | 12.6 | 12.2 |
-| Compressor | 5.4 | 6.1 |
-| Convolver | 64.7 | 74.0 |
-| Crusher | 3.6 | 2.3 |
-| De-esser | 11.3 | 12.1 |
-| Delay | 5.7 | 5.2 |
-| Distortion | 31.1 | 25.6 |
-| Doubler | 11.3 | 11.3 |
-| Flanger | 7.3 | 7.4 |
-| Gate | 3.6 | 3.5 |
-| Grit | 26.3 | 23.6 |
-| Limiter | 6.8 | 7.5 |
-| Maximizer | 52.3 | 57.9 |
-| Multiband | 50.0 | 56.0 |
-| Phaser | 26.0 | 27.1 |
-| Plate | 36.3 | 35.4 |
-| Reverb | 34.5 | 30.4 |
-| Shimmer | 92.7 | 97.1 |
-| Soft Clipper | 21.1 | 25.8 |
-| Spring | 159.9 | 165.0 |
-| Stereo | 1.7 | 1.4 |
-| Synth, four notes | 13.6 | 14.2 |
-| Tape | 42.5 | 30.6 |
-| Transient | 10.1 | 9.7 |
-| Tremolo | 8.3 | 8.0 |
-| Trisquash | 31.9 | 33.5 |
-| Undertow | 47.1 | 45.0 |
-| Waveshaper | 26.5 | 27.9 |
-| `kit.voices` | 13.0 | 15.8 |
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Turn a filter around when each output waits for the one before it: add every new sample to the sums of the next outputs | FLAC predictor | 10.5 | 3.7 |
+| Copy a bit reader to a local, and hand a function that is not inlined a second copy | FLAC codewords | 12.8 | 9.3 |
+| The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
+| Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
+| Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+
+**Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took trisquash from 35 % behind Rust to 3 % and the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
+
+| Step | Function |
+|---|---|
+| Levels to decibels, decibels to gains | `dsp.levels_to_db`, `dsp.gains_to_lin` |
+| Phases of low-frequency oscillators to sines | `dsp.sines`. Step the phases in one loop before it |
+| The peak of a block | `dsp.loudest` |
+| A delay line at one delay | `DelayLine.run`. For one frame, `DelayLine.delayed` does a push and a read with one look at the buffer |
+| An all-pass stage | `Allpass.run` |
+
+A feedback path can run in chunks too, as long as a chunk is no longer than the shortest delay in it. `Delay.render` does that.
+
+**Steps that can be off.** Run such a stage over the whole block and ask once whether it is on, as `stereo` does. A level under `dsp.quiet_below(threshold, knee)` needs no decibels at all, which took 48 % off the maximizer at rest. A slow path in a loop over frames makes it give up its registers, even when it never runs. If it cannot leave the loop, make it a call with `@inline(never)`.
+
+**Maths.** `dsp.sin`, `sin_cos`, `tan`, `tanh`, `exp2`, `log2` and `pow` use a table and `std.f64.fma`. They stay within a few units in the last place of an `f64`, so nearly every `f32` made from one is the same as before: no null level in the parity report changed. Each names the range it takes. `dsp.db_to_lin` and `dsp.lin_to_db` work the same way. For `f32` there are `dsp.tanh_near`, `dsp.sine_near` and `dsp.sin_cos_near`, which give the `f32` of `std`. Nanoseconds per call in a loop, where the loop itself takes 0.55:
+
+| | `std.f64` | Apple's library | `dsp` |
+|---|---:|---:|---:|
+| sin | 2.8 | 1.5 | 1.5 |
+| tan | 7.0 | 2.3 | 1.8 |
+| tanh | 8.5 | 2.4 | 1.2 |
+| exp2 | 3.2 | 1.5 | 1.3 |
+| pow | 8.0 | 4.5 | 2.4 |
+
+`std.f64.fma` is one instruction. A multiplication and an addition are two, and the second waits for the first. It rounds once, so use it only where the result is rounded to an `f32` anyway.
+
+**Calls.** `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches: 2.5 ns against 0.5 for `dsp.larger`. Use `dsp.louder(left, right)` for the level of a frame. `std.num.clamp` checks its bounds and calls a function when they are wrong. A call that never happens still costs, because the compiler keeps the registers free for it and loads every constant again in each frame. Write two compares. `f32.clamp` is fine.
+
+**Inlining.** `@inline` is a hint. `@inline(always)` is a promise only for a function that the loop calls directly. The compiler gives all chains of such functions in one part of the program a common budget, and past it calls them without a word: the band engine made 24 calls of `Biquad.process` per frame although every function on the way was marked. So force the small functions at the bottom, and leave a big one that runs once per frame (`BandSplitter.split`) unmarked. Forcing everything made the soft clipper slower, 16.7 to 21.3 ns, because it used up the budget. Thin link-time optimisation inlines after that step and brought it back to 17.4, so `daw/parity.sh` builds with it and the app should too. Linux needs `ld.lld` for it. It is not free: `kit.voices` lost 6 %. `otool -tV target/parity` shows each call that is left, if the binary is built with `--symbols`.
+
+**Waiting.** The processor hands a load the value of a write that has not reached the cache yet, but not when one load covers several writes, or a write and older memory. It then waits, and for how long depends on where the data happens to lie. `let heard = split` on a `[f32; 5]` that was filled one by one costs 10 ns. In the oversampler the newest sample was written alone and then loaded together with three older ones. The same program took from 32 to 113 ns, depending on the length of its command line. Now the first vector is made from the sample itself, and the time stays between 25 and 31 ns. When a number moves from run to run, look for this first.
+
+A sum that needs the result of the last frame should not share a vector with one that does not: then no two frames can overlap. The compiler may put them in one by itself when two lines have the same shape. In the voice of the synth it packed both states of the filter and moved them in and out of the vector in every frame, 15.7 ns. Written as `fma(2.0, x, -y)`, which gives the same bits as `2.0 * x - y`, one state no longer looks like the other: 12.3 ns.
+
+**Vectors.** The compiler does not reorder additions, and neither may you when the output has to be bit equal. Two sums that use the same factors can still run side by side in one vector, and so can the multiplications of one sum. A meter needs no equal bits, so `Meter.record` sums in four lanes: 0.7 ns less for every effect.
+
+**Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
+
+Measure with `daw/parity.sh speed openstudio.delay kit.voices`. Both programs take turns of one second of audio, 12 each, and the fastest turn counts, so other work on the machine does little harm. Set `ROUNDS` for more turns. Defaults hide slow paths, so measure other settings as well: `openstudio.delay@high` plays a golden case, which is `default`, `low`, `high`, `mixed` or `moving`. Keep the program from before your change (`cp target/parity target/before`) and pass `BEFORE=target/before` to see both side by side. Measure each change alone. Forcing the helpers of the compressor inline looked right in the machine code and changed nothing.
+
+`daw/parity.sh media-speed` measures the codecs. It writes its test files again each time, and the AAC file is not the same twice, so compare hashes on one file only.
+
+| Decoding, 33 s of stereo | Rust, ms | Before | Blood | Blood / Rust |
+|---|---:|---:|---:|---:|
+| FLAC | 11.9 | 22.8 | 13.1 | 1.10 |
+| Vorbis | 13.5 | 23.0 | 15.2 | 1.13 |
+| AAC | 8.9 | 19.1 | 10.7 | 1.20 |
+
+What AAC still loses is spread over its parts: 4.4 ms for the transform and windows, 3.1 for reading codewords, 1.1 for scaling lines and 0.6 for scale factors. No single cause is proven.
+
+The last column is the slowest of the cases `low`, `high` and `mixed`, against Rust in the same case.
+
+| Processor | Rust, ns per frame | Blood | Blood / Rust | Slowest other settings |
+|---|---:|---:|---:|---|
+| Chorus | 12.4 | 11.3 | 0.91 | 1.00, low |
+| Compressor | 5.4 | 6.0 | 1.11 | 1.12, low |
+| Convolver | 48.9 | 52.3 | 1.07 | 1.26, low |
+| Crusher | 3.6 | 1.8 | 0.50 | 1.10, low |
+| De-esser | 11.1 | 10.9 | 0.99 | 0.98, low |
+| Delay | 5.2 | 2.8 | 0.54 | 1.04, low |
+| Distortion | 28.0 | 24.5 | 0.87 | 1.08, mixed |
+| Doubler | 11.3 | 10.5 | 0.94 | 0.93, low |
+| Flanger | 7.2 | 7.3 | 1.02 | 1.13, low |
+| Gate | 3.1 | 2.9 | 0.92 | 0.87, low |
+| Grit | 22.1 | 20.2 | 0.91 | 0.87, mixed |
+| Limiter | 5.8 | 5.7 | 0.98 | 1.02, mixed |
+| Maximizer | 46.8 | 42.7 | 0.91 | 0.99, high |
+| Multiband | 47.0 | 41.8 | 0.89 | 1.08, mixed |
+| Phaser | 23.2 | 21.2 | 0.91 | 1.10, low |
+| Plate | 31.6 | 26.1 | 0.83 | 0.86, high |
+| Reverb | 25.7 | 20.6 | 0.80 | 1.11, mixed |
+| Shimmer | 66.8 | 66.4 | 0.99 | 0.92, high |
+| Soft Clipper | 18.8 | 16.2 | 0.86 | 1.15, mixed |
+| Spring | 154.4 | 155.4 | 1.01 | 1.01, low |
+| Stereo | 1.7 | 0.9 | 0.51 | 0.75, high |
+| Synth, four notes | 12.5 | 11.9 | 0.96 | 0.96, low |
+| Tape | 35.0 | 23.9 | 0.68 | 0.70, low |
+| Transient | 10.0 | 9.1 | 0.91 | 0.90, low |
+| Tremolo | 7.3 | 5.2 | 0.70 | 0.88, low |
+| Trisquash | 32.1 | 32.6 | 1.02 | 1.00, low |
+| Undertow | 36.5 | 33.8 | 0.92 | 1.07, mixed |
+| Waveshaper | 23.8 | 23.8 | 1.00 | 1.02, low |
+
+Only the convolver is more than 15 % behind in one of these cases, with its shortest space. With an empty kernel, where little runs but the transforms, it was 3.2 ns behind, which is most of the 5.5 ns. The likely reason is that `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. That is not proven.
 
 What the compressor is behind has no single cause. Taking out one part at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
+
+| Piece of the kit | Rust | Blood | Blood / Rust |
+|---|---:|---:|---:|
+| `allpass` | 4.2 | 4.3 | 1.01 |
+| `band-engine` | 54.5 | 59.1 | 1.09 |
+| `band-engine-keyed` | 88.4 | 85.4 | 0.97 |
+| `band-splitter` | 42.4 | 42.0 | 0.99 |
+| `biquads` | 8.5 | 8.1 | 0.95 |
+| `fast-maths` | 4.4 | 2.6 | 0.60 |
+| `follower` | 2.6 | 2.9 | 1.10 |
+| `formant` | 133.7 | 144.6 | 1.08 |
+| `formant-adaptive` | 149.2 | 154.0 | 1.03 |
+| `formant-tilted` | 125.7 | 138.1 | 1.10 |
+| `libm-maths` | 5.2 | 10.2 | 1.97 |
+| `oscillators` | 7.8 | 7.9 | 1.01 |
+| `oversampler` | 29.1 | 25.0 | 0.86 |
+| `peak-limiter` | 5.2 | 5.7 | 1.08 |
+| `pitch-detector` | 85.4 | 85.3 | 1.00 |
+| `spectrum` | 0.33 | 0.44 | 1.33 |
+| `tap-shifter` | 13.1 | 10.8 | 0.83 |
+| `voices` | 30.7 | 31.2 | 1.01 |
+
+`libm-maths` calls the functions of `std` on purpose, for tests. `spectrum` runs on the UI thread, once per picture, and plans its transform each time.
+
+### What only the compiler can fix
+
+Seen with Blood 0.0.26. The compiler already runs `clang -O3` for the same processor as Rust, so flags and the CPU target are not the reason: `--opt 3` and `BLOOD_CPU=native` changed nothing.
+
+1. `@inline(always)` is dropped without a warning once the chains below depth one exceed 768 weighted operations in a part of the program (`DIRECT_SHARD_AI_CHAIN_MAX_WOPS`). A small program never gets there. To see it, build with `--emit ir` and look for a `declare` of a function that is marked:
+
+   ```sh
+   blood build parity.main --release --emit ir -o target/ir
+   grep -h '^declare.*blood$dsp_dsp' target/ir/*.ll
+   ```
+
+2. A closure that an inlined function calls in two places is refused with `block_expand`, and without `@inline` it is called through a pointer:
+
+   ```blood
+   @inline
+   fn twice(x: f32, shape: f32 -> f32) -> f32 { shape(x) + shape(-x) }
+   ```
+
+3. `std.f64.tan`, `tanh`, `exp2`, `pow` and `sin` take between 1.8 and 3.5 times as long as Apple's, see the table above. Minimal case: `for n in 0..1000u64 { sum += (n.to_f64() * 0.0015).tanh() }`.
+
+4. `f32.max` in a loop is five times slower than a compare: `for x in samples { most = most.max(x) }` takes 2.5 ns per sample, `if x > most { most = x }` 0.5.
+
+5. A mutable part of a slice cannot get a name. `let out = left[0..n]` and then `out[i] = 0.0` is refused with `cannot_mutate_immutable_borrow`, so a loop with a known length has to become a function that takes `mut left[0..n]`.
 
 ### Whole songs
 
