@@ -1,0 +1,308 @@
+/// Render checks for the Prism banks: jerk and plugg, bass, and rage. Level, brightness, envelope and width
+/// must fit the role and the name of each preset.
+namespace plugin.preset.files
+
+/// Quietest and loudest peak on one full-velocity note: -30 and -3 dBFS.
+const PRISM_FLOOR: f32 = 0.0316
+const PRISM_CEILING: f32 = 0.7
+/// Key of the jerk and rage checks: C4, the middle of a melody.
+const MELODY_KEY: u8 = 60
+
+/// A note: start and end in seconds, and its key offset from the root.
+@derive(Copy)
+struct Note {
+    from: f64
+    to: f64
+    offset: i64
+}
+
+/// The note events of `notes` over `root`, in order.
+priv fn events_of(root: u8, notes: [Note]) -> Vec<plugin.Event> {
+    let events: Vec<plugin.Event> = []
+    for note in notes {
+        let key = (root.to_i64() + note.offset).to_u8()
+        events.push(testkit.on(key, testkit.frames(note.from)))
+        events.push(testkit.off(key, testkit.frames(note.to)))
+    }
+    events.sort_by { a, b => a.offset.cmp(b.offset) }
+    events
+}
+
+/// Hann-weighted mean frequency in Hz of the first `size` samples, over the DFT bins below `top`. `size` is
+/// a power of two.
+priv fn centroid(samples: [f32], size: u64, top: u64) -> f64 {
+    let turn = [std.f64.TAU * n.to_f64() / size.to_f64() for n in 0..size]
+    let cosine = [angle.cos() for angle in turn]
+    let sine = [angle.sin() for angle in turn]
+    let shaped = [samples[n].to_f64() * (0.5 - 0.5 * cosine[n]) for n in 0..size]
+    let (weighted, total) = (0.0f64, 0.0f64)
+    for bin in 1..top {
+        let (re, im) = (0.0f64, 0.0f64)
+        for n in 0..size {
+            let at = bin * n % size
+            re += shaped[n] * cosine[at]
+            im -= shaped[n] * sine[at]
+        }
+        let magnitude = re.hypot(im)
+        weighted += magnitude * bin.to_f64()
+        total += magnitude
+    }
+    weighted / total.max(1.0e-12) * testkit.SAMPLE_RATE.to_f64() / size.to_f64()
+}
+
+// Jerk, plugg and pluggnb.
+
+/// What one held note sounds like.
+@derive(Show)
+struct Shape {
+    peak: f32
+    /// RMS of the late window over the early one while the key is held.
+    sustain: f32
+    /// Seconds from the note start to half the peak.
+    attack: f64
+    /// Spectral centroid of the early window in Hz.
+    centroid: f64
+}
+
+priv fn shape_of(config: plugin.ProcessorConfig) -> Shape needs { std.sys.Fs } fails { plugin.PluginError } {
+    let audio = notes_of(config, 2.5, events_of(MELODY_KEY, [Note { from: 0.0, to: 1.5, offset: 0 }]))?
+    assert is_finite(audio)
+    let peak = testkit.peak(audio.left)
+    let half = audio.left.find_index { sample => sample.abs() >= peak * 0.5 }
+    let early = testkit.window(audio.left, 0.03, 0.2)
+    let late = testkit.window(audio.left, 1.1, 1.4)
+    Shape {
+        peak,
+        sustain: testkit.rms(late) / testkit.rms(early).max(std.f32.MIN_POSITIVE),
+        attack: (half ?? 0).to_f64() / testkit.SAMPLE_RATE.to_f64(),
+        centroid: centroid(early, 2_048, 512),
+    }
+}
+
+/// What a shape has against its role, empty when it fits.
+priv fn misfit(role: plugin.preset.factory.SoundRole, shape: Shape) -> str {
+    let (sustain, attack) = (shape.sustain, shape.attack)
+    let fits = match role {
+        // Bells ring out under a held key. Plucks and arps die fast.
+        .Bell => sustain < 0.5 && shape.centroid > 1_000.0 && attack < 0.02,
+        .Pluck | .Arp => sustain < 0.25 && attack < 0.02,
+        // Pads swell in and hold.
+        .Pad => attack > 0.15 && sustain > 0.6,
+        // Leads hold their level for the melody.
+        .Lead => sustain > 0.6 && attack < 0.12,
+        // Keys strike, then settle.
+        .Keys => attack < 0.03 && sustain >= 0.1 && sustain < 0.9,
+        _ => false,
+    }
+    // Glassy, airy sounds: never dull, never harsh.
+    let airy = shape.centroid >= 300.0 && shape.centroid < 4_000.0
+    let staged = shape.peak >= PRISM_FLOOR && shape.peak < PRISM_CEILING
+    if fits && airy && staged { "" } else { "does not fit $role: $shape" }
+}
+
+test "prism jerk presets fit their roles" {
+    provide { std.sys.Host } {
+        let faults: Vec<str> = []
+        for entry in plugin.preset.factory.prism_jerk() {
+            let tags = plugin.preset.factory.tags_of(entry.id()).get()?
+            let fault = misfit(tags.role, shape_of(plugin.preset.factory.build_factory_preset(entry)?.config)?)
+            if fault != "" { faults.push("${entry.name} $fault") }
+        }
+        assert lines(faults) == ""
+    }
+}
+
+test "prism jerk presets play a phrase cleanly" {
+    // A quick four-note figure with overlaps, as a jerk melody plays it.
+    let phrase = events_of(MELODY_KEY, [
+        Note { from: 0.0, to: 0.2, offset: 12 },
+        Note { from: 0.18, to: 0.38, offset: 15 },
+        Note { from: 0.36, to: 0.56, offset: 19 },
+        Note { from: 0.54, to: 1.04, offset: 17 },
+    ])
+    provide { std.sys.Host } {
+        let faults: Vec<str> = []
+        for entry in plugin.preset.factory.prism_jerk() {
+            let audio = notes_of(plugin.preset.factory.build_factory_preset(entry)?.config, 2.0, phrase)?
+            let peak = testkit.peak(audio.left)
+            let tail = testkit.rms(testkit.window(audio.left, 1.9, 2.0))
+            if !is_finite(audio) || peak < PRISM_FLOOR || peak >= 1.0 || tail >= peak {
+                faults.push("${entry.name}: peak $peak, tail $tail")
+            }
+        }
+        assert lines(faults) == ""
+    }
+}
+
+// Bass, pads and effects.
+
+/// Bass phrases play around C1 and C2, pads and effects around C3.
+const BASS_KEY: u8 = 36
+/// Corner of the low band a bass must fill, and the share of its energy that must sit below it.
+const LOW_HZ: f64 = 120.0
+const LOW_SHARE: f64 = 0.3
+/// Most side energy a bass may have against its mid energy.
+const SIDE_SHARE: f64 = 0.001
+const PHRASE_SECONDS: f64 = 4.0
+
+/// A bass riff with a legato slide, then a held note.
+const BASS_PHRASE: [Note; 4] = [
+    Note { from: 0.0, to: 0.4, offset: 0 },
+    Note { from: 0.5, to: 0.9, offset: 0 },
+    Note { from: 0.85, to: 1.4, offset: 7 },
+    Note { from: 1.5, to: 2.4, offset: -12 },
+]
+/// One long held chord tone and a second note over it.
+const HELD_PHRASE: [Note; 2] = [Note { from: 0.0, to: 3.0, offset: 0 }, Note { from: 1.0, to: 3.0, offset: 7 }]
+
+priv fn is_bass(entry: plugin.preset.factory.FactoryPreset) -> bool {
+    match plugin.preset.factory.tags_of(entry.id()) {
+        .Some(tags) => tags.role == .Bass || tags.role == .SubBass,
+        .None => false,
+    }
+}
+
+/// Energy of the mid signal, of its part below `LOW_HZ` (two one-pole low-passes in series), and of the
+/// side signal.
+priv fn energies(audio: testkit.Audio) -> (f64, f64, f64) {
+    let coef = 1.0 - (-std.f64.TAU * LOW_HZ / testkit.SAMPLE_RATE.to_f64()).exp()
+    let (first, second) = (0.0f64, 0.0f64)
+    let (total, low, wide) = (0.0f64, 0.0f64, 0.0f64)
+    for n in 0..audio.left.len() {
+        let mid = (audio.left[n] + audio.right[n]).to_f64() * 0.5
+        let side = (audio.left[n] - audio.right[n]).to_f64() * 0.5
+        first += coef * (mid - first)
+        second += coef * (first - second)
+        total += mid * mid
+        low += second * second
+        wide += side * side
+    }
+    (total, low, wide)
+}
+
+test "the bank has fifteen prism presets with tags" {
+    let all = plugin.preset.factory.prism_bass()
+    assert all.len() == 15
+    for entry in all {
+        assert entry.processor == plugin.PRISM_ID
+        assert plugin.preset.factory.tags_of(entry.id()) is .Some(_)
+    }
+}
+
+test "every preset plays a clean phrase and basses stay low and mono" {
+    provide { std.sys.Host } {
+        let faults: Vec<str> = []
+        for entry in plugin.preset.factory.prism_bass() {
+            let bass = is_bass(entry)
+            let events = if bass { events_of(BASS_KEY, BASS_PHRASE) } else { events_of(MIDDLE_KEY, HELD_PHRASE) }
+            let audio = notes_of(plugin.preset.factory.build_factory_preset(entry)?.config, PHRASE_SECONDS, events)?
+            let peak = peak_of(audio)
+            if !is_finite(audio) || peak < PRISM_FLOOR || peak >= PRISM_CEILING { faults.push("${entry.name}: $peak") }
+            if !bass { continue }
+            let (total, low, wide) = energies(audio)
+            if low / total <= LOW_SHARE { faults.push("${entry.name} has ${low / total} below $LOW_HZ Hz") }
+            if wide / total >= SIDE_SHARE { faults.push("${entry.name} is not mono: ${wide / total}") }
+        }
+        assert lines(faults) == ""
+    }
+}
+
+/// What a preset is for, checked on its rendered phrase.
+@derive(Copy, Show)
+enum Intent {
+    /// Gets louder and brighter while held.
+    Rises,
+    /// Falls in pitch after the hit.
+    Falls,
+    /// Pulses in level while held.
+    Pulses,
+    /// Fills the stereo field.
+    Wide,
+    /// Changes its tone while held.
+    Moves,
+}
+
+const INTENTS: [(str, Intent); 12] = [
+    ("Skyline Riser", .Rises),
+    ("Floor Drop Impact", .Falls),
+    ("Wobble Pulse Bass", .Pulses),
+    ("Tremor Pulse Pad", .Pulses),
+    ("Shard Glitch", .Pulses),
+    ("Ashen Pad", .Wide),
+    ("Throat Choir Pad", .Wide),
+    ("Cold Cathedral Drone", .Wide),
+    ("Smog Atmosphere", .Wide),
+    ("Midnight Reese", .Moves),
+    ("Gravel Growl", .Moves),
+    ("Scanline Bass", .Moves),
+]
+/// Loudest against quietest window of 10 ms that a pulsing preset must reach.
+const PULSE_RATIO: f64 = 2.0
+/// Brightest against darkest window of 50 ms that a moving preset must reach.
+const MOVE_RATIO: f64 = 1.3
+/// Least side energy against mid energy of a wide preset.
+const WIDE_SHARE: f64 = 0.05
+
+/// RMS and zero crossings per second of `signal` between two times.
+priv fn reading(signal: [f32], from: f64, to: f64) -> (f64, f64) {
+    let part = testkit.window(signal, from, to)
+    let (energy, crossings) = (0.0f64, 0u64)
+    for n in 0..part.len() {
+        energy += part[n].to_f64() * part[n].to_f64()
+        if n > 0 && (part[n - 1] >= 0.0) != (part[n] >= 0.0) { crossings += 1 }
+    }
+    ((energy / part.len().to_f64()).sqrt(), crossings.to_f64() / (to - from))
+}
+
+/// The largest and the smallest of `values`.
+priv fn extremes(values: [f64]) -> (f64, f64) {
+    let (most, least) = (0.0f64, std.f64.MAX)
+    for value in values {
+        most = most.max(value)
+        least = least.min(value)
+    }
+    (most, least)
+}
+
+priv fn keeps_promise(audio: testkit.Audio, intent: Intent) -> bool {
+    match intent {
+        .Rises => {
+            let (early_level, early_bright) = reading(audio.left, 0.2, 0.7)
+            let (late_level, late_bright) = reading(audio.left, 2.4, 2.9)
+            late_level > 2.0 * early_level && late_bright > early_bright
+        }
+        .Falls => reading(audio.left, 1.2, 1.6).1 < 0.5 * reading(audio.left, 0.02, 0.2).1,
+        .Pulses => {
+            let starts = [0.5 + index.to_f64() * 0.01 for index in 0u64..50]
+            let (loud, quiet) = extremes([reading(audio.left, from, from + 0.01).0 for from in starts])
+            loud > PULSE_RATIO * quiet
+        }
+        .Wide => {
+            let (total, _, wide) = energies(audio)
+            wide / total > WIDE_SHARE
+        }
+        .Moves => {
+            let starts = [0.1 + index.to_f64() * 0.05 for index in 0u64..36]
+            let (bright, dark) = extremes([reading(audio.left, from, from + 0.05).1 for from in starts])
+            bright > MOVE_RATIO * dark
+        }
+    }
+}
+
+test "each preset does what its name promises" {
+    provide { std.sys.Host } {
+        let faults: Vec<str> = []
+        let bank = plugin.preset.factory.prism_bass()
+        for (name, intent) in INTENTS {
+            let entry = bank.find({ entry => entry.name == name }).get()?
+            let events = if is_bass(entry) {
+                events_of(BASS_KEY, [Note { from: 0.0, to: 2.0, offset: 0 }])
+            } else {
+                events_of(MIDDLE_KEY, HELD_PHRASE[..1])
+            }
+            let audio = notes_of(plugin.preset.factory.build_factory_preset(entry)?.config, PHRASE_SECONDS, events)?
+            if !keeps_promise(audio, intent) { faults.push("$name does not do what $intent asks") }
+        }
+        assert lines(faults) == ""
+    }
+}
