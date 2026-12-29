@@ -1,0 +1,144 @@
+/// The amp after the voices: preamp drive, tone, tremolo or
+/// autopan, and an optional chorus.
+namespace plugin.tines
+
+/// Settings read once per segment.
+@derive(Copy)
+struct Amp {
+    drive: f64
+    drive_norm: f64
+    drive_mix: f64
+    tone: f64
+    tremolo: f64
+    tremolo_step: f64
+    autopan: bool
+    chorus: f64
+    chorus_step: f64
+    chorus_centre: f64
+    chorus_swing: f64
+}
+
+fn Amp.new(params: [f64], rate: f64) -> Amp {
+    let drive = std.f64.pow(10.0, params[DRIVE] / 20.0)
+    let frames_per_ms = rate * 0.001
+    Amp {
+        drive,
+        drive_norm: 1.0 / drive.tanh(),
+        drive_mix: (params[DRIVE] / MAX_DRIVE_DB).clamp(0.0, 1.0),
+        tone: lowpass(params[TONE], rate),
+        tremolo: params[TREMOLO],
+        tremolo_step: params[TREMOLO_RATE] / rate,
+        autopan: params[TREMOLO_MODE] >= AUTOPAN - 0.5,
+        chorus: params[CHORUS],
+        chorus_step: params[CHORUS_RATE] / rate,
+        chorus_centre: CHORUS_DELAY_MS * frames_per_ms,
+        chorus_swing: CHORUS_SWING_MS * frames_per_ms,
+    }
+}
+
+/// Left and right gain of the tremolo at `phase` cycles.
+fn tremolo_gains(depth: f64, autopan: bool, phase: f64) -> (f64, f64) {
+    gains_at(depth, autopan, kit.Libm.sine(phase))
+}
+
+/// `tremolo_gains` where its sine is `swing`.
+@inline(always)
+priv fn gains_at(depth: f64, autopan: bool, swing: f64) -> (f64, f64) {
+    let gain = 1.0 - depth * 0.5 * (1.0 - swing)
+    if autopan { (1.0 - depth * 0.5 * (1.0 + swing), gain) } else { (gain, gain) }
+}
+
+struct AmpState {
+    tone: [f64; 2] = [0.0; 2]
+    tremolo_phase: f64 = 0.0
+    chorus_phase: f64 = 0.0
+    left: dsp.DelayLine = dsp.DelayLine.new()
+    right: dsp.DelayLine = dsp.DelayLine.new()
+}
+
+/// Allocates the chorus lines for `rate`.
+fn AmpState.prepare(mut state: AmpState, rate: f64) {
+    let longest = dsp.ms_to_frames(CHORUS_DELAY_MS + CHORUS_SWING_MS, rate) + 4
+    state.left.allocate(longest)
+    state.right.allocate(longest)
+    state.reset()
+}
+
+fn AmpState.reset(mut state: AmpState) {
+    state.tone = [0.0; 2]
+    state.tremolo_phase = 0.0
+    state.chorus_phase = 0.0
+    state.left.clear()
+    state.right.clear()
+}
+
+/// The mono voice sum in `mix`, at most `MIX_FRAMES` frames, as stereo in `left` and `right`, with
+/// sines and the drive curve from `M`.
+fn AmpState.render<M: kit.Maths>(mut state: AmpState, amp: Amp, mut mix: [f64], mut left: [f64], mut right: [f64]) {
+    let count = std.num.min(mix.len(), MIX_FRAMES)
+    if amp.drive_mix > 0.0 {
+        for n in 0..count {
+            let driven = M.tanh(mix[n] * amp.drive) * amp.drive_norm
+            mix[n] = mix[n] + (driven - mix[n]) * amp.drive_mix
+        }
+    }
+    let (first, second) = (state.tone[0], state.tone[1])
+    for n in 0..count {
+        first = flushed(first + (mix[n] - first) * amp.tone)
+        second = flushed(second + (first - second) * amp.tone)
+        mix[n] = second
+    }
+    state.tone = [first, second]
+    state.widen<M>(amp, mix[..count], mut left[..count], mut right[..count])
+    let phases: [f64; 64] = [0.0; 64]
+    let phase = state.tremolo_phase
+    for n in 0..count {
+        phases[n] = phase
+        phase = (phase + amp.tremolo_step).fract()
+    }
+    state.tremolo_phase = phase
+    for n in 0..count {
+        let (l, r) = gains_at(amp.tremolo, amp.autopan, M.sine(phases[n]))
+        left[n] *= l
+        right[n] *= r
+    }
+}
+
+/// The chorus. The lines record even with it off, so that it can come in at any time.
+priv fn AmpState.widen<M: kit.Maths>(mut state: AmpState, amp: Amp, dry: [f64], mut left: [f64], mut right: [f64]) {
+    let sweeps: [f64; 64] = [0.0; 64]
+    let phase = state.chorus_phase
+    for n in 0..dry.len() {
+        sweeps[n] = phase
+        phase = (phase + amp.chorus_step).fract()
+    }
+    state.chorus_phase = phase
+    if amp.chorus > 0.0 {
+        sweep<M>(mut state.left, amp, 0.0, sweeps[..dry.len()], dry, mut left)
+        sweep<M>(mut state.right, amp, CHORUS_SPREAD, sweeps[..dry.len()], dry, mut right)
+    } else {
+        for n in 0..dry.len() {
+            left[n] = dry[n]
+            right[n] = dry[n]
+            state.left.push(dry[n].to_f32())
+            state.right.push(dry[n].to_f32())
+        }
+    }
+}
+
+/// One side of the chorus, `spread` cycles ahead of `phases`.
+priv fn sweep<M: kit.Maths>(
+    mut line: dsp.DelayLine,
+    amp: Amp,
+    spread: f64,
+    phases: [f64],
+    dry: [f64],
+    mut out: [f64],
+) {
+    for n in 0..out.len() { out[n] = amp.chorus_centre + amp.chorus_swing * M.sine(phases[n] + spread) }
+    for n in 0..out.len() {
+        let wet = line.read_frac(out[n].to_f32()).to_f64()
+        line.push(dry[n].to_f32())
+        out[n] = dry[n] + amp.chorus * (wet - dry[n]) * 0.5
+    }
+}

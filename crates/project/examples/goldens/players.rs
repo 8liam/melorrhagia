@@ -6,9 +6,10 @@ use std::path::Path;
 
 use studio_media::decode_file;
 use studio_plugin::builtin::{
-    ATLAS_BUILTIN_PATCHES, ATLAS_ID, AtlasPatch, AtlasState, DRUMS_ID, FM_ID, GRAIN_ID,
-    GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID, STACK_ID, STEPBASS_ID,
-    STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TRIOSC_ID, WAVETABLE_ID, XENOLOGY_ID,
+    ATLAS_BUILTIN_PATCHES, ATLAS_ID, AtlasPatch, AtlasState, BELLWOOD_ID, DRAWBAR_ID, DRUMS_ID,
+    FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLACKLINE_ID, SLICER_ID,
+    STACK_ID, STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TINES_ID, TRIOSC_ID,
+    WAVETABLE_ID, XENOLOGY_ID,
 };
 use studio_plugin::{ParamDescriptor, ParamKind, ProcessorState};
 
@@ -19,11 +20,14 @@ const SLICES: u64 = 16;
 const LOW_BASE_KEY: f64 = 36.0;
 /// The keys the performance plays.
 const PLAYED_KEYS: [f64; 6] = [48.0, 55.0, 64.0, 60.0, 67.0, 36.0];
-/// Ends of the names of parameters that silence a player at one end of their range.
-const SILENCING: [&str; 5] = ["Gain", "Level", "Attack", "Start Offset", "Freeze"];
+/// Ends of the names of parameters that silence a player at one end of their range. The last is
+/// the foot mark of the drawbars.
+const SILENCING: [&str; 6] = ["Gain", "Level", "Attack", "Start Offset", "Freeze", "'"];
 /// Synths and grain players that are given no state, most of them silent at their lowest and highest
 /// settings.
-const FAINT: [&str; 11] = [
+const FAINT: [&str; 14] = [
+    BELLWOOD_ID,
+    DRAWBAR_ID,
     FM_ID,
     GRAIN_ID,
     GRAINHAZE_ID,
@@ -31,6 +35,7 @@ const FAINT: [&str; 11] = [
     STEPBASS_ID,
     STRAND_ID,
     THUMP_ID,
+    TINES_ID,
     TRIOSC_ID,
     STACK_ID,
     WAVETABLE_ID,
@@ -56,6 +61,19 @@ const TURN_AMOUNT: f64 = 0.3;
 
 /// The sampled patch of an Atlas case.
 const ATLAS_SFZ: &str = "examples/goldens/atlas.sfz";
+
+/// Curves drawn into the first and eighth slot of Slackline's two envelopes, with bends, a jump and
+/// a hold. The first plays before any key, the eighth on the second key of the performance.
+const DRAWN: &str = r#"{"version":1,"time":{"0":[[0.0,1.0,0.4],[0.3,0.4,0.0],[0.3,0.9,-0.6],[1.0,0.5,0.0]],"7":[[0.0,0.7,-1.0],[0.45,0.1,0.0],[0.6,0.1,0.25],[1.0,1.0,0.0]]},"volume":{"0":[[0.1,0.2,0.7],[0.5,1.0,0.0],[0.5,0.3,-0.3],[1.0,0.8,0.0]],"7":[[0.0,1.0,-0.5],[0.25,0.0,0.0],[0.7,0.6,0.5],[0.9,1.0,0.0]]}}"#;
+/// Half a bar in the length list, which passes within the second a case lasts.
+const DRAWN_PARAMS: [(&str, f64); 6] = [
+    ("Length", 0.0),
+    ("Trigger", 1.0),
+    ("Time key", 48.0),
+    ("Volume key", 48.0),
+    ("Hold", 1.0),
+    ("Velocity mix", 0.5),
+];
 
 /// A case: its name, parameter values by id, and the saved state besides them.
 pub type PlayerCase = (&'static str, Vec<(u32, f64)>, String);
@@ -147,6 +165,19 @@ pub fn cases(id: &str, params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Bo
     if id == ATLAS_ID {
         return atlas_cases(params);
     }
+    if id == SLACKLINE_ID {
+        let set = |fields: &[(&str, f64)]| -> Vec<(u32, f64)> {
+            let named = |name: &str| fields.iter().find(|(field, _)| *field == name);
+            params
+                .iter()
+                .filter_map(|param| Some((param.id.0, named(&param.name)?.1)))
+                .collect()
+        };
+        return Ok(vec![
+            ("drawn", set(&DRAWN_PARAMS[..2]), DRAWN.to_owned()),
+            ("keys", set(&DRAWN_PARAMS), DRAWN.to_owned()),
+        ]);
+    }
     if ![SAMPLER_ID, PADS_ID, SLICER_ID].contains(&id) && !FAINT.contains(&id) {
         return Ok(Vec::new());
     }
@@ -235,7 +266,15 @@ pub fn strikes(id: &str) -> Strikes {
         _ => [48, 55, 60, 64],
     };
     let dies = [
-        DRUMS_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID, STRAND_ID, THUMP_ID,
+        BELLWOOD_ID,
+        DRUMS_ID,
+        KICK_ID,
+        PADS_ID,
+        SAMPLER_ID,
+        SLICER_ID,
+        STRAND_ID,
+        THUMP_ID,
+        TINES_ID,
     ]
     .contains(&id);
     Strikes {
