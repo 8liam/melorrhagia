@@ -178,6 +178,7 @@ Offline export builds fresh instances with `studio_project::compile_offline_host
 | `openstudio.pitch_shifter` | Pitch Shifter | effect | 6 |
 | `openstudio.pitch_corrector` | Pitch Corrector | effect | 21 |
 | `openstudio.formant` | Formant Shifter | effect | 6 |
+| `openstudio.descant` | Descant | effect | 48 |
 | `openstudio.deesser` | De-esser | effect | 6 |
 | `openstudio.doubler` | Doubler | effect | 6 |
 | `openstudio.rider` | Vocal Rider | effect | 5 |
