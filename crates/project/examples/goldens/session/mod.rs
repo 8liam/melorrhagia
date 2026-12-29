@@ -33,8 +33,8 @@ const SETTINGS: &str = "##";
 /// Steps in a velocity of 1 that the digest tells apart. The velocity of a heard note can differ in
 /// its last digit.
 const VELOCITY_STEPS: f32 = 10_000.0;
-/// Runs of each timed part, at least and at most.
-const RUNS: (u32, u32) = (3, 200);
+/// Fewest runs of each timed part, and the time it gets.
+const RUNS: u32 = 3;
 const TIME_PER_PART: Duration = Duration::from_millis(1_500);
 
 /// Requests to one session.
@@ -286,7 +286,8 @@ pub fn print_speed(folder: &Path) -> Result<(), Box<dyn Error>> {
             .collect::<Result<_, _>>()?;
         fast(name, || {
             for payload in &payloads {
-                session.handle(payload.clone())?;
+                let answer = Ok(session.handle(payload.clone())?);
+                std::hint::black_box(encode_line(&ResponseEnvelope::new(RequestId(1), answer))?);
             }
             Ok::<_, studio_control::ControlError>(())
         })
@@ -318,12 +319,12 @@ fn fast<E: Error + 'static>(
 ) -> Result<(), Box<dyn Error>> {
     let begin = Instant::now();
     let (mut best, mut runs) = (f64::INFINITY, 0);
-    while runs < RUNS.0 || (runs < RUNS.1 && begin.elapsed() < TIME_PER_PART) {
+    while runs < RUNS || begin.elapsed() < TIME_PER_PART {
         let start = Instant::now();
         work()?;
         best = best.min(start.elapsed().as_secs_f64() * 1_000.0);
         runs += 1;
     }
-    println!("{name}, {best:.3} ms");
+    println!("{name}, {best:.4} ms");
     Ok(())
 }
