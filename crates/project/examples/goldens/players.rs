@@ -6,8 +6,9 @@ use std::path::Path;
 
 use studio_media::decode_file;
 use studio_plugin::builtin::{
-    DRUMS_ID, FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID,
-    STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TRIOSC_ID,
+    BELLWOOD_ID, DRAWBAR_ID, DRUMS_ID, FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID,
+    SAMPLER_ID, SLICER_ID, STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TINES_ID,
+    TRIOSC_ID,
 };
 use studio_plugin::{ParamDescriptor, ProcessorState};
 
@@ -18,11 +19,14 @@ const SLICES: u64 = 16;
 const LOW_BASE_KEY: f64 = 36.0;
 /// The keys the performance plays.
 const PLAYED_KEYS: [f64; 6] = [48.0, 55.0, 64.0, 60.0, 67.0, 36.0];
-/// Ends of the names of parameters that silence a player at one end of their range.
-const SILENCING: [&str; 5] = ["Gain", "Level", "Attack", "Start Offset", "Freeze"];
+/// Ends of the names of parameters that silence a player at one end of their range. The last is
+/// the foot mark of the drawbars.
+const SILENCING: [&str; 6] = ["Gain", "Level", "Attack", "Start Offset", "Freeze", "'"];
 /// Synths and grain players that are given no state, most of them silent at their lowest and highest
 /// settings.
-const FAINT: [&str; 8] = [
+const FAINT: [&str; 11] = [
+    BELLWOOD_ID,
+    DRAWBAR_ID,
     FM_ID,
     GRAIN_ID,
     GRAINHAZE_ID,
@@ -30,6 +34,7 @@ const FAINT: [&str; 8] = [
     STEPBASS_ID,
     STRAND_ID,
     THUMP_ID,
+    TINES_ID,
     TRIOSC_ID,
 ];
 
@@ -141,7 +146,15 @@ pub fn strikes(id: &str) -> Strikes {
         _ => [48, 55, 60, 64],
     };
     let dies = [
-        DRUMS_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID, STRAND_ID, THUMP_ID,
+        BELLWOOD_ID,
+        DRUMS_ID,
+        KICK_ID,
+        PADS_ID,
+        SAMPLER_ID,
+        SLICER_ID,
+        STRAND_ID,
+        THUMP_ID,
+        TINES_ID,
     ]
     .contains(&id);
     Strikes {
