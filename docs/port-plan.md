@@ -31,7 +31,9 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except the layer that hosts plugins, and changes of a chain or a drawn curve in a running instance, with their six tests: C5. Until then the host makes the instance again |
+| `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except the tests of chains and the layer that hosts plugins |
 | `controller`, `midi`, `package`, `presets`, `settings` and `templates` of `crates/project` | `daw/project/{controller,midi,package,presets,settings,templates}`, the preset format in `daw/plugin/preset`, zip archives in `daw/utils/zip` | Done. The tags of factory presets come from B14, and FL Studio import is B18 |
+| `io/flp` of `crates/project` | `daw/project/flp` | Done. No project saved by a real FL Studio was at hand, so parity runs on made-up ones |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. Presets are B14. What instances have to share is listed [below](#tables-that-instances-have-to-share) |
@@ -87,6 +89,16 @@ The files, their names and their folders are the same. What Rust kept in a globa
 | `ScoreLog` with `Instant` | the same, with `std.time.Instant` |
 | `save_user_template(project, dir, name)`, `load_user_template(dir, name)` | both take the folder of the packs last |
 
+### What changed in the FL Studio import
+
+| Rust | Blood |
+|---|---|
+| `import_flp(path)`, which finds the packs by itself | `import_flp(path, packs)`: the caller names the folder of the packs |
+| `import_flp_with_library(path, library)` | the same, with `packs` before the library folders |
+| `FlpError` | `FlpError` for what is wrong inside the file. `FlpFileError` adds the path |
+| | `import_flp_bytes(bytes, folder, name, packs)` for a file that is in memory |
+| warnings as long as the file makes them | names above 1,000 characters are cut in warnings about parameters and in the names of envelopes, 32 refused settings are listed and the rest counted, and warnings end at 4 MiB. A damaged file could otherwise ask for far more text than it holds |
+
 ### What changed in media and library
 
 | Rust | Blood |
@@ -125,6 +137,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | C2 | `port/engine-driver` |
 | C3 | `port/project` |
 | B8, B5 | `port/synths-b` |
+| B18 | `port/flp` |
 
 ## Order
 
@@ -224,7 +237,7 @@ These need only `core`.
 | B15 | `media`: decode, encode, stretch, peaks, pitch, edit | 6,329 | 81 | A1 |
 | B16 | `compose` | 6,674 | 59 | A1 |
 | B17 | `ui`: blood kit, theme, controls, icons | 12,575 | 53 | A1 |
-| B18 | `project/io/flp`: FL Studio import | 5,543 | 40 | A2 |
+| B18, done | `project/io/flp`: FL Studio import | 5,543 | 29 | A2 |
 | B19 | `host-common`, `host-clap`, `host-vst3`, `host-au` | 7,515 | 27 | plugin |
 
 How a gpui view becomes a Blood view is in [porting-ui.md](porting-ui.md).
