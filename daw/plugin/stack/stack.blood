@@ -1,0 +1,160 @@
+/// The Stack processor.
+namespace plugin.stack
+
+pub struct Stack {
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    priv engine: Engine
+    priv arp: Arp = Arp.new()
+    priv rack: Rack
+    /// Whether the transport played in the block before.
+    priv was_playing: bool = false
+    /// Takes out the DC that the voice filters and the output saturation add to uneven waves, such as a saw
+    /// through a resonant low pass.
+    priv dc_left: dsp.DcBlocker
+    priv dc_right: dsp.DcBlocker
+}
+
+pub fn new() -> Stack {
+    let dc = dsp.DcBlocker.default()
+    dc.set_rate(kit.DEFAULT_RATE)
+    let stack =
+        Stack { params: kit.defaults(SPECS), engine: Engine.new(), rack: Rack.new(), dc_left: dc, dc_right: dc }
+    for index in 0..stack.params.len() { stack.rack.set(index, stack.params[index]) }
+    stack
+}
+
+priv fn Stack.arp_on(p: Stack) -> bool { p.params[ARP_ON] >= 0.5 }
+
+priv fn Stack.arp_settings(p: Stack) -> ArpSettings {
+    ArpSettings {
+        mode: p.params[ARP_MODE].to_u64(),
+        step: ARP_RATE_BEATS[p.params[ARP_RATE].to_u64()],
+        octaves: p.params[ARP_OCTAVES].to_u64(),
+        gate: p.params[ARP_GATE],
+        swing: p.params[ARP_SWING],
+    }
+}
+
+/// Forgets the keys the arpeggiator holds and ends what it plays.
+priv fn Stack.release_arp(mut p: Stack) {
+    let ended = p.arp.clear()
+    p.engine.end_all(ended, p.params)
+}
+
+/// Lets the arpeggiator do what is due now. Returns how many of `frames` can play before it is due again.
+priv fn Stack.step_arp(mut p: Stack, settings: ArpSettings, frames: u64) -> u64 {
+    loop {
+        match p.arp.poll(settings, p.engine.beats_per_frame) {
+            .Release => {
+                let ended = p.arp.release()
+                p.engine.end_all(ended, p.params)
+            }
+            .Fire => {
+                let (ended, started) = p.arp.fire(settings)
+                p.engine.end_all(ended, p.params)
+                for at in 0..started.count { p.engine.note_on(started.notes[at], p.params) }
+            }
+            .Wait(wait) => return std.num.min(wait, frames),
+            .Idle => return frames,
+        }
+    }
+}
+
+impl kit.Segmented for Stack {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => if p.arp_on() { p.arp.press(note, p.engine.playing) } else { p.engine.note_on(note, p.params) },
+            .NoteOff(note) => if p.arp_on() { p.arp.lift(note.key) } else { p.engine.note_off(note, p.params) },
+            .AllNotesOff => {
+                p.release_arp()
+                p.engine.all_notes_off()
+            }
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(_) => {}
+            .PitchBend { value, .. } => p.engine.bend = kit.bend_semitones(value),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let patch = Patch.new(p.params, p.engine.rate, p.engine.bend)
+        let (arp_on, settings) = (p.arp_on(), p.arp_settings())
+        let done = 0
+        while done < left.len() {
+            let count = left.len() - done
+            if arp_on { count = p.step_arp(settings, count) }
+            p.engine.render(mut patch, p.params, mut left[done..done + count], mut right[done..done + count])
+            if arp_on { p.arp.beats += p.engine.beats_per_frame * count.to_f64() }
+            done += count
+        }
+        finish(mut p.dc_left, mut left)
+        finish(mut p.dc_right, mut right)
+    }
+}
+
+/// The output stage of one channel: a soft limit, then the DC blocker. Once input and output are both under
+/// -120 dBFS the blocker's tail ends in exact zeros instead of decaying forever, so the effects after it never
+/// see a denormal tail.
+priv fn finish(mut dc: dsp.DcBlocker, mut samples: [f32]) {
+    let blocker = dc
+    for n in 0..samples.len() {
+        let sample = kit.output(samples[n].to_f64())
+        let blocked = blocker.process(sample)
+        if sample.abs() < DC_TAIL_FLOOR && blocked.abs() < DC_TAIL_FLOOR {
+            blocker.reset()
+            samples[n] = 0.0
+        } else {
+            samples[n] = blocked.clamp(-OUTPUT_LIMIT, OUTPUT_LIMIT)
+        }
+    }
+    dc = blocker
+}
+
+impl plugin.Processor for Stack {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.engine.rate = std.num.max(setup.sample_rate, 1).to_f64()
+        p.dc_left.set_rate(p.engine.rate)
+        p.dc_right.set_rate(p.engine.rate)
+        p.rack.prepare(setup)
+    }
+
+    fn reset(mut p: Self) {
+        p.engine.reset()
+        let _ = p.arp.clear()
+        p.rack.reset()
+        p.dc_left.reset()
+        p.dc_right.reset()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let at = block.transport
+        p.engine.beats_per_frame =
+            (if at.tempo > 0.0 { at.tempo } else { FALLBACK_TEMPO }) / SECONDS_PER_MINUTE / p.engine.rate
+        // Keys held when the transport stops were the song's, or live keys the host releases on stop. Should a
+        // note off go missing, the arp must not keep looping on its own while stopped.
+        if p.was_playing && !at.playing { p.release_arp() }
+        p.was_playing = at.playing
+        p.engine.playing = at.playing && at.tempo > 0.0
+        if p.engine.playing {
+            p.engine.beats = at.position_beats
+            p.arp.beats = at.position_beats
+        }
+        kit.run(mut p, block, mut left, mut right)
+        p.rack.process(at, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        let before = p.playing_style()
+        kit.set(SPECS, mut p.params[..], id, value)
+        let index = id.raw.to_u64()
+        if index < p.params.len() { p.rack.set(index, p.params[index]) }
+        if before == p.playing_style() { return }
+        p.release_arp()
+        p.engine.all_notes_off()
+    }
+}
+
+/// The settings that decide which voices a note takes. When one changes, all notes end.
+priv fn Stack.playing_style(p: Stack) -> (f64, f64, f64) { (p.params[ARP_ON], p.params[VOICE_MODE], p.params[UNISON]) }

@@ -1,0 +1,220 @@
+/// Tests of packages, written and unpacked, and of packages that are refused. The files of plugins inside a
+/// chain are tested in `project`.
+namespace project.package
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(folder) {
+        std.sys.Fs.make_dir_all(folder.to_owned())?
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn processor(id: str, blob: plugin.StateBlob) -> plugin.ProcessorConfig {
+    let config = plugin.ProcessorConfig.new(id)
+    config.state.blob = blob.clone()
+    config
+}
+
+/// Every file path the project points at.
+priv fn paths_of(model: core.Project) -> Vec<str> {
+    let walked = model.clone()
+    let paths: Vec<str> = []
+    project.map_file_refs(mut walked, { path, _ => {
+        paths.push(path.clone())
+        .None
+    } })
+    paths
+}
+
+priv fn add_channel(mut model: core.Project, name: str, config: plugin.ProcessorConfig) {
+    let id = model.allocate_channel_id()
+    model.channels.push(core.Channel.instrument(id, name, config.clone()))
+}
+
+/// A project using two samples with one file name, a Sampler that shares a file with the sample list, a
+/// convolver impulse, an SFZ patch whose samples sit in and beside its folder, and a missing file.
+priv fn full_project() -> core.Project needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in [
+        ("/r/lib/kick.wav", "kick"),
+        ("/r/lib/sub/kick.wav", "other kick"),
+        ("/r/irs/hall.wav", "hall"),
+        ("/r/lib/ridge.png", "ridge"),
+        ("/r/lib/grains.wav", "grains"),
+        ("/r/patches/piano/piano.sfz", "<region> sample=samples/c4.wav\n<region> sample=../shared/pad.wav\n"),
+        ("/r/patches/piano/samples/c4.wav", "c4"),
+        ("/r/patches/shared/pad.wav", "pad"),
+    ] { put(path, text)? }
+    let model = core.Project.new_default()
+    for path in ["/r/lib/kick.wav", "/r/lib/sub/kick.wav", "/r/lib/gone.wav"] {
+        let id = model.allocate_sample_id()
+        model.samples.push(core.SampleRef { id, path: path.clone(), relative_path: .None })
+    }
+    for (id, path) in [
+        (plugin.SAMPLER_ID, "/r/lib/kick.wav"),
+        (plugin.FILAMENT_ID, "/r/lib/ridge.png"),
+        (plugin.GRAIN_ID, "/r/lib/grains.wav"),
+    ] { add_channel(mut model, id, processor(id, plugin.StateBlob.of_reference(path))) }
+    let atlas = plugin.atlas.AtlasState.new()
+    atlas.layers[1] = .Some(.File { path: "/r/patches/piano/piano.sfz", preset: 0 })
+    add_channel(mut model, "Atlas", processor(plugin.ATLAS_ID, atlas.blob()))
+    let impulse = plugin.convolver.ImpulseSettings { file: .Some("/r/irs/hall.wav") }
+    let slot = model.allocate_effect_slot_id()
+    model.mixer.tracks[1].effects.push(core.EffectSlot.new(slot, processor(plugin.CONVOLVER_ID, impulse.blob())))
+    model
+}
+
+test "a package bundles files and reopens from its own folder" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let model = full_project()?
+        std.sys.Fs.make_dir_all("/r/out")?
+        let report = export_package(model, "/r/out/song.zip")?
+        assert report.missing == ["/r/lib/gone.wav"]
+        // Nothing but the zip is left beside it.
+        assert std.sys.Fs.list("/r/out")?.len() == 1
+
+        let archive = utils.zip.open_zip("/r/out/song.zip")?
+        let names = [entry.name.clone() for entry in archive.entries]
+        archive.close()
+        names.sort()
+        assert names == [
+            "impulses/hall.wav",
+            "patches/piano/piano/piano.sfz",
+            "patches/piano/piano/samples/c4.wav",
+            "patches/piano/shared/pad.wav",
+            "samples/grains.wav",
+            "samples/kick (2).wav",
+            "samples/kick.wav",
+            "samples/ridge.png",
+            "song.osp",
+        ]
+        assert report.files == names.len() - 1
+
+        // Move the originals away, so only the package can supply the files.
+        for name in ["lib", "patches", "irs"] { std.sys.Fs.rename("/r/$name", "/r/moved-$name")? }
+        let osp = unpack_package("/r/out/song.zip", "/r/unpacked")?
+        assert osp == "/r/unpacked/song.osp"
+        // Inside the zip every bundled path is relative, and the missing file keeps its old path.
+        let packaged: core.Project = serde.decode(std.sys.Fs.read(osp)?)?
+        let paths = paths_of(packaged)
+        assert paths.len() == 8
+        for path in paths { assert !path.starts_with("/") || path == "/r/lib/gone.wav" }
+        assert packaged.samples[1].relative_path == .Some("samples/kick (2).wav")
+
+        let loaded = project.load_project(osp, .None)?
+        assert loaded.missing_samples == [model.samples[2].id]
+        for path in paths_of(loaded.project) {
+            assert path == "/r/lib/gone.wav" || path.starts_with("/r/unpacked/") && project.is_file(path)
+        }
+        let sfz = "/r/unpacked/patches/piano/piano/piano.sfz"
+        assert paths_of(loaded.project).contains(sfz)
+        let samples = plugin.files.sfz_sample_files(sfz)?
+        assert std.sys.Fs.read_text(samples[1])? == "pad"
+    }
+}
+
+test "a package leaves pack references alone" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let model = core.Project.new_default()
+        let id = model.allocate_sample_id()
+        let path = "pack:/Drums/Kicks/Kick - Deep.wav"
+        model.samples.push(core.SampleRef { id, path, relative_path: .None })
+        let report = export_package(model, "/pack.zip")?
+        assert report.files == 0 && report.missing.is_empty()
+        let osp = unpack_package("/pack.zip", "/out")?
+        let packaged: core.Project = serde.decode(std.sys.Fs.read(osp)?)?
+        assert packaged.samples == model.samples
+    }
+}
+
+/// A zip with empty projects under these names, `!` in front for a link.
+priv fn crafted(path: str, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let writer = utils.zip.ZipWriter.new()
+    for name in names { writer.add_deflated(fd, name, std.bytes.of_str("{}"))? }
+    writer.finish(fd)?
+}
+
+/// Why a package is refused, empty when it is not.
+priv fn refused(path: str, folder: str) -> str
+    needs { std.Log, std.sys.Fs } fails { project.ProjectError } {
+    try {
+        let _ = unpack_package(path, folder)?
+        ""
+    } catch {
+        PackageError.Refused { reason, .. } => reason.clone(),
+        PackageError.Zip { source, .. } => "$source",
+        _ => ?,
+    }
+}
+
+test "unpacking refuses entries that escape" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let names = [
+            "../evil.txt",
+            "samples/../../evil.txt",
+            "/tmp/evil.txt",
+            "\\evil.txt",
+            "C:/evil.txt",
+            "samples/\u{0}evil.txt",
+        ]
+        for at in 0..names.len() {
+            crafted("/$at.zip", ["p.osp", names[at].clone()])?
+            assert refused("/$at.zip", "/out")? == ENTRY_ESCAPES
+            assert !std.sys.Fs.exists("/out")?
+        }
+        assert !std.sys.Fs.exists("/evil.txt")? && !std.sys.Fs.exists("/tmp/evil.txt")?
+    }
+}
+
+test "unpacking refuses links" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        crafted("/link.zip", ["p.osp", "samples/link"])?
+        // The mode of the second entry, in the high half of its attributes, becomes that of a link.
+        let bytes = std.sys.Fs.read("/link.zip")?
+        let seen: u64 = 0
+        for at in 0..bytes.len() - 4 {
+            if std.bytes.load_u32_le(bytes, at) != 0x0201_4b50 { continue }
+            seen += 1
+            if seen == 2 { bytes[at + 41] = 0xa1 }
+        }
+        std.sys.Fs.write("/link.zip", bytes)?
+        assert refused("/link.zip", "/out")? == ENTRY_LINK
+        assert !std.sys.Fs.exists("/out")?
+    }
+}
+
+test "unpacking needs one project and an empty folder" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        crafted("/none.zip", ["sub/p.osp"])?
+        assert refused("/none.zip", "/a")? == NO_PROJECT
+        crafted("/two.zip", ["p.osp", "q.OSP"])?
+        assert refused("/two.zip", "/b")? == MANY_PROJECTS
+        crafted("/good.zip", ["p.osp"])?
+        put("/busy/keep.txt", "keep")?
+        assert refused("/good.zip", "/busy")? == NOT_EMPTY
+        assert refused("/good.zip", "/busy/keep.txt")? == NOT_FOLDER
+        assert std.sys.Fs.read_text("/busy/keep.txt")? == "keep"
+        std.sys.Fs.make_dir_all("/empty")?
+        assert unpack_package("/good.zip", "/empty")? == "/empty/p.osp"
+    }
+}
+
+test "a failed unpack leaves nothing behind" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        crafted("/bad.zip", ["p.osp", "samples/a.wav"])?
+        // The checksum of the second entry no longer fits, which only its content shows.
+        let bytes = std.sys.Fs.read("/bad.zip")?
+        let last: u64 = 0
+        for at in 0..bytes.len() - 4 { if std.bytes.load_u32_le(bytes, at) == 0x0201_4b50 { last = at } }
+        bytes[last + 16] ^= 1
+        std.sys.Fs.write("/bad.zip", bytes)?
+        assert refused("/bad.zip", "/new")? == "Invalid checksum"
+        assert !std.sys.Fs.exists("/new")?
+        std.sys.Fs.make_dir_all("/made")?
+        assert refused("/bad.zip", "/made")? == "Invalid checksum"
+        assert std.sys.Fs.list("/made")?.is_empty()
+        std.sys.write_text("/text.zip", "no zip")?
+        assert refused("/text.zip", "/new")? == "invalid Zip archive: Could not find EOCD"
+    }
+}

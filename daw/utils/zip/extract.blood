@@ -1,0 +1,142 @@
+/// Reading the content of an entry.
+namespace utils.zip
+
+/// Where the content of entry `index` starts. Fails for an entry that `copy_entry` cannot read.
+pub fn ZipArchive.check_entry(archive: ZipArchive, index: u64) -> u64 needs { std.sys.Fs } fails { ZipError } {
+    try { archive.content_start(index)? } catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path: path.clone() }),
+        _ => ?,
+    }
+}
+
+priv fn ZipArchive.content_start(archive: ZipArchive, index: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let entry = archive.entries[index]
+    if entry.header_start.saturating_add(LOCAL_HEADER_BYTES) > archive.size {
+        fail .Invalid("Unexpected end of the local file header")
+    }
+    let header = std.sys.Fs.read_exact_at(archive.fd, entry.header_start, LOCAL_HEADER_BYTES)?
+    if u32_at(header, 0) != LOCAL_HEADER { fail .Invalid("Invalid local file header") }
+    let names = u16_at(header, 26).to_u64() + u16_at(header, 28).to_u64()
+    let start = entry.header_start + LOCAL_HEADER_BYTES + names
+    if entry.flags & FLAG_ENCRYPTED != 0 { fail .Unsupported("Password required to decrypt file") }
+    if entry.method != METHOD_STORED && entry.method != METHOD_DEFLATED { fail .UnsupportedMethod(entry.method) }
+    start
+}
+
+/// Bytes that went to a file, with their checksum.
+@derive(Copy)
+struct Sink { crc: u32 = 0, written: u64 = 0 }
+
+/// Writes the content of entry `index` to `target` and returns its length. Sizes in an archive can lie: it
+/// stops once more than `budget` bytes were written, and then returns that larger number.
+pub fn ZipArchive.copy_entry(archive: ZipArchive, index: u64, target: std.os.Fd, budget: u64) -> u64
+    needs { std.sys.Fs } fails { ZipError } {
+    try { archive.copy_content(index, target, budget)? } catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path: path.clone() }),
+        _ => ?,
+    }
+}
+
+priv fn ZipArchive.copy_content(archive: ZipArchive, index: u64, target: std.os.Fd, budget: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let start = archive.content_start(index)?
+    let entry = archive.entries[index]
+    let sink = Sink {}
+    if entry.method == METHOD_STORED {
+        archive.copy_stored(entry, start, target, budget, mut sink)?
+    } else {
+        archive.copy_deflated(entry, start, target, budget, mut sink)?
+    }
+    if sink.written <= budget && sink.crc != entry.crc { fail .Damaged("Invalid checksum") }
+    sink.written
+}
+
+priv fn Sink.put(mut sink: Sink, entry: ZipEntry, target: std.os.Fd, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    if sink.written + bytes.len() > entry.size {
+        fail .Damaged("File is larger than its declared uncompressed size")
+    }
+    std.sys.Fs.write_all(target, bytes)?
+    sink.crc = std.hash.crc32_from(sink.crc, bytes)
+    sink.written += bytes.len()
+}
+
+/// The next piece of the compressed content, empty at its end or the end of the file.
+priv fn ZipArchive.piece(archive: ZipArchive, entry: ZipEntry, start: u64, done: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = start.saturating_add(done)
+    let left = std.num.min(entry.compressed_size - done, archive.size.saturating_sub(at))
+    if left == 0 { return [] }
+    std.sys.Fs.read_exact_at(archive.fd, at, std.num.min(left, CHUNK_BYTES))?
+}
+
+priv fn ZipArchive.copy_stored(
+    archive: ZipArchive,
+    entry: ZipEntry,
+    start: u64,
+    target: std.os.Fd,
+    budget: u64,
+    mut sink: Sink,
+) needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    while sink.written <= budget {
+        let piece = archive.piece(entry, start, sink.written)?
+        if piece.is_empty() { return }
+        sink.put(entry, target, piece)?
+    }
+}
+
+priv fn ZipArchive.copy_deflated(
+    archive: ZipArchive,
+    entry: ZipEntry,
+    start: u64,
+    target: std.os.Fd,
+    budget: u64,
+    mut sink: Sink,
+) needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let decoder = std.compress.gzip.Decoder.new()
+    let _ = sink.push(mut decoder, entry, target, budget, GZIP_HEADER)?
+    let done: u64 = 0
+    while sink.written <= budget {
+        let piece = archive.piece(entry, start, done)?
+        if piece.is_empty() { break }
+        done += piece.len()
+        if !sink.push(mut decoder, entry, target, budget, piece)? { return }
+    }
+    if sink.written > budget { return }
+    // The trailer of a gzip stream, which closes the content. It holds what came out, so the decoder checks
+    // that the stream ended, and the checksum of the archive is checked after it.
+    let trailer: Vec<u8> = []
+    push_u32(mut trailer, sink.crc)
+    push_u32(mut trailer, (sink.written & 0xffff_ffff).to_u32())
+    let _ = sink.push(mut decoder, entry, target, budget, trailer)?
+    if !sink.is_whole(entry) && sink.written <= budget { fail .Damaged("Invalid checksum") }
+}
+
+/// Whether the content so far is all of the entry.
+priv fn Sink.is_whole(sink: Sink, entry: ZipEntry) -> bool { sink.written == entry.size && sink.crc == entry.crc }
+
+/// Decodes `bytes` and writes what they make, at most one chunk at a time. False when the stream ended
+/// before them, with the whole content written.
+priv fn Sink.push(
+    mut sink: Sink,
+    mut decoder: std.compress.gzip.Decoder,
+    entry: ZipEntry,
+    target: std.os.Fd,
+    budget: u64,
+    bytes: [u8],
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let input = bytes.to_vec()
+    let out: Vec<u8> = []
+    loop {
+        out.clear()
+        let made: Option<(u64, u64)> = try decoder.push_bounded(input, CHUNK_BYTES, mut out)
+        sink.put(entry, target, out)?
+        let .Some((_, count)) = made else {
+            if sink.is_whole(entry) { return false }
+            fail .Damaged("corrupt deflate stream")
+        }
+        if count == 0 || sink.written > budget { return true }
+        input.clear()
+    }
+}

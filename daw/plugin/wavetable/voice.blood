@@ -1,0 +1,147 @@
+/// One voice: two unison wavetable oscillators with phase warps, sub and noise into two driven
+/// multimode filters, an amp envelope, two free envelopes and two LFOs feeding the matrix.
+namespace plugin.wavetable
+
+@derive(Default)
+struct Voice {
+    phases: [[f64; 8]; 2] = [[0.0; 8]; 2]
+    sub_phase: f64 = 0.0
+    env2: kit.Envelope = kit.Envelope.new()
+    amp_level: f64 = 0.0
+    env2_level: f64 = 0.0
+    env3: kit.Envelope = kit.Envelope.new()
+    env3_level: f64 = 0.0
+    /// Last sample of each oscillator, unison copies averaged, for FM.
+    last: [f64; 2] = [0.0; 2]
+    /// DC of the warped oscillators, left and right.
+    dc: [f64; 2] = [0.0; 2]
+    decimators: [Decimator; 2] = [Decimator {}; 2]
+    lfo_phase: [f64; 2] = [0.0; 2]
+    lfo_random: [f64; 2] = [0.0; 2]
+    noise: kit.Noise = kit.Noise.new()
+    noise_state: f64 = 0.0
+    /// Memory of the two filters.
+    filters: [Memory; 2] = [Memory.new(); 2]
+    key: f64 = 0.0
+    target: f64 = 0.0
+    /// Semitones per frame toward the target.
+    glide_step: f64 = 0.0
+    velocity: f64 = 0.0
+    random: f64 = 0.0
+}
+
+/// Where a fresh note glides from, and over how many frames.
+@derive(Copy)
+struct Glide {
+    from: Option<f64>
+    frames: f64
+}
+
+/// A fresh note, gliding when `glide` gives a start key.
+fn Voice.start(
+    mut voice: Voice,
+    patch: Patch,
+    key: f64,
+    velocity: f64,
+    glide: Glide,
+    free_lfo: [f64; 2],
+    mut seed: kit.Noise,
+) {
+    voice.glide_to(key, glide)
+    voice.velocity = velocity
+    voice.random = seed.next()
+    for osc in 0..OSCILLATORS {
+        for copy in 0..MAX_UNISON {
+            voice.phases[osc][copy] = if patch.oscs[osc].random_phase { seed.next() * 0.5 + 0.5 } else { 0.0 }
+        }
+    }
+    voice.sub_phase = 0.0
+    for index in 0..LFOS {
+        voice.lfo_phase[index] = if patch.lfos[index].retrigger { 0.0 } else { free_lfo[index] }
+        voice.lfo_random[index] = seed.next()
+    }
+    voice.noise = kit.Noise.seeded((seed.next().to_bits() & std.u32.MAX.to_u64()).to_u32())
+    voice.env2.trigger()
+    voice.env3.trigger()
+}
+
+/// A new note in a mono voice that keeps its phases. `retrigger` restarts the envelopes and retriggered
+/// LFOs.
+fn Voice.retarget(mut voice: Voice, patch: Patch, key: f64, velocity: f64, glide_frames: f64, retrigger: bool) {
+    voice.glide_to(key, Glide { from: .Some(voice.key), frames: glide_frames })
+    voice.velocity = velocity
+    if !retrigger { return }
+    voice.env2.trigger()
+    voice.env3.trigger()
+    for index in 0..LFOS {
+        if patch.lfos[index].retrigger { voice.lfo_phase[index] = 0.0 }
+    }
+}
+
+priv fn Voice.glide_to(mut voice: Voice, key: f64, glide: Glide) {
+    voice.key = key
+    voice.target = key
+    voice.glide_step = 0.0
+    if glide.from is .Some(from) && glide.frames >= 1.0 {
+        voice.key = from
+        voice.glide_step = (key - from).abs() / glide.frames
+    }
+}
+
+/// Moves the key on by `frames` toward its target.
+fn Voice.glide_on(mut voice: Voice, frames: u64) {
+    if voice.key == voice.target { return }
+    let step = voice.glide_step * frames.to_f64()
+    voice.key = if voice.key < voice.target {
+        (voice.key + step).min(voice.target)
+    } else {
+        (voice.key - step).max(voice.target)
+    }
+}
+
+/// The LFOs' values now, then their phases `frames` on.
+fn Voice.next_lfos(mut voice: Voice, patch: Patch, frames: u64) -> [f64; 2] {
+    let values: [f64; 2] = [0.0; 2]
+    for index in 0..LFOS {
+        let lfo = patch.lfos[index]
+        values[index] = lfo_value(lfo.shape, voice.lfo_phase[index], voice.lfo_random[index])
+        let phase = voice.lfo_phase[index] + lfo.step * frames.to_f64()
+        if phase >= 1.0 { voice.lfo_random[index] = voice.noise.next() }
+        voice.lfo_phase[index] = phase.fract()
+    }
+    values
+}
+
+/// An LFO `shape` at `phase`, -1 to 1. The random one gives `held`.
+fn lfo_value(shape: u64, phase: f64, held: f64) -> f64 {
+    match shape {
+        LFO_SINE => kit.fast_sine(phase),
+        LFO_TRIANGLE => 1.0 - 4.0 * (phase - 0.5).abs(),
+        LFO_SAW => 2.0 * phase - 1.0,
+        LFO_SQUARE => if phase < 0.5 { 1.0 } else { -1.0 },
+        _ => held,
+    }
+}
+
+/// What the matrix adds to each destination.
+fn Voice.matrix(voice: Voice, patch: Patch, lfos: [f64; 2]) -> [f64; 21] {
+    let sources: [f64; 9] = [
+        0.0,
+        voice.amp_level,
+        voice.env2_level,
+        lfos[0],
+        lfos[1],
+        voice.velocity,
+        (voice.key - KEY_PIVOT) / KEY_SPAN,
+        voice.random,
+        voice.env3_level,
+    ]
+    let mods: [f64; 21] = [0.0; 21]
+    for at in 0..patch.route_count {
+        let route = patch.routes[at]
+        if route.source < sources.len() && route.dest < mods.len() {
+            mods[route.dest] += sources[route.source] * route.amount
+        }
+    }
+    mods
+}
