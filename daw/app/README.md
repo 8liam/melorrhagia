@@ -66,7 +66,7 @@ The two longest frames on the clock were 12.6 and 65 ms. The window counts as at
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Edit automation in the playlist does nothing yet. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording and no MIDI input, and no autosave.
+- Commands whose panel is not ported say "Not available yet". Edit automation in the playlist does nothing yet. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input, and no autosave.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.

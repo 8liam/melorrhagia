@@ -1,6 +1,6 @@
 # Editors
 
-The playlist and the piano roll in Blood, and the timeline they share. They port `crates/editors/src/shared`, `playlist` and `piano_roll`. The pitch editor is the package `editors.pitch` in `pitch/`. The audio and automation editors are to follow.
+The playlist and the piano roll in Blood, and the timeline they share. They port `crates/editors/src/shared`, `playlist` and `piano_roll`. The pitch editor is the package `editors.pitch` in `pitch/`, and the audio editor `editors.audio` in `audio/`. The automation editor is to follow.
 
 An `Editor` keeps what is its own: scroll, zoom, tool, selection, a drag in progress. The project and the transport it reads from `state.Studio`, and it changes them only through `state`.
 
