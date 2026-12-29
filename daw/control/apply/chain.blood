@@ -1,0 +1,140 @@
+/// Editing the chain of a Weave or Weave Synth.
+namespace control.apply
+
+/// The chain an owner's processor plays.
+pub fn owner_chain(model: core.Project, owner: control.ProcessorOwner) -> plugin.Chain
+    fails { control.Invalid, core.EditError } {
+    let config = owned_config(model, owner)?
+    plugin.chain_of(config.processor, config.state) ?? fail .NotAChain(config.processor.text.clone())
+}
+
+/// Applies `ops` in order as one change. Any that fails names its place in the list, and none of them
+/// happens.
+fn edit_chain(model: core.Project, owner: control.ProcessorOwner, ops: [control.ChainOp]) -> Built
+    fails { control.Invalid, core.EditError } {
+    if ops.is_empty() { fail .NoChainOps }
+    let chain = owner_chain(model, owner)?
+    let added: Vec<u32> = []
+    for i in 0..ops.len() { if chain_step(mut chain, ops[i], i)? is .Some(node) { added.push(node.raw) } }
+    let config = owned_config(model, owner)?
+    config.state.chain = .Some(Box.new(chain))
+    Built { edits: [.SetProcessor { target: owner.key(), config }], response: .ChainEdited { added } }
+}
+
+/// Applies the op at `index` of a list. Returns the node it added, if any.
+pub fn chain_step(mut chain: plugin.Chain, op: control.ChainOp, index: u64) -> Option<plugin.NodeId>
+    fails { control.Invalid } {
+    // What the plugins refuse is a failure of this op. What the command layer refuses keeps its own text.
+    let done: Result<Option<plugin.NodeId>, plugin.ChainError> = match op {
+        .Add { processor, preset, node } => {
+            let config = new_node(processor, preset)?
+            let id = if node is .Some(raw) { plugin.NodeId { raw } } else { chain.free_id() }
+            let kind: plugin.NodeKind = .Plugin(plugin.PluginNode { config, enabled: true, mix: 1.0 })
+            try insert_node(mut chain, id, kind)
+        }
+        .Param { node, param, value } => {
+            if value is .Some(given) && !given.is_finite() { fail .NonFinite }
+            try set_node_param(mut chain, plugin.NodeId { raw: node }, plugin.ParamId { raw: param }, value)
+        }
+        _ => try plain_step(mut chain, op),
+    }
+    match done {
+        .Ok(added) => added,
+        .Err(error) => fail .Chain { op: index, error: error.clone() },
+    }
+}
+
+priv fn insert_node(mut chain: plugin.Chain, id: plugin.NodeId, kind: plugin.NodeKind) -> Option<plugin.NodeId>
+    fails { plugin.ChainError } {
+    let at = chain.open_place()
+    chain.insert(id, kind, at)?
+    .Some(id)
+}
+
+priv fn set_node_param(mut chain: plugin.Chain, node: plugin.NodeId, param: plugin.ParamId, value: Option<f64>)
+    -> Option<plugin.NodeId> fails { plugin.ChainError } {
+    if chain.node(node) is .None { fail .UnknownNode(node) }
+    let .Some(found) = chain.processor(node) else { fail .NotAPlugin(node) }
+    let config = found.to_owned()
+    let _ = config.state.set_param(param, value)
+    chain.set_processor(node, config)?
+    .None
+}
+
+/// The ops that only the chain itself can refuse.
+priv fn plain_step(mut chain: plugin.Chain, op: control.ChainOp) -> Option<plugin.NodeId>
+    fails { plugin.ChainError } {
+    match op {
+        .Add { .. } | .Param { .. } => {}
+        .Keys { node, low, high, transpose } => {
+            let keys = plugin.KeyRange { low, high, transpose }
+            let id = if node is .Some(raw) { plugin.NodeId { raw } } else { chain.free_id() }
+            if node.is_none() || chain.node(id) is .None { return insert_node(mut chain, id, .Keys(keys))? }
+            chain.set_keys(id, keys)?
+        }
+        .Remove { node } => chain.remove(plugin.NodeId { raw: node })?,
+        .Connect { from, to, from_port, to_port, gain_db } => {
+            let ends = cable_ends(chain, CableEnd { node: from, port: from_port }, CableEnd { node: to, port: to_port })
+            chain.connect(ends, gain_db)?
+        }
+        .Disconnect { from, to, from_port, to_port } => {
+            let ends = cable_ends(chain, CableEnd { node: from, port: from_port }, CableEnd { node: to, port: to_port })
+            chain.disconnect(ends)?
+        }
+        .Set { node, mix, enabled, at } => {
+            let id = plugin.NodeId { raw: node }
+            if mix.is_some() || enabled.is_some() { chain.set_plugin(id, mix, enabled)? }
+            if at is .Some(place) { chain.place(id, place)? }
+        }
+        .Map { number, node, param, min, max, curve } => chain.link_macro(plugin.MacroLink {
+            knob: macro_knob(number)?.to_u8(),
+            node: plugin.NodeId { raw: node },
+            param: plugin.ParamId { raw: param },
+            min,
+            max,
+            curve: curve.model(),
+        })?,
+        .Unmap { number, node, param } => {
+            chain.unlink_macro(macro_knob(number)?, plugin.NodeId { raw: node }, plugin.ParamId { raw: param })?
+        }
+        .Name { number, name } => chain.name_macro(macro_knob(number)?, name)?,
+    }
+    .None
+}
+
+/// Macros count from 1 outside and from 0 inside.
+priv fn macro_knob(number: u8) -> u64 fails { plugin.ChainError } {
+    if number == 0 { fail .BadMacro(0) }
+    number.to_u64() - 1
+}
+
+priv fn new_node(processor: Option<str>, preset: Option<str>) -> plugin.ProcessorConfig fails { control.Invalid } {
+    if preset is .Some(id) {
+        let config = factory_config(id)?
+        if processor is .Some(wanted) { check_preset_processor(config, plugin.ProcessorId.new(wanted))? }
+        return config
+    }
+    if processor is .Some(id) { plugin.ProcessorConfig.new(id) } else { fail .NoNodeProcessor }
+}
+
+/// One end of a cable in an op: the node, and the port if the client named one.
+@derive(Copy)
+priv struct CableEnd {
+    node: u32
+    port: Option<control.PortSpec>
+}
+
+/// The cable an op means. A side without a port carries notes when the other one does or either node is
+/// a note filter, else audio.
+priv fn cable_ends(chain: plugin.Chain, start: CableEnd, end: CableEnd) -> plugin.CableEnds {
+    let from = plugin.NodeId { raw: start.node }
+    let to = plugin.NodeId { raw: end.node }
+    let is_named = start.port == .Some(.Notes) || end.port == .Some(.Notes)
+    let is_notes = is_named || is_filter(chain, from) || is_filter(chain, to)
+    let default: control.PortSpec = if is_notes { .Notes } else { .Audio }
+    plugin.CableEnds { from, from_port: (start.port ?? default).model(), to, to_port: (end.port ?? default).model() }
+}
+
+priv fn is_filter(chain: plugin.Chain, id: plugin.NodeId) -> bool {
+    if chain.node(id) is .Some(node) { node.kind is .Keys(_) } else { false }
+}

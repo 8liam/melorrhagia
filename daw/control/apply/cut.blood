@@ -1,0 +1,145 @@
+/// Cuts a decoded file the way a slicing request asks.
+namespace control.apply
+
+/// A file and where it is cut. Spans are in frames from the file's start.
+@derive(Eq, Show)
+pub struct Cut {
+    pub sample_rate: u32
+    /// Length of the file.
+    pub frames: u64
+    /// At least one, by start.
+    pub spans: Vec<analysis.slices.SliceSpan>
+    /// Tempo of a beat grid.
+    pub bpm: Option<f64>
+}
+
+/// Decodes `path` and cuts all of it.
+pub fn cut_file(model: core.Project, path: str, slicing: control.SliceSpec) -> Cut
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid } {
+    let buffer = media.decode_file(path, analysis.NATIVE_SAMPLE_RATE) catch {
+        error => fail control.outside.of_media(error)
+    }
+    cut_buffer(model, buffer, analysis.features.mono(buffer), .None, slicing)?
+}
+
+/// Cuts the `window` of a decoded file, whose channels average to `samples`, or all of it. Ranges and
+/// markers are times in the file, so they ignore the window.
+pub fn cut_buffer(
+    model: core.Project,
+    buffer: core.SampleBuffer,
+    samples: [f32],
+    window: Option<analysis.slices.SliceSpan>,
+    slicing: control.SliceSpec,
+) -> Cut fails { control.ControlError, control.Invalid } {
+    let rate = buffer.sample_rate
+    let frames = buffer.frames
+    let bpm: Option<f64> = .None
+    let spans = match slicing {
+        .Ranges { ranges_secs } => range_spans(ranges_secs, rate, frames)?,
+        .Markers { starts_secs } => marker_spans(starts_secs, rate, frames)?,
+        _ => {
+            let whole = analysis.slices.SliceSpan { start: 0, end: samples.len() }
+            let heard = window ?? whole
+            let mode = slice_mode(model, slicing)?
+            let points = analysis.slices.slice_points(samples[heard.start..heard.end], rate, mode) catch {
+                error => fail control.outside.of_analysis(.Sound(error))
+            }
+            bpm = points.bpm
+            [
+                analysis.slices.SliceSpan { start: span.start + heard.start, end: span.end + heard.start }
+                for span in points.spans()
+            ]
+        }
+    }
+    Cut { sample_rate: rate, frames, spans, bpm }
+}
+
+/// How the analysis cuts for `slicing`. Markers and ranges need none, so they ask for the cheapest cut.
+priv fn slice_mode(model: core.Project, slicing: control.SliceSpec) -> analysis.slices.SliceMode
+    fails { control.Invalid } {
+    match slicing {
+        .Onsets { sensitivity, min_length_ms } => .Onsets(onset_slicing(sensitivity, min_length_ms)?),
+        .Syllables { sensitivity, min_length_ms } => .Syllables(onset_slicing(sensitivity, min_length_ms)?),
+        .Grid { slices } => {
+            check_slice_count(slices.to_u64())?
+            .Grid { slices }
+        }
+        .Beats { beats, bpm } => .Beats {
+            beats: check_slice_setting(BEATS, beats, BEATS_RANGE)?,
+            tempo: if bpm is .Some(given) {
+                .Fixed(check_tempo(given)?)
+            } else {
+                .Detect {
+                    song_bpm: model.tempo.raw,
+                    beats_per_bar: core.ticks_per_bar(model.time_signature).raw.to_f64() / core.PPQ.to_f64(),
+                }
+            },
+        },
+        .Markers { .. } | .Ranges { .. } => .Grid { slices: 1 },
+    }
+}
+
+priv fn onset_slicing(sensitivity: Option<f32>, min_length_ms: Option<f64>) -> analysis.slices.OnsetSlicing
+    fails { control.Invalid } {
+    let slicing = analysis.slices.OnsetSlicing {}
+    if sensitivity is .Some(given) { slicing.sensitivity = given }
+    let _ = check_slice_setting(SENSITIVITY, slicing.sensitivity.to_f64(), SENSITIVITY_RANGE)?
+    if min_length_ms is .Some(ms) {
+        slicing.min_length_secs = check_slice_setting(MIN_LENGTH, ms, MIN_LENGTH_RANGE)? / MS_PER_SEC
+    }
+    slicing
+}
+
+priv fn check_slice_count(slices: u64) fails { control.Invalid } {
+    if slices == 0 || slices > plugin.slicer.MAX_SLICES {
+        fail .SliceCount(std.num.min(slices, u32.MAX.to_u64()).to_u32())
+    }
+}
+
+/// Marker times as frames of a file `frames` long.
+pub fn marker_frames(secs: [f64], sample_rate: u32, frames: u64) -> Vec<u64> fails { control.Invalid } {
+    check_slice_count(secs.len())?
+    let rate = sample_rate.to_f64()
+    let length = frames.to_f64()
+    let starts: Vec<u64> = Vec.with_capacity(secs.len())
+    for start in secs {
+        let frame = (start * rate).round()
+        if !(frame >= 0.0 && frame < length) { fail .SliceMarker(start, length / rate) }
+        starts.push(frame.to_u64())
+    }
+    starts
+}
+
+/// Slices from each marker to the next.
+priv fn marker_spans(secs: [f64], sample_rate: u32, frames: u64) -> Vec<analysis.slices.SliceSpan>
+    fails { control.Invalid } {
+    let starts = marker_frames(secs, sample_rate, frames)?
+    starts.sort()
+    starts.dedup()
+    let spans: Vec<analysis.slices.SliceSpan> = Vec.with_capacity(starts.len())
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { frames }
+        spans.push(analysis.slices.SliceSpan { start: starts[i], end })
+    }
+    spans
+}
+
+/// Ranges as spans by start. Each needs a start of its own, since slices are known by it.
+priv fn range_spans(ranges: [(f64, f64)], sample_rate: u32, frames: u64) -> Vec<analysis.slices.SliceSpan>
+    fails { control.Invalid } {
+    let starts = marker_frames([span.0 for span in ranges], sample_rate, frames)?
+    let rate = sample_rate.to_f64()
+    let spans: Vec<analysis.slices.SliceSpan> = Vec.with_capacity(ranges.len())
+    for i in 0..ranges.len() {
+        let (start_secs, end_secs) = ranges[i]
+        // An end a hair past the file, from rounding, is the file's end.
+        let end = std.num.min((end_secs * rate).round().max(0.0).to_u64(), frames)
+        if end <= starts[i] || !end_secs.is_finite() { fail .SliceRange(start_secs, end_secs) }
+        spans.push(analysis.slices.SliceSpan { start: starts[i], end })
+    }
+    spans.sort_by_key { span => span.start }
+    for i in 1..spans.len() {
+        if spans[i].start == spans[i - 1].start { fail .SliceStartTwice(spans[i].start.to_f64() / rate) }
+    }
+    spans
+}

@@ -1,0 +1,174 @@
+/// Step sequencer and piano roll commands.
+namespace control.apply
+
+/// The lane's notes, after checking that the pattern and channel exist.
+fn lane_notes(model: core.Project, pattern: core.PatternId, channel: core.ChannelId) -> Vec<core.Note>
+    fails { core.EditError } {
+    check_channel(model, channel)?
+    let .Some(found) = model.pattern(pattern) else { fail .PatternNotFound(pattern) }
+    if found.lane(channel) is .Some(lane) { lane.notes.clone() } else { [] }
+}
+
+priv fn root_key(model: core.Project, channel: core.ChannelId) -> u8 {
+    if model.channel(channel) is .Some(found) && found.kind is .Sampler { root_key, .. } {
+        root_key
+    } else {
+        core.DEFAULT_ROOT_KEY
+    }
+}
+
+priv fn add_and_remove(
+    pattern: core.PatternId,
+    channel: core.ChannelId,
+    move removed: Vec<core.NoteId>,
+    move added: Vec<core.Note>,
+) -> Vec<core.Edit> {
+    let edits: Vec<core.Edit> = []
+    if !removed.is_empty() { edits.push(.RemoveNotes { pattern, channel, ids: removed }) }
+    if !added.is_empty() { edits.push(.AddNotes { pattern, channel, notes: added }) }
+    edits
+}
+
+/// Turns the steps of a lane on and off, one for each of `steps`.
+fn set_steps(
+    mut model: core.Project,
+    pattern: core.PatternId,
+    channel: core.ChannelId,
+    steps: [bool],
+    velocity: Option<f32>,
+) -> Built fails { control.Invalid, core.EditError } {
+    check_count(steps.len(), control.MAX_STEPS)?
+    let velocity = check_velocity(velocity ?? control.DEFAULT_VELOCITY)?
+    let existing = lane_notes(model, pattern, channel)?
+    let key = root_key(model, channel)
+    // In a step lane, a step pitched or shifted by the graph editor is still that step. Elsewhere
+    // only a plain step on the root key is.
+    let steps_only = core.plain_lane(existing)
+    let on_step: Vec<Vec<core.NoteId>> = [[] for _ in 0..steps.len()]
+    for note in existing {
+        let cell: Option<u64> = if steps_only {
+            if core.step_cell(note) is .Some(cell) { .Some(cell.to_u64()) } else { .None }
+        } else {
+            let step = core.tick_to_step(note.start)
+            if note.key == key && core.step_to_tick(step) == note.start { .Some(step) } else { .None }
+        }
+        if cell is .Some(at) && at < steps.len() { on_step[at].push(note.id) }
+    }
+    let removed: Vec<core.NoteId> = []
+    let added: Vec<core.Note> = []
+    for i in 0..steps.len() {
+        if !steps[i] {
+            for id in on_step[i] { removed.push(id) }
+        } else if on_step[i].is_empty() {
+            added.push(core.Note {
+                id: model.allocate_note_id(),
+                start: core.step_to_tick(i),
+                length: core.ticks_per_step(),
+                key,
+                velocity,
+                pan: 0.0,
+                muted: false,
+            })
+        }
+    }
+    let response: control.Response = .StepsSet { added: [note.id for note in added], removed: removed.len() }
+    Built { edits: add_and_remove(pattern, channel, removed, added), response }
+}
+
+priv fn note_from(mut model: core.Project, spec: control.NoteSpec) -> core.Note fails { control.Invalid } {
+    check_song_end(spec.start, spec.length)?
+    core.Note {
+        id: model.allocate_note_id(),
+        start: spec.start,
+        length: check_length(spec.length)?,
+        key: check_key(spec.key)?,
+        velocity: check_velocity(spec.velocity ?? control.DEFAULT_VELOCITY)?,
+        pan: check_pan(spec.pan ?? 0.0)?,
+        muted: false,
+        expr: note_expression(spec)?,
+    }
+}
+
+/// The spec's expression fields, with defaults for the ones it leaves out.
+priv fn note_expression(spec: control.NoteSpec) -> core.NoteExpression fails { control.Invalid } {
+    let base = core.NoteExpression.default()
+    core.NoteExpression {
+        release: check_release(spec.release ?? base.release)?,
+        mod_x: check_modulation(spec.mod_x ?? base.mod_x)?,
+        mod_y: check_modulation(spec.mod_y ?? base.mod_y)?,
+        glide: if spec.glide is .Some(glide) { glide.model() } else { base.glide },
+        color: if spec.color is .Some(color) { check_note_color(color)? } else { base.color },
+        fine_pitch: check_fine_pitch(spec.fine_pitch ?? base.fine_pitch)?,
+        group: spec.group,
+        accent: spec.accent,
+        curves: note_curves(spec)?,
+    }
+}
+
+priv fn curve_points(points: [(u64, f32)]) -> Vec<core.CurvePoint> {
+    [core.CurvePoint { at: core.Tick { raw: point.0 }, value: point.1 } for point in points]
+}
+
+priv fn note_curves(spec: control.NoteSpec) -> Option<Box<core.NoteCurves>> fails { control.Invalid } {
+    let curves = core.NoteCurves {
+        bend: curve_points(spec.bend),
+        pressure: curve_points(spec.pressure),
+        timbre: curve_points(spec.timbre),
+    }
+    if !curves.is_valid() { fail .NoteCurves }
+    core.NoteCurves.some(move curves)
+}
+
+fn write_notes(
+    mut model: core.Project,
+    pattern: core.PatternId,
+    channel: core.ChannelId,
+    specs: [control.NoteSpec],
+    mode: control.WriteMode,
+) -> Built fails { control.Invalid, core.EditError } {
+    check_count(specs.len(), control.MAX_NOTES_PER_COMMAND)?
+    let existing = lane_notes(model, pattern, channel)?
+    let notes: Vec<core.Note> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        notes.push(note_from(mut model, specs[i]) catch { error => fail error.at(control.NOTES_FIELD, i) })
+    }
+    let removed: Vec<core.NoteId> = match mode {
+        .Add => [],
+        .ReplaceLane => [note.id for note in existing],
+    }
+    let response: control.Response = .NotesWritten { notes: [note.id for note in notes], removed: removed.len() }
+    Built { edits: add_and_remove(pattern, channel, removed, notes), response }
+}
+
+fn clear_notes(
+    model: core.Project,
+    pattern: core.PatternId,
+    channel: core.ChannelId,
+    selection: control.NoteSelection,
+) -> Built fails { control.Invalid, core.EditError } {
+    let existing = lane_notes(model, pattern, channel)?
+    let removed: Vec<core.NoteId> = match selection {
+        .All => [note.id for note in existing],
+        .Range { start, end } => {
+            check_tick_range(start, end)?
+            [note.id for note in existing if note.start >= start && note.start < end]
+        }
+        .Ids { ids } => ids.clone(),
+    }
+    let response: control.Response = .NotesCleared { removed: removed.len() }
+    Built { edits: add_and_remove(pattern, channel, removed, []), response }
+}
+
+/// The ids of the notes that `edits` add, and how many notes they remove.
+fn notes_changed(edits: [core.Edit]) -> (Vec<core.NoteId>, u64) {
+    let added: Vec<core.NoteId> = []
+    let removed = 0u64
+    for edit in edits {
+        match edit {
+            .AddNotes { notes, .. } => for note in notes { added.push(note.id) },
+            .RemoveNotes { ids, .. } => removed += ids.len(),
+            _ => {}
+        }
+    }
+    (added, removed)
+}
