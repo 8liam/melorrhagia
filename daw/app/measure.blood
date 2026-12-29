@@ -1,0 +1,166 @@
+/// Pictures and measurements of the app with a real project and the real driver, without a window.
+namespace app
+
+/// The longest wait for the project to load and its first song to reach the engine.
+const LOAD_LIMIT_NS: u64 = 30_000_000_000
+const STEP_MS: u64 = 5
+/// How long the picture lets the song play, so that the meters show something.
+const PICTURE_NS: u64 = 3_000_000_000
+const FRAMES: u64 = 900
+const WARM: u64 = 60
+const FRAME_NS: u64 = 16_666_667
+const NS_PER_MS: u64 = 1_000_000
+/// Time for the marks of the meters to fall after the last sound.
+const QUIET_NS: u64 = 2_000_000_000
+/// How long the measurement of rest lasts.
+const REST_NS: u64 = 3_000_000_000
+/// `CLOCK_THREAD_CPUTIME_ID` of macOS: the time this thread has spent on a core.
+const THREAD_CLOCK: u32 = 16
+
+extern service Core {
+    fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+/// Only macOS (1) has this clock. Elsewhere the wall counts.
+fn spent_ns() -> u64 needs { Core } {
+    if std.os.target_os() == 1u8 { Core.clock_ns(THREAD_CLOCK) } else { std.perf.now_ns() }
+}
+
+priv fn rest(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Opens the app without a window and waits until the engine has the song.
+priv fn posed(move a: App, mut rig: state.rig.Rig, lanes: state.rig.Lanes) -> bloodkit.Host<Msg, App>
+    needs {
+        ui.WindowHost, audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+    } fails { bloodkit.KitError } {
+    let host = bloodkit.Host.open<Msg, App>(APP_TITLE, WINDOW_W, WINDOW_H, .Headless { scale: .Retina2x }, move a)?
+    let _ = host.frame()
+    // Whoever started the program knows when that was.
+    std.sys.Stdio.eprintln("first frame at ${std.time.wall_ns().to_u64() / NS_PER_MS} ms of the clock")
+    if !rig.start(mut host.app.studio) { std.sys.Stdio.eprintln(NO_AUDIO) }
+    let began = std.perf.now_ns()
+    loop {
+        let _ = step(mut host, mut rig, lanes)
+        let ready = host.app.opening is .None && !host.app.studio.engine.is_song_stale()
+        if ready || std.perf.now_ns() - began > LOAD_LIMIT_NS { break }
+        rest(STEP_MS)
+    }
+    std.sys.Stdio.eprintln("project in the engine after ${(std.perf.now_ns() - began) / NS_PER_MS} ms")
+    move host
+}
+
+/// A turn and its frame. True when there was something to draw.
+priv fn step(mut host: bloodkit.Host<Msg, App>, mut rig: state.rig.Rig, lanes: state.rig.Lanes) -> bool
+    needs {
+        ui.WindowHost, audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
+        std.Log, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    let (_, changed) = turn(mut host.app, mut rig, lanes)
+    if changed { host.scene.invalidate() }
+    host.frame()
+}
+
+/// Lets the app run for `length`.
+priv fn pass(mut host: bloodkit.Host<Msg, App>, mut rig: state.rig.Rig, lanes: state.rig.Lanes, length: u64)
+    needs {
+        ui.WindowHost, audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    let until = std.perf.now_ns() + length
+    while std.perf.now_ns() < until {
+        let _ = step(mut host, mut rig, lanes)
+        rest(STEP_MS)
+    }
+}
+
+/// Plays the project for a moment and draws the app in each theme, then with the question about unsaved
+/// changes.
+fn capture(move a: App, mut rig: state.rig.Rig, lanes: state.rig.Lanes, folder: str)
+    needs {
+        ui.WindowHost, audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+    } fails { bloodkit.KitError } {
+    let host = posed(move a, mut rig, lanes)?
+    defer host.window.close()
+    host.app.run(.SongMode)
+    host.app.run(.PlayStop)
+    pass(mut host, mut rig, lanes, PICTURE_NS)
+    for choice in bloodkit.THEMES {
+        host.app.theme = bloodkit.Theme.of(choice)
+        let _ = step(mut host, mut rig, lanes)
+        if !host.capture("$folder/app-${choice.name()}.png") { std.sys.Stdio.eprintln("no picture of ${choice.name()}") }
+    }
+    host.app.theme = bloodkit.Theme.of(.Clot)
+    host.app.run(.Stop)
+    host.app.asking = .Some(.Quit)
+    let _ = step(mut host, mut rig, lanes)
+    if !host.capture("$folder/app-unsaved.png") { std.sys.Stdio.eprintln("no picture of the question") }
+}
+
+/// A share of the way through the sorted times, in microseconds.
+priv fn at_share(times: Vec<u64>, share: f64) -> str {
+    if times.is_empty() { return "none" }
+    let sorted = times.clone()
+    sorted.sort()
+    let ns = sorted[((sorted.len() - 1).to_f64() * share + 0.5).to_u64()]
+    "${(ns + 500) / 1000} us"
+}
+
+/// Plays the project through the driver and measures each frame, then what a silent window does.
+fn bench(move a: App, mut rig: state.rig.Rig, lanes: state.rig.Lanes)
+    needs {
+        ui.WindowHost, Core, audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+    } fails { bloodkit.KitError } {
+    let host = posed(move a, mut rig, lanes)?
+    defer host.window.close()
+    std.sys.Stdio.eprintln("${host.app.studio.project().channels.len()} channels, ${host.app.title()}")
+    host.app.run(.SongMode)
+    host.app.run(.PlayStop)
+    let spent: Vec<u64> = []
+    let turns: Vec<u64> = []
+    let walls: Vec<u64> = []
+    let drawn: u64 = 0
+    for i in 0..WARM + FRAMES {
+        let wall = std.perf.now_ns()
+        let began = spent_ns()
+        let (_, changed) = turn(mut host.app, mut rig, lanes)
+        if changed { host.scene.invalidate() }
+        let served = spent_ns()
+        let drew = host.frame()
+        let ended = spent_ns()
+        let took = std.perf.now_ns() - wall
+        if drew && i >= WARM {
+            drawn += 1
+            spent.push(ended - began)
+            turns.push(served - began)
+            walls.push(took)
+        }
+        if took < FRAME_NS { rest((FRAME_NS - took) / NS_PER_MS) }
+    }
+    std.sys.Stdio.eprintln("playing: $drawn of $FRAMES frames drawn")
+    for (name, times) in [("turn and frame, thread", spent), ("turn alone, thread", turns), ("turn and frame, wall", walls)] {
+        std.sys.Stdio.eprintln("$name: p50 ${at_share(times, 0.5)}, p95 ${at_share(times, 0.95)}, max ${at_share(times, 1.0)}")
+    }
+    host.app.run(.Stop)
+    let stopped = std.perf.now_ns()
+    // Reverbs ring on after the end, and the meters show them.
+    while host.app.studio.engine.is_sounding() && std.perf.now_ns() - stopped < LOAD_LIMIT_NS {
+        pass(mut host, mut rig, lanes, QUIET_NS)
+    }
+    pass(mut host, mut rig, lanes, QUIET_NS)
+    std.sys.Stdio.eprintln("silent ${(std.perf.now_ns() - stopped) / NS_PER_MS} ms after Stop")
+    let (turned, idle) = (0u64, 0u64)
+    let until = std.perf.now_ns() + REST_NS
+    let work = spent_ns()
+    while std.perf.now_ns() < until {
+        let (wait, changed) = turn(mut host.app, mut rig, lanes)
+        if changed { host.scene.invalidate() }
+        turned += 1
+        if host.frame() { idle += 1 }
+        rest(wait)
+    }
+    let busy = (spent_ns() - work) / NS_PER_MS
+    std.sys.Stdio.eprintln("at rest: $idle frames drawn in $turned turns, $busy ms of a core in ${REST_NS / NS_PER_MS} ms")
+}

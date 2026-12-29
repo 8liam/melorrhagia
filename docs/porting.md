@@ -69,14 +69,14 @@ daw/project/flp       opens FL Studio projects
 daw/project/compile   a project as the song that the engine plays
 daw/project/history   undo and redo
 daw/project/processors  keeps processors and sounds of the engine in step with a project
-daw/state             everything the interface reads, and every way to change it
-daw/state/rig         the engine, device, files and workers behind `state`
 daw/project/controller  what a knob of a MIDI controller does to a project
 daw/project/midi      MIDI files, and the notes played lately
 daw/project/settings  the settings of the app
 daw/project/templates  projects to start from
 daw/project/presets   presets on disk and the favourites among them
 daw/project/package   a project and its files in one zip
+daw/state             everything the interface reads, and every way to change it
+daw/state/rig         the engine, device, files and workers behind `state`
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface
