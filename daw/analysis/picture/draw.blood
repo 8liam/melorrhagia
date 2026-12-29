@@ -1,0 +1,205 @@
+/// The panels.
+namespace analysis.picture
+
+/// Draws the panels below each other on one color scale, so a quiet file looks darker than a loud one.
+pub fn draw(panels: [Panel]) -> Picture {
+    let panel_height = TITLE_HEIGHT + WAVE_HEIGHT + SPECTRUM_HEIGHT + AXIS_HEIGHT
+    let picture = Picture.new(MARGIN_LEFT + PLOT_WIDTH + MARGIN_RIGHT, panel_height * panels.len())
+    let spectra = [spectrum(panel) for panel in panels]
+    let loudest = std.f32.MIN
+    for levels in spectra { for level in levels { loudest = analysis.features.larger(loudest, level) } }
+    for index in 0..panels.len() {
+        let top = index * panel_height
+        picture.text(MARGIN_LEFT, top + 6, panels[index].title, TEXT)
+        draw_wave(mut picture, top + TITLE_HEIGHT, panels[index].samples)
+        draw_spectrum(mut picture, top + TITLE_HEIGHT + WAVE_HEIGHT, spectra[index], loudest)
+        draw_axes(mut picture, top + TITLE_HEIGHT, panels[index])
+    }
+    picture
+}
+
+/// How far the drawn frequencies reach, as a factor.
+priv fn frequency_range() -> f32 { HIGH_HZ / LOW_HZ }
+
+/// Frequency of a spectrogram row, 0 at the top.
+priv fn row_hz(row: u64) -> f32 {
+    let from_bottom = 1.0 - row.to_f32() / (SPECTRUM_HEIGHT - 1).to_f32()
+    LOW_HZ * analysis.features.pow32(frequency_range(), from_bottom)
+}
+
+/// Row of a frequency.
+priv fn hz_row(hz: f32) -> u64 {
+    let from_bottom = analysis.features.log2_32(hz / LOW_HZ) / analysis.features.log2_32(frequency_range())
+    ((1.0 - from_bottom) * (SPECTRUM_HEIGHT - 1).to_f32()).round().to_u64()
+}
+
+/// The bins one row shows. Neighbouring rows of the lowest octaves share a bin, so they read between
+/// bins there; a row that covers several bins takes the loudest.
+@derive(Copy)
+struct RowBins {
+    /// Whether a bin lies inside the row: `first` to `last`. Else the row reads after `first`.
+    covers: bool
+    first: u64
+    last: u64
+    /// How far after `first` the row reads.
+    share: f32
+    /// Level added for the frequency, in dB.
+    tilt: f32
+}
+
+priv fn row_bins(size: u64, rate: u32) -> Vec<RowBins> {
+    let half = analysis.features.pow32(frequency_range(), 0.5 / (SPECTRUM_HEIGHT - 1).to_f32())
+    let rows: Vec<RowBins> = Vec.with_capacity(SPECTRUM_HEIGHT)
+    for row in 0..SPECTRUM_HEIGHT {
+        let hz = row_hz(row)
+        let low = hz / half * size.to_f32() / rate.to_f32()
+        let high = hz * half * size.to_f32() / rate.to_f32()
+        let (first, last) = (low.ceil().to_u64(), high.floor().to_u64())
+        let covers = first <= last
+        rows.push(RowBins {
+            covers,
+            first: if covers { first } else { low.floor().to_u64() },
+            last,
+            share: (low + high) / 2.0 - low.floor(),
+            tilt: analysis.features.log2_32(hz / 1_000.0).max(0.0) * TILT_DB_PER_OCTAVE,
+        })
+    }
+    rows
+}
+
+/// The level of every row in every plot column, column after column, in dB with the tilt added. A
+/// column takes the loudest frame it covers, so short hits stay visible.
+priv fn spectrum(panel: Panel) -> Vec<f32> {
+    let rate = std.num.max(panel.sample_rate, 1)
+    let samples = panel.samples.view_of()
+    let window = if panel.seconds() <= CLOSE_UP_SECS { WINDOW_SHORT_SECS } else { WINDOW_LONG_SECS }
+    let layout = analysis.features.FrameLayout.for_duration(rate, window, 4)
+    // At least one frame per column, so a close-up has no gaps.
+    layout.hop = std.num.min(layout.hop, std.num.max(samples.len() / PLOT_WIDTH, 1))
+    let frames = layout.frames(samples.len())
+    let rows = row_bins(layout.size, rate)
+    let levels: Vec<f32> = Vec.filled(PLOT_WIDTH * SPECTRUM_HEIGHT, analysis.features.DB_FLOOR)
+    let analyzer = analysis.features.FrameAnalyzer.new(layout)
+    let magnitudes: Vec<f32> = Vec.filled(layout.bins(), 0.0)
+    // The loudest magnitude of the column so far, by row. The logarithm waits until it is complete.
+    let loudest: Vec<f32> = Vec.filled(SPECTRUM_HEIGHT, 0.0)
+    for frame in 0..frames {
+        let column = std.num.min(frame * PLOT_WIDTH / frames, PLOT_WIDTH - 1)
+        analyzer.magnitudes(samples, frame, mut magnitudes)
+        for row in 0..SPECTRUM_HEIGHT {
+            loudest[row] = analysis.features.larger(loudest[row], rows[row].read(magnitudes))
+        }
+        if frame + 1 < frames && (frame + 1) * PLOT_WIDTH / frames == column { continue }
+        for row in 0..SPECTRUM_HEIGHT {
+            let level = analysis.features.to_db(loudest[row]) + rows[row].tilt
+            levels[column * SPECTRUM_HEIGHT + row] = level.max(analysis.features.DB_FLOOR)
+            loudest[row] = 0.0
+        }
+    }
+    levels
+}
+
+/// The magnitude a row shows.
+priv fn RowBins.read(bins: RowBins, magnitudes: [f32]) -> f32 {
+    if bins.covers {
+        if bins.last >= magnitudes.len() { return 0.0 }
+        return analysis.features.largest32(magnitudes[bins.first..bins.last + 1])
+    }
+    let low = if bins.first < magnitudes.len() { magnitudes[bins.first] } else { 0.0 }
+    let high = if bins.first + 1 < magnitudes.len() { magnitudes[bins.first + 1] } else { 0.0 }
+    low * (1.0 - bins.share) + high * bins.share
+}
+
+/// The color of a level from 0, silence, to 1, the loudest point.
+priv fn color_of(level: f32) -> [u8; 3] {
+    let last = COLOR_STOPS.len() - 1
+    let position = level.clamp(0.0, 1.0) * last.to_f32()
+    let below = std.num.min(position.to_u64(), last - 1)
+    let share = position - below.to_f32()
+    let (from, to) = (COLOR_STOPS[below], COLOR_STOPS[below + 1])
+    let color = [0u8; 3]
+    for i in 0..3u64 {
+        color[i] = (from[i].to_f32() * (1.0 - share) + to[i].to_f32() * share).round().to_u8()
+    }
+    color
+}
+
+priv fn draw_spectrum(mut picture: Picture, top: u64, levels: [f32], loudest: f32) {
+    for row in 0..SPECTRUM_HEIGHT {
+        for x in 0..PLOT_WIDTH {
+            let level = 1.0 - (loudest - levels[x * SPECTRUM_HEIGHT + row]) / RANGE_DB
+            picture.set(MARGIN_LEFT + x, top + row, color_of(level))
+        }
+    }
+}
+
+/// Peaks per column around the middle line, full scale at the edges.
+priv fn draw_wave(mut picture: Picture, top: u64, samples: [f32]) {
+    let half = (WAVE_HEIGHT / 2).to_f32() - 1.0
+    for x in 0..PLOT_WIDTH {
+        let start = x * samples.len() / PLOT_WIDTH
+        let end = std.num.max((x + 1) * samples.len() / PLOT_WIDTH, start + 1)
+        let (low, high) = (0.0f32, 0.0f32)
+        if end <= samples.len() {
+            for sample in samples[start..end] {
+                low = if sample < low { sample } else { low }
+                high = if sample > high { sample } else { high }
+            }
+        }
+        let color = if high >= CLIP_LEVEL || low <= -CLIP_LEVEL { CLIPPED } else { WAVE }
+        for y in wave_row(half, high)..=wave_row(half, low) { picture.set(MARGIN_LEFT + x, top + y, color) }
+    }
+}
+
+priv fn wave_row(half: f32, value: f32) -> u64 { (half - value.clamp(-1.0, 1.0) * half).round().to_u64() }
+
+priv fn draw_axes(mut picture: Picture, top: u64, panel: Panel) {
+    let spectrum_top = top + WAVE_HEIGHT
+    let axis = spectrum_top + SPECTRUM_HEIGHT
+    for mark in FREQUENCY_MARKS {
+        let y = spectrum_top + hz_row(mark.hz)
+        picture.text(4, y.saturating_sub(GLYPH_HEIGHT * FONT_SCALE / 2), mark.label, TEXT)
+        for dash in 0..PLOT_WIDTH / DASH { picture.blend(MARGIN_LEFT + dash * DASH, y, GRID, GRID_ALPHA) }
+    }
+    let seconds = panel.seconds()
+    if seconds <= 0.0 { return }
+    let (unit, first) = (1.0f64, panel.start_secs)
+    if panel.bars is .Some(grid) {
+        if grid.bar_secs > 0.0 {
+            unit = grid.bar_secs
+            first = grid.first_bar
+        }
+    }
+    let span = seconds / unit
+    let step = span
+    for wide in TIME_STEPS {
+        if span / wide <= TIME_MARKS_MAX.to_f64() {
+            step = wide
+            break
+        }
+    }
+    // Bars count from 1, so whole steps start at the first bar.
+    let origin = if panel.bars.is_some() { 1.0 } else { 0.0 }
+    let mark = ((first - origin) / step).ceil() * step + origin
+    while mark < first + span {
+        let x = MARGIN_LEFT + ((mark - first) / span * PLOT_WIDTH.to_f64()).to_u64()
+        for y in top..axis { picture.blend(x, y, GRID, GRID_ALPHA) }
+        picture.text(x + 2, axis + 5, mark_label(mark), TEXT)
+        mark += step
+    }
+    for section in panel.sections {
+        if !(section.at_secs >= 0.0 && section.at_secs < seconds) { continue }
+        let x = MARGIN_LEFT + (section.at_secs / seconds * PLOT_WIDTH.to_f64()).to_u64()
+        for y in top..axis { picture.set(x, y, SECTION) }
+        picture.text(x + 4, top + 2, section.name, SECTION)
+    }
+}
+
+/// Up to two decimals, without zeros at the end.
+priv fn mark_label(mark: f64) -> str {
+    let digits = std.text.fmt_f64_fixed_ties_even(mark, 2)
+    let end = digits.len()
+    while end > 0 && std.text.byte(digits, end - 1) == '0' { end -= 1 }
+    if end > 0 && std.text.byte(digits, end - 1) == '.' { end -= 1 }
+    digits[..end].clone()
+}
