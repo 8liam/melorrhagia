@@ -1,0 +1,290 @@
+/// After the bank: the vibrato and chorus scanner, the preamp with its tone
+/// control, and the rotary speaker with a horn and a drum.
+namespace plugin.drawbar
+
+/// One cycle of a sine, read with linear interpolation. Allocated once,
+/// outside the audio thread.
+struct SineTable { priv values: Vec<f64> }
+
+fn SineTable.new() -> SineTable {
+    SineTable {
+        values: [(n.to_f64() / TABLE_SIZE.to_f64() * std.f64.TAU).sin() for n in 0..TABLE_SIZE + 1],
+    }
+}
+
+/// The sine at `phase` cycles, for `phase` in 0 to 1.
+@inline(always)
+fn SineTable.at(table: SineTable, phase: f64) -> f64 {
+    let x = phase * TABLE_SIZE.to_f64()
+    let index = std.num.min(x.to_u64(), TABLE_SIZE - 1)
+    let near = table.values[index]
+    near + (table.values[index + 1] - near) * (x - index.to_f64())
+}
+
+/// The cosine at `phase` cycles, for `phase` in 0 to 1.
+@inline(always)
+fn SineTable.cos(table: SineTable, phase: f64) -> f64 { table.at((phase + 0.25).fract()) }
+
+/// Settings read once per segment.
+@derive(Copy)
+struct Chain {
+    scanner: u64
+    scan_step: f64
+    scan_centre: f64
+    scan_swing: f64
+    drive: f64
+    drive_norm: f64
+    drive_rest: f64
+    drive_mix: f64
+    dc: f64
+    tone: f64
+    rotary: RotarySettings
+}
+
+fn Chain.new(params: [f64], rate: f64) -> Chain {
+    let frames_per_ms = rate * 0.001
+    let scanner = std.num.min(params[VIBRATO].round().max(0.0).to_u64(), SCANNERS)
+    let depth = if scanner == 0 { 0.0 } else { SCAN_SWING_MS[(scanner - 1) % 3] }
+    let drive = std.f64.pow(10.0, params[DRIVE] / 20.0)
+    // The same curve as in `preamp`: with another one, silence comes out as a rounding error.
+    let rest = kit.fast_tanh(DRIVE_BIAS)
+    Chain {
+        scanner,
+        scan_step: params[VIBRATO_RATE] / rate,
+        scan_centre: SCAN_CENTRE_MS * frames_per_ms,
+        scan_swing: depth * frames_per_ms,
+        drive,
+        drive_norm: 1.0 / (drive * (1.0 - rest * rest)),
+        drive_rest: rest,
+        drive_mix: (params[DRIVE] / MAX_DRIVE_DB).clamp(0.0, 1.0),
+        dc: (-std.f64.TAU * DC_HZ / rate).exp(),
+        tone: lowpass(params[TONE], rate),
+        rotary: .new(params, rate),
+    }
+}
+
+/// The rotary speaker's settings.
+@derive(Copy)
+struct RotarySettings {
+    on: bool
+    rate: f64
+    horn: RotorSettings
+    drum: RotorSettings
+    /// Right microphone angle behind the left, in cycles.
+    spread: f64
+    crossover: f64
+}
+
+@derive(Copy)
+struct RotorSettings {
+    target: f64
+    ramp_frames: f64
+    weight: f64
+    am: f64
+    centre: f64
+    swing: f64
+}
+
+priv fn RotarySettings.new(params: [f64], rate: f64) -> RotarySettings {
+    let frames_per_ms = rate * 0.001
+    let balance = params[BALANCE]
+    let (horn_speed, drum_speed) = rotor_speeds(params)
+    RotarySettings {
+        on: params[ROTARY] >= 0.5,
+        rate,
+        horn: RotorSettings {
+            target: horn_speed,
+            ramp_frames: params[HORN_RAMP] * frames_per_ms,
+            weight: 2.0 * balance,
+            am: HORN_AM,
+            centre: HORN_CENTRE_MS * frames_per_ms,
+            swing: HORN_SWING_MS * frames_per_ms,
+        },
+        drum: RotorSettings {
+            target: drum_speed,
+            ramp_frames: params[DRUM_RAMP] * frames_per_ms,
+            weight: 2.0 * (1.0 - balance),
+            am: DRUM_AM,
+            centre: DRUM_CENTRE_MS * frames_per_ms,
+            swing: DRUM_SWING_MS * frames_per_ms,
+        },
+        spread: params[SPREAD] * 0.5,
+        crossover: lowpass(CROSSOVER_HZ, rate),
+    }
+}
+
+/// The speeds that horn and drum settle at, in turns per second.
+priv fn rotor_speeds(params: [f64]) -> (f64, f64) {
+    if params[SPEED] >= FAST - 0.5 { return (params[HORN_FAST], params[DRUM_FAST]) }
+    (params[HORN_SLOW], params[DRUM_SLOW])
+}
+
+struct Rotor {
+    /// Angle in cycles.
+    priv angle: f64 = 0.0
+    /// Speed in turns per second.
+    speed: f64 = 0.0
+    priv line: dsp.DelayLine = dsp.DelayLine.new()
+}
+
+/// Moves the speed toward its target over `frames`: speeding up takes
+/// the ramp time, slowing down a little longer.
+priv fn Rotor.ramp(mut rotor: Rotor, settings: RotorSettings, frames: u64) {
+    let ramp = if settings.target > rotor.speed { settings.ramp_frames } else { settings.ramp_frames * BRAKE_RATIO }
+    let coef = 1.0 - (-frames.to_f64() / ramp.max(1.0)).exp()
+    rotor.speed += (settings.target - rotor.speed) * coef
+}
+
+/// Adds both microphones' take of `input` through this rotor.
+priv fn Rotor.run(
+    mut rotor: Rotor,
+    settings: RotorSettings,
+    rotary: RotarySettings,
+    table: SineTable,
+    input: [f64],
+    mut left: [f64],
+    mut right: [f64],
+) {
+    let step = rotor.speed / rotary.rate
+    let angle = rotor.angle
+    for n in 0..input.len() {
+        left[n] += rotor.heard(settings, table, angle.fract())
+        right[n] += rotor.heard(settings, table, (angle + rotary.spread).fract())
+        rotor.line.push(input[n].to_f32())
+        angle = (angle + step).fract()
+    }
+    rotor.angle = angle
+}
+
+/// What a microphone at `angle` hears.
+@inline(always)
+priv fn Rotor.heard(rotor: Rotor, settings: RotorSettings, table: SineTable, angle: f64) -> f64 {
+    let delay = settings.centre + settings.swing * table.at(angle)
+    let gain = 1.0 - settings.am * 0.5 * (1.0 - table.cos(angle))
+    settings.weight * gain * rotor.line.read_frac(delay.to_f32()).to_f64()
+}
+
+/// Two one-pole low-passes in a row.
+@derive(Copy)
+struct TwoPole {
+    priv first: f64 = 0.0
+    priv second: f64 = 0.0
+}
+
+struct ChainState {
+    priv table: SineTable
+    priv scan_line: dsp.DelayLine = dsp.DelayLine.new()
+    priv scan_phase: f64 = 0.0
+    priv dc_in: f64 = 0.0
+    priv dc_out: f64 = 0.0
+    priv tone: TwoPole = TwoPole {}
+    /// The one-pole low-pass that parts the drum from the horn.
+    priv split: f64 = 0.0
+    horn: Rotor = Rotor {}
+    drum: Rotor = Rotor {}
+}
+
+fn ChainState.new() -> ChainState { ChainState { table: .new() } }
+
+/// Allocates the delay lines for `rate`.
+fn ChainState.prepare(mut state: ChainState, rate: f64) {
+    state.scan_line.allocate(dsp.ms_to_frames(SCAN_CENTRE_MS + SCAN_SWING_MS[2], rate) + 4)
+    state.horn.line.allocate(dsp.ms_to_frames(HORN_CENTRE_MS + HORN_SWING_MS, rate) + 4)
+    state.drum.line.allocate(dsp.ms_to_frames(DRUM_CENTRE_MS + DRUM_SWING_MS, rate) + 4)
+}
+
+/// Clears the signal state and sets the rotors to their speeds in
+/// `params`, without a ramp. Their angles stay.
+fn ChainState.reset(mut state: ChainState, params: [f64]) {
+    state.scan_line.clear()
+    state.horn.line.clear()
+    state.drum.line.clear()
+    state.scan_phase = 0.0
+    state.dc_in = 0.0
+    state.dc_out = 0.0
+    state.tone = TwoPole {}
+    state.split = 0.0
+    let (horn, drum) = rotor_speeds(params)
+    state.horn.speed = horn
+    state.drum.speed = drum
+}
+
+/// Moves both rotors' speeds on, and turns the mono bank `signal`, which it
+/// writes over, into both sides, at most `MIX_FRAMES` frames.
+fn ChainState.run(mut state: ChainState, chain: Chain, mut signal: [f64], mut left: [f64], mut right: [f64]) {
+    state.horn.ramp(chain.rotary.horn, signal.len())
+    state.drum.ramp(chain.rotary.drum, signal.len())
+    if chain.scanner > 0 { state.scan(chain, mut signal) }
+    if chain.drive_mix > 0.0 { state.preamp(chain, mut signal) }
+    state.tone.run(chain.tone, mut signal)
+    if !chain.rotary.on {
+        for n in 0..signal.len() {
+            left[n] = signal[n]
+            right[n] = signal[n]
+        }
+        return
+    }
+    let (low, high): ([f64; 32], [f64; 32]) = ([0.0; 32], [0.0; 32])
+    let count = std.num.min(signal.len(), MIX_FRAMES)
+    let split = state.split
+    for n in 0..count {
+        split += (signal[n] - split) * chain.rotary.crossover
+        low[n] = split
+        high[n] = signal[n] - split
+        split = flushed(split)
+        left[n] = 0.0
+        right[n] = 0.0
+    }
+    state.split = split
+    state.horn.run(chain.rotary.horn, chain.rotary, state.table, high[..count], mut left, mut right)
+    state.drum.run(chain.rotary.drum, chain.rotary, state.table, low[..count], mut left, mut right)
+}
+
+/// The vibrato, or the chorus that keeps half of the dry signal.
+priv fn ChainState.scan(mut state: ChainState, chain: Chain, mut signal: [f64]) {
+    let chorus = chain.scanner >= FIRST_CHORUS
+    let phase = state.scan_phase
+    for n in 0..signal.len() {
+        let delay = chain.scan_centre + chain.scan_swing * state.table.at(phase)
+        let wet = state.scan_line.read_frac(delay.to_f32()).to_f64()
+        state.scan_line.push(signal[n].to_f32())
+        phase = (phase + chain.scan_step).fract()
+        signal[n] = if chorus { 0.5 * (signal[n] + wet) } else { wet }
+    }
+    state.scan_phase = phase
+}
+
+/// The tube curve, blended in with Drive, and a DC blocker for its offset.
+priv fn ChainState.preamp(mut state: ChainState, chain: Chain, mut signal: [f64]) {
+    for n in 0..signal.len() {
+        let curved = kit.fast_tanh(signal[n] * chain.drive + DRIVE_BIAS)
+        let driven = (curved - chain.drive_rest) * chain.drive_norm
+        signal[n] += (driven - signal[n]) * chain.drive_mix
+    }
+    let (before, blocked) = (state.dc_in, state.dc_out)
+    for n in 0..signal.len() {
+        let mixed = signal[n]
+        let out = mixed - before + chain.dc * blocked
+        before = mixed
+        signal[n] = out
+        blocked = flushed(out)
+    }
+    state.dc_in = before
+    state.dc_out = blocked
+}
+
+priv fn TwoPole.run(mut filter: TwoPole, coefficient: f64, mut signal: [f64]) {
+    let (first, second) = (filter.first, filter.second)
+    for n in 0..signal.len() {
+        first += (signal[n] - first) * coefficient
+        second += (first - second) * coefficient
+        signal[n] = second
+        first = flushed(first)
+        second = flushed(second)
+    }
+    filter.first = first
+    filter.second = second
+}
+
+@inline(always)
+priv fn flushed(value: f64) -> f64 { if value.abs() < FLUSH { 0.0 } else { value } }
