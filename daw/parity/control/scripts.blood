@@ -1,0 +1,159 @@
+/// Random scripts of commands on real projects: every answer, the project after each command and the
+/// project after its undo.
+namespace parity.control
+
+/// Differences that are printed in full.
+const SCRIPTS_SHOWN: u64 = 12
+
+/// The largest relative distance of two values that differ in their last bits.
+const LAST_BITS: f64 = 1e-15
+
+/// FNV-1a over 64 bits.
+const DIGEST_START: u64 = 0xcbf2_9ce4_8422_2325
+const DIGEST_FACTOR: u64 = 0x0000_0100_0000_01b3
+
+/// Commands on one project, each from the state the last one left.
+@derive(serde.Json)
+struct Script {
+    start: str
+    /// All commands run as one batch.
+    batch: bool
+    steps: Vec<Step>
+}
+
+/// Commands that run together, one unless the script is a batch, and what Rust did.
+@derive(serde.Json)
+struct Step {
+    commands: Vec<str>
+    /// The response, or the code and message of the error.
+    answer: str
+    /// Digest of the project afterwards, or empty when nothing changed.
+    after: str
+    /// Label of the undo step and digest of the project after it.
+    undone: str
+    /// Every parameter value after a randomize. Logarithmic knobs go through `pow`, whose last bit
+    /// depends on the maths library.
+    values: Vec<f64>
+}
+
+/// What the Blood code did for a step.
+struct Outcome {
+    answer: str
+    after: str = ""
+    undone: str = ""
+}
+
+fn check_scripts(folder: str) -> u64
+    needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, serde.Error } {
+    let scripts_folder = std.path.join(folder, "scripts")
+    let lines = std.text.lines(std.sys.Fs.read_text(std.path.join(scripts_folder, "scripts.jsonl"))?)
+    let root = std.sys.Fs.read_text(std.path.join(scripts_folder, "packs"))?
+    let packs: Option<str> = if root.is_empty() { .None } else { .Some(root) }
+    let starts: Map<str, core.Project> = Map.new()
+    let (wrong, commands, refused, last_bit) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..lines.len() {
+        let script: Script = serde.decode(std.bytes.of_str(lines[i]))?
+        if !starts.contains(script.start) {
+            let read: core.Project = serde.decode(
+                std.sys.Fs.read(std.path.join(scripts_folder, "${script.start}.json"))?,
+            )?
+            starts.insert(script.start.clone(), read)
+        }
+        let model = starts.get(script.start) ?? continue
+        for step in script.steps {
+            commands += step.commands.len()
+            if step.answer.starts_with("\"") { refused += 1 }
+            let before = model.id_counter()
+            let expected = in_our_words(step.answer)
+            let got = outcome(mut model, script.batch, step.commands, packs)
+            // Refused commands leave no trace, not even in the ids.
+            let traced = step.answer.starts_with("\"") && model.id_counter() != before
+            if got.answer == expected && got.after == step.after && got.undone == step.undone && !traced { continue }
+            if got.answer == expected && got.undone == step.undone && are_close(model, step.values) {
+                last_bit += 1
+                break
+            }
+            wrong += 1
+            if wrong <= SCRIPTS_SHOWN { say(difference("script $i (${script.start})", step, got))? }
+            // What follows starts from another project than in Rust.
+            break
+        }
+    }
+    say("  $last_bit randomized a value that differs in the last bit of pow")?
+    say("scripts: ${lines.len()} with $commands commands, $refused steps refused by Rust, $wrong scripts differ")?
+    wrong
+}
+
+/// What Rust says of a file that is no sound at all. The words come from its decoder library, so the
+/// Blood code has its own.
+const RUST_NO_SOUND: str = "unsupported feature: core (probe): no suitable format reader found"
+const NO_SOUND: str = "the file holds no decodable audio"
+
+priv fn in_our_words(answer: str) -> str {
+    answer.replace("could not decode the file: $RUST_NO_SOUND", NO_SOUND).replace(RUST_NO_SOUND, NO_SOUND)
+}
+
+/// Runs the commands of one step and describes the result as Rust did.
+priv fn outcome(mut model: core.Project, batch: bool, texts: [str], packs: Option<str>) -> Outcome
+    needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let commands: Vec<control.Command> = []
+    for text in texts {
+        let command: control.Command = serde.decode(std.bytes.of_str(text)) catch {
+            error => return Outcome { answer: "not read: $error" }
+        }
+        commands.push(command)
+    }
+    let files = control.apply.Files.new(packs.clone())
+    let done: Result<control.apply.Applied, control.ControlError> = if batch {
+        try control.apply.apply_batch(mut model, .Some("Script"), commands, files)
+    } else {
+        try control.apply.apply(mut model, commands[0], files)
+    }
+    match done {
+        .Err(error) => {
+            let sent = error.on_wire()
+            Outcome { answer: "${serde.json_text(sent.code)} ${sent.message}" }
+        },
+        .Ok(applied) => {
+            let answer = serde.json_text(applied.response)
+            let .Some(undo) = applied.undo else { return Outcome { answer } }
+            let undone = model.clone()
+            let restored = core.apply(mut undone, undo.inverse.clone()) catch {
+                error => return Outcome { answer, after: model_digest(model), undone: "undo failed: $error" }
+            }
+            let _ = restored
+            Outcome { answer, after: model_digest(model), undone: "${undo.label.raw} ${model_digest(undone)}" }
+        },
+    }
+}
+
+/// Whether every parameter is what Rust has, give or take the last bits. `values` is empty unless the
+/// step randomized.
+priv fn are_close(model: core.Project, values: [f64]) -> bool {
+    let at = 0u64
+    for key in model.processors() {
+        let .Some(config) = model.processor(key) else { return false }
+        for param in config.state.params {
+            if at >= values.len() || (param.value - values[at]).abs() > values[at].abs() * LAST_BITS { return false }
+            at += 1
+        }
+    }
+    at > 0 && at == values.len()
+}
+
+priv fn difference(place: str, step: Step, got: Outcome) -> str {
+    let text = "$place DIFFERS"
+    for command in step.commands { text = "$text\n  $command" }
+    if got.answer != step.answer { return "$text\n  Rust:  ${step.answer}\n  Blood: ${got.answer}" }
+    if got.after != step.after { return "$text\n  the project afterwards differs" }
+    if got.undone != step.undone { return "$text\n  the undo differs, Rust: ${step.undone}, Blood: ${got.undone}" }
+    "$text\n  a refused command changed the id counter"
+}
+
+/// FNV-1a over the project as it is saved, in hexadecimal.
+priv fn model_digest(model: core.Project) -> str {
+    let hash = DIGEST_START
+    for byte in serde.encode(model) { hash = (hash ^ byte.to_u64()).wrapping_mul(DIGEST_FACTOR) }
+    std.text.fmt_hex_u64(hash, 16)
+}
