@@ -1,0 +1,167 @@
+/// Memory two processes share, and a word in it that one side waits on while the other raises it.
+namespace native
+
+@repr(C) @derive(Copy)
+priv struct Timebase { numer: u32, denom: u32 }
+
+@repr(C) @derive(Copy)
+priv struct TimeConstraint { period: u32, computation: u32, constraint: u32, preemptible: i32 }
+
+@repr(C) @derive(Copy)
+priv struct TimeSpec { seconds: i64, nanos: i64 }
+
+pub shareable extern service Kernel {
+    /// Variadic in C. Apple silicon passes variadic arguments on the stack, so `...` matters.
+    priv fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "shm_open"
+    priv fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+    priv fn ftruncate(fd: i32, bytes: i64) -> i32 = "ftruncate"
+    priv fn mmap(at: u64, bytes: std.ffi.CSize, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    priv fn munmap(at: u64, bytes: std.ffi.CSize) -> i32 = "munmap"
+    priv fn mlock(at: u64, bytes: std.ffi.CSize) -> i32 = "mlock"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn wait(kind: u32, word: u64, seen: u64, timeout_us: u32) -> i32 = "__ulock_wait"
+    priv fn wake(kind: u32, word: u64, value: u64) -> i32 = "__ulock_wake"
+    priv fn sleep(time: TimeSpec, left: u64) -> i32 = "nanosleep"
+    priv fn timebase(mut base: Timebase) -> i32 = "mach_timebase_info"
+    priv fn mach_thread(thread: u64) -> u32 = "pthread_mach_thread_np"
+    priv fn thread_policy(thread: u32, flavor: i32, policy: TimeConstraint, count: u32) -> i32 = "thread_policy_set"
+    priv fn own_path(@ptr mut path: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath"
+    priv fn parent() -> i32 = "getppid"
+}
+
+const O_RDWR: i32 = 2
+const O_CREAT_EXCL: i32 = 0xA00
+const OWNER_ONLY: u32 = 0o600
+const READ_WRITE: i32 = 3
+const MAP_SHARED: i32 = 1
+const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Compare a 32-bit word in memory processes share, and answer errors instead of setting `errno`.
+const COMPARE_SHARED: u32 = 3 | 0x0100_0000
+const TIME_CONSTRAINT_POLICY: i32 = 2
+/// Looks at the word between two looks at the clock.
+const SPINS: u64 = 64
+const NANOS: u64 = 1_000_000_000
+
+/// A mapping both processes write. The name goes away with `unlink`, the memory with `close`.
+pub linear struct Shared { priv at: u64, priv bytes: u64 }
+
+/// Creates zeroed memory only this user can open.
+pub fn Shared.create(name: str, bytes: u64) -> Shared needs { Libc, Kernel } fails { HostError } {
+    let fd = open_memory(name, O_RDWR | O_CREAT_EXCL)
+    if fd < 0 { fail HostError { reason: "could not create shared memory" } }
+    let sized = Kernel.ftruncate(fd, bytes.to_i64()) == 0
+    map(fd, bytes, sized)?
+}
+
+pub fn Shared.open(name: str, bytes: u64) -> Shared needs { Libc, Kernel } fails { HostError } {
+    let fd = open_memory(name, O_RDWR)
+    map(fd, bytes, fd >= 0)?
+}
+
+pub fn unlink(name: str) needs { Kernel } {
+    provide { std.mem.Arena } { let _ = Kernel.shm_unlink(std.ffi.CStr.from_str(name) ?? c"") }
+}
+
+fn open_memory(name: str, flags: i32) -> i32 needs { Kernel } {
+    provide { std.mem.Arena } { Kernel.shm_open(std.ffi.CStr.from_str(name) ?? c"", flags, OWNER_ONLY) }
+}
+
+fn map(fd: i32, bytes: u64, usable: bool) -> Shared needs { Kernel } fails { HostError } {
+    let size = std.ffi.CSize.from_u64(bytes)
+    let at = if usable { Kernel.mmap(0, size, READ_WRITE, MAP_SHARED, fd, 0) } else { MAP_FAILED }
+    if fd >= 0 { let _ = Kernel.close(fd) }
+    if at == MAP_FAILED { fail HostError { reason: "could not map shared memory" } }
+    // Best effort: a page fault on an audio thread is a late block.
+    let _ = Kernel.mlock(at, size)
+    Shared { at, bytes }
+}
+
+pub fn Shared.at(s: Shared) -> u64 { s.at }
+
+pub fn Shared.close(move s: Shared) needs { Kernel } {
+    let Shared { at, bytes } = move s
+    let _ = Kernel.munmap(at, std.ffi.CSize.from_u64(bytes))
+}
+
+/// A signal is two words: a number that only grows, and whether the other side sleeps on it.
+pub const SIGNAL_BYTES: u64 = 8
+
+/// Raises the signal at `at` and wakes the other side if it sleeps.
+pub fn raise(at: u64) needs { Libc, Kernel } {
+    let _ = add(at, 1)
+    // Adding nothing is a sequentially consistent load. With a plain acquire load the waiter could go to
+    // sleep on the old number while this reads the old flag.
+    if add(at + 4, 0) != 0 { let _ = Kernel.wake(COMPARE_SHARED, at, 0) }
+}
+
+/// Waits until the signal at `at` is not `seen`. Spins for `spin_ns`, then sleeps, up to `timeout_ns`
+/// in all. Answers whether it changed.
+pub fn await_change(at: u64, seen: u32, spin_ns: u64, timeout_ns: u64) -> bool needs { Libc, Kernel } {
+    let started = std.perf.now_ns()
+    while true {
+        for _ in 0..SPINS { if load(at) != seen { return true } }
+        let spent = std.perf.now_ns() - started
+        if spent >= timeout_ns { return false }
+        if spent < spin_ns { continue }
+        let _ = swap(at + 4, 1)
+        // The kernel compares the number again, so a raise before this line is not missed. Zero would
+        // wait forever.
+        let _ = Kernel.wait(COMPARE_SHARED, at, seen.to_u64(), std.num.max((timeout_ns - spent) / 1000, 1).to_u32())
+        let _ = swap(at + 4, 0)
+    }
+    false
+}
+
+/// Sleeps until `std.perf.now_ns()` is at least `due`, as a device would wait for its next block.
+pub fn sleep_until(due: u64) needs { Kernel } {
+    let now = std.perf.now_ns()
+    if now < due { let _ = Kernel.sleep(TimeSpec { seconds: ((due - now) / NANOS).to_i64(), nanos: ((due - now) % NANOS).to_i64() }, 0) }
+}
+
+/// Asks for the scheduling an audio device gives its thread, for one block every `period_ns`.
+pub fn request_realtime(period_ns: u64) -> bool needs { Libc, Kernel } {
+    let base = Timebase { numer: 0, denom: 0 }
+    if Kernel.timebase(mut base) != 0 || base.numer == 0 { return false }
+    let ticks = (period_ns * base.denom.to_u64() / base.numer.to_u64()).to_u32()
+    let policy = TimeConstraint { period: ticks, computation: ticks / 2, constraint: ticks, preemptible: 1 }
+    let count = (std.mem.size_of<TimeConstraint>() / 4).to_u32()
+    Kernel.thread_policy(Kernel.mach_thread(thread()), TIME_CONSTRAINT_POLICY, policy, count) == 0
+}
+
+/// The file this process runs. `std` has no call for it.
+pub fn executable_path() -> str needs { Kernel } {
+    let path: [u8; 1024] = [0; 1024]
+    let size: u32 = 1024
+    if Kernel.own_path(mut path, mut size) == 0 { text_in(path) } else { "" }
+}
+
+pub fn parent_id() -> i32 needs { Kernel } { Kernel.parent() }
+
+test "a raised signal ends the wait and a quiet one times out" {
+    provide { std.Unsafe } {
+        provide { Libc, Kernel } {
+            let pool = Pool.new()
+            let signal = pool.zeroed(SIGNAL_BYTES)
+            assert !await_change(signal, 0, 0, 2_000_000)
+            raise(signal)
+            assert await_change(signal, 0, 0, 2_000_000)
+            assert load(signal) == 1 && load(signal + 4) == 0
+            pool.free()
+        }
+    }
+}
+
+test "two mappings of one name share memory" {
+    provide { std.Unsafe } {
+        provide { Libc, Kernel } {
+            let name = "/plughost-test-${std.perf.now_ns()}"
+            let one = Shared.create(name, 4096)?
+            defer one.close()
+            defer unlink(name)
+            let two = Shared.open(name, 4096)?
+            defer two.close()
+            store(one.at(), 7)
+            assert load(two.at()) == 7
+        }
+    }
+}
