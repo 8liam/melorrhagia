@@ -1,0 +1,228 @@
+/// The rotary speaker processor.
+///
+/// The input is summed to mono and driven through the preamp, then split: the drum turns the lows
+/// and the horn the highs. Each rotor swings a delay for the Doppler shift and dips in level as it
+/// faces away, heard by two mics apart by the spread. The horn's highs dull with distance. The dry
+/// signal waits for the rotors' centre delay, which is the latency.
+namespace plugin.rotary
+
+/// The rotary as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Rotary> { kit.EffectProcessor.metered(Rotary.new()) }
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.ROTARY_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        .toggle(FAST, FAST_NAME, false),
+        kit.hz_param(HORN_SLOW, HORN_SLOW_NAME, SLOW_RANGE, HORN_SLOW_DEFAULT),
+        kit.hz_param(HORN_FAST, HORN_FAST_NAME, FAST_RANGE, HORN_FAST_DEFAULT),
+        kit.ms_param(HORN_RAMP, HORN_RAMP_NAME, RAMP_RANGE, HORN_RAMP_DEFAULT),
+        kit.hz_param(DRUM_SLOW, DRUM_SLOW_NAME, SLOW_RANGE, DRUM_SLOW_DEFAULT),
+        kit.hz_param(DRUM_FAST, DRUM_FAST_NAME, FAST_RANGE, DRUM_FAST_DEFAULT),
+        kit.ms_param(DRUM_RAMP, DRUM_RAMP_NAME, RAMP_RANGE, DRUM_RAMP_DEFAULT),
+        kit.hz_param(CROSSOVER, CROSSOVER_NAME, CROSSOVER_RANGE, CROSSOVER_DEFAULT),
+        kit.percent_param(BALANCE, BALANCE_NAME, BALANCE_RANGE, BALANCE_DEFAULT),
+        kit.percent_param(DOPPLER, DOPPLER_NAME, DOPPLER_RANGE, DOPPLER_DEFAULT),
+        kit.percent_param(AMPLITUDE, AMPLITUDE_NAME, AMPLITUDE_RANGE, AMPLITUDE_DEFAULT),
+        kit.percent_param(DISTANCE, DISTANCE_NAME, DISTANCE_RANGE, DISTANCE_DEFAULT),
+        kit.percent_param(SPREAD, SPREAD_NAME, SPREAD_RANGE, SPREAD_DEFAULT),
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+    ]
+}
+
+/// The preamp: `input` through a tanh driven by `drive_db`. Zero drive is
+/// a clean pass, so the default leaves the signal untouched.
+@inline(always)
+priv fn preamp(input: f32, drive_db: f32) -> f32 {
+    if drive_db <= 0.0 { input } else { dsp.tanh_near(input * dsp.db_to_lin(drive_db)) }
+}
+
+/// Horn and drum weights for `balance` (0 drum only, 1 horn only): both
+/// at full in the middle.
+fn weights(balance: f64) -> (f64, f64) {
+    let held = balance.clamp(0.0, 1.0)
+    ((2.0 * held).min(1.0), (2.0 * (1.0 - held)).min(1.0))
+}
+
+pub struct Rotary {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv fast: bool = false
+    priv horn_speeds: Speeds = Speeds { slow: HORN_SLOW_DEFAULT, fast: HORN_FAST_DEFAULT, ramp_ms: HORN_RAMP_DEFAULT }
+    priv drum_speeds: Speeds = Speeds { slow: DRUM_SLOW_DEFAULT, fast: DRUM_FAST_DEFAULT, ramp_ms: DRUM_RAMP_DEFAULT }
+    priv crossover: f64 = CROSSOVER_DEFAULT
+    priv balance: f64 = BALANCE_DEFAULT
+    priv doppler: f64 = DOPPLER_DEFAULT
+    priv amplitude: f64 = AMPLITUDE_DEFAULT
+    priv distance: f64 = DISTANCE_DEFAULT
+    priv spread: f64 = SPREAD_DEFAULT
+    priv drive: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    /// Centre delay in frames.
+    priv centre: u64 = 0
+    /// The crossover: the drum's low-pass and the horn's high-pass, each twice.
+    priv low: dsp.BiquadPair
+    priv high: dsp.BiquadPair
+    /// The horn's high-cut, per mic.
+    priv cut_left: dsp.Biquad
+    priv cut_right: dsp.Biquad
+    priv horn: Rotor
+    priv drum: Rotor
+    priv dry_left: dsp.DelayLine
+    priv dry_right: dsp.DelayLine
+}
+
+fn Rotary.new() -> Rotary {
+    let rotary = Rotary {
+        drive: .new(DRIVE_DEFAULT.to_f32()),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+        low: .new(),
+        high: .new(),
+        cut_left: .new(),
+        cut_right: .new(),
+        horn: .new(),
+        drum: .new(),
+        dry_left: .new(),
+        dry_right: .new(),
+    }
+    rotary.update()
+    rotary
+}
+
+priv fn Rotary.update(mut e: Rotary) {
+    e.low.set(dsp.Coeffs.low_pass(e.crossover, dsp.BUTTERWORTH_Q, e.rate))
+    e.high.set(dsp.Coeffs.high_pass(e.crossover, dsp.BUTTERWORTH_Q, e.rate))
+    let cut_hz = HORN_CLOSE_HZ + (HORN_FAR_HZ - HORN_CLOSE_HZ) * e.distance
+    let cut = dsp.Coeffs.low_pass(cut_hz, dsp.BUTTERWORTH_Q, e.rate)
+    e.cut_left.set(cut)
+    e.cut_right.set(cut)
+    e.horn.set(e.horn_speeds, e.rate)
+    e.drum.set(e.drum_speeds, e.rate)
+    e.centre = dsp.ms_to_frames(CENTRE_MS, e.rate)
+}
+
+/// What the mics take of a rotor at the current settings, from its swing in ms, its dip in level
+/// and its weight.
+priv fn Rotary.take(e: Rotary, swing_ms: f64, dip: f64, weight: f64) -> Take {
+    let frames_per_ms = e.rate / dsp.MS_PER_SECOND
+    let near = 1.0 - DISTANCE_AM_LOSS * e.distance
+    Take {
+        swing: e.doppler * swing_ms * frames_per_ms,
+        am: e.amplitude * dip * near,
+        weight,
+        spread: e.spread * SPREAD_TURN,
+    }
+}
+
+impl kit.Effect for Rotary {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.drive.set_rate(sample_rate)
+        e.drive.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        let longest = dsp.ms_to_frames(CENTRE_MS + HORN_SWING_MS.max(DRUM_SWING_MS), sample_rate) + 4
+        e.dry_left.allocate(longest)
+        e.dry_right.allocate(longest)
+        e.horn.line.allocate(longest)
+        e.drum.line.allocate(longest)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    /// Both rotors start at their current target speed, without a glide.
+    fn reset(mut e: Self) {
+        e.dry_left.clear()
+        e.dry_right.clear()
+        e.horn.line.clear()
+        e.drum.line.clear()
+        e.low.reset()
+        e.high.reset()
+        e.cut_left.reset()
+        e.cut_right.reset()
+        e.horn.angle = 0.0
+        e.drum.angle = 0.0
+        e.horn.speed = e.horn_speeds.target(e.fast)
+        e.drum.speed = e.drum_speeds.target(e.fast)
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            FAST => e.fast = kit.is_on(value),
+            HORN_SLOW => e.horn_speeds.slow = kit.within(value, SLOW_RANGE),
+            HORN_FAST => e.horn_speeds.fast = kit.within(value, FAST_RANGE),
+            HORN_RAMP => e.horn_speeds.ramp_ms = kit.within(value, RAMP_RANGE),
+            DRUM_SLOW => e.drum_speeds.slow = kit.within(value, SLOW_RANGE),
+            DRUM_FAST => e.drum_speeds.fast = kit.within(value, FAST_RANGE),
+            DRUM_RAMP => e.drum_speeds.ramp_ms = kit.within(value, RAMP_RANGE),
+            CROSSOVER => e.crossover = kit.within(value, CROSSOVER_RANGE),
+            BALANCE => e.balance = kit.within(value, BALANCE_RANGE),
+            DOPPLER => e.doppler = kit.within(value, DOPPLER_RANGE),
+            AMPLITUDE => e.amplitude = kit.within(value, AMPLITUDE_RANGE),
+            DISTANCE => e.distance = kit.within(value, DISTANCE_RANGE),
+            SPREAD => e.spread = kit.within(value, SPREAD_RANGE),
+            DRIVE => e.drive.set(kit.within(value, DRIVE_RANGE).to_f32()),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (horn_weight, drum_weight) = weights(e.balance)
+        let horn_take = e.take(HORN_SWING_MS, HORN_AM, horn_weight)
+        let drum_take = e.take(DRUM_SWING_MS, DRUM_AM, drum_weight)
+        let horn_target = e.horn_speeds.target(e.fast)
+        let drum_target = e.drum_speeds.target(e.fast)
+        let (centre, rate, latency) = (e.centre.to_f64(), e.rate, e.centre)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let (low, high): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+        let (horn_left, horn_right): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+        let (drum_left, drum_right): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+        let start = 0
+        while start < block.frames {
+            let end = std.num.min(start + STAGE, block.frames)
+            let count = end - start
+            for n in 0..count {
+                low[n] = preamp(0.5 * (in_left[start + n] + in_right[start + n]), e.drive.peek(start + n))
+            }
+            for n in 0..count {
+                let mono = low[n]
+                // A ringing tail crosses zero, where a sample can land in the
+                // subnormal range: flush what enters the rotors and the output.
+                low[n] = dsp.flush_denormal(e.low.process(mono))
+                high[n] = dsp.flush_denormal(e.high.process(mono))
+            }
+            e.horn.render(horn_take, horn_target, centre, rate, high[..count], mut horn_left, mut horn_right)
+            e.drum.render(drum_take, drum_target, centre, rate, low[..count], mut drum_left, mut drum_right)
+            for n in 0..count {
+                let frame = start + n
+                let mix = e.mix.peek(frame)
+                let output = e.output.peek(frame)
+                let wet_left = e.cut_left.process(horn_left[n]) + drum_left[n]
+                let wet_right = e.cut_right.process(horn_right[n]) + drum_right[n]
+                let dry_left = e.dry_left.delayed(in_left[frame], latency)
+                let dry_right = e.dry_right.delayed(in_right[frame], latency)
+                left[frame] = dsp.flush_denormal((dry_left + (wet_left - dry_left) * mix) * output)
+                right[frame] = dsp.flush_denormal((dry_right + (wet_right - dry_right) * mix) * output)
+            }
+            start = end
+        }
+        e.drive.advance(block.frames)
+        e.mix.advance(block.frames)
+        e.output.advance(block.frames)
+        e.low.flush(FILTER_FLOOR)
+        e.high.flush(FILTER_FLOOR)
+        e.cut_left.flush(FILTER_FLOOR)
+        e.cut_right.flush(FILTER_FLOOR)
+    }
+
+    fn latency(e: Self) -> u32 { e.centre.to_u32() }
+}
