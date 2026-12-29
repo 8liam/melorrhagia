@@ -1,0 +1,197 @@
+/// What the controls of a page do.
+namespace param_editor
+
+/// Handles a message. The project hears the end of a gesture and the engine every step of it.
+pub fn ParamEditor.on(
+    mut e: ParamEditor, msg: Msg, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) {
+    match msg {
+        .Touch(event) => {
+            touch.hear(event, mut cmds, sent)
+            e.heard(event, mut s, mut touch)
+        }
+        .Choose { inner, param, value } => e.set(mut s, inner, param.to_u64(), value),
+        .Automate { param } => {
+            let target = core.AutomationTarget.Processor { owner: e.key, param: e.own.params[param.to_u64()].id }
+            let _ = s.create_automation_clip(target)
+        }
+        .Link { param } => {
+            let target = core.AutomationTarget.Processor { owner: e.key, param: e.own.params[param.to_u64()].id }
+            e.asks.push(.Link(.Value(target)))
+        }
+        .Macro { .. } => {}
+    }
+    e.follow(s)
+}
+
+priv fn ParamEditor.heard(mut e: ParamEditor, event: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch) {
+    if event.act is .Menu { return }
+    if event.id.family >= BAR {
+        e.bar_heard(event, mut s, mut touch)
+        return
+    }
+    let (family, inner) = family_of(event.id)
+    let at = event.id.index.to_u64()
+    match family {
+        KNOB | SLIDER => e.turned(event, inner, at, mut s, mut touch),
+        DIGITS => e.stepped(touch.steps(event), inner, at, mut s),
+        CHOICE => if touch.press(event) { touch.drop_down(bloodkit.Event { part: DROPPED, ..event }) },
+        SWITCH | ENABLE => if touch.press(event) {
+            let on = e.subject(inner).is_on(at)
+            e.set(mut s, inner, at, if on { 0.0 } else { 1.0 })
+        },
+        PICTURE => e.pictured(event, at, mut s, mut touch),
+        TAB => if touch.press(event) { e.show_tab(at) },
+        _ => {}
+    }
+}
+
+/// Applies an edit, or says in the hint bar why it was refused.
+fn applied(mut s: state.Studio, move edit: core.Edit) {
+    s.apply(edit) catch { why => s.set_hint("$why") }
+}
+
+/// Writes a value into the project.
+fn ParamEditor.set(mut e: ParamEditor, mut s: state.Studio, inner: bool, at: u64, value: f64) {
+    let x = e.subject(inner)
+    applied(mut s, .SetProcessorParam { target: x.key, param: x.params[at].id, value: .Some(value) })
+}
+
+/// Moves the picture and the engine to `value` while a control is dragged. Returns the name and the
+/// value in words.
+fn ParamEditor.preview(mut e: ParamEditor, mut s: state.Studio, inner: bool, at: u64, value: f64) -> str {
+    let (key, id, words) = {
+        let x = e.subject(inner)
+        (x.key, x.params[at].id, "${x.params[at].name} ${x.params[at].format(value)}")
+    }
+    e.drags.set(key, id, value)
+    s.set_processor_param(key, id, value)
+    words
+}
+
+priv fn ParamEditor.turned(
+    mut e: ParamEditor, event: bloodkit.Event, inner: bool, at: u64, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    let (key, id, range) = {
+        let x = e.subject(inner)
+        if at >= x.params.len() { return }
+        (x.key, x.params[at].id, x.range(at))
+    }
+    let turn = touch.turn(event, range)
+    let value = e.subject(inner).params[at].from_normalized(turn.value.to_f64())
+    if turn.changed {
+        let words = e.preview(mut s, inner, at, value)
+        s.set_hint(words)
+        e.dragged()
+    }
+    if turn.committed {
+        e.drags.clear(key, id)
+        e.set(mut s, inner, at, value)
+        e.stale = true
+    }
+}
+
+/// Moves a display by whole steps, or by a hundredth of the range of a value without steps. Each step
+/// is an edit of its own.
+priv fn ParamEditor.stepped(mut e: ParamEditor, steps: i32, inner: bool, at: u64, mut s: state.Studio) {
+    if steps == 0 { return }
+    let x = e.subject(inner)
+    let param = x.params[at]
+    let step = if param.is_discrete() { 1.0 } else { (param.max - param.min) / LCD_CONTINUOUS_STEPS }
+    // Several steps can come before the page is read again, so the project says where it stands.
+    let config = s.project().processor(x.key) ?? return
+    let now = config.state.param(param.id) ?? param.default
+    let next = param.clamp(now + steps.to_f64() * step)
+    if next != now { e.set(mut s, inner, at, next) }
+}
+
+/// Values of the two parameters a point of a curve moves, with the point at `to`.
+fn point_values(x: Subject, moves: [u64; 2], to: [f32; 2]) -> [f64; 2] {
+    [
+        x.params[moves[0]].from_normalized(to[0].to_f64()),
+        x.params[moves[1]].from_normalized(to[1].to_f64()),
+    ]
+}
+
+/// The frequency that crossover `index` of `places` gets when it is dragged to `x`. It stays between
+/// its neighbours.
+fn split_dragged(params: [plugin.ParamDescriptor], places: [f32], index: u64, x: f32) -> Option<f64> {
+    if index >= params.len() { return .None }
+    let low = if index > 0 { places[index - 1] + SPLIT_SPACING } else { 0.0 }
+    let high = if index + 1 < places.len() { places[index + 1] - SPLIT_SPACING } else { 1.0 }
+    // Neighbours set too close by hand leave no room: stay above the lower one.
+    let held = x.min(high).max(low)
+    .Some(params[index].clamp(layout.response_hz(held.to_f64())))
+}
+
+priv fn ParamEditor.pictured(
+    mut e: ParamEditor, event: bloodkit.Event, index: u64, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    if index >= e.board.pictures.len() { return }
+    if e.board.pictures[index].display is .Editable(_) {
+        e.drawn_on(event, index, mut s, mut touch)
+        return
+    }
+    let pull = touch.pulled(event, e.board.pictures[index].handles.view_of()) ?? return
+    let inner = e.board.pictures[index].inner
+    let split = e.board.pictures[index].display is .Crossovers { .. }
+    let moves = e.board.pictures[index].moves[pull.handle]
+    if split {
+        let places = [at[0] for at in e.board.pictures[index].handles]
+        let params = [e.subject(inner).params[own[0]].clone() for own in e.board.pictures[index].moves]
+        let value = split_dragged(params, places, pull.handle, pull.at[0]) ?? return
+        if pull.done {
+            let key = e.subject(inner).key
+            e.drags.clear(key, params[pull.handle].id)
+            e.set(mut s, inner, moves[0], value)
+            e.stale = true
+        } else {
+            let words = e.preview(mut s, inner, moves[0], value)
+            s.set_hint(words)
+            e.dragged()
+        }
+        return
+    }
+    let values = point_values(e.subject(inner), moves, pull.at)
+    if !pull.done {
+        let across = e.preview(mut s, inner, moves[0], values[0])
+        let up = e.preview(mut s, inner, moves[1], values[1])
+        s.set_hint("$across$POINT_TEXT_SEPARATOR$up")
+        e.dragged()
+        return
+    }
+    let edits: Vec<core.Edit> = []
+    for side in 0..2u64 {
+        let key = e.subject(inner).key
+        let id = e.subject(inner).params[moves[side]].id
+        e.drags.clear(key, id)
+        edits.push(.SetProcessorParam { target: key, param: id, value: .Some(values[side]) })
+    }
+    s.apply_all(POINT_MOVE_LABEL, edits) catch { why => s.set_hint("$why") }
+    e.stale = true
+}
+
+/// A click on a curve of breakpoints adds, moves or removes one.
+priv fn ParamEditor.drawn_on(
+    mut e: ParamEditor, event: bloodkit.Event, index: u64, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    let _ = touch.press(event)
+    if !(event.act is .Down { .. }) { return }
+    if event.y > EDITABLE_HEIGHT { return }
+    let .Editable(curve) = e.board.pictures[index].display else { return }
+    let x = (event.x / event.box.w.max(1.0)).clamp(0.0, 1.0)
+    let y = 1.0 - (event.y / EDITABLE_HEIGHT).clamp(0.0, 1.0)
+    let points = e.board.pictures[index].points.clone()
+    let edited = layout.edit_points(points, [x, y], if event.mods.opt { .Remove } else { .Place })
+    if edited == points { return }
+    let own = e.subject(e.board.pictures[index].inner)
+    let values = layout.Values { params: own.params.view_of(), values: own.values.view_of() }
+    let blob = (curve.write)(own.config.state.blob.bytes, values, edited).clone() ?? {
+        s.set_hint(EDITABLE_FULL)
+        return
+    }
+    let config = own.config.clone()
+    config.state.blob.bytes = blob
+    let target = own.key
+    applied(mut s, .SetProcessor { target, config })
+}
