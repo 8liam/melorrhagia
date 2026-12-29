@@ -1,0 +1,255 @@
+/// The Floorline processor.
+///
+/// A 4th-order Linkwitz-Riley split at `Split`. The sub band stays clean,
+/// optionally summed to mono, and is delayed to line up with the upper band.
+/// The upper band runs through a biased shaper at 2x or 4x the rate, a DC
+/// blocker and a tone low-pass, is blended with its clean self by `Mix`, then
+/// widened or narrowed in mid/side. The bands sum back to an allpass of the
+/// input, so with no drive the output keeps every frequency at its level.
+namespace plugin.floorline
+
+/// Floorline as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Floorline> { kit.EffectProcessor.metered(Floorline.new()) }
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.FLOORLINE_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.hz_param(SPLIT, SPLIT_NAME, SPLIT_RANGE, SPLIT_DEFAULT),
+        .toggle(MONO_SUB, MONO_SUB_NAME, true),
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+        .choice(SHAPE, SHAPE_NAME, SHAPE_LABELS, SHAPE_DEFAULT),
+        kit.number_param(BIAS, BIAS_NAME, BIAS_RANGE, BIAS_DEFAULT),
+        kit.hz_param(TONE, TONE_NAME, TONE_RANGE, TONE_DEFAULT),
+        kit.percent_param(WIDTH, WIDTH_NAME, WIDTH_RANGE, WIDTH_DEFAULT),
+        .choice(OVERSAMPLING, OVERSAMPLING_NAME, OVERSAMPLING_LABELS, OVERSAMPLING_DEFAULT),
+        kit.db_param(SUB_LEVEL, SUB_LEVEL_NAME, LEVEL_RANGE, LEVEL_DEFAULT),
+        kit.db_param(HIGH_LEVEL, HIGH_LEVEL_NAME, LEVEL_RANGE, LEVEL_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+    ]
+}
+
+priv fn factor_of(choice: u64) -> dsp.Factor {
+    match choice {
+        0 => .One,
+        1 => .Two,
+        _ => .Four,
+    }
+}
+
+struct Channel {
+    splitter: dynamics.BandSplitter
+    oversampler: dsp.Oversampler
+    sub_delay: dsp.DelayLine
+    clean_delay: dsp.DelayLine
+    dc: dsp.DcBlocker
+    tone: dsp.Biquad
+}
+
+priv fn Channel.new() -> Channel {
+    Channel {
+        splitter: .new(),
+        oversampler: .new(),
+        sub_delay: .new(),
+        clean_delay: .new(),
+        dc: dsp.DcBlocker.default(),
+        tone: .new(),
+    }
+}
+
+priv fn Channel.clear(mut c: Channel) {
+    c.splitter.reset()
+    c.oversampler.reset()
+    c.sub_delay.clear()
+    c.clean_delay.clear()
+    c.dc.reset()
+    c.tone.reset()
+}
+
+/// Frames worked on at a time.
+priv const STAGE: u64 = 32
+
+/// What one block does to a channel.
+@derive(Copy)
+struct Path {
+    factor: dsp.Factor
+    shaper: Shaper
+    /// The tone filter does nothing.
+    open: bool
+}
+
+/// Splits `input` into its delayed sub and its shaped upper band, blended by `mix`.
+priv fn Channel.render(
+    mut c: Channel,
+    path: Path,
+    input: [f32],
+    mix: [f32; 32],
+    mut sub: [f32; 32],
+    mut high: [f32; 32],
+) {
+    let latency = path.factor.latency()
+    let shaper = path.shaper
+    let bands: [f32; 5] = [0.0; 5]
+    for n in 0..input.len() {
+        c.splitter.split(input[n], mut bands)
+        sub[n] = c.sub_delay.delayed(bands[0], latency)
+        high[n] = bands[1]
+    }
+    let (dc, tone) = (c.dc, c.tone)
+    for n in 0..input.len() {
+        let clean = c.clean_delay.delayed(high[n], latency)
+        let shaped = dc.process(c.oversampler.process(path.factor, high[n], { x => shaper.apply(x) }))
+        if !path.open { shaped = tone.process(shaped) }
+        high[n] = clean + (shaped - clean) * mix[n]
+    }
+    c.dc = dc
+    c.tone = tone
+}
+
+pub struct Floorline {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv split: f64 = SPLIT_DEFAULT
+    priv mono_sub: bool = true
+    priv drive_db: f64 = DRIVE_DEFAULT
+    priv kind: u32 = SOFT
+    priv bias: f32
+    priv shaper: Shaper
+    priv tone: f64 = TONE_DEFAULT
+    priv width: f32
+    priv factor: dsp.Factor
+    priv sub_level: f32
+    priv high_level: f32
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    priv left: Channel
+    priv right: Channel
+}
+
+priv fn Floorline.new() -> Floorline {
+    let floorline = Floorline {
+        bias: BIAS_DEFAULT.to_f32(),
+        shaper: .new(SOFT, dsp.db_to_lin(DRIVE_DEFAULT.to_f32()), BIAS_DEFAULT.to_f32()),
+        width: WIDTH_DEFAULT.to_f32(),
+        factor: factor_of(OVERSAMPLING_DEFAULT),
+        sub_level: dsp.db_to_lin(LEVEL_DEFAULT.to_f32()),
+        high_level: dsp.db_to_lin(LEVEL_DEFAULT.to_f32()),
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        left: .new(),
+        right: .new(),
+    }
+    floorline.update_filters()
+    floorline
+}
+
+priv fn Floorline.update_filters(mut e: Floorline) {
+    let splits = [e.split, 0.0, 0.0, 0.0]
+    e.left.splitter.configure(2, splits, e.rate)
+    e.right.splitter.configure(2, splits, e.rate)
+    let tone = dsp.Coeffs.low_pass(e.tone, TONE_Q, e.rate)
+    e.left.tone.set(tone)
+    e.right.tone.set(tone)
+    e.left.dc.set_rate(e.rate)
+    e.right.dc.set_rate(e.rate)
+}
+
+priv fn Floorline.update_shaper(mut e: Floorline) {
+    e.shaper = .new(e.kind, dsp.db_to_lin(e.drive_db.to_f32()), e.bias)
+}
+
+impl kit.Effect for Floorline {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.rate = sample_rate
+        e.left.sub_delay.allocate(DELAY_FRAMES)
+        e.left.clean_delay.allocate(DELAY_FRAMES)
+        e.right.sub_delay.allocate(DELAY_FRAMES)
+        e.right.clean_delay.allocate(DELAY_FRAMES)
+        e.update_filters()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            SPLIT => {
+                e.split = kit.within(value, SPLIT_RANGE)
+                e.update_filters()
+            }
+            MONO_SUB => e.mono_sub = kit.is_on(value),
+            DRIVE => {
+                e.drive_db = kit.within(value, DRIVE_RANGE)
+                e.update_shaper()
+            }
+            SHAPE => {
+                e.kind = kit.choice_of(value, SHAPE_LABELS.len()).to_u32()
+                e.update_shaper()
+            }
+            BIAS => {
+                e.bias = kit.within(value, BIAS_RANGE).to_f32()
+                e.update_shaper()
+            }
+            TONE => {
+                e.tone = kit.within(value, TONE_RANGE)
+                e.update_filters()
+            }
+            WIDTH => e.width = kit.within(value, WIDTH_RANGE).to_f32(),
+            OVERSAMPLING => {
+                let factor = factor_of(kit.choice_of(value, OVERSAMPLING_LABELS.len()))
+                if factor != e.factor {
+                    e.factor = factor
+                    kit.Effect.reset(mut e)
+                }
+            }
+            SUB_LEVEL => e.sub_level = dsp.db_to_lin(kit.within(value, LEVEL_RANGE).to_f32()),
+            HIGH_LEVEL => e.high_level = dsp.db_to_lin(kit.within(value, LEVEL_RANGE).to_f32()),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let path = Path { factor: e.factor, shaper: e.shaper, open: e.tone >= TONE_OPEN }
+        let (width, high_level, sub_level, mono) = (e.width, e.high_level, e.sub_level, e.mono_sub)
+        let mix: [f32; 32] = [0.0; 32]
+        let (sub_left, sub_right): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+        let (high_left, high_right): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+        let start = 0
+        while start < block.frames {
+            let end = std.num.min(start + STAGE, block.frames)
+            for n in start..end { mix[n - start] = e.mix.peek(n) }
+            e.left.render(path, block.input.left[start..end], mix, mut sub_left, mut high_left)
+            e.right.render(path, block.input.right[start..end], mix, mut sub_right, mut high_right)
+            for frame in start..end {
+                let n = frame - start
+                let output = e.output.peek(frame)
+                let (below_left, below_right) = (sub_left[n], sub_right[n])
+                if mono {
+                    below_left = (below_left + below_right) * 0.5
+                    below_right = below_left
+                }
+                let mid = (high_left[n] + high_right[n]) * 0.5
+                let side = (high_left[n] - high_right[n]) * 0.5 * width
+                let gain = output * high_level
+                let sub_gain = output * sub_level
+                left[frame] = dsp.flush_denormal(below_left * sub_gain + (mid + side) * gain)
+                right[frame] = dsp.flush_denormal(below_right * sub_gain + (mid - side) * gain)
+            }
+            start = end
+        }
+        e.output.advance(block.frames)
+        e.mix.advance(block.frames)
+    }
+
+    fn latency(e: Self) -> u32 { e.factor.latency().to_u32() }
+}
