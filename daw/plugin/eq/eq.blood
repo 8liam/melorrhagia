@@ -35,9 +35,8 @@ struct Band {
     settings: BandSettings
     on: bool
     stages: u64 = 1
-    /// `MAX_STAGES` for each channel.
-    left: [dsp.Biquad; 4] = [dsp.Biquad.new(); 4]
-    right: [dsp.Biquad; 4] = [dsp.Biquad.new(); 4]
+    /// `MAX_STAGES` of them.
+    filters: [Stage; 4] = [Stage { left: dsp.Biquad.new(), right: dsp.Biquad.new() }; 4]
 }
 
 priv fn Band.new(spec: BandSpec) -> Band {
@@ -46,8 +45,8 @@ priv fn Band.new(spec: BandSpec) -> Band {
 
 priv fn Band.reset(mut band: Band) {
     for stage in 0..MAX_STAGES {
-        band.left[stage].reset()
-        band.right[stage].reset()
+        band.filters[stage].left.reset()
+        band.filters[stage].right.reset()
     }
 }
 
@@ -60,25 +59,46 @@ priv fn Band.update(mut band: Band, rate: f64) {
     }
     let coeffs = band.settings.coeffs(rate)
     for stage in 0..MAX_STAGES {
-        band.left[stage].set(coeffs[stage])
-        band.right[stage].set(coeffs[stage])
+        band.filters[stage].left.set(coeffs[stage])
+        band.filters[stage].right.set(coeffs[stage])
     }
 }
 
-/// Filters both channels in place, stage by stage: each stage sees the same samples in the same
-/// order as frame by frame. The channels are independent, so side by side they overlap.
-priv fn Band.render(mut band: Band, mut left: [f32], mut right: [f32]) {
-    for stage in 0..band.stages {
-        let (a, b) = (band.left[stage], band.right[stage])
-        for n in 0..left.len() {
-            left[n] = a.process(left[n])
-            right[n] = b.process(right[n])
-        }
-        a.flush(FLUSH)
-        b.flush(FLUSH)
-        band.left[stage] = a
-        band.right[stage] = b
+/// One stage of a band: a filter for each channel.
+@derive(Copy)
+struct Stage {
+    left: dsp.Biquad
+    right: dsp.Biquad
+}
+
+priv fn Stage.flush(mut stage: Stage) {
+    stage.left.flush(FLUSH)
+    stage.right.flush(FLUSH)
+}
+
+/// Filters both channels in place with two stages in series. The second stage works on the frame
+/// the first has finished while the first takes the next, so the four filters overlap.
+priv fn run_two(mut first: Stage, mut second: Stage, mut left: [f32], mut right: [f32]) {
+    let (a, b, c, d) = (first.left, first.right, second.left, second.right)
+    for n in 0..left.len() {
+        left[n] = c.process(a.process(left[n]))
+        right[n] = d.process(b.process(right[n]))
     }
+    first = Stage { left: a, right: b }
+    second = Stage { left: c, right: d }
+    first.flush()
+    second.flush()
+}
+
+/// The same with one stage.
+priv fn run_one(mut stage: Stage, mut left: [f32], mut right: [f32]) {
+    let (a, b) = (stage.left, stage.right)
+    for n in 0..left.len() {
+        left[n] = a.process(left[n])
+        right[n] = b.process(right[n])
+    }
+    stage = Stage { left: a, right: b }
+    stage.flush()
 }
 
 pub struct Equalizer {
@@ -140,15 +160,30 @@ impl kit.Effect for Equalizer {
     fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
         let _ = std.slice.copy_from(mut left, block.input.left)
         let _ = std.slice.copy_from(mut right, block.input.right)
+        // The band and the stage that wait for a second stage to run with.
+        let waiting: Option<(u64, u64)> = .None
         for index in 0..e.bands.len() {
-            if e.bands[index].on { e.bands[index].render(mut left, mut right) }
+            if !e.bands[index].on { continue }
+            for stage in 0..e.bands[index].stages {
+                match waiting {
+                    .None => waiting = .Some((index, stage)),
+                    .Some((band, before)) => {
+                        let first = e.bands[band].filters[before]
+                        let second = e.bands[index].filters[stage]
+                        run_two(mut first, mut second, mut left, mut right)
+                        e.bands[band].filters[before] = first
+                        e.bands[index].filters[stage] = second
+                        waiting = .None
+                    }
+                }
+            }
         }
-        let output = e.output
-        for frame in 0..block.frames {
-            let gain = output.peek(frame)
-            left[frame] *= gain
-            right[frame] *= gain
+        if waiting is .Some((band, stage)) {
+            let last = e.bands[band].filters[stage]
+            run_one(mut last, mut left, mut right)
+            e.bands[band].filters[stage] = last
         }
+        e.output.scale(mut left, mut right)
         e.output.advance(block.frames)
         e.spectrum.push(left, right)
     }
