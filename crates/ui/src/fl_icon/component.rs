@@ -2,7 +2,7 @@
 
 use gpui::{App, IntoElement, RenderOnce, Styled as _, Window, canvas, px};
 
-use super::{config::DEFAULT_SIZE, paint::paint, types::FlGlyph};
+use super::{config::DEFAULT_SIZE, paint::paint_sprite, types::FlGlyph};
 use crate::theme::theme;
 
 impl RenderOnce for FlGlyph {
@@ -11,7 +11,7 @@ impl RenderOnce for FlGlyph {
         let icon = self.icon;
         canvas(
             |_, _, _| (),
-            move |bounds, (), window, _| paint(icon, bounds, color, window),
+            move |bounds, (), window, cx| paint_sprite(icon, bounds, color, window, cx),
         )
         .size(self.size.unwrap_or(px(DEFAULT_SIZE)))
         .flex_shrink_0()

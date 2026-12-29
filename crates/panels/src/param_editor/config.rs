@@ -127,11 +127,10 @@ pub(super) const POINT_HANDLES_ID: &str = "param-points";
 pub(super) const POINT_MOVE_LABEL: &str = "Move curve point";
 /// Between the two values a dragged point's hint names.
 pub(super) const POINT_TEXT_SEPARATOR: &str = ", ";
-pub(super) const REMOVED: &str = "This instrument or effect was removed.";
-pub(super) const LOADING: &str = "Loading parameters...";
+pub(super) const REMOVED: &str = "This instrument or effect was removed. Only a stain is left.";
+pub(super) const LOADING: &str = "Parameters seeping in...";
 pub(super) const NO_PARAMS: &str = "This plugin has no parameters.";
-pub(super) const NOT_INSTALLED: &str =
-    "This plugin is not installed. Its settings stay in the project and load again once it is.";
+pub(super) const NOT_INSTALLED: &str = "This plugin is not installed. Its settings have dried into the project and load again once it is.";
 pub(super) const PLUGIN_WINDOW_TOOLTIP: &str = "Plugin editor";
 pub(super) const PRESET_MENU: &str = "preset-menu";
 pub(super) const PRESET_MENU_WIDTH: f32 = 168.0;
@@ -348,7 +347,7 @@ pub(super) const CHIP_ALL: &str = "All";
 pub(super) const CHIP_FAVOURITES: &str = "Favourites";
 pub(super) const CHIP_FACTORY: &str = "Factory";
 pub(super) const CHIP_USER: &str = "User";
-pub(super) const NO_MATCHES: &str = "No presets match";
+pub(super) const NO_MATCHES: &str = "No presets match. Not a drop.";
 pub(super) const STAR_TOOLTIP: &str = "Favourite";
 pub(super) const RENAME_TOOLTIP: &str = "Rename";
 pub(super) const DELETE_TOOLTIP: &str = "Delete";

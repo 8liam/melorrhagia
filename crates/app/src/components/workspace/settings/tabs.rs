@@ -289,7 +289,12 @@ fn info(fields: &Fields) -> impl IntoElement {
 
 fn about() -> impl IntoElement {
     column()
-        .child(div().text_lg().child(crate::config::APP_TITLE))
+        .child(
+            div()
+                .text_3xl()
+                .font_family(studio_ui::GUSH)
+                .child(crate::config::APP_TITLE),
+        )
         .child(format!("{VERSION_PREFIX}{VERSION}"))
 }
 

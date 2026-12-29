@@ -67,6 +67,7 @@ impl Render for DemoView {
         div()
             .relative()
             .size_full()
+            .font_family(studio_ui::HAND)
             .flex()
             .flex_col()
             .bg(colors.background)

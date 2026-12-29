@@ -15,4 +15,4 @@ pub(super) const OPEN_PLUGIN_ENV: &str = "MELORRHAGIA_OPEN_PLUGIN";
 /// Name of a channel the launch hook adds.
 pub(super) const OPEN_PLUGIN_CHANNEL: &str = "Plugin";
 /// Hint when a sandboxed plugin crashes.
-pub(super) const CRASH_HINT: &str = "A plugin crashed. Its slot has a reload button.";
+pub(super) const CRASH_HINT: &str = "A plugin crashed and dried up. Its slot has a reload button.";

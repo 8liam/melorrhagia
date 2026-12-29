@@ -48,7 +48,7 @@ pub enum FlIcon {
     Mute,
     /// Slip tool, left and right arrows.
     Slip,
-    /// Slice tool, a knife.
+    /// Slice tool, a note cut in two.
     Slice,
     /// Select tool, a dashed square.
     Select,
@@ -287,6 +287,8 @@ pub(crate) enum Shape {
     Circle(GridPoint, f32, Ink),
     /// Stroked arc, angles in degrees, clockwise from three o'clock.
     Arc(GridPoint, f32, f32, f32),
+    /// Blood that ran down from a point, and how far.
+    Drip(GridPoint, f32),
 }
 
 /// A glyph element, tinted by `color`.

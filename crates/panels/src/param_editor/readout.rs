@@ -134,7 +134,13 @@ fn big_note(caption: &'static str, note: String, color: Hsla, colors: ThemeColor
         .items_center()
         .min_w(px(PITCH_NOTE_WIDTH))
         .child(div().text_xs().text_color(colors.text_muted).child(caption))
-        .child(div().text_3xl().text_color(color).child(note))
+        .child(
+            div()
+                .text_3xl()
+                .font_family(studio_ui::GUSH)
+                .text_color(color)
+                .child(note),
+        )
         .into_any_element()
 }
 
