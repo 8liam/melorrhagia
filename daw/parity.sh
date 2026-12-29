@@ -10,7 +10,8 @@
 #                            another golden case than the default settings
 #   daw/parity.sh media-speed  milliseconds for decoding, stretching, pitch, edits and search
 #   daw/parity.sh analysis-speed  milliseconds for songs, notes, pictures and folders
-#   daw/parity.sh compile-speed  milliseconds for opening projects and compiling their songs
+#   daw/parity.sh compile-speed  milliseconds for opening projects, compiling their songs, presets
+#                            and MIDI files
 #   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
 #                            median, 99th percentile and longest callback in microseconds
 #   daw/parity.sh device SONG SECONDS FRAMES  plays a demo (black-ice) through the default output
@@ -30,6 +31,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 goldens=${GOLDENS:-$PWD/target/goldens}
 rust=target/release/examples/goldens
 blood=target/parity
+# The peak cache, the library lists and the presets that the Rust code writes and the Blood code reads.
+# It also keeps both programs away from the settings of the user.
+export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/config
 
 # Blood wants a lock file at the root, which the repository does not have. Make it for this run only.
 if [[ ! -e package.lock ]]; then
@@ -94,8 +98,6 @@ if [[ ${1:-} == engine-speed ]]; then
     exit
 fi
 
-# The peak cache and the library lists that the Rust code writes and the Blood code reads.
-export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/config
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
     set -- maths kit audio engine export compile project edits files media compose analysis

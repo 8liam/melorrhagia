@@ -14,8 +14,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use studio_core::Project;
 use studio_library::presets;
-use studio_plugin::builtin::TRIOSC_ID;
+use studio_plugin::builtin::{TRIOSC_ID, WAVETABLE_ID};
 use studio_plugin::{ProcessorConfig, ProcessorId, Registry};
+use studio_project::midi::{
+    MidiScope, file_from_song, midi_song, parse_midi, song_from_file, write_midi,
+};
 use studio_project::{
     BuiltinTemplate, PresetSource, list_presets, load_preset, load_project, load_settings,
     save_preset, save_settings, save_user_preset, save_user_template, set_favourite,
@@ -25,9 +28,12 @@ use links::{Link, links};
 use midi::{Bytes, Log, midi_files, score_log};
 pub use packages::read_packages;
 
+use crate::media::time;
 use crate::project::digest;
 use crate::random::Random;
 
+/// MIDI files in one run: one alone is too short to time.
+const MIDI_RUNS: usize = 50;
 const SETTINGS_CASES: usize = 400;
 const LOG_CASES: usize = 200;
 const PRESET_DAMAGES: usize = 600;
@@ -204,14 +210,10 @@ fn templates(folder: &Path, demo: &Project) -> Result<Vec<Case>, Box<dyn Error>>
     Ok(cases)
 }
 
-/// Every factory preset saved again, and damaged copies of some.
-fn preset_files(
-    folder: &Path,
-    random: &mut Random,
-) -> Result<(Vec<Case>, Vec<Damaged>), Box<dyn Error>> {
-    let root = presets::root().ok_or("no factory presets")?;
+/// The files of all factory presets.
+fn preset_paths() -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let mut paths = Vec::new();
-    let mut folders = vec![root.clone()];
+    let mut folders = vec![presets::root().ok_or("no factory presets")?];
     while let Some(next) = folders.pop() {
         for entry in fs::read_dir(next)? {
             let path = entry?.path();
@@ -223,6 +225,16 @@ fn preset_files(
         }
     }
     paths.sort();
+    Ok(paths)
+}
+
+/// Every factory preset saved again, and damaged copies of some.
+fn preset_files(
+    folder: &Path,
+    random: &mut Random,
+) -> Result<(Vec<Case>, Vec<Damaged>), Box<dyn Error>> {
+    let root = presets::root().ok_or("no factory presets")?;
+    let paths = preset_paths()?;
     let scratch = folder.join("scratch.ospreset");
     let again = |from: &Path| -> Result<String, Box<dyn Error>> {
         let Ok(preset) = load_preset(from) else {
@@ -265,6 +277,33 @@ fn preset_files(
     fs::remove_file(broken)?;
     fs::remove_file(scratch)?;
     Ok((cases, damaged))
+}
+
+/// Prints milliseconds for reading and listing presets, and for MIDI files.
+pub fn print_speed(demo: &Project) -> Result<(), Box<dyn Error>> {
+    let paths = preset_paths()?;
+    time("read every factory preset", || {
+        paths
+            .iter()
+            .filter(|path| load_preset(path).is_ok())
+            .count()
+    });
+    let wavetable = ProcessorId::new(WAVETABLE_ID);
+    drop(list_presets(&wavetable));
+    time("list presets again", || list_presets(&wavetable).len());
+    let song = || midi_song(demo, MidiScope::Song).map(|song| write_midi(&file_from_song(&song)));
+    let bytes = song().ok_or("no song")?;
+    time(&format!("write MIDI {MIDI_RUNS} times"), || {
+        (0..MIDI_RUNS)
+            .map(|_| song().map_or(0, |bytes| bytes.len()))
+            .sum::<usize>()
+    });
+    time(&format!("read MIDI {MIDI_RUNS} times"), || {
+        (0..MIDI_RUNS)
+            .map(|_| parse_midi(&bytes).map_or(0, |file| song_from_file(&file).note_count()))
+            .sum::<usize>()
+    });
+    Ok(())
 }
 
 fn relative(path: &Path, root: &Path) -> String {
