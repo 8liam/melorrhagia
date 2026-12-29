@@ -1,0 +1,433 @@
+/// A VST3 module and the plugins in it.
+namespace plughost.vst3
+
+priv shareable extern service Calls {
+    fn cf_url(allocator: u64, @ptr path: [u8], length: i64, directory: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
+    fn cf_bundle(allocator: u64, url: u64) -> u64 = "CFBundleCreate"
+    fn cf_release(object: u64) = "CFRelease"
+    @indirect fn enter(fp: u64, bundle: u64) -> bool
+    @indirect fn leave(fp: u64) -> bool
+    @indirect fn factory(fp: u64) -> u64
+    /// Methods, by shape. The second argument is the object.
+    @indirect fn act(fp: u64, object: u64) -> i32
+    @indirect fn number(fp: u64, object: u64) -> u32
+    @indirect fn with_object(fp: u64, object: u64, other: u64) -> i32
+    @indirect fn with_flag(fp: u64, object: u64, on: u8) -> i32
+    @indirect fn class_info(fp: u64, object: u64, index: i32, mut info: plugabi.vst3.ClassInfo) -> i32
+    @indirect fn class_info2(fp: u64, object: u64, index: i32, mut info: plugabi.vst3.ClassInfo2) -> i32
+    @indirect fn create(fp: u64, object: u64, cid: plugabi.vst3.Tuid, iid: plugabi.vst3.Tuid, mut made: u64) -> i32
+    @indirect fn controller_id(fp: u64, object: u64, mut cid: plugabi.vst3.Tuid) -> i32
+    @indirect fn bus_count(fp: u64, object: u64, media: i32, direction: i32) -> i32
+    @indirect fn activate_bus(fp: u64, object: u64, media: i32, direction: i32, index: i32, on: u8) -> i32
+    @indirect fn arrange(fp: u64, object: u64, @ptr mut inputs: [u64], input_count: i32, @ptr mut outputs: [u64], output_count: i32) -> i32
+    @indirect fn setup(fp: u64, object: u64, mut setup: plugabi.vst3.ProcessSetup) -> i32
+    @indirect fn param_info(fp: u64, object: u64, index: i32, mut info: plugabi.vst3.ParameterInfo) -> i32
+    @indirect fn param_text(fp: u64, object: u64, id: u32, value: f64, mut text: plugabi.vst3.String128) -> i32
+    @indirect fn param_value(fp: u64, object: u64, id: u32) -> f64
+    @indirect fn set_param(fp: u64, object: u64, id: u32, value: f64) -> i32
+    @indirect fn create_view(fp: u64, object: u64, name: std.ffi.CStr) -> u64
+    @indirect fn view_supported(fp: u64, object: u64, kind: std.ffi.CStr) -> i32
+    @indirect fn view_attach(fp: u64, object: u64, parent: u64, kind: std.ffi.CStr) -> i32
+    @indirect fn view_size(fp: u64, object: u64, mut size: plugabi.vst3.ViewRect) -> i32
+}
+
+/// Everything hosting VST3 needs besides `std.Unsafe`.
+pub layer Native = { native.Libc, native.Loader, native.com.Com, Callbacks, Calls }
+
+/// A loaded `.vst3` bundle. Close every `Instance` made from it first.
+pub linear struct Module { priv library: native.Library, priv factory: u64, priv bundle: u64 }
+
+pub fn Module.open(path: str) -> Module needs { Native, std.Unsafe } fails { native.HostError } {
+    let library = native.Library.open(plughost.clap.binary_path(path))?
+    let enter = library.symbol("bundleEntry")
+    let get_factory = library.symbol("GetPluginFactory")
+    let bundle = open_bundle(path)
+    if get_factory == 0 || (enter != 0 && !Calls.enter(enter, bundle)) {
+        if bundle != 0 { Calls.cf_release(bundle) }
+        library.close()
+        fail native.HostError { reason: "$path is not a VST3 module" }
+    }
+    Module { library, factory: Calls.factory(get_factory), bundle }
+}
+
+/// The `CFBundleRef` a module gets to find its resources, or 0 for a bare library.
+priv fn open_bundle(path: str) -> u64 needs { Native } {
+    let url = Calls.cf_url(0, std.bytes.of_str(path), path.len().to_i64(), 1)
+    if url == 0 { return 0 }
+    let bundle = Calls.cf_bundle(0, url)
+    Calls.cf_release(url)
+    bundle
+}
+
+pub fn Module.close(move m: Module) needs { Native, std.Unsafe } {
+    let Module { library, factory, bundle } = move m
+    native.com.release(factory)
+    let leave = library.symbol("bundleExit")
+    if leave != 0 { let _ = Calls.leave(leave) }
+    if bundle != 0 { Calls.cf_release(bundle) }
+    library.close()
+}
+
+/// The audio classes of the module. A `Descriptor.id` is the class id in hex.
+pub fn Module.plugins(m: Module) -> Vec<plughost.Descriptor> needs { Native, std.Unsafe } {
+    let found: Vec<plughost.Descriptor> = []
+    let factory2 = native.com.query(m.factory, plugabi.vst3.iid_factory2())
+    let info = plugabi.vst3.ClassInfo { cid: plugabi.vst3.Tuid.of(0, 0, 0, 0), cardinality: 0, category: [0; 32], name: [0; 64] }
+    for i in 0..Calls.act(native.slot(m.factory, plugabi.vst3.FACTORY_COUNT), m.factory) {
+        if Calls.class_info(native.slot(m.factory, plugabi.vst3.FACTORY_CLASS), m.factory, i, mut info) != plugabi.vst3.OK { continue }
+        if native.text_in(info.category) != plugabi.vst3.CATEGORY_AUDIO { continue }
+        let (vendor, kinds) = match factory2 {
+            .Some(factory) => details(factory, i)
+            .None => ("", "")
+        }
+        found.push(plughost.Descriptor { id: std.enc.hex_str(info.cid.bytes), name: native.text_in(info.name), vendor, instrument: kinds.contains("Instrument") })
+    }
+    if factory2 is .Some(factory) { native.com.release(factory) }
+    found
+}
+
+/// Vendor and sub-categories, which only the second version of the factory knows.
+priv fn details(factory: u64, index: i32) -> (str, str) needs { Native, std.Unsafe } {
+    let info = plugabi.vst3.ClassInfo2 {
+        cid: plugabi.vst3.Tuid.of(0, 0, 0, 0), cardinality: 0, category: [0; 32], name: [0; 64], flags: 0
+        sub_categories: [0; 128], vendor: [0; 64], version: [0; 64], sdk_version: [0; 64]
+    }
+    if Calls.class_info2(native.slot(factory, plugabi.vst3.FACTORY_CLASS2), factory, index, mut info) != plugabi.vst3.OK { return ("", "") }
+    (native.text_in(info.vendor), native.text_in(info.sub_categories))
+}
+
+/// One running plugin. `close` it before its module.
+pub linear struct Instance {
+    priv pool: native.Pool
+    priv host: HostObjects
+    priv changes: plughost.Ring
+    priv component: u64
+    priv processor: u64
+    priv controller: u64
+    /// The controller is a second object, with its own `initialize` and `terminate`.
+    priv split: bool
+    priv connected: bool
+    priv running: Option<Running>
+}
+
+@derive(Copy)
+priv struct Running {
+    data: u64
+    context: u64
+    lists: BlockLists
+    inputs: [u64; 2]
+    outputs: [u64; 2]
+    has_input: bool
+    frames: u32
+    position: i64
+}
+
+pub fn Instance.new(m: Module, id: str) -> Instance needs { Native, std.Unsafe } fails { native.HostError } {
+    let cid = class_id(id)?
+    let pool = native.Pool.new()
+    let changes = plughost.Ring.new(mut pool)
+    let host = HostObjects.new(mut pool, changes)
+    let component = create(m.factory, cid, plugabi.vst3.iid_component())
+    let processor = native.com.query(component, plugabi.vst3.iid_processor()) ?? 0
+    if processor == 0 || Calls.with_object(native.slot(component, plugabi.vst3.BASE_INITIALIZE), component, host.application) != plugabi.vst3.OK {
+        native.com.release(processor)
+        native.com.release(component)
+        pool.free()
+        fail native.HostError { reason: "the plugin $id did not start" }
+    }
+    let own = native.com.query(component, plugabi.vst3.iid_controller()) ?? 0
+    let controller = if own != 0 { own } else { make_controller(m.factory, component, host.application) }
+    let p = Instance { pool, host, changes, component, processor, controller, split: own == 0 && controller != 0, connected: false, running: .None }
+    p.join_controller()
+    p
+}
+
+/// The class id written in hex.
+priv fn class_id(id: str) -> plugabi.vst3.Tuid fails { native.HostError } {
+    let bytes: [u8; 16] = [0; 16]
+    let length = std.enc.hex_decode(id, mut bytes) catch { std.Malformed { .. } => 0 }
+    if length != 16 { fail native.HostError { reason: "$id is not a class id" } }
+    plugabi.vst3.Tuid { bytes }
+}
+
+/// A new object of class `cid`, or 0.
+priv fn create(factory: u64, cid: plugabi.vst3.Tuid, iid: plugabi.vst3.Tuid) -> u64 needs { Native, std.Unsafe } {
+    let made: u64 = 0
+    if Calls.create(native.slot(factory, plugabi.vst3.FACTORY_CREATE), factory, cid, iid, mut made) == plugabi.vst3.OK { made } else { 0 }
+}
+
+priv fn make_controller(factory: u64, component: u64, application: u64) -> u64 needs { Native, std.Unsafe } {
+    let cid = plugabi.vst3.Tuid.of(0, 0, 0, 0)
+    if Calls.controller_id(native.slot(component, plugabi.vst3.COMPONENT_CONTROLLER_ID), component, mut cid) != plugabi.vst3.OK { return 0 }
+    let made = create(factory, cid, plugabi.vst3.iid_controller())
+    if made == 0 { return 0 }
+    if Calls.with_object(native.slot(made, plugabi.vst3.BASE_INITIALIZE), made, application) == plugabi.vst3.OK { return made }
+    native.com.release(made)
+    0
+}
+
+/// Gives the controller our handler and the component's state, and connects the two halves.
+priv fn Instance.join_controller(mut p: Instance) needs { Native, std.Unsafe } {
+    if p.controller == 0 { return }
+    let _ = Calls.with_object(native.slot(p.controller, plugabi.vst3.CONTROLLER_SET_HANDLER), p.controller, p.host.handler)
+    if p.split { p.connected = p.connect(plugabi.vst3.CONNECTION_CONNECT) }
+    if p.write_state(p.component, plugabi.vst3.COMPONENT_GET_STATE) is .Some(state) {
+        let _ = p.read_state(p.controller, plugabi.vst3.CONTROLLER_SET_COMPONENT_STATE, state)
+    }
+}
+
+/// Calls `method` of `IConnectionPoint` on both halves, each with the other.
+priv fn Instance.connect(p: Instance, method: u64) -> bool needs { Native, std.Unsafe } {
+    let left = native.com.query(p.component, plugabi.vst3.iid_connection()) ?? 0
+    let right = native.com.query(p.controller, plugabi.vst3.iid_connection()) ?? 0
+    let both = left != 0 && right != 0
+    if both {
+        let _ = Calls.with_object(native.slot(left, method), left, right)
+        let _ = Calls.with_object(native.slot(right, method), right, left)
+    }
+    native.com.release(left)
+    native.com.release(right)
+    both
+}
+
+/// What `object` writes to a stream through `method`.
+priv fn Instance.write_state(p: Instance, object: u64, method: u64) -> Option<Vec<u8>> needs { Native, std.Unsafe } {
+    let pool = native.Pool.new()
+    let data = pool.place(StreamData { first: 0, length: 0, position: 0, capacity: 0 })
+    let table = stream_table(mut pool)
+    let stream = native.com.object(mut pool, plugabi.vst3.iid_stream(), table, data)
+    let written = Calls.with_object(native.slot(object, method), object, stream)
+    let filled = native.read<StreamData>(data)
+    let bytes = native.bytes_at(filled.first, filled.length)
+    native.release(filled.first)
+    pool.free()
+    if written == plugabi.vst3.OK { .Some(bytes) } else { .None }
+}
+
+/// Lets `object` read `state` from a stream through `method`.
+priv fn Instance.read_state(p: Instance, object: u64, method: u64, state: [u8]) -> bool needs { Native, std.Unsafe } {
+    let pool = native.Pool.new()
+    let first = pool.zeroed(state.len() + 1)
+    native.copy_in_bytes(first, state)
+    let data = pool.place(StreamData { first, length: state.len(), position: 0, capacity: state.len() })
+    let table = stream_table(mut pool)
+    let stream = native.com.object(mut pool, plugabi.vst3.iid_stream(), table, data)
+    let read = Calls.with_object(native.slot(object, method), object, stream)
+    pool.free()
+    read == plugabi.vst3.OK
+}
+
+/// Values are normalized: every parameter runs from 0 to 1.
+pub fn Instance.params(p: Instance) -> Vec<plughost.Param> needs { Native, std.Unsafe } {
+    let found: Vec<plughost.Param> = []
+    if p.controller == 0 { return found }
+    let empty = plugabi.vst3.String128 { units: [0; 128] }
+    let info = plugabi.vst3.ParameterInfo { id: 0, title: empty, short_title: empty, units: empty, steps: 0, default: 0.0, unit: 0, flags: 0 }
+    for i in 0..Calls.act(native.slot(p.controller, plugabi.vst3.CONTROLLER_PARAM_COUNT), p.controller) {
+        if Calls.param_info(native.slot(p.controller, plugabi.vst3.CONTROLLER_PARAM_INFO), p.controller, i, mut info) != plugabi.vst3.OK { continue }
+        found.push(plughost.Param { id: info.id, name: info.title.text(), min: 0.0, max: 1.0, default: info.default, stepped: info.steps > 0 })
+    }
+    found
+}
+
+pub fn Instance.value(p: Instance, id: u32) -> Option<f64> needs { Native, std.Unsafe } {
+    if p.controller == 0 { return .None }
+    .Some(Calls.param_value(native.slot(p.controller, plugabi.vst3.CONTROLLER_GET_PARAM), p.controller, id))
+}
+
+/// Tells the controller about a value the processor gets as an event.
+pub fn Instance.set_value(p: Instance, id: u32, value: f64) needs { Native, std.Unsafe } {
+    if p.controller != 0 { let _ = Calls.set_param(native.slot(p.controller, plugabi.vst3.CONTROLLER_SET_PARAM), p.controller, id, value) }
+}
+
+pub fn Instance.format(p: Instance, id: u32, value: f64) -> Option<str> needs { Native, std.Unsafe } {
+    if p.controller == 0 { return .None }
+    let text = plugabi.vst3.String128 { units: [0; 128] }
+    let done = Calls.param_text(native.slot(p.controller, plugabi.vst3.CONTROLLER_PARAM_TEXT), p.controller, id, value, mut text)
+    if done == plugabi.vst3.OK { .Some(text.text()) } else { .None }
+}
+
+/// The component's state, behind its length in eight bytes, then the controller's own.
+pub fn Instance.save(p: Instance) -> Option<Vec<u8>> needs { Native, std.Unsafe } {
+    let component = p.write_state(p.component, plugabi.vst3.COMPONENT_GET_STATE)?
+    let blob = std.bytes.Bytes.new()
+    blob.push_u64_le(component.len())
+    blob.push_bytes(component)
+    if p.controller != 0 {
+        if p.write_state(p.controller, plugabi.vst3.CONTROLLER_GET_STATE) is .Some(state) { blob.push_bytes(state) }
+    }
+    .Some(std.bytes.Bytes.into_vec(move blob))
+}
+
+pub fn Instance.load(p: Instance, blob: [u8]) -> bool needs { Native, std.Unsafe } {
+    if blob.len() < 8 { return false }
+    let length: u64 = 0
+    for i in 0..8 { length |= blob[i].to_u64() << (i * 8) }
+    if length > blob.len() - 8 { return false }
+    let state = blob[8..8 + length]
+    if !p.read_state(p.component, plugabi.vst3.COMPONENT_SET_STATE, state) { return false }
+    if p.controller != 0 {
+        let _ = p.read_state(p.controller, plugabi.vst3.CONTROLLER_SET_COMPONENT_STATE, state)
+        let _ = p.read_state(p.controller, plugabi.vst3.CONTROLLER_SET_STATE, blob[8 + length..])
+    }
+    true
+}
+
+pub fn Instance.latency(p: Instance) -> u32 needs { Native, std.Unsafe } {
+    Calls.number(native.slot(p.processor, plugabi.vst3.PROCESSOR_LATENCY), p.processor)
+}
+
+priv fn Instance.bus_count(p: Instance, media: i32, direction: i32) -> i32 needs { Native, std.Unsafe } {
+    Calls.bus_count(native.slot(p.component, plugabi.vst3.COMPONENT_BUS_COUNT), p.component, media, direction)
+}
+
+/// Allocates what `process` uses and starts the plugin in stereo.
+pub fn Instance.activate(mut p: Instance, setup: plughost.Setup) needs { Native, std.Unsafe } fails { native.HostError } {
+    let has_input = p.bus_count(plugabi.vst3.MEDIA_AUDIO, plugabi.vst3.BUS_IN) > 0
+    let inputs: i32 = if has_input { 1 } else { 0 }
+    let arrange_in: [u64; 1] = [plugabi.vst3.STEREO]
+    let arrange_out: [u64; 1] = [plugabi.vst3.STEREO]
+    let _ = Calls.arrange(native.slot(p.processor, plugabi.vst3.PROCESSOR_ARRANGE), p.processor, mut arrange_in, inputs, mut arrange_out, 1)
+    let wanted = plugabi.vst3.ProcessSetup { mode: 0, sample_size: plugabi.vst3.SAMPLE_32, max_frames: setup.frames.to_i32(), rate: setup.rate }
+    if Calls.setup(native.slot(p.processor, plugabi.vst3.PROCESSOR_SETUP), p.processor, mut wanted) != plugabi.vst3.OK {
+        fail native.HostError { reason: "the plugin refused the sample rate or block size" }
+    }
+    for (media, direction) in [(plugabi.vst3.MEDIA_AUDIO, plugabi.vst3.BUS_IN), (plugabi.vst3.MEDIA_AUDIO, plugabi.vst3.BUS_OUT), (plugabi.vst3.MEDIA_EVENT, plugabi.vst3.BUS_IN)] {
+        if p.bus_count(media, direction) > 0 {
+            let _ = Calls.activate_bus(native.slot(p.component, plugabi.vst3.COMPONENT_ACTIVATE_BUS), p.component, media, direction, 0, 1)
+        }
+    }
+    if Calls.with_flag(native.slot(p.component, plugabi.vst3.COMPONENT_SET_ACTIVE), p.component, 1) != plugabi.vst3.OK {
+        fail native.HostError { reason: "the plugin refused to activate" }
+    }
+    let _ = Calls.with_flag(native.slot(p.processor, plugabi.vst3.PROCESSOR_SET_PROCESSING), p.processor, 1)
+    p.running = .Some(prepare(mut p.pool, setup, has_input))
+}
+
+priv fn prepare(mut pool: native.Pool, setup: plughost.Setup, has_input: bool) -> Running needs { Native, std.Unsafe } {
+    let bytes = setup.frames.to_u64() * 4
+    let inputs: [u64; 2] = [pool.zeroed(bytes), pool.zeroed(bytes)]
+    let outputs: [u64; 2] = [pool.zeroed(bytes), pool.zeroed(bytes)]
+    let lists = BlockLists.new(mut pool)
+    let context = pool.place(context_at(setup.rate, 0))
+    let input_buffers = pool.place(inputs)
+    let output_buffers = pool.place(outputs)
+    let input_bus = pool.place(plugabi.vst3.AudioBus { channels: 2, silence: 0, buffers: input_buffers })
+    let output_bus = pool.place(plugabi.vst3.AudioBus { channels: 2, silence: 0, buffers: output_buffers })
+    let data = pool.place(plugabi.vst3.ProcessData {
+        mode: 0
+        sample_size: plugabi.vst3.SAMPLE_32
+        frames: setup.frames.to_i32()
+        input_count: if has_input { 1 } else { 0 }
+        output_count: 1
+        inputs: input_bus
+        outputs: output_bus
+        changes_in: lists.changes
+        changes_out: lists.changes_out
+        events_in: lists.events
+        events_out: 0
+        context
+    })
+    Running { data, context, lists, inputs, outputs, has_input, frames: setup.frames, position: 0 }
+}
+
+priv fn context_at(rate: f64, position: i64) -> plugabi.vst3.ProcessContext {
+    plugabi.vst3.ProcessContext {
+        state: plugabi.vst3.CONTEXT_PLAYING | plugabi.vst3.CONTEXT_MUSIC_VALID | plugabi.vst3.CONTEXT_TEMPO_VALID | plugabi.vst3.CONTEXT_SIGNATURE_VALID
+        rate
+        time_samples: position
+        system_time: 0
+        continuous_samples: position
+        time_music: position.to_f64() / rate * plughost.TEMPO / 60.0
+        bar_music: 0.0
+        cycle_start: 0.0
+        cycle_end: 0.0
+        tempo: plughost.TEMPO
+        signature_num: 4
+        signature_denom: 4
+        chord: 0
+        smpte_offset: 0
+        frame_rate: [0, 0]
+        samples_to_clock: 0
+    }
+}
+
+/// Byte offsets in `ProcessData` and `ProcessContext`.
+const DATA_FRAMES: u64 = 8
+const CONTEXT_RATE: u64 = 8
+
+/// Renders one block of `left.len()` frames, without allocating or locking.
+pub fn Instance.process(mut p: Instance, input: ([f32], [f32]), mut left: [f32], mut right: [f32], events: [plughost.Event]) -> bool needs { Native, std.Unsafe } {
+    let .Some(run) = p.running else { return false }
+    let frames = left.len()
+    if frames > run.frames.to_u64() { return false }
+    if run.has_input {
+        native.copy_in(run.inputs[0], input.0)
+        native.copy_in(run.inputs[1], input.1)
+    }
+    run.lists.fill(events)
+    native.write(run.data + DATA_FRAMES, frames.to_i32())
+    native.write(run.context, context_at(native.read<f64>(run.context + CONTEXT_RATE), run.position))
+    let status = Calls.with_object(native.slot(p.processor, plugabi.vst3.PROCESSOR_PROCESS), p.processor, run.data)
+    p.running = .Some(Running { position: run.position + frames.to_i64(), ..run })
+    if status != plugabi.vst3.OK { return false }
+    run.lists.drain(p.changes)
+    native.copy_out(mut left, run.outputs[0])
+    native.copy_out(mut right, run.outputs[1])
+    true
+}
+
+pub fn Instance.deactivate(mut p: Instance) needs { Native, std.Unsafe } {
+    if p.running is .None { return }
+    let _ = Calls.with_flag(native.slot(p.processor, plugabi.vst3.PROCESSOR_SET_PROCESSING), p.processor, 0)
+    let _ = Calls.with_flag(native.slot(p.component, plugabi.vst3.COMPONENT_SET_ACTIVE), p.component, 0)
+    p.running = .None
+}
+
+pub fn Instance.next_change(p: Instance) -> Option<plughost.Change> needs { Native, std.Unsafe } { p.changes.pop() }
+
+pub fn Instance.heard(p: Instance) -> Heard needs { Native } { p.host.heard() }
+
+/// A plugin view inside a window. `close` it before its instance.
+pub linear struct View { priv raw: u64, pub width: u32, pub height: u32 }
+
+/// Puts the plugin's window in `parent`, an `NSView *`.
+pub fn Instance.open_view(p: Instance, parent: u64) -> View needs { Native, std.Unsafe } fails { native.HostError } {
+    let raw = if p.controller == 0 { 0 } else { Calls.create_view(native.slot(p.controller, plugabi.vst3.CONTROLLER_CREATE_VIEW), p.controller, c"editor") }
+    if raw == 0 { fail native.HostError { reason: "the plugin has no window" } }
+    let kind = c"NSView"
+    if Calls.view_supported(native.slot(raw, plugabi.vst3.VIEW_SUPPORTED), raw, kind) != plugabi.vst3.OK {
+        native.com.release(raw)
+        fail native.HostError { reason: "the plugin has no Cocoa view" }
+    }
+    let _ = Calls.with_object(native.slot(raw, plugabi.vst3.VIEW_SET_FRAME), raw, p.host.frame)
+    let size = plugabi.vst3.ViewRect { left: 0, top: 0, right: 0, bottom: 0 }
+    let _ = Calls.view_size(native.slot(raw, plugabi.vst3.VIEW_GET_SIZE), raw, mut size)
+    if Calls.view_attach(native.slot(raw, plugabi.vst3.VIEW_ATTACHED), raw, parent, kind) != plugabi.vst3.OK {
+        native.com.release(raw)
+        fail native.HostError { reason: "the plugin refused the window" }
+    }
+    View { raw, width: (size.right - size.left).to_u32(), height: (size.bottom - size.top).to_u32() }
+}
+
+pub fn View.close(move v: View) needs { Native, std.Unsafe } {
+    let View { raw, .. } = move v
+    let _ = Calls.with_object(native.slot(raw, plugabi.vst3.VIEW_SET_FRAME), raw, 0)
+    let _ = Calls.act(native.slot(raw, plugabi.vst3.VIEW_REMOVED), raw)
+    native.com.release(raw)
+}
+
+pub fn Instance.close(move p: Instance) needs { Native, std.Unsafe } {
+    p.deactivate()
+    if p.connected { let _ = p.connect(plugabi.vst3.CONNECTION_DISCONNECT) }
+    let Instance { pool, component, processor, controller, split, .. } = move p
+    if controller != 0 {
+        let _ = Calls.with_object(native.slot(controller, plugabi.vst3.CONTROLLER_SET_HANDLER), controller, 0)
+        if split { let _ = Calls.act(native.slot(controller, plugabi.vst3.BASE_TERMINATE), controller) }
+    }
+    let _ = Calls.act(native.slot(component, plugabi.vst3.BASE_TERMINATE), component)
+    native.com.release(controller)
+    native.com.release(processor)
+    native.com.release(component)
+    pool.free()
+}

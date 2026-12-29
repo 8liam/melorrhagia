@@ -1,0 +1,356 @@
+/// A CLAP file and the plugins in it.
+namespace plughost.clap
+
+/// Calls through the tables a plugin gave us. The first argument is the function's address.
+priv shareable extern service Calls {
+    @indirect fn entry_init(fp: u64, path: std.ffi.CStr) -> bool
+    @indirect fn entry_deinit(fp: u64)
+    @indirect fn entry_factory(fp: u64, id: std.ffi.CStr) -> u64
+    @indirect fn factory_count(fp: u64, factory: u64) -> u32
+    @indirect fn factory_descriptor(fp: u64, factory: u64, index: u32) -> u64
+    @indirect fn factory_create(fp: u64, factory: u64, host: u64, id: std.ffi.CStr) -> u64
+    @indirect fn act(fp: u64, plugin: u64)
+    @indirect fn ask(fp: u64, plugin: u64) -> bool
+    @indirect fn number(fp: u64, plugin: u64) -> u32
+    @indirect fn activate(fp: u64, plugin: u64, rate: f64, min_frames: u32, max_frames: u32) -> bool
+    @indirect fn process(fp: u64, plugin: u64, process: u64) -> i32
+    @indirect fn extension(fp: u64, plugin: u64, id: std.ffi.CStr) -> u64
+    @indirect fn param_info(fp: u64, plugin: u64, index: u32, mut info: plugabi.clap.ParamInfo) -> bool
+    @indirect fn param_value(fp: u64, plugin: u64, id: u32, mut value: f64) -> bool
+    @indirect fn param_text(fp: u64, plugin: u64, id: u32, value: f64, @ptr mut text: [u8], capacity: u32) -> bool
+    @indirect fn move_state(fp: u64, plugin: u64, stream: u64) -> bool
+    @indirect fn port_count(fp: u64, plugin: u64, input: bool) -> u32
+    @indirect fn port_info(fp: u64, plugin: u64, index: u32, input: bool, mut info: plugabi.clap.AudioPortInfo) -> bool
+    @indirect fn timer(fp: u64, plugin: u64, id: u32)
+    @indirect fn gui_supported(fp: u64, plugin: u64, api: std.ffi.CStr, floating: bool) -> bool
+    @indirect fn gui_size(fp: u64, plugin: u64, mut width: u32, mut height: u32) -> bool
+    @indirect fn gui_parent(fp: u64, plugin: u64, window: plugabi.clap.Window) -> bool
+}
+
+/// Everything hosting CLAP needs besides `std.Unsafe`. `main` provides it once.
+pub layer Native = { native.Libc, native.Loader, Callbacks, Calls }
+
+/// A loaded `.clap` file. Every `Instance` made from it must be closed before it.
+pub linear struct Module { priv library: native.Library, priv entry: plugabi.clap.Entry, priv factory: u64 }
+
+pub fn Module.open(path: str) -> Module needs { Native, std.Unsafe } fails { native.HostError } {
+    let library = native.Library.open(binary_path(path))?
+    let at = library.symbol("clap_entry")
+    if at == 0 {
+        library.close()
+        fail native.HostError { reason: "no clap_entry in $path" }
+    }
+    let entry = native.read<plugabi.clap.Entry>(at)
+    let started = provide { std.mem.Arena } {
+        let at = std.ffi.CStr.from_str(path) ?? c""
+        entry.version.major >= 1 && Calls.entry_init(entry.init.raw(), at)
+    }
+    if !started {
+        library.close()
+        fail native.HostError { reason: "$path did not start" }
+    }
+    let factory = Calls.entry_factory(entry.get_factory.raw(), c"clap.plugin-factory")
+    if factory == 0 {
+        Calls.entry_deinit(entry.deinit.raw())
+        library.close()
+        fail native.HostError { reason: "$path has no plugin factory" }
+    }
+    Module { library, entry, factory }
+}
+
+/// On macOS a plugin is usually a bundle, with its code in `Contents/MacOS` under the bundle's name.
+/// A bare dynamic library works too.
+pub fn binary_path(path: str) -> str {
+    let trimmed = if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+    let name = std.path.file_name(trimmed) ?? ""
+    let stem = match (try name.find(".")) { .Ok(dot) => name[..dot].clone(), .Err(_) => name.clone() }
+    if trimmed.ends_with(".clap") || trimmed.ends_with(".vst3") { "$trimmed/Contents/MacOS/$stem" } else { trimmed }
+}
+
+pub fn Module.plugins(m: Module) -> Vec<plughost.Descriptor> needs { Native, std.Unsafe } {
+    let factory = native.read<plugabi.clap.Factory>(m.factory)
+    let found: Vec<plughost.Descriptor> = []
+    for i in 0..Calls.factory_count(factory.count.raw(), m.factory) {
+        let at = Calls.factory_descriptor(factory.descriptor.raw(), m.factory, i)
+        if at != 0 { found.push(describe(native.read<plugabi.clap.Descriptor>(at))) }
+    }
+    found
+}
+
+priv fn describe(d: plugabi.clap.Descriptor) -> plughost.Descriptor needs { native.Libc, std.Unsafe } {
+    let instrument = false
+    let i: u64 = 0
+    while !d.features.is_null() && i < 64 {
+        let feature = d.features.read_at(i)
+        if feature.is_null() { break }
+        if native.text_at(feature.raw(), plugabi.clap.NAME_SIZE) == "instrument" { instrument = true }
+        i += 1
+    }
+    plughost.Descriptor {
+        id: native.text_at(d.id.raw(), plugabi.clap.NAME_SIZE)
+        name: native.text_at(d.name.raw(), plugabi.clap.NAME_SIZE)
+        vendor: native.text_at(d.vendor.raw(), plugabi.clap.NAME_SIZE)
+        instrument
+    }
+}
+
+pub fn Module.close(move m: Module) needs { Native, std.Unsafe } {
+    let Module { library, entry, .. } = move m
+    Calls.entry_deinit(entry.deinit.raw())
+    library.close()
+}
+
+/// One running plugin. `close` it before its module.
+pub linear struct Instance {
+    priv pool: native.Pool
+    priv plugin: u64
+    priv table: plugabi.clap.Plugin
+    priv host: HostTables
+    priv changes: plughost.Ring
+    /// `.Some` between `activate` and `deactivate`.
+    priv running: Option<Running>
+}
+
+/// Memory of an active plugin that its process calls reuse.
+@derive(Copy)
+priv struct Running {
+    process: u64
+    events: EventQueue
+    transport: u64
+    inputs: [u64; 2]
+    outputs: [u64; 2]
+    has_input: bool
+    frames: u32
+    steady: i64
+}
+
+pub fn Instance.new(m: Module, id: str) -> Instance needs { Native, std.Unsafe } fails { native.HostError } {
+    let pool = native.Pool.new()
+    let changes = plughost.Ring.new(mut pool)
+    let host = HostTables.new(mut pool)
+    let factory = native.read<plugabi.clap.Factory>(m.factory)
+    let plugin = provide { std.mem.Arena } {
+        Calls.factory_create(factory.create.raw(), m.factory, host.host, std.ffi.CStr.from_str(id) ?? c"")
+    }
+    if plugin == 0 {
+        pool.free()
+        fail native.HostError { reason: "no plugin called $id" }
+    }
+    let table = native.read<plugabi.clap.Plugin>(plugin)
+    if !Calls.ask(table.init.raw(), plugin) {
+        Calls.act(table.destroy.raw(), plugin)
+        pool.free()
+        fail native.HostError { reason: "$id did not start" }
+    }
+    Instance { pool, plugin, table, host, changes, running: .None }
+}
+
+/// The table of an extension the plugin has.
+priv fn Instance.extension<T: std.Copy>(p: Instance, id: std.ffi.CStr) -> Option<T> needs { Native, std.Unsafe } {
+    let at = Calls.extension(p.table.get_extension.raw(), p.plugin, id)
+    if at == 0 { .None } else { .Some(native.read<T>(at)) }
+}
+
+pub fn Instance.params(p: Instance) -> Vec<plughost.Param> needs { Native, std.Unsafe } {
+    let found: Vec<plughost.Param> = []
+    let .Some(table) = p.extension<plugabi.clap.PluginParams>(c"clap.params") else { return found }
+    let info = plugabi.clap.ParamInfo { id: 0, flags: 0, cookie: 0, name: [0; 256], module: [0; 1024], min: 0.0, max: 0.0, default: 0.0 }
+    for i in 0..Calls.number(table.count.raw(), p.plugin) {
+        if !Calls.param_info(table.get_info.raw(), p.plugin, i, mut info) { continue }
+        found.push(plughost.Param {
+            id: info.id
+            name: native.text_in(info.name)
+            min: info.min
+            max: info.max
+            default: info.default
+            stepped: info.flags & plugabi.clap.PARAM_IS_STEPPED != 0
+        })
+    }
+    found
+}
+
+pub fn Instance.value(p: Instance, id: u32) -> Option<f64> needs { Native, std.Unsafe } {
+    let table = p.extension<plugabi.clap.PluginParams>(c"clap.params")?
+    let value: f64 = 0.0
+    if Calls.param_value(table.get_value.raw(), p.plugin, id, mut value) { .Some(value) } else { .None }
+}
+
+/// How the plugin itself writes `value`.
+pub fn Instance.format(p: Instance, id: u32, value: f64) -> Option<str> needs { Native, std.Unsafe } {
+    let table = p.extension<plugabi.clap.PluginParams>(c"clap.params")?
+    let text: [u8; 256] = [0; 256]
+    if Calls.param_text(table.value_to_text.raw(), p.plugin, id, value, mut text, 256) { .Some(native.text_in(text)) } else { .None }
+}
+
+/// The plugin's state in its own format.
+pub fn Instance.save(p: Instance) -> Option<Vec<u8>> needs { Native, std.Unsafe } {
+    let table = p.extension<plugabi.clap.PluginState>(c"clap.state")?
+    let pool = native.Pool.new()
+    let area = pool.place(StreamArea { first: 0, length: 0, position: 0, capacity: 0 })
+    let stream = pool.place(plugabi.clap.Stream { ctx: area, move_bytes: Callbacks.stream_write() })
+    let saved = Calls.move_state(table.save.raw(), p.plugin, stream)
+    let filled = native.read<StreamArea>(area)
+    let bytes = native.bytes_at(filled.first, filled.length)
+    native.release(filled.first)
+    pool.free()
+    if saved { .Some(bytes) } else { .None }
+}
+
+pub fn Instance.load(p: Instance, state: [u8]) -> bool needs { Native, std.Unsafe } {
+    let .Some(table) = p.extension<plugabi.clap.PluginState>(c"clap.state") else { return false }
+    let pool = native.Pool.new()
+    let first = pool.zeroed(state.len() + 1)
+    native.copy_in_bytes(first, state)
+    let area = pool.place(StreamArea { first, length: state.len(), position: 0, capacity: state.len() })
+    let stream = pool.place(plugabi.clap.Stream { ctx: area, move_bytes: Callbacks.stream_read() })
+    let loaded = Calls.move_state(table.load.raw(), p.plugin, stream)
+    pool.free()
+    loaded
+}
+
+pub fn Instance.latency(p: Instance) -> u32 needs { Native, std.Unsafe } {
+    match p.extension<plugabi.clap.PluginLatency>(c"clap.latency") {
+        .Some(table) => Calls.number(table.get.raw(), p.plugin)
+        .None => 0
+    }
+}
+
+/// Allocates what `process` uses and starts the plugin. Only stereo main ports are connected.
+pub fn Instance.activate(mut p: Instance, setup: plughost.Setup) needs { Native, std.Unsafe } fails { native.HostError } {
+    let has_input = match p.extension<plugabi.clap.AudioPorts>(c"clap.audio-ports") {
+        .Some(ports) => Calls.port_count(ports.count.raw(), p.plugin, true) > 0
+        .None => false
+    }
+    let bytes = setup.frames.to_u64() * 4
+    let inputs: [u64; 2] = [p.pool.zeroed(bytes), p.pool.zeroed(bytes)]
+    let outputs: [u64; 2] = [p.pool.zeroed(bytes), p.pool.zeroed(bytes)]
+    let events = EventQueue.new(mut p.pool, plughost.EVENT_CAPACITY)
+    let out_events = p.pool.place(plugabi.clap.OutputEvents { ctx: p.changes.at(), try_push: Callbacks.events_push() })
+    let transport = p.pool.place(transport_at(0.0))
+    let input_port = audio_port(mut p.pool, inputs)
+    let output_port = audio_port(mut p.pool, outputs)
+    let process = p.pool.place(plugabi.clap.Process {
+        steady_time: 0
+        frames: setup.frames
+        transport
+        inputs: input_port
+        outputs: output_port
+        input_count: if has_input { 1 } else { 0 }
+        output_count: 1
+        in_events: events.list
+        out_events
+    })
+    if !Calls.activate(p.table.activate.raw(), p.plugin, setup.rate, 1, setup.frames) {
+        fail native.HostError { reason: "the plugin refused to activate" }
+    }
+    let _ = Calls.ask(p.table.start_processing.raw(), p.plugin)
+    p.running = .Some(Running { process, events, transport, inputs, outputs, has_input, frames: setup.frames, steady: 0 })
+}
+
+priv fn audio_port(mut pool: native.Pool, channels: [u64; 2]) -> u64 needs { native.Libc, std.Unsafe } {
+    let data32 = pool.place(channels)
+    pool.place(plugabi.clap.AudioBuffer { data32, data64: 0, channels: 2, latency: 0, constant_mask: 0 })
+}
+
+priv fn transport_at(beats: f64) -> plugabi.clap.Transport {
+    let at = (beats * plugabi.clap.FIXED_ONE).to_i64()
+    plugabi.clap.Transport {
+        header: header(std.mem.size_of<plugabi.clap.Transport>(), 0, plugabi.clap.EVENT_TRANSPORT)
+        flags: plugabi.clap.TRANSPORT_HAS_TEMPO | plugabi.clap.TRANSPORT_HAS_BEATS | plugabi.clap.TRANSPORT_HAS_SIGNATURE | plugabi.clap.TRANSPORT_IS_PLAYING
+        beats: at
+        seconds: 0
+        tempo: plughost.TEMPO
+        tempo_inc: 0.0
+        loop_start_beats: 0
+        loop_end_beats: 0
+        loop_start_seconds: 0
+        loop_end_seconds: 0
+        bar_start: 0
+        bar_number: 0
+        signature_num: 4
+        signature_denom: 4
+    }
+}
+
+/// Renders one block of `left.len()` frames. No allocation, no lock. Silent when not active or when
+/// the plugin reports an error, and then answers false.
+pub fn Instance.process(mut p: Instance, input: ([f32], [f32]), mut left: [f32], mut right: [f32], events: [plughost.Event]) -> bool needs { Native, std.Unsafe } {
+    let .Some(run) = p.running else { return false }
+    let frames = left.len()
+    if frames > run.frames.to_u64() { return false }
+    if run.has_input {
+        native.copy_in(run.inputs[0], input.0)
+        native.copy_in(run.inputs[1], input.1)
+    }
+    run.events.fill(events)
+    native.write(run.process + PROCESS_STEADY, run.steady)
+    native.write(run.process + PROCESS_FRAMES, frames.to_u32())
+    let status = Calls.process(p.table.process.raw(), p.plugin, run.process)
+    p.running = .Some(Running { steady: run.steady + frames.to_i64(), ..run })
+    if status == plugabi.clap.PROCESS_ERROR { return false }
+    native.copy_out(mut left, run.outputs[0])
+    native.copy_out(mut right, run.outputs[1])
+    true
+}
+
+/// Byte offsets in `clap_process`. Blood has no `offset_of`.
+const PROCESS_STEADY: u64 = 0
+const PROCESS_FRAMES: u64 = 8
+
+pub fn Instance.deactivate(mut p: Instance) needs { Native, std.Unsafe } {
+    if p.running is .None { return }
+    Calls.act(p.table.stop_processing.raw(), p.plugin)
+    Calls.act(p.table.deactivate.raw(), p.plugin)
+    p.running = .None
+}
+
+/// Runs what the plugin asked to run on the main thread. Call it from the interface's timer.
+pub fn Instance.idle(p: Instance) needs { Native, std.Unsafe } {
+    if p.host.count(SIGNAL_CALLBACK) > 0 && p.host.take(SIGNAL_CALLBACK) > 0 { Calls.act(p.table.on_main_thread.raw(), p.plugin) }
+    let timers = p.host.count(SIGNAL_TIMER)
+    if timers == 0 { return }
+    let .Some(table) = p.extension<plugabi.clap.PluginTimer>(c"clap.timer-support") else { return }
+    for id in 0..timers { Calls.timer(table.on_timer.raw(), p.plugin, id) }
+}
+
+pub fn Instance.next_change(p: Instance) -> Option<plughost.Change> needs { Native, std.Unsafe } { p.changes.pop() }
+
+pub fn Instance.heard(p: Instance) -> Heard needs { Native, std.Unsafe } {
+    Heard {
+        callback: p.host.count(SIGNAL_CALLBACK)
+        log: p.host.count(SIGNAL_LOG)
+        dirty: p.host.count(SIGNAL_DIRTY)
+        timers: p.host.count(SIGNAL_TIMER)
+        extensions: p.host.count(SIGNAL_ASKED)
+    }
+}
+
+/// Puts the plugin's window in `parent`, an `NSView *`, and answers its size in points.
+pub fn Instance.open_view(mut p: Instance, parent: u64) -> (u32, u32) needs { Native, std.Unsafe } fails { native.HostError } {
+    let .Some(gui) = p.extension<plugabi.clap.PluginGui>(c"clap.gui") else { fail native.HostError { reason: "the plugin has no window" } }
+    let api = c"cocoa"
+    if !Calls.gui_supported(gui.is_api_supported.raw(), p.plugin, api, false) || !Calls.gui_supported(gui.create.raw(), p.plugin, api, false) {
+        fail native.HostError { reason: "the plugin has no Cocoa view" }
+    }
+    let width: u32 = 0
+    let height: u32 = 0
+    let _ = Calls.gui_size(gui.get_size.raw(), p.plugin, mut width, mut height)
+    if !Calls.gui_parent(gui.set_parent.raw(), p.plugin, plugabi.clap.Window { api: api.as_ptr(), parent }) {
+        Calls.act(gui.destroy.raw(), p.plugin)
+        fail native.HostError { reason: "the plugin refused the window" }
+    }
+    let _ = Calls.ask(gui.show.raw(), p.plugin)
+    (width, height)
+}
+
+pub fn Instance.close_view(p: Instance) needs { Native, std.Unsafe } {
+    let .Some(gui) = p.extension<plugabi.clap.PluginGui>(c"clap.gui") else { return }
+    Calls.act(gui.destroy.raw(), p.plugin)
+}
+
+pub fn Instance.close(move p: Instance) needs { Native, std.Unsafe } {
+    p.deactivate()
+    let Instance { pool, plugin, table, .. } = move p
+    Calls.act(table.destroy.raw(), plugin)
+    pool.free()
+}
