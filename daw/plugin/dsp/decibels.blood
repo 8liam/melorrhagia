@@ -10,6 +10,20 @@ pub fn larger(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
 @inline(always)
 pub fn louder(left: f32, right: f32) -> f32 { larger(larger(0.0, left.abs()), right.abs()) }
 
+/// The level of the loudest sample, 0 when there is none. NaN counts as silence.
+pub fn loudest(samples: [f32]) -> f32 {
+    let held = std.simd.f32x4.splat(0.0)
+    let whole = samples.len() / 4
+    for n in 0..whole {
+        let next = std.simd.f32x4.abs(std.simd.f32x4.load_slice(samples, n * 4))
+        // `max` answers its second argument when one is NaN.
+        held = std.simd.f32x4.max(next, held)
+    }
+    let most = std.simd.f32x4.reduce_max(held)
+    for n in whole * 4..samples.len() { most = larger(most, samples[n].abs()) }
+    most
+}
+
 /// The gain of a level in decibels.
 @inline(always)
 pub fn db_to_lin(db: f32) -> f32 {
@@ -36,76 +50,57 @@ pub fn gains_to_lin(mut gains: [f32]) {
     for n in 0..gains.len() { gains[n] = db_to_lin(gains[n]) }
 }
 
-/// `10^x` for `x` within `MAX_DECADES` of 0, about 3e-15 off: a power of two, a step of
-/// `STEP_GAINS` and a short series for the rest. `std.f32.pow` works out a logarithm of the 10 on
-/// every call.
-@inline(always)
-priv fn pow10(x: f64) -> f64 { exp2_near(x * LOG2_10) }
+/// `2^(n / 32)` for every `n` below 32.
+priv const POWERS: [f64; 32] = powers()
 
-/// `2^x` for `x` within 1000 of 0, about 3e-15 off.
+priv fn powers() -> [f64; 32] {
+    let values = [0.0f64; 32]
+    for n in 0..32 { values[n] = (n.to_f64() / POWER_STEPS).exp2() }
+    values
+}
+
+/// `10^x` for `x` within `MAX_DECADES` of 0. `std.f32.pow` works out a logarithm of the 10 on every
+/// call.
 @inline(always)
-@overflow(wrap)
-pub fn exp2_near(x: f64) -> f64 {
-    let marked = x * GAIN_STEPS + ROUND_TO_WHOLE
-    let step = marked.to_bits()
-    let t = (x * GAIN_STEPS - (marked - ROUND_TO_WHOLE)) * (LN_2 / GAIN_STEPS)
-    let t2 = t * t
-    let a = std.f64.fma(t, 1.0 / 6.0, 0.5)
-    let b = std.f64.fma(t, 1.0 / 120.0, 1.0 / 24.0)
-    let series = std.f64.fma(t2, std.f64.fma(t2, b, a), t)
-    // The bits of `step` above the table's go into the exponent.
-    let base = std.f64.from_bits(STEP_GAINS[step & 31].to_bits() + ((step >> 5) << EXPONENT_SHIFT))
-    std.f64.fma(base, series, base)
+priv fn pow10(x: f64) -> f64 { exp2(x * LOG2_10) }
+
+/// The middle of each of the 64 parts `log10` cuts an octave into, as one over it.
+priv const PART_INVERSES: [f64; 64] = part_inverses()
+/// The base-10 logarithm of the middle of each part.
+priv const PART_LOGS: [f64; 64] = part_logs()
+
+priv fn part_inverses() -> [f64; 64] {
+    let values = [0.0f64; 64]
+    for n in 0..64 { values[n] = 1.0 / std.f64.from_bits(OCTAVE_START + (n << PART_SHIFT) + (1 << (PART_SHIFT - 1))) }
+    values
+}
+
+priv fn part_logs() -> [f64; 64] {
+    let values = part_inverses()
+    for n in 0..64 { values[n] = 0.0 - values[n].log10() }
+    values
 }
 
 /// The base-10 logarithm of a normal, finite `x` above 0. It takes out the power of two, then the
-/// middle of one of 32 cells, and sums the series of `ln(1 + r)` for the rest. The cells are laid so
-/// that 1 is the middle of one, which keeps levels near 0 dB exact.
+/// middle of the part of the octave `x` is in, and sums the series of what is left. The octave
+/// starts so that 1 is the middle of a part, which keeps levels near 0 dB exact.
 @inline(always)
 @overflow(wrap)
 priv fn log10(x: f64) -> f64 {
-    let from_first = x.to_bits() - FIRST_CELL_BITS
-    let whole = from_first.cast_signed() >> MANTISSA_BITS
-    let factor = std.f64.from_bits(x.to_bits() - (whole << MANTISSA_BITS).cast_unsigned())
-    let cell = (from_first >> CELL_SHIFT) & 31
-    let r = std.f64.fma(factor, CELL_INVERSES[cell], -1.0)
+    let from_start = x.to_bits() - OCTAVE_START
+    let octave = from_start & OCTAVE_BITS
+    let part = (from_start >> PART_SHIFT) & 63
+    let factor = std.f64.from_bits(x.to_bits() - octave)
+    let r = std.f64.fma(factor, PART_INVERSES[part], -1.0)
     let r2 = r * r
-    let a = std.f64.fma(r, 1.0 / 3.0, -0.5)
-    let b = std.f64.fma(r, 0.2, -0.25)
-    let c = std.f64.fma(r, 1.0 / 7.0, -1.0 / 6.0)
-    let series = std.f64.fma(r2, std.f64.fma(r2, std.f64.fma(r2, c, b), a), r)
-    std.f64.fma(series, LOG10_E, std.f64.fma(whole.to_f64(), LOG10_2, CELL_LOGS[cell]))
+    let low = std.f64.fma(r, LOG10_E / 3.0, -LOG10_E / 2.0)
+    let high = std.f64.fma(r, LOG10_E / 5.0, -LOG10_E / 4.0)
+    let series = std.f64.fma(r2, std.f64.fma(r2, high, low), r * LOG10_E)
+    std.f64.fma(octave.cast_signed().to_f64(), LOG10_2 / MANTISSA_STEPS, PART_LOGS[part]) + series
 }
 
-/// `2^(step / 32)`.
-const STEP_GAINS: [f64; 32] = step_gains()
-/// One over the middle of each cell of `log10`, and the base-10 logarithm of that middle.
-const CELL_INVERSES: [f64; 32] = cell_inverses()
-const CELL_LOGS: [f64; 32] = cell_logs()
-
-priv fn step_gains() -> [f64; 32] {
-    let gains: [f64; 32] = [0.0; 32]
-    for step in 0..32 { gains[step] = std.f64.exp2(step.to_f64() / GAIN_STEPS) }
-    gains
-}
-
-/// The middle of cell `cell`. The cells below 1 are half as wide as the ones above it.
-@overflow(wrap)
-priv fn cell_middle(cell: u64) -> f64 {
-    let first = std.f64.from_bits(FIRST_CELL_BITS + (cell << CELL_SHIFT))
-    if first < 1.0 && first > 1.0 - 1.0 / 64.0 { return 1.0 }
-    (first + std.f64.from_bits(FIRST_CELL_BITS + ((cell + 1) << CELL_SHIFT))) / 2.0
-}
-
-priv fn cell_inverses() -> [f64; 32] {
-    let inverses: [f64; 32] = [0.0; 32]
-    for cell in 0..32 { inverses[cell] = 1.0 / cell_middle(cell) }
-    inverses
-}
-
-/// Of the inverse, because that is what the factor is multiplied with.
-priv fn cell_logs() -> [f64; 32] {
-    let logs: [f64; 32] = [0.0; 32]
-    for cell in 0..32 { logs[cell] = -std.f64.log10(1.0 / cell_middle(cell)) }
-    logs
+/// The gain under which a threshold with a soft knee changes nothing, both in dB. A loop that finds a
+/// level below it can leave out the decibels.
+pub fn quiet_below(threshold_db: f32, knee_db: f32) -> f32 {
+    db_to_lin(threshold_db - knee_db / 2.0 - KNEE_MARGIN_DB)
 }
