@@ -1,0 +1,231 @@
+/// The memory a sandboxed plugin and the app share: a ring of blocks with their events and audio.
+///
+/// The app alone raises `request` and the helper alone raises `reply`. Block `n` lives in place
+/// `n % RING_BLOCKS`. The app owns a place from the reply to block `n` until it asks for block
+/// `n + RING_BLOCKS`, and the helper owns it in between. Neither side ever locks. The numbers wrap.
+namespace hosting
+
+const AT_REQUEST: u64 = 0
+const AT_REPLY: u64 = 128
+/// Latency the plugin reported after its last block.
+const AT_LATENCY: u64 = 256
+const HEADER_BYTES: u64 = 384
+/// Places start on their own cache line.
+const PLACE_ALIGN: u64 = 128
+
+/// Audio buffers in a block: input, sidechain and output, two channels each.
+const BUFFERS: u64 = 6
+const INPUT: u64 = 0
+const SIDECHAIN: u64 = 2
+const OUTPUT: u64 = 4
+
+const FLAG_PLAYING: u32 = 1
+const FLAG_SIDECHAIN: u32 = 2
+const FLAG_RESET: u32 = 4
+
+@repr(C) @derive(Copy)
+priv struct BlockHead {
+    frames: u32, flags: u32, events: u32, beats_per_bar: u32
+    tempo: f64, position_beats: f64
+}
+
+/// Both ends of the ring. One thread of the app and one of the helper use it.
+@derive(Copy)
+struct Blocks { at: u64, max_frames: u64, request: native.Signal, reply: native.Signal }
+
+priv fn events_at() -> u64 { std.mem.size_of<BlockHead>() }
+priv fn audio_at() -> u64 { events_at() + RING_EVENTS * std.mem.size_of<WireEvent>() }
+
+priv fn place_bytes(max_frames: u64) -> u64 {
+    let bytes = audio_at() + BUFFERS * max_frames * 4
+    (bytes + PLACE_ALIGN - 1) / PLACE_ALIGN * PLACE_ALIGN
+}
+
+priv fn ring_bytes(max_frames: u64) -> u64 { HEADER_BYTES + RING_BLOCKS.to_u64() * place_bytes(max_frames) }
+
+/// The mapping and the ring in it.
+linear struct BlockMemory { memory: native.Shared, blocks: Blocks }
+
+/// New memory called `name` for blocks of up to `max_frames`.
+fn BlockMemory.create(name: str, max_frames: u64) -> BlockMemory
+needs { native.System, std.Unsafe } fails { native.HostError } {
+    let memory = native.Shared.create(name, ring_bytes(max_frames))?
+    BlockMemory.over(move memory, name, max_frames)?
+}
+
+/// The memory the app made with the same `max_frames`.
+fn BlockMemory.open(name: str, max_frames: u64) -> BlockMemory
+needs { native.System, std.Unsafe } fails { native.HostError } {
+    let memory = native.Shared.open(name, ring_bytes(max_frames))?
+    BlockMemory.over(move memory, name, max_frames)?
+}
+
+priv fn BlockMemory.over(move memory: native.Shared, name: str, max_frames: u64) -> BlockMemory
+needs { native.System, std.Unsafe } fails { native.HostError } {
+    let at = memory.at()
+    match (try open_signals(at, name)) {
+        .Ok((request, reply)) => BlockMemory { memory: move memory, blocks: Blocks { at, max_frames, request, reply } }
+        .Err(error) => {
+            memory.close()
+            fail error
+        }
+    }
+}
+
+priv fn open_signals(at: u64, name: str) -> (native.Signal, native.Signal)
+needs { native.System, std.Unsafe } fails { native.HostError } {
+    let request = native.Signal.open(at + AT_REQUEST, "$name-q")?
+    errdefer request.close()
+    (request, native.Signal.open(at + AT_REPLY, "$name-r")?)
+}
+
+fn BlockMemory.close(move m: BlockMemory) needs { native.System } {
+    let BlockMemory { memory, blocks } = move m
+    blocks.request.close()
+    blocks.reply.close()
+    memory.close()
+}
+
+/// Whether block number `count` is `wanted` or later, on numbers that wrap.
+priv fn reached(count: u32, wanted: u32) -> bool { count.wrapping_sub(wanted) < 0x8000_0000 }
+
+/// Blocks asked for and not rendered yet.
+fn Blocks.behind(b: Blocks) -> u32 needs { native.System, std.Unsafe } {
+    b.request.count().wrapping_sub(b.reply.count())
+}
+
+/// Waits until block `number` is rendered. App only. False at `deadline`, or when `gone` says the
+/// helper ended.
+fn Blocks.wait_for_reply(b: Blocks, number: u32, deadline: u64, gone: () -> bool) -> bool
+needs { native.System, std.Unsafe } {
+    wait_until(b.reply, number, deadline, gone)
+}
+
+/// Waits until block `number` is asked for. Helper only. False when `stop` says so.
+fn Blocks.wait_for_request(b: Blocks, number: u32, stop: () -> bool) -> bool needs { native.System, std.Unsafe } {
+    wait_until(b.request, number, std.u64.MAX, stop)
+}
+
+/// Spins once, then sleeps in pieces of `LOOK_NS`, looking at `stop` between them.
+priv fn wait_until(signal: native.Signal, number: u32, deadline: u64, stop: () -> bool) -> bool
+needs { native.System, std.Unsafe } {
+    let spin = SPIN_NS
+    loop {
+        let count = signal.count()
+        if reached(count, number) { return true }
+        let now = std.perf.now_ns()
+        if now >= deadline { return false }
+        if !signal.wait(count, spin, std.num.min(deadline - now, LOOK_NS)) && stop() { return false }
+        spin = 0
+    }
+}
+
+fn Blocks.latency(b: Blocks) -> u32 needs { native.System, std.Unsafe } { native.load(b.at + AT_LATENCY) }
+
+fn Blocks.set_latency(b: Blocks, frames: u32) needs { native.System, std.Unsafe } {
+    native.store(b.at + AT_LATENCY, frames)
+}
+
+priv fn Blocks.place(b: Blocks, number: u32) -> u64 {
+    b.at + HEADER_BYTES + (number % RING_BLOCKS).to_u64() * place_bytes(b.max_frames)
+}
+
+priv fn Blocks.buffer(b: Blocks, place: u64, index: u64) -> u64 { place + audio_at() + index * b.max_frames * 4 }
+
+/// Writes block `number` and asks for it. `kept` goes before the events of `block`. App only, and only
+/// while fewer than `RING_BLOCKS` blocks wait.
+fn Blocks.post(b: Blocks, number: u32, block: plugin.Block, frames: u64, kept: [WireEvent], reset: bool)
+needs { native.System, std.Unsafe } {
+    let place = b.place(number)
+    let first = place + events_at()
+    let count: u64 = 0
+    for event in kept { write_event(first, mut count, event) }
+    for event in block.events { write_event(first, mut count, WireEvent.encode(event)) }
+    b.write_stereo(place, INPUT, block.input, frames)
+    let flags: u32 = 0
+    if block.transport.playing { flags |= FLAG_PLAYING }
+    if reset { flags |= FLAG_RESET }
+    if block.sidechain is .Some(key) {
+        flags |= FLAG_SIDECHAIN
+        b.write_stereo(place, SIDECHAIN, key, frames)
+    }
+    native.write(place, BlockHead {
+        frames: frames.to_u32(), flags, events: count.to_u32()
+        beats_per_bar: block.transport.beats_per_bar.to_u32()
+        tempo: block.transport.tempo, position_beats: block.transport.position_beats
+    })
+    b.request.raise()
+}
+
+priv fn write_event(first: u64, mut count: u64, event: WireEvent) needs { std.Unsafe } {
+    if count >= RING_EVENTS { return }
+    native.write(first + count * std.mem.size_of<WireEvent>(), event)
+    count += 1
+}
+
+priv fn Blocks.write_stereo(b: Blocks, place: u64, index: u64, from: plugin.Stereo, frames: u64)
+needs { native.System, std.Unsafe } {
+    native.copy_in(b.buffer(place, index), from.left[..frames])
+    native.copy_in(b.buffer(place, index + 1), from.right[..frames])
+}
+
+/// Copies the output of block `number`. App only, once it is rendered and before its place is used
+/// again.
+fn Blocks.read_output(b: Blocks, number: u32, mut left: [f32], mut right: [f32]) needs { native.System, std.Unsafe } {
+    let place = b.place(number)
+    native.copy_out(mut left, b.buffer(place, OUTPUT))
+    native.copy_out(mut right, b.buffer(place, OUTPUT + 1))
+}
+
+/// What the helper copies a block to. Everything is allocated before the first one.
+struct Rendering {
+    input: (Vec<f32>, Vec<f32>)
+    sidechain: (Vec<f32>, Vec<f32>)
+    output: (Vec<f32>, Vec<f32>)
+    events: Vec<plugin.Event>
+}
+
+fn Rendering.new(max_frames: u64) -> Rendering {
+    Rendering {
+        input: (Vec.filled(max_frames, 0.0), Vec.filled(max_frames, 0.0))
+        sidechain: (Vec.filled(max_frames, 0.0), Vec.filled(max_frames, 0.0))
+        output: (Vec.filled(max_frames, 0.0), Vec.filled(max_frames, 0.0))
+        events: Vec.with_capacity(RING_EVENTS)
+    }
+}
+
+/// Runs `render` on block `number`, then hands it back. The first argument of `render` says whether to
+/// reset first. Helper only, for each requested number in order.
+fn Blocks.render(
+    b: Blocks, number: u32, mut r: Rendering, render: (bool, plugin.Block, mut [f32], mut [f32]) -> ()
+) needs { native.System, std.Unsafe } {
+    let place = b.place(number)
+    let head = native.read<BlockHead>(place)
+    let frames = std.num.min(head.frames.to_u64(), b.max_frames)
+    r.events.clear()
+    for i in 0..std.num.min(head.events.to_u64(), RING_EVENTS) {
+        if native.read_at<WireEvent>(place + events_at(), i).decode(frames) is .Some(event) { r.events.push(event) }
+    }
+    native.copy_out(mut r.input.0[..frames], b.buffer(place, INPUT))
+    native.copy_out(mut r.input.1[..frames], b.buffer(place, INPUT + 1))
+    let keyed = head.flags & FLAG_SIDECHAIN != 0
+    if keyed {
+        native.copy_out(mut r.sidechain.0[..frames], b.buffer(place, SIDECHAIN))
+        native.copy_out(mut r.sidechain.1[..frames], b.buffer(place, SIDECHAIN + 1))
+    }
+    let key = plugin.Stereo { left: r.sidechain.0[..frames], right: r.sidechain.1[..frames] }
+    let block = plugin.Block {
+        frames
+        input: plugin.Stereo { left: r.input.0[..frames], right: r.input.1[..frames] }
+        sidechain: if keyed { .Some(key) } else { .None }
+        events: r.events
+        transport: plugin.TransportInfo {
+            playing: head.flags & FLAG_PLAYING != 0, tempo: head.tempo, position_beats: head.position_beats
+            beats_per_bar: std.num.min(head.beats_per_bar, BYTE_MAX).to_u8()
+        }
+    }
+    render(head.flags & FLAG_RESET != 0, block, mut r.output.0[..frames], mut r.output.1[..frames])
+    native.copy_in(b.buffer(place, OUTPUT), r.output.0[..frames])
+    native.copy_in(b.buffer(place, OUTPUT + 1), r.output.1[..frames])
+    b.reply.raise()
+}

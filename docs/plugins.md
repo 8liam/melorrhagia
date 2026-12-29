@@ -521,6 +521,8 @@ Hosted plugins: see the next section. A new format gets its own crate that turns
 
 ## Plugin hosting
 
+This section describes the Rust hosts, which the app uses. Their port to Blood is in [`daw/hosting`](../daw/hosting/README.md).
+
 | Format | Crate | Platforms | Binding |
 |--------|-------|-----------|---------|
 | CLAP | `studio-host-clap` | macOS, Windows, Linux | `clack-host` (MIT or Apache-2.0) |

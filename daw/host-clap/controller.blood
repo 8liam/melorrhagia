@@ -1,0 +1,120 @@
+/// The main-thread half of a CLAP instance.
+namespace host.clap
+
+/// How the editor is shown.
+@derive(Copy, Eq, Show)
+enum EditorState {
+    Closed,
+    /// In a window of this host.
+    Embedded,
+    /// In a window the plugin owns.
+    Floating,
+}
+
+/// Main-thread calls, parameter list, state and editor of one instance.
+pub linear struct Controller {
+    priv pool: native.Pool
+    priv it: Instance
+    priv extensions: Extensions
+    priv params: Vec<plugin.ParamDescriptor>
+    priv changes: native.Ring<host.Change>
+    priv has_editor: bool
+    priv editor: EditorState
+    priv window: Option<window.EditorWindow>
+    /// The size the plugin's view has.
+    priv size: (u32, u32)
+}
+
+fn Controller.new(
+    move pool: native.Pool, move it: Instance, move extensions: Extensions, move params: Vec<plugin.ParamDescriptor>
+    move changes: native.Ring<host.Change>
+) -> Controller needs { Native, std.Unsafe } {
+    let has_editor = if extensions.gui is .Some(gui) { floats(it, gui) is .Some(_) } else { false }
+    Controller {
+        pool: move pool, it: move it, extensions: move extensions, params: move params, changes: move changes,
+        has_editor, editor: .Closed
+        window: .None, size: (0, 0)
+    }
+}
+
+/// Every parameter, in display order.
+pub fn Controller.params(c: Controller) -> [plugin.ParamDescriptor] from { c } { c.params.view_of() }
+
+/// Text for a value, from the plugin when it writes one.
+pub fn Controller.format_value(c: Controller, id: plugin.ParamId, value: f64) -> str needs { Native, std.Unsafe } {
+    if c.extensions.params is .Some(table) { return value_text(c.it, table, id.raw, value) }
+    match c.params.find_index({ param => param.id == id }) {
+        .Some(at) => c.params[at].format(value)
+        .None => "$value"
+    }
+}
+
+/// The plugin's state chunk. `.None` when it did not save, and then the last one stays right.
+pub fn Controller.save_blob(c: Controller) -> Option<plugin.StateBlob> needs { Native, std.Unsafe } {
+    let .Some(table) = c.extensions.state else { return .Some(plugin.StateBlob {}) }
+    let pool = native.Pool.new()
+    let area = native.stream_new(pool)
+    let stream = pool.place(plugabi.clap.Stream { ctx: area, move_bytes: Callbacks.stream_write() })
+    let saved = Calls.move_state(table.save.raw(), c.it.plugin, stream)
+    let bytes = native.stream_bytes(area)
+    native.stream_free(area)
+    let _ = pool.free()
+    if saved { .Some(plugin.StateBlob { bytes }) } else { .None }
+}
+
+/// Runs what the plugin asked the main thread for, its timers, and follows its window.
+pub fn Controller.idle(mut c: Controller) needs { Native, std.Unsafe } {
+    let tables = c.it.tables
+    if tables.take(FLAG_CALLBACK) != 0 { Calls.act(c.it.table.on_main_thread.raw(), c.it.plugin) }
+    // Neither the messages nor a restart have a place to go yet, as in the Rust host.
+    let _ = tables.take(FLAG_DROPPED_LOGS)
+    let _ = tables.take(FLAG_RESTART)
+    if c.extensions.timer is .Some(table) {
+        let now = std.perf.now_ns()
+        let after: u64 = 0
+        while tables.due_timer(now, mut after) is .Some(id) { Calls.timer(table.on_timer.raw(), c.it.plugin, id) }
+    }
+    if std.os.target() is .Linux { c.watch_fds() }
+    c.idle_editor()
+}
+
+/// Tells the plugin which of its file descriptors are ready. Plugins on Linux read their windows this way.
+priv fn Controller.watch_fds(c: Controller) needs { Native, std.Unsafe } {
+    let .Some(table) = c.extensions.fds else { return }
+    for i in 0..MAX_FDS {
+        let watched = c.it.tables.watched(i)
+        if watched.used == 0 { continue }
+        let one = PollFd { fd: watched.fd, wanted: poll_flags(watched.flags), got: 0 }
+        if Poller.poll(mut one, 1, 0) > 0 {
+            Calls.on_fd(table.on_fd.raw(), c.it.plugin, watched.fd, clap_flags(one.got))
+        }
+    }
+}
+
+/// CLAP counts read, write and error as 1, 2 and 4. `poll` has them as 1, 4 and 8, with 16 for the end.
+priv fn poll_flags(flags: u32) -> i16 { ((flags & 1) | (flags & 6) << 1).to_i16() }
+
+priv fn clap_flags(got: i16) -> u32 {
+    let bits = got.to_i32()
+    let flags: u32 = 0
+    if bits & 1 != 0 { flags |= 1 }
+    if bits & 4 != 0 { flags |= 2 }
+    if bits & 0x18 != 0 { flags |= 4 }
+    flags
+}
+
+/// Moves parameter changes the plugin made itself into `out`, oldest first.
+pub fn Controller.drain_param_changes(c: Controller, mut out: Vec<host.ParamChange>) needs { Native, std.Unsafe } {
+    while c.changes.pop() is .Some(change) { out.push(change.event()) }
+}
+
+pub fn Controller.has_editor(c: Controller) -> bool { c.has_editor }
+
+pub fn Controller.editor_open(c: Controller) -> bool { c.editor != .Closed }
+
+pub fn Controller.close(move c: Controller) needs { Native, std.Unsafe } {
+    c.close_editor()
+    let Controller { pool, it, window: shown, .. } = move c
+    if move shown is .Some(left) { left.close() }
+    it.leave(move pool, true)
+}

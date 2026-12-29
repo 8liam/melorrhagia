@@ -1,0 +1,197 @@
+/// Finding VST3 files and listing the classes inside.
+namespace host.vst3
+
+/// Folders searched for VST3 plugins: `VST3_PATH`, then the standard ones.
+pub fn search_paths() -> Vec<str> needs { std.sys.Env } {
+    let defaults: Vec<str> = []
+    match std.os.target() {
+        .MacOs => {
+            if host.home_join("Library/Audio/Plug-Ins/VST3") is .Some(own) { defaults.push(own) }
+            defaults.push("/Library/Audio/Plug-Ins/VST3")
+        }
+        .Windows => {
+            if host.under(["COMMONPROGRAMFILES"], "VST3") is .Some(common) { defaults.push(common) }
+            if host.under(["LOCALAPPDATA"], "Programs/Common/VST3") is .Some(own) { defaults.push(own) }
+        }
+        _ => {
+            if host.home_join(".vst3") is .Some(own) { defaults.push(own) }
+            defaults.push("/usr/lib/vst3")
+            defaults.push("/usr/local/lib/vst3")
+        }
+    }
+    host.search_paths(PATH_ENV, defaults)
+}
+
+/// Every `.vst3` file or bundle in `roots`.
+pub fn find_plugins(roots: [str]) -> Vec<str> needs { std.sys.Fs } { host.find_bundles(roots, "vst3") }
+
+/// What has to happen before a file is unloaded, in memory of its own.
+@repr(C) @derive(Copy)
+priv struct Ending { factory: u64, leave: u64, bundle: u64 }
+
+/// The plugin factory of the file at `path`, loading the file when no plugin uses it yet.
+fn load(mut modules: host.Modules, path: str) -> host.Module
+needs { Native, std.sys.Fs, std.Unsafe } fails { native.HostError } {
+    if modules.reuse(path) is .Some(module) { return module }
+    let library = native.Library.open(host.library_path(path)?)?
+    match (try start(library, path)) {
+        .Ok(entry) => modules.keep(path, move library, entry)
+        .Err(error) => {
+            library.close()
+            fail error
+        }
+    }
+}
+
+/// The names of the functions that start and end a file.
+priv fn entry_names() -> (str, str) {
+    match std.os.target() {
+        .MacOs => ("bundleEntry", "bundleExit")
+        .Windows => ("InitDll", "ExitDll")
+        _ => ("ModuleEntry", "ModuleExit")
+    }
+}
+
+/// Runs the entry of a library and asks for its factory.
+priv fn start(library: native.Library, path: str) -> host.ModuleEntry
+needs { Native, std.Unsafe } fails { native.HostError } {
+    let (enter_name, leave_name) = entry_names()
+    let get_factory = library.symbol("GetPluginFactory")
+    if get_factory == 0 { fail native.HostError { reason: "the file has no GetPluginFactory" } }
+    let bundle = open_bundle(path)
+    let enter = library.symbol(enter_name)
+    if enter != 0 && !Calls.enter(enter, bundle) {
+        release_bundle(bundle)
+        fail native.HostError { reason: "$enter_name failed" }
+    }
+    let ending = Ending { factory: Calls.factory(get_factory), leave: library.symbol(leave_name), bundle }
+    let context = native.allocate(std.mem.size_of<Ending>())
+    native.write(context, ending)
+    if ending.factory == 0 {
+        finish(context)
+        fail native.HostError { reason: "the module has no plugin factory" }
+    }
+    host.ModuleEntry { factory: ending.factory, stop: Callbacks.stop().raw(), context }
+}
+
+/// The `CFBundleRef` a file gets to find its resources, or 0 for a bare library.
+priv fn open_bundle(path: str) -> u64 needs { Native } {
+    if std.os.target() is .MacOs {
+        let url = Calls.cf_url(0, std.bytes.of_str(path), path.len().to_i64(), 1)
+        if url == 0 { return 0 }
+        let bundle = Calls.cf_bundle(0, url)
+        Calls.cf_release(url)
+        return bundle
+    }
+    0
+}
+
+priv fn release_bundle(bundle: u64) needs { Calls } {
+    if std.os.target() is .MacOs { if bundle != 0 { Calls.cf_release(bundle) } }
+}
+
+priv fn finish(context: u64) needs { native.Memory, native.com.Com, Calls, std.Unsafe } {
+    let ending = native.read<Ending>(context)
+    native.com.release(ending.factory)
+    if ending.leave != 0 { let _ = Calls.leave(ending.leave) }
+    release_bundle(ending.bundle)
+    native.release(context)
+}
+
+/// Ends a file before it is unloaded.
+@c_fn("host_vst3_stop")
+priv fn on_stop(context: u64) {
+    provide { std.Unsafe } { provide { native.Memory, native.com.Com, Calls } { finish(context) } }
+}
+
+/// Loads `path` and lists its audio classes. Runs plugin code: call it from a scanner process.
+pub fn scan_file(mut modules: host.Modules, path: str) -> Vec<host.PluginDescriptor>
+needs { Native, std.sys.Fs, std.Unsafe }
+fails { host.ScanError } {
+    let module = load(mut modules, path) catch {
+        native.HostError { reason } => fail host.ScanError { path: path.clone(), reason }
+    }
+    defer module.release()
+    [descriptor(class, path) for class in classes(module.factory()) if class.category == plugabi.vst3.CATEGORY_AUDIO]
+}
+
+priv fn descriptor(class: ClassFacts, path: str) -> host.PluginDescriptor {
+    let tags = class.sub_categories.split("|")
+    let instrument = tags.any { tag => tag == INSTRUMENT_CATEGORY }
+    host.PluginDescriptor {
+        format: .Vst3
+        format_id: std.enc.hex_str_in(class.cid.bytes, .Upper)
+        name: class.name.clone()
+        vendor: class.vendor.clone()
+        version: class.version.clone()
+        kind: if instrument { .Instrument } else { .Effect }
+        category: host.category_from_tags(tags, NON_CATEGORY_TAGS)
+        path: path.clone()
+    }
+}
+
+/// What a factory says about one class.
+priv struct ClassFacts {
+    cid: plugabi.vst3.Tuid
+    category: str
+    name: str
+    sub_categories: str
+    vendor: str
+    version: str
+}
+
+priv fn classes(factory: u64) -> Vec<ClassFacts> needs { Native, std.Unsafe } {
+    let about = plugabi.vst3.FactoryInfo { vendor: [0; 64], url: [0; 256], email: [0; 128], flags: 0 }
+    let told = Calls.factory_info(method(factory, plugabi.vst3.FACTORY_INFO), factory, mut about)
+    let vendor = if told == plugabi.vst3.OK { native.text_in(about.vendor) } else { "" }
+    let factory2 = native.com.query(factory, plugabi.vst3.iid_factory2()) ?? 0
+    let count = std.num.clamp(act(factory, plugabi.vst3.FACTORY_COUNT), 0, host.MAX_ITEMS.to_i32())
+    let found: Vec<ClassFacts> = []
+    for i in 0..count {
+        let full: Option<ClassFacts> = if factory2 != 0 { full_class(factory2, i, vendor) } else { .None }
+        let known = if full is .Some(_) { full } else { plain_class(factory, i, vendor) }
+        if known is .Some(class) { found.push(class.clone()) }
+    }
+    native.com.release(factory2)
+    found
+}
+
+/// What the second version of the factory knows.
+priv fn full_class(factory: u64, index: i32, vendor: str) -> Option<ClassFacts> needs { Native, std.Unsafe } {
+    let info = plugabi.vst3.ClassInfo2 {
+        cid: plugabi.vst3.Tuid { bytes: [0; 16] }, cardinality: 0, category: [0; 32], name: [0; 64], flags: 0
+        sub_categories: [0; 128], vendor: [0; 64], version: [0; 64], sdk_version: [0; 64]
+    }
+    if Calls.class_info2(method(factory, plugabi.vst3.FACTORY_CLASS2), factory, index, mut info) != plugabi.vst3.OK {
+        return .None
+    }
+    let own = native.text_in(info.vendor)
+    .Some(ClassFacts {
+        cid: info.cid
+        category: native.text_in(info.category)
+        name: native.text_in(info.name)
+        sub_categories: native.text_in(info.sub_categories)
+        vendor: if own.is_empty() { vendor.clone() } else { own }
+        version: native.text_in(info.version)
+    })
+}
+
+priv fn plain_class(factory: u64, index: i32, vendor: str) -> Option<ClassFacts> needs { Native, std.Unsafe } {
+    let info = plugabi.vst3.ClassInfo {
+        cid: plugabi.vst3.Tuid { bytes: [0; 16] }, cardinality: 0, category: [0; 32], name: [0; 64]
+    }
+    if Calls.class_info(method(factory, plugabi.vst3.FACTORY_CLASS), factory, index, mut info) != plugabi.vst3.OK {
+        return .None
+    }
+    .Some(ClassFacts {
+        cid: info.cid, category: native.text_in(info.category), name: native.text_in(info.name), sub_categories: ""
+        vendor: vendor.clone(), version: ""
+    })
+}
+
+/// The class id written in hex.
+fn class_id(id: str) -> Option<plugabi.vst3.Tuid> {
+    let bytes: [u8; 16] = [0; 16]
+    let length = std.enc.hex_decode(id, mut bytes) catch { std.Malformed { .. } => 0 }
+    if length == 16 { .Some(plugabi.vst3.Tuid { bytes }) } else { .None }
+}
