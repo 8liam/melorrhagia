@@ -1,0 +1,90 @@
+# Features
+
+What each part of Melorrhagia does. For the short version, read the [README](../README.md). For the keys, read [shortcuts.md](shortcuts.md).
+
+## Sample browser
+
+- Add sample folders with "Add folder" or by dropping them on the browser. They stay there between launches.
+- WAV, AIFF, FLAC, MP3 and Ogg files show up in a folder tree, scanned in the background. Search by name.
+- Built-in Packs, 30 files: drums, tuned 808s, percussion, effects, bass and synth one-shots, and three 140 BPM drum loops. The pitched sounds have their root note in the filename.
+- Click a file to hear the first 5 seconds and see its waveform. Alt+click (Opt+click on a Mac) plays it to the end, and Shift+Up and Shift+Down step through files.
+- Drag a sample onto the channel rack or the playlist, or press Enter to swap it into the selected channel.
+
+## Channel rack
+
+- A new project starts with Kick, Clap, Hat and Snare from Packs. Turn on some steps and press Space.
+- Click or drag across steps to turn them on, right-click to erase. Patterns start at 16 steps; drag the "Steps" number to change the length.
+- Each channel has mute, pan, volume and a mixer track. Solo, clone, delete, rename and reorder channels, and copy, paste or shift their steps.
+
+## Piano roll
+
+- Draw, paint, delete, select, slice, mute and zoom tools.
+- Drag either end of a note to change its length. Selected notes change together. Hold Opt (Alt) to ignore the grid.
+- Velocity lane, quantize, legato, octave shifts, copy and paste.
+- A sample plays at its own pitch on C4 and is repitched on other keys.
+- Click the on-screen keys to audition, or turn on the typing keyboard (Cmd+T) and play from your computer keys.
+
+## Playlist
+
+- Draw pattern clips, or drag patterns in from the list on the left.
+- Drop a sample on a track to place it as an audio clip with its waveform.
+- Move, slice, mute and duplicate clips. Mute whole tracks.
+- Drag an audio clip's top corners for fades and the bar in the middle of its top edge for gain. Alt+drag slides the audio inside the clip.
+- The menu in the top-left corner of an audio clip has fade curves, reverse, pitch shift, time stretch and consolidate. A clip can detect its tempo and follow the project's.
+- Drag either end of a clip to resize it. A pattern clip longer than its pattern repeats it.
+
+## Mixer and effects
+
+- A master and 32 inserts, each with a fader, pan, mute, solo and peak meters. Route an insert to the master or into another insert.
+- 10 effect slots per insert, with bypass and a dry/wet mix.
+- Built-in effects: 7-band EQ, compressor, limiter, gate, filter, distortion, reverb, delay with tempo sync and ping-pong, chorus, flanger, phaser and a stereo tool.
+- Mastering and character effects: multiband dynamics, Tri-Squash, loudness maximizer, soft clipper, transient shaper, Tape, Ducker, Grit, Rotary, Tremolo, Dust Deck, Undertow, Grain Haze, and Plate, Spring and Shimmer reverbs.
+- Vocal effects: pitch corrector, pitch shifter, formant shifter, vocoder, de-esser, doubler and vocal rider, with a Vocal Chain preset group.
+
+## Instruments and presets
+
+- Stack, a four-oscillator synth for leads, plucks and pads, with hyper-saw stacks, two filters, a modulation matrix, a tempo-synced arpeggiator and its own effects.
+- Prism and Wavetable, two wavetable synths, and Xenology, a four-partial workstation synth.
+- Hex FM (six operators), Tines (electric piano), Drawbar (tonewheel organ with rotary speaker), Bellwood (modal mallets and bells), Strand (plucked and bowed strings), Thump (808 and sub), Step Bass (with a 16-step sequencer), Grain Cloud (granular) and Filament (additive, resynthesizes audio files).
+- A three-oscillator synth with unison and glide, a kick and 808 synth, a drum synth with one sound per key, an FM synth and a simple starter synth.
+- A sampler with envelopes and looping. Drag any audio file onto its channel row; the project keeps the file with the song.
+- Loop Slicer, Drum Pads (16 pads with velocity layers) and Atlas (SFZ and SF2 multisamples).
+- Every built-in instrument has factory presets, as do most effects. Save your own as `.ospreset` files.
+- Knob changes are heard live, and each knob drag is one undo step.
+
+## Plugins
+
+- CLAP and VST3 plugins are found in the standard folders, plus Audio Units on macOS. They appear next to the built-ins, grouped by format and maker.
+- Each plugin is scanned in a separate process, so a broken plugin cannot crash the scan. Add > Manage plugins lists what was found and rescans on request.
+- Run a plugin in its own process on macOS and Linux, so a crash only silences that plugin and a click on its slot reloads it.
+- Open a plugin's own window, or use the generic knob editor.
+- A project keeps the settings of plugins you don't have, so it still works on a machine that has them.
+
+## Automation
+
+- Right-click a mixer fader or pan knob, a channel's volume or pan, any instrument or effect parameter, or the tempo display, and choose "Create automation clip". Sample channels can also automate pitch.
+- Edit the envelope point by point, with single curve, hold, smooth or stairs segments.
+- Move, resize, slice and duplicate automation clips like pattern clips.
+- Built-in synths and effects ramp gain, output, makeup, mix and cutoff changes over 10 ms, so automation does not click.
+
+## Recording
+
+- Play the selected channel from a MIDI controller, with velocity and sustain pedal.
+- Right-click a control and choose "Link to controller..." to drive it from a MIDI knob, fader, note or pitch bend.
+- Arm recording to capture MIDI and typing-keyboard notes into the current pattern, with an optional one-bar count-in and note quantization.
+- Record audio input as a WAV take on the playlist.
+- Choose the output, input, sample rate, buffer size and MIDI ports in Options > Audio settings and Options > MIDI settings.
+
+## Transport
+
+- Pattern mode loops the current pattern. Song mode plays the playlist.
+- Tempo from 10 to 522 BPM, with three decimals. Metronome, song position, snap settings and a CPU meter in the toolbar.
+
+## Projects and export
+
+- Projects are `.osp` files. Save, save as, save a numbered new version, and reopen one of the last 10 projects.
+- Projects point to your samples instead of copying them. A moved sample is looked for next to the project and in your browser folders.
+- Open FL Studio `.flp` projects as new projects. FL plugins become the nearest built-in, and a notification lists what did not carry over. See [docs/flp-import.md](flp-import.md).
+- Undo and redo up to 500 steps.
+- Export to a 16-bit or 24-bit stereo WAV, in the background with a progress bar.
+- An edited project is backed up every 5 minutes to the `autosave` folder in the config directory, which keeps the last 10. Your own file is never touched. After a crash, Melorrhagia offers to open the latest backup.
