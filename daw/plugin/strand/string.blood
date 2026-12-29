@@ -1,0 +1,206 @@
+/// One string: its delay lines, the filter of its loop, and how it is plucked and bowed.
+namespace plugin.strand
+
+/// A circular delay line with a fixed capacity.
+struct Line {
+    data: Vec<f64>
+    write: u64 = 0
+}
+
+fn Line.new(capacity: u64) -> Line { Line { data: Vec.filled(capacity, 0.0) } }
+
+priv fn Line.clear(mut line: Line) {
+    for i in 0..line.data.len() { line.data[i] = 0.0 }
+}
+
+/// `at` in a line of `len` frames, from anywhere below twice its length.
+@inline
+priv fn wrapped(at: u64, len: u64) -> u64 { if at >= len { at - len } else { at } }
+
+/// A delay a line of `len` frames can hold.
+priv fn held(delay: u64, len: u64) -> u64 { std.num.clamp(delay, 1, len - 1) }
+
+/// `value`, or zero where it would soon be denormal.
+@inline
+priv fn flushed(value: f64) -> f64 { if value.abs() < FLUSH { 0.0 } else { value } }
+
+/// A first-order allpass interpolator and the two-tap damping filter.
+@derive(Copy)
+struct LoopFilter {
+    allpass_in: f64 = 0.0
+    allpass_out: f64 = 0.0
+    damping_in: f64 = 0.0
+}
+
+@inline
+priv fn LoopFilter.next(mut filter: LoopFilter, input: f64, tuning: Tuning) -> f64 {
+    let shifted = tuning.allpass * input + filter.allpass_in - tuning.allpass * filter.allpass_out
+    filter.allpass_in = input
+    filter.allpass_out = flushed(shifted)
+    let damped = (1.0 - tuning.blend) * shifted + tuning.blend * filter.damping_in
+    filter.damping_in = filter.allpass_out
+    damped * tuning.gain
+}
+
+/// Delay lengths and loop coefficients for one pitch.
+@derive(Copy)
+struct Tuning {
+    /// Whole frames of the loop (pluck) or bridge segment (bow).
+    frames: u64
+    /// Whole frames of the neck segment (bow only).
+    neck: u64
+    allpass: f64
+    blend: f64
+    gain: f64
+}
+
+@derive(Copy, Eq)
+enum Mode { Pluck, Bow }
+
+struct Voice {
+    note: Option<plugin.NoteEvent> = .None
+    mode: Mode = .Pluck
+    released: bool = false
+    age: u64 = 0
+    /// Pluck loop, or the bridge segment when bowed.
+    line: Line
+    /// The neck segment when bowed.
+    neck: Line
+    filter: LoopFilter = LoopFilter {}
+    /// Bow envelope, 0 to 1.
+    bow: f64 = 0.0
+    follower: f64 = 0.0
+    velocity: f64 = 0.0
+}
+
+/// Empties both lines.
+fn Voice.clear(mut voice: Voice) {
+    voice.line.clear()
+    voice.neck.clear()
+}
+
+/// Whether this voice is a better one to take than `other`.
+fn Voice.frees_before(voice: Voice, other: Voice) -> bool {
+    if voice.note.is_some() != other.note.is_some() { return voice.note.is_none() }
+    if voice.released != other.released { return voice.released }
+    voice.age < other.age
+}
+
+/// How the pick hits.
+@derive(Copy)
+struct Pick {
+    hardness: f64
+    position: f64
+    level: f64
+}
+
+/// Writes a pluck into the `frames` loop samples about to be read: lowpassed noise, combed at the pick
+/// position so that harmonic is missing, with its mean removed and its peak normalized.
+fn Line.excite(mut line: Line, mut noise: kit.Noise, frames: u64, pick: Pick) {
+    let len = line.data.len()
+    let start = (line.write + len - frames) % len
+    let smoothing = SOFT_PICK * (1.0 - pick.hardness)
+    let state = 0.0f64
+    for offset in 0..frames {
+        state = (1.0 - smoothing) * noise.next() + smoothing * state
+        line.data[wrapped(start + offset, len)] = state
+    }
+    let comb = std.num.clamp((pick.position * frames.to_f64()).round().to_u64(), 1, std.num.max(frames, 2) - 1)
+    // From the end, so that each sample still finds its partner as it was.
+    for back in 0..frames - std.num.min(comb, frames) {
+        let offset = frames - 1 - back
+        line.data[wrapped(start + offset, len)] -= line.data[wrapped(start + offset - comb, len)]
+    }
+    let sum = 0.0f64
+    for offset in 0..frames { sum += line.data[wrapped(start + offset, len)] }
+    let mean = sum / frames.to_f64()
+    let peak = 0.0f64
+    for offset in 0..frames { peak = peak.max((line.data[wrapped(start + offset, len)] - mean).abs()) }
+    let scale = PLUCK_LEVEL * pick.level / peak.max(1.0e-9)
+    for offset in 0..frames {
+        let at = wrapped(start + offset, len)
+        line.data[at] = (line.data[at] - mean) * scale
+    }
+}
+
+/// Adds the plucked string into `out`.
+fn Voice.add_pluck(mut voice: Voice, tuning: Tuning, mut out: [f32]) {
+    let len = voice.line.data.len()
+    let (filter, follower) = (voice.filter, voice.follower)
+    let write = voice.line.write
+    let read = wrapped(write + len - held(tuning.frames, len), len)
+    pluck(mut voice.line.data[..], read, mut write, mut filter, mut follower, tuning, mut out)
+    voice.line.write = write
+    voice.filter = filter
+    voice.follower = follower
+}
+
+priv fn pluck(
+    mut line: [f64],
+    from: u64,
+    mut write: u64,
+    mut filter: LoopFilter,
+    mut follower: f64,
+    tuning: Tuning,
+    mut out: [f32],
+) {
+    let read = from
+    for n in 0..out.len() {
+        let sample = filter.next(line[read], tuning)
+        line[write] = flushed(sample)
+        read = wrapped(read + 1, line.len())
+        write = wrapped(write + 1, line.len())
+        follower = louder(sample.abs(), follower * FOLLOWER_FALL)
+        out[n] += sample.to_f32()
+    }
+}
+
+@inline
+priv fn louder(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// How the bow moves, worked out once per segment.
+@derive(Copy)
+struct Bow {
+    attack: f64
+    release: f64
+    slope: f64
+    speed: f64
+}
+
+/// Stick-slip friction: full grip near zero relative velocity, falling off as the bow slips.
+@inline
+priv fn bow_table(difference: f64, slope: f64) -> f64 {
+    let x = difference.abs() * slope + BOW_GRIP
+    let square = x * x
+    (1.0 / (square * square)).min(1.0)
+}
+
+/// Adds the bowed string into `out`.
+fn Voice.add_bow(mut voice: Voice, tuning: Tuning, bow: Bow, mut out: [f32]) {
+    let len = voice.line.data.len()
+    let (filter, follower, pressed) = (voice.filter, voice.follower, voice.bow)
+    let (write, neck_write) = (voice.line.write, voice.neck.write)
+    let read = wrapped(write + len - held(tuning.frames, len), len)
+    let neck_read = wrapped(neck_write + len - held(tuning.neck, len), len)
+    for n in 0..out.len() {
+        pressed = if voice.released { (pressed - bow.release).max(0.0) } else { (pressed + bow.attack).min(1.0) }
+        let bridge = -filter.next(voice.line.data[read], tuning)
+        let nut = -voice.neck.data[neck_read]
+        let difference = pressed * bow.speed * voice.velocity - (bridge + nut)
+        let force = difference * bow_table(difference, bow.slope)
+        voice.neck.data[neck_write] = flushed(bridge + force)
+        voice.line.data[write] = flushed(nut + force)
+        read = wrapped(read + 1, len)
+        write = wrapped(write + 1, len)
+        neck_read = wrapped(neck_read + 1, len)
+        neck_write = wrapped(neck_write + 1, len)
+        let sample = -bridge * BOW_GAIN
+        follower = louder(sample.abs(), follower * FOLLOWER_FALL)
+        out[n] += sample.to_f32()
+    }
+    voice.line.write = write
+    voice.neck.write = neck_write
+    voice.filter = filter
+    voice.follower = follower
+    voice.bow = pressed
+}

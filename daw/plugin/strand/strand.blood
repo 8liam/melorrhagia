@@ -1,0 +1,180 @@
+/// The Strand processor. Delay lines are allocated before playback.
+namespace plugin.strand
+
+pub struct Strand {
+    priv rate: f64
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    /// Always `VOICES` long.
+    priv voices: Vec<Voice>
+    priv age: u64 = 0
+    priv noise: kit.Noise = kit.Noise.new()
+    /// One filter per entry of `BODY_HZ`.
+    priv body: [kit.FilterState; 3] = [kit.FilterState.new(); 3]
+    /// Pitch bend in semitones.
+    priv bend: f64 = 0.0
+}
+
+pub fn info() -> plugin.ProcessorInfo { kit.instrument_info(plugin.STRAND_ID, NAME) }
+pub fn params() -> Vec<plugin.ParamDescriptor> { kit.descriptors(SPECS) }
+pub fn new() -> Strand { made(kit.defaults(SPECS), kit.DEFAULT_RATE) }
+
+priv fn made(move params: Vec<f64>, rate: f64) -> Strand {
+    let capacity = (rate / LOWEST_HZ).ceil().to_u64() + DELAY_PAD
+    Strand {
+        rate,
+        params,
+        voices: [Voice { line: Line.new(capacity), neck: Line.new(capacity) } for _ in 0..VOICES],
+    }
+}
+
+/// Loop lengths and coefficients for a key, given the voice's state.
+priv fn Strand.tuning(p: Strand, key: f64, mode: Mode, released: bool) -> Tuning {
+    let period = p.rate / kit.hz(key)
+    let blend = MAX_BLEND * p.params[DAMPING]
+    let omega = std.f64.TAU / period
+    // Phase delay and gain of the two-tap filter at the fundamental.
+    let (sin, cos) = omega.sin_cos()
+    let real = 1.0 - blend + blend * cos
+    let imag = blend * sin
+    let filter_delay = imag.atan2(real) / omega
+    let magnitude = real.hypot(imag).max(1.0e-6)
+    let limit = (p.voices[0].line.data.len() - DELAY_PAD).to_f64()
+    let total = (period - filter_delay).clamp(2.0, limit)
+    let decay_ms = p.params[DECAY]
+    if released && mode == .Pluck { decay_ms = decay_ms.min(p.params[RELEASE]) }
+    let fall = std.f64.pow(0.001, period / (decay_ms * 0.001 * p.rate))
+    let (bridge, neck) = (total, 0u64)
+    if mode == .Bow {
+        bridge = (total * p.params[POSITION]).max(1.0 + MIN_FRACTION)
+        neck = (total - bridge).round().max(1.0).to_u64()
+    }
+    let frames = (bridge - MIN_FRACTION).floor().max(1.0)
+    let fraction = bridge - frames
+    Tuning {
+        frames: frames.to_u64(),
+        neck,
+        allpass: (1.0 - fraction) / (1.0 + fraction),
+        blend,
+        gain: (fall / magnitude).min(MAX_GAIN),
+    }
+}
+
+priv fn Strand.start(mut p: Strand, note: plugin.NoteEvent) {
+    let best = 0
+    for i in 1..std.num.clamp(p.params[POLYPHONY].to_u64(), 1, VOICES) {
+        if p.voices[i].frees_before(p.voices[best]) { best = i }
+    }
+    p.age = p.age.saturating_add(1)
+    let mode: Mode = if p.params[MODE].to_u64() == MODE_BOW { .Bow } else { .Pluck }
+    let velocity = note.velocity.clamp(0.0, 1.0).to_f64()
+    let level = 1.0 - p.params[VELOCITY] * (1.0 - velocity)
+    let tuning = p.tuning(note.pitch() + p.bend, mode, false)
+    p.voices[best].note = .Some(note)
+    p.voices[best].mode = mode
+    p.voices[best].released = false
+    p.voices[best].age = p.age
+    p.voices[best].filter = LoopFilter {}
+    p.voices[best].follower = 1.0
+    p.voices[best].velocity = level
+    p.voices[best].bow = 0.0
+    p.voices[best].clear()
+    if mode == .Pluck {
+        let hardness = p.params[HARDNESS] * (0.5 + 0.5 * level)
+        let pick = Pick { hardness, position: p.params[POSITION], level }
+        let noise = p.noise
+        p.voices[best].line.excite(mut noise, tuning.frames, pick)
+        p.noise = noise
+    }
+}
+
+/// Releases the voices of the note that `end` ends, or every voice.
+priv fn Strand.release(mut p: Strand, end: Option<plugin.NoteEvent>) {
+    for i in 0..p.voices.len() {
+        if end is .Some(off) && !(p.voices[i].note is .Some(start) && start.is_ended_by(off)) { continue }
+        p.voices[i].released = true
+    }
+}
+
+/// Runs the strings in `left` through the body and the output stage, to both sides.
+priv fn Strand.add_body(mut p: Strand, mut left: [f32], mut right: [f32]) {
+    let size = kit.ratio(12.0 * BODY_OCTAVES * (p.params[BODY_SIZE] - 0.5))
+    let filters = [
+        kit.Filter.new(BODY_HZ[0] * size, BODY_DAMPING, p.rate),
+        kit.Filter.new(BODY_HZ[1] * size, BODY_DAMPING, p.rate),
+        kit.Filter.new(BODY_HZ[2] * size, BODY_DAMPING, p.rate),
+    ]
+    let (mix, level) = (p.params[BODY_MIX], p.params[LEVEL])
+    let states = p.body
+    for n in 0..left.len() {
+        let dry = left[n].to_f64()
+        let body = 0.0f64
+        for mode in 0..BODY_HZ.len() {
+            body += states[mode].next(dry, filters[mode], .Band) * BODY_GAINS[mode]
+            states[mode].flush(FLUSH)
+        }
+        left[n] = kit.output(((1.0 - mix) * dry + mix * BODY_GAIN * body) * level)
+        right[n] = left[n]
+    }
+    p.body = states
+}
+
+impl kit.Segmented for Strand {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.start(note),
+            .NoteOff(note) => p.release(.Some(note)),
+            .AllNotesOff => p.release(.None),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(_) => {}
+            .PitchBend { value, .. } => p.bend = kit.bend_semitones(value),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        let bow = Bow {
+            attack: 1.0 / (p.params[BOW_ATTACK] * 0.001 * p.rate).max(1.0),
+            release: 1.0 / (p.params[BOW_RELEASE] * 0.001 * p.rate).max(1.0),
+            slope: BOW_SLOPE - BOW_SLOPE_FALL * p.params[BOW_PRESSURE],
+            speed: BOW_MIN_VELOCITY + BOW_VELOCITY_RANGE * p.params[BOW_SPEED],
+        }
+        for i in 0..p.voices.len() {
+            let .Some(note) = p.voices[i].note else { continue }
+            let mode = p.voices[i].mode
+            let tuning = p.tuning(note.pitch() + p.bend, mode, p.voices[i].released)
+            match mode {
+                .Pluck => p.voices[i].add_pluck(tuning, mut left),
+                .Bow => p.voices[i].add_bow(tuning, bow, mut left),
+            }
+            let bowing = mode == .Bow && p.voices[i].bow > 0.0
+            if p.voices[i].follower < SILENCE && !bowing {
+                p.voices[i].note = .None
+                p.voices[i].clear()
+            }
+        }
+        p.add_body(mut left, mut right)
+    }
+}
+
+impl plugin.Processor for Strand {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        let rate = std.num.max(setup.sample_rate, 1).to_f64()
+        if rate != p.rate { p = made(p.params.clone(), rate) }
+    }
+
+    fn reset(mut p: Self) {
+        for i in 0..p.voices.len() {
+            p.voices[i].note = .None
+            p.voices[i].clear()
+        }
+        p.body = [kit.FilterState.new(); 3]
+        p.bend = 0.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) { kit.set(SPECS, mut p.params[..], id, value) }
+}
