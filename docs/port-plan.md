@@ -125,7 +125,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
-| B12 | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
+| B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
 | B13 | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
 | B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
 
