@@ -59,6 +59,7 @@ impl Render for Gallery {
             .size_full()
             .relative()
             .bg(colors.panel)
+            .font_family(studio_ui::HAND)
             .child(
                 canvas(
                     |_, _, _| (),

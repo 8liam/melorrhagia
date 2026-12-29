@@ -34,7 +34,7 @@ icns_source() {
 ico_source() {
   case "$1" in
     16) echo "$icons_dir/melorrhagia-small.svg" ;;
-    32) echo "$icons_dir/melorrhagia-small-32.svg" ;;
+    32 | 48) echo "$icons_dir/melorrhagia-small-32.svg" ;;
     *) echo "$master" ;;
   esac
 }

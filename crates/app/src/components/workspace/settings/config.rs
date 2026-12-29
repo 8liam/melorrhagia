@@ -52,7 +52,7 @@ pub(super) const DEBUG_OVERLAY: &str = "Show debug overlay";
 
 // File
 pub(super) const LIBRARY_FOLDERS: &str = "Browser folders";
-pub(super) const NO_FOLDERS: &str = "No folders yet";
+pub(super) const NO_FOLDERS: &str = "No folders yet. This page is clean.";
 pub(super) const ADD_FOLDER: &str = "Add folder...";
 pub(super) const REMOVE_FOLDER: &str = "Remove";
 pub(super) const PICK_FOLDERS: &str = "Add to browser";
@@ -86,7 +86,7 @@ pub(super) const INFO_AUTHOR: &str = "Author";
 pub(super) const INFO_TEXT: &str = "Info";
 
 // About
-pub(super) const VERSION_PREFIX: &str = "Version ";
+pub(super) const VERSION_PREFIX: &str = "Written in blood. Version ";
 pub(super) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Appearance

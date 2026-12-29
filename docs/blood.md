@@ -46,8 +46,19 @@ Settings and MCP calls with the old names keep working.
 
 Two families, drawn by `scripts/blood/build-fonts.py` from our own stroke skeletons. They contain no outline from another typeface and are under the repository's licence.
 
-- **Melorrhagia Hand**, for the interface. Written with a fingertip, in Regular, SemiBold and Bold. It must read at 11 px, so its strokes are even in weight, its counters open and its widths close to the system font's. Digits have one width. Each letter has at least three drawings, swapped by `calt`, so a word never shows the same letter twice.
-- **Melorrhagia Gush**, for display from 20 px up: titles, the song position, empty states, the site. The same hand with pools, runs and drips.
+- **Melorrhagia Hand**, for the interface. Written with a fingertip, in Regular, SemiBold and Bold. It must read at 11 px, so its strokes are even in weight, its counters open and its widths close to the system font's. Digits have one width. Now and then a short run hangs off a foot. Each letter has at least three drawings, swapped by `calt`, so a word never shows the same letter twice.
+- **Melorrhagia Gush**, for display from 20 px up: titles, the song position, empty states, the site. The same hand with pools, runs and drips. The runs hang below the line without making it taller, so leave room under it.
+
+Name them with `studio_ui::HAND` and `studio_ui::GUSH`. The theme sets Hand for every window with a `Root`. A drag preview is drawn outside of it and names the font itself.
+
+A character the app shows needs a skeleton in `scripts/blood/skeletons.py`. A test in `studio-ui` names the ones that are missing. After a change, build the fonts and look at them:
+
+```sh
+python3 -m venv /tmp/blood-venv
+/tmp/blood-venv/bin/pip install -r scripts/blood/requirements.txt
+/tmp/blood-venv/bin/python scripts/blood/build-fonts.py
+/tmp/blood-venv/bin/python scripts/blood/specimen.py /tmp/specimen
+```
 
 ## Moving blood
 

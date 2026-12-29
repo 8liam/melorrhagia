@@ -110,7 +110,7 @@ pub(super) const GRAPH_TOGGLE_ON: f32 = 0.5;
 pub(super) const GRAPH_HINT: &str =
     "Step values: drag to draw, Ctrl+drag scales all, right-drag draws a ramp, Alt+click resets";
 pub(super) const SETTINGS_SAMPLE: &str = "Sample";
-pub(super) const SETTINGS_NO_SAMPLE: &str = "No sample. Drop one on the channel.";
+pub(super) const SETTINGS_NO_SAMPLE: &str = "No sample. Let one drop on the channel.";
 pub(super) const SETTINGS_ROOT_KEY: &str = "Root key";
 pub(super) const SET_ROOT_KEY: &str = "Change root key";
 pub(super) const CHANNEL_OPTIONS: &str = "Channel options";

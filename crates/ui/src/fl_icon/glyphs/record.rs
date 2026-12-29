@@ -41,70 +41,40 @@ pub(super) const WAIT_FOR_INPUT: &[Shape] = &[
 ];
 
 pub(super) const COUNT_IN: &[Shape] = &[
-    Shape::Line(&[[6.0, 1.0], [10.0, 1.0]]),
-    Shape::Line(&[[8.0, 1.0], [8.0, 3.0]]),
-    Shape::Line(&[[12.0, 5.0], [13.5, 3.5]]),
-    Shape::Circle([8.0, 9.5], 5.5, Ink::Stroke),
-    Shape::Line(&[[7.0, 8.0], [8.5, 7.0], [8.5, 12.0]]),
+    Shape::Line(&[[6.0, 1.25], [10.0, 1.25]]),
+    Shape::Line(&[[12.25, 4.75], [13.75, 3.25]]),
+    Shape::Circle([8.0, 9.25], 5.25, Ink::Stroke),
+    Shape::Line(&[[8.0, 9.75], [8.0, 6.25]]),
 ];
 
 pub(super) const STEP_EDIT: &[Shape] = &[
-    Shape::Polygon(
-        &[[1.0, 4.0], [4.0, 4.0], [4.0, 9.0], [1.0, 9.0]],
-        Ink::Stroke,
-    ),
-    Shape::Polygon(
-        &[[6.5, 4.0], [9.5, 4.0], [9.5, 9.0], [6.5, 9.0]],
-        Ink::Stroke,
-    ),
-    Shape::Polygon(
-        &[[12.0, 4.0], [15.0, 4.0], [15.0, 9.0], [12.0, 9.0]],
-        Ink::Stroke,
-    ),
-    Shape::Line(&[[6.0, 12.0], [10.0, 12.0]]),
+    Shape::Rect([1.0, 2.5], [3.5, 8.5], Ink::Fill),
+    Shape::Rect([6.75, 2.5], [9.25, 8.5], Ink::Fill),
+    Shape::Rect([12.5, 2.5], [15.0, 8.5], Ink::Fill),
+    // The cursor under the current step.
+    Shape::Polygon(&[[8.0, 9.75], [11.0, 14.0], [5.0, 14.0]], Ink::Fill),
 ];
 
 pub(super) const BLEND_RECORD: &[Shape] = &[
-    Shape::Line(&[
-        [6.0, 3.0],
-        [3.0, 3.0],
-        [2.74, 3.02],
-        [2.48, 3.07],
-        [2.23, 3.15],
-        [2.0, 3.27],
-        [1.78, 3.41],
-        [1.59, 3.59],
-        [1.41, 3.78],
-        [1.27, 4.0],
-        [1.15, 4.23],
-        [1.07, 4.48],
-        [1.02, 4.74],
-        [1.0, 5.0],
-        [1.0, 11.0],
-        [9.0, 11.0],
-        [9.0, 8.0],
-    ]),
-    Shape::Polygon(
-        &[[7.0, 5.0], [15.0, 5.0], [15.0, 13.0], [7.0, 13.0]],
-        Ink::Stroke,
-    ),
-    Shape::Line(&[[9.0, 3.0], [9.0, 1.0]]),
-    Shape::Line(&[[7.0, 2.0], [11.0, 2.0]]),
+    Shape::Circle([6.0, 9.5], 4.25, Ink::Fill),
+    Shape::Line(&[[12.5, 1.5], [12.5, 7.5]]),
+    Shape::Line(&[[9.5, 4.5], [15.5, 4.5]]),
+    Shape::Drip([4.5, 12.75], 2.75),
 ];
 
 pub(super) const TYPING_KEYBOARD: &[Shape] = &[
     Shape::Polygon(
-        &[[1.0, 3.0], [15.0, 3.0], [15.0, 13.0], [1.0, 13.0]],
+        &[[1.0, 2.5], [15.0, 2.5], [15.0, 13.5], [1.0, 13.5]],
         Ink::Stroke,
     ),
-    Shape::Circle([3.5, 6.0], 0.75, Ink::Fill),
-    Shape::Circle([6.5, 6.0], 0.75, Ink::Fill),
-    Shape::Circle([9.5, 6.0], 0.75, Ink::Fill),
-    Shape::Circle([12.5, 6.0], 0.75, Ink::Fill),
-    Shape::Circle([4.0, 9.0], 0.75, Ink::Fill),
-    Shape::Circle([7.0, 9.0], 0.75, Ink::Fill),
-    Shape::Circle([10.0, 9.0], 0.75, Ink::Fill),
-    Shape::Line(&[[5.0, 11.0], [11.0, 11.0]]),
+    Shape::Circle([4.0, 5.5], 0.8, Ink::Fill),
+    Shape::Circle([6.7, 5.5], 0.8, Ink::Fill),
+    Shape::Circle([9.4, 5.5], 0.8, Ink::Fill),
+    Shape::Circle([12.1, 5.5], 0.8, Ink::Fill),
+    Shape::Circle([5.3, 8.0], 0.8, Ink::Fill),
+    Shape::Circle([8.0, 8.0], 0.8, Ink::Fill),
+    Shape::Circle([10.7, 8.0], 0.8, Ink::Fill),
+    Shape::Line(&[[5.0, 10.75], [11.0, 10.75]]),
 ];
 
 pub(super) const AUTO_SCROLL: &[Shape] = &[

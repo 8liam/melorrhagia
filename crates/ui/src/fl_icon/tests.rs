@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use gpui::{Bounds, point, px, size};
 
-use super::config::GRID;
-use super::paint::paths;
+use super::brush::draw;
+use super::config::{BLEED, GRID};
+use super::paint::{silhouette, svg};
 use super::types::{FlIcon, GridPoint, Shape};
 
 const SIZES: [f32; 4] = [12.0, 14.0, 16.0, 18.0];
@@ -15,6 +16,7 @@ fn points(shape: &Shape) -> Vec<GridPoint> {
         Shape::Circle([x, y], r, _) | Shape::Arc([x, y], r, _, _) => {
             vec![[x - r, y - r], [x + r, y + r]]
         }
+        Shape::Drip([x, y], length) => vec![[x, y], [x, y + length]],
     }
 }
 
@@ -44,14 +46,41 @@ fn every_glyph_builds_at_toolbar_sizes() {
     for icon in FlIcon::ALL {
         for side in SIZES {
             let bounds = Bounds::new(point(px(3.0), px(5.0)), size(px(side), px(side)));
-            let built = paths(icon, bounds);
-            assert_eq!(built.len(), icon.shapes().len());
             assert!(
-                built.iter().all(Option::is_some),
+                silhouette(icon, bounds).is_some(),
                 "{icon:?} failed to build at {side}px"
             );
         }
     }
+}
+
+#[test]
+fn every_mark_stays_near_the_grid() {
+    // Strokes may run past an edge by a little, never into a neighbour.
+    let allowed = -BLEED..=GRID + BLEED;
+    for icon in FlIcon::ALL {
+        let marks = draw(&format!("{icon:?}"), icon.shapes());
+        for [x, y] in marks.layers().iter().flat_map(|(_, c)| c.iter().flatten()) {
+            assert!(
+                allowed.contains(x) && allowed.contains(y),
+                "{icon:?} bleeds to {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_glyph_is_drawn_the_same_every_time() {
+    for icon in FlIcon::ALL {
+        assert_eq!(svg(icon), svg(icon), "{icon:?}");
+    }
+}
+
+#[test]
+fn two_glyphs_never_share_a_hand() {
+    let shapes = FlIcon::Play.shapes();
+    let drawn = |name| format!("{:?}", draw(name, shapes));
+    assert_ne!(drawn("Play"), drawn("Stop"));
 }
 
 #[test]
