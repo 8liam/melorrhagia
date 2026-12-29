@@ -1,0 +1,283 @@
+/// Linux MIDI through the ALSA sequencer, which PipeWire and JACK bridges also show up in.
+///
+/// Every connected port gets a port of our own, so an event says by its destination where it came
+/// from. One thread waits for events. It ends when it gets one that only this program sends.
+namespace midi_io
+
+/// Bytes of one decoded event. ALSA hands a long system-exclusive message over in pieces of 256.
+priv const DECODE_BYTES: u64 = 4096
+/// The longest system-exclusive message that can be sent.
+priv const ENCODE_BYTES: u64 = 65_536
+
+/// Everything the thread owns.
+priv linear struct SeqReader {
+    priv seq: u64
+    /// Our own client number: events from it are commands.
+    priv client: u8
+    priv coder: u64
+    priv bytes: Vec<u8>
+    priv parsers: Vec<MidiParser>
+    /// The tag of the connection that each of our ports belongs to.
+    priv tags: std.sync.Shared<PortTags>
+    priv events: std.sync.Shared<realtime.Spsc>
+    priv status: std.sync.Shared<InputStatus>
+}
+
+/// Connection tags by our own port number. The app writes one before it connects the port.
+priv struct PortTags { tags: Vec<Atomic<u64>> }
+
+/// The sequencer's own limit for the ports of a client.
+priv const PORT_LIMIT: u64 = 256
+
+priv fn SeqReader.take(mut r: SeqReader, at: u64) -> bool needs { SeqThread, std.Unsafe } {
+    let event = std.ffi.Ptr.from_raw<SeqEvent>(at).read()
+    if event.kind == STOP_EVENT && event.from_client == r.client { return false }
+    if event.kind >= FIRST_ANNOUNCEMENT && event.kind <= LAST_ANNOUNCEMENT {
+        r.status.with { s => s.ports_changed.store(true, .Release) }
+        return true
+    }
+    let time_ns = std.perf.now_ns()
+    let tag = r.tags.with { t => t.tags[event.to_port.to_u64()].load(.Acquire) }
+    let count = SeqThread.decode(r.coder, mut r.bytes, DECODE_BYTES.to_i64(), at)
+    // Negative for the sequencer's own events, which are not MIDI.
+    if count <= 0 || tag == 0 { return true }
+    for i in 0..count.to_u64() { take_byte(mut r.parsers[tag % MAX_PORTS], r.bytes[i], tag, time_ns, r.events, r.status) }
+    true
+}
+
+priv fn SeqReader.run(mut r: SeqReader) needs { SeqThread, std.Unsafe } {
+    while true {
+        let event: u64 = 0
+        let status = SeqThread.receive(r.seq, mut event)
+        if status == LOST_EVENTS { count_lost(r.status) } else if status < 0 && status != INTERRUPTED { return }
+        if status >= 0 && event != 0 && !r.take(event) { return }
+    }
+}
+
+priv fn drop_seq_reader(move reader: SeqReader) {
+    let SeqReader { tags, events, status, .. } = move reader
+    tags.release()
+    events.release()
+    status.release()
+}
+
+/// The body of `pthread_create`. `context` is the handle of the `SeqReader` box.
+@target(os: "linux")
+@c_fn("midi_io_alsa_thread")
+pub fn seq_thread(context: u64) -> u64 {
+    let .Some(reader) = std.hot.try_box_into_inner<SeqReader>(context) else { return 0 }
+    provide { std.Unsafe } {
+        provide { SeqThread } {
+            if SeqThread.new_coder(DECODE_BYTES, mut reader.coder) >= 0 {
+                SeqThread.whole_messages(reader.coder, 1)
+                reader.run()
+                SeqThread.free_coder(reader.coder)
+            }
+        }
+    }
+    drop_seq_reader(move reader)
+    0
+}
+
+priv const SEQ_NAME: std.ffi.CStr = std.ffi.cstr_static("Melorrhagia")
+
+priv fn open_seq(streams: i32) -> u64 needs { Seq } fails { MidiError } {
+    let seq: u64 = 0
+    let _ = seq_check("snd_seq_open", Seq.open(mut seq, std.ffi.cstr_static("default"), streams, 0))?
+    let _ = Seq.set_name(seq, SEQ_NAME)
+    seq
+}
+
+/// Copies a string that ALSA keeps.
+priv fn seq_text(text: Option<Address>) -> str needs { SeqSystem } {
+    let .Some(at) = text else { return "" }
+    let length = SeqSystem.length(at)
+    let bytes: Vec<u8> = Vec.filled(length, 0)
+    let _ = SeqSystem.copy_bytes(mut bytes, at, length)
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// A port with its address in the sequencer, which changes from one plug to the next. The id is
+/// therefore made of names.
+priv struct SeqPort { port: MidiPort, client: i32, number: i32 }
+
+/// Ports of other programs and of devices, which allow `access`. `seq` is ours and left out.
+priv fn seq_ports(seq: u64, access: u32) -> Vec<SeqPort> needs { Seq, SeqSystem } fails { MidiError } {
+    let clients: u64 = 0
+    let ports: u64 = 0
+    let _ = seq_check("snd_seq_client_info_malloc", Seq.new_client_info(mut clients))?
+    defer Seq.free_client_info(clients)
+    let _ = seq_check("snd_seq_port_info_malloc", Seq.new_port_info(mut ports))?
+    defer Seq.free_port_info(ports)
+    let found: Vec<MidiPort> = []
+    let places: Vec<(i32, i32)> = []
+    Seq.start_clients(clients, -1)
+    while Seq.next_client(seq, clients) >= 0 {
+        let client = Seq.client_number(clients)
+        if client == SYSTEM_CLIENT || client == Seq.client(seq) { continue }
+        let owner = seq_text(Seq.client_name(clients))
+        Seq.set_port_client(ports, client)
+        Seq.start_ports(ports, -1)
+        while Seq.next_port(seq, ports) >= 0 {
+            let allowed = Seq.port_access(ports)
+            if (allowed & access) != access || (allowed & NOT_OFFERED) != 0 { continue }
+            let name = seq_text(Seq.port_name(ports))
+            // Drivers often repeat the device's name in the port's.
+            let label = if name.starts_with(owner) { name.clone() } else { "$owner $name" }
+            found.push(MidiPort { id: "$owner:$name", name: label })
+            places.push((client, Seq.port_number(ports)))
+        }
+    }
+    number_ids(mut found)
+    [SeqPort { port: found[i].clone(), client: places[i].0, number: places[i].1 } for i in 0..found.len()]
+}
+
+priv fn list_seq(access: u32) -> Vec<MidiPort> needs { Seq, SeqSystem } fails { MidiError } {
+    let seq = open_seq(SEQ_BOTH)?
+    defer { let _ = Seq.close(seq) }
+    [p.port.clone() for p in seq_ports(seq, access)?]
+}
+
+priv fn find_seq(seq: u64, access: u32, id: str) -> (i32, i32) needs { Seq, SeqSystem } fails { MidiError } {
+    for p in seq_ports(seq, access)? { if p.port.id == id { return (p.client, p.number) } }
+    fail MidiError.NoPort
+}
+
+priv fn new_tags() -> PortTags {
+    let tags: Vec<Atomic<u64>> = Vec.with_capacity(PORT_LIMIT)
+    for _ in 0..PORT_LIMIT { tags.push(Atomic.new(0)) }
+    PortTags { tags }
+}
+
+/// `ENOMEM`, for a full table of 65,535 `std.hot` boxes.
+priv const TOO_MANY_BOXES: i32 = 12
+
+priv fn seq_open(capacity: u64) -> MidiInput needs { Seq, SeqSystem, SeqCallbacks } fails { MidiError } {
+    let seq = open_seq(SEQ_BOTH)?
+    let control = {
+        errdefer { let _ = Seq.close(seq) }
+        let control = seq_check("snd_seq_create_simple_port", Seq.new_port(seq, SEQ_NAME, CAN_SEND | NOT_OFFERED, PORT_KIND))?
+        let _ = seq_check("announcements", Seq.connect_from(seq, control, SYSTEM_CLIENT, ANNOUNCE_PORT))?
+        control
+    }
+    let events = std.sync.Shared.new(realtime.Spsc.new(capacity))
+    let status = std.sync.Shared.new(new_input_status())
+    let tags = std.sync.Shared.new(new_tags())
+    let reader = SeqReader {
+        seq, client: Seq.client(seq).to_u8(), coder: 0, bytes: Vec.filled(DECODE_BYTES, 0), parsers: Vec.filled(MAX_PORTS, MidiParser {})
+        tags: tags.share(), events: events.share(), status: status.share()
+    }
+    let shared_tags = match std.hot.try_box_new_shared(move tags) { .Ok(handle) => handle, .Err(back) => { back.release(); 0 } }
+    let context = match std.hot.try_box_new_shared(move reader) { .Ok(handle) => handle, .Err(back) => { drop_seq_reader(move back); 0 } }
+    let thread: u64 = 0
+    let refused = if context == 0 || shared_tags == 0 { TOO_MANY_BOXES } else { SeqSystem.create_thread(mut thread, .None, SeqCallbacks.thread(), Address { raw: context }) }
+    let input = MidiInput { client: seq, port: control.to_u64(), contexts: [shared_tags, thread], connected: [], last_tag: 0, events, status }
+    if refused != 0 {
+        if std.hot.try_box_into_inner<SeqReader>(context) is .Some(back) { drop_seq_reader(move back) }
+        free_seq_input(move input)
+        fail system_error("pthread_create", refused.to_i64())
+    }
+    input
+}
+
+/// Frees what is left when the thread is gone.
+priv fn free_seq_input(move input: MidiInput) needs { Seq } {
+    let MidiInput { client, contexts, events, status, .. } = move input
+    let _ = Seq.close(client)
+    if std.hot.try_box_into_inner<std.sync.Shared<PortTags>>(contexts[0]) is .Some(tags) { tags.release() }
+    events.release()
+    status.release()
+}
+
+priv fn set_tag(input: MidiInput, port: i32, tag: u64) {
+    let _ = std.hot.try_with_box<std.sync.Shared<PortTags>, ()>(input.contexts[0]) { shared =>
+        shared.with { t => t.tags[port.to_u64()].store(tag, .Release) }
+    }
+}
+
+priv fn seq_connect(mut input: MidiInput, id: str) -> u64 needs { Seq, SeqSystem } fails { MidiError } {
+    let (client, number) = find_seq(input.client, CAN_LISTEN, id)?
+    let tag = next_tag(input.connected, input.last_tag)?
+    let ours = seq_check("snd_seq_create_simple_port", Seq.new_port(input.client, SEQ_NAME, CAN_SEND | NOT_OFFERED, PORT_KIND))?
+    set_tag(input, ours, tag)
+    let status = Seq.connect_from(input.client, ours, client, number)
+    if status < 0 {
+        let _ = Seq.remove_port(input.client, ours)
+        fail system_error("snd_seq_connect_from", status.to_i64())
+    }
+    input.connected.push(Connection { tag, native: ours.to_u64() })
+    input.last_tag = tag
+    tag
+}
+
+/// Removing our port also ends its subscription, whether the other side still exists or not.
+priv fn seq_disconnect(mut input: MidiInput, source: u64) needs { Seq } {
+    let .Some(c) = take_connection(mut input.connected, source) else { return }
+    let _ = Seq.remove_port(input.client, c.native.to_i32())
+    set_tag(input, c.native.to_i32(), 0)
+}
+
+priv fn seq_close(move input: MidiInput) needs { Seq, SeqSystem } {
+    let ours = Seq.client(input.client).to_u8()
+    let port = input.port.to_u8()
+    let stop = SeqEvent { kind: STOP_EVENT, queue: NO_QUEUE, from_client: ours, from_port: port, to_client: ours, to_port: port }
+    // The kernel refuses for a moment when the thread's queue is full, and the thread empties it.
+    for _ in 0..STOP_TRIES { if Seq.send(input.client, stop) >= 0 { break } }
+    let _ = SeqSystem.join_thread(Address { raw: input.contexts[1] }, .None)
+    free_seq_input(move input)
+}
+
+priv const STOP_TRIES: u64 = 1_000_000
+
+priv fn seq_open_output(id: str) -> MidiOutput needs { Seq, SeqSystem } fails { MidiError } {
+    let seq = open_seq(SEQ_OUTPUT)?
+    errdefer { let _ = Seq.close(seq) }
+    let (client, number) = find_seq(seq, CAN_SEND, id)?
+    let port = seq_check("snd_seq_create_simple_port", Seq.new_port(seq, SEQ_NAME, CAN_LISTEN | NOT_OFFERED, PORT_KIND))?
+    let _ = seq_check("snd_seq_connect_to", Seq.connect_to(seq, port, client, number))?
+    let coder: u64 = 0
+    let _ = seq_check("snd_midi_event_new", Seq.new_coder(ENCODE_BYTES, mut coder))?
+    MidiOutput { client: seq, port: port.to_u64(), target: 0, coder }
+}
+
+priv fn seq_send(output: MidiOutput, bytes: [u8]) -> bool needs { Seq } {
+    Seq.reset_coder(output.coder)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let event = SeqEvent {}
+        let used = Seq.encode(output.coder, bytes[at..bytes.len()], (bytes.len() - at).to_i64(), mut event)
+        if used <= 0 { return false }
+        at += used.to_u64()
+        // No whole message yet: the end of `bytes` came first.
+        if event.kind == NO_EVENT { return false }
+        event.queue = NO_QUEUE
+        event.from_port = output.port.to_u8()
+        event.to_client = TO_SUBSCRIBERS
+        event.to_port = PORT_UNKNOWN
+        if Seq.send(output.client, event) < 0 { return false }
+    }
+    true
+}
+
+/// `SND_SEQ_EVENT_NONE`.
+priv const NO_EVENT: u8 = 255
+
+priv fn seq_close_output(move output: MidiOutput) needs { Seq } {
+    let MidiOutput { client, coder, .. } = move output
+    Seq.free_coder(coder)
+    let _ = Seq.close(client)
+}
+
+/// Linux MIDI.
+pub layer AlsaMidiHost: MidiHost needs { Seq, SeqSystem, SeqCallbacks } {
+    fn inputs() -> Vec<MidiPort> fails { MidiError } { list_seq(CAN_LISTEN)? }
+    fn outputs() -> Vec<MidiPort> fails { MidiError } { list_seq(CAN_SEND)? }
+    fn open(capacity: u64) -> MidiInput fails { MidiError } { seq_open(capacity)? }
+    fn connect(mut input: MidiInput, id: str) -> u64 fails { MidiError } { seq_connect(mut input, id)? }
+    fn disconnect(mut input: MidiInput, source: u64) { seq_disconnect(mut input, source) }
+    fn ports_changed(mut input: MidiInput) -> bool { input.status.with { s => s.take_change() } }
+    fn close(move input: MidiInput) { seq_close(move input) }
+    fn open_output(id: str) -> MidiOutput fails { MidiError } { seq_open_output(id)? }
+    fn send(mut output: MidiOutput, bytes: [u8]) -> bool { seq_send(output, bytes) }
+    fn close_output(move output: MidiOutput) { seq_close_output(move output) }
+}

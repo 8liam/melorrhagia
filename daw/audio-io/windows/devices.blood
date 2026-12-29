@@ -1,0 +1,172 @@
+/// Device questions to Windows, on a thread of our own that has COM started.
+namespace audio_io
+
+priv fn flow_of(direction: Direction) -> u32 { if direction is .Input { 1 } else { 0 } }
+
+priv fn new_enumerator() -> u64 needs { WinThread } fails { AudioError } {
+    let object: u64 = 0
+    com_check("CoCreateInstance", WinThread.create(CLASS_ENUMERATOR, .None, CONTEXT_ALL, ID_ENUMERATOR, mut object))?
+    object
+}
+
+priv fn device_id(device: u64) -> str needs { WinThread, Com, std.Unsafe } {
+    let text: u64 = 0
+    if Com.get_u64(method(device, DEVICE_ID), device, mut text) < 0 { return "" }
+    let id = wide_text(text)
+    WinThread.free(text)
+    id
+}
+
+priv fn device_name(device: u64) -> str needs { WinThread, Com, std.Unsafe } {
+    let store: u64 = 0
+    // Access 0 is reading.
+    if Com.item(method(device, DEVICE_PROPERTIES), device, 0, mut store) < 0 { return "" }
+    let value = PropertyValue {}
+    let name = ""
+    if Com.property(method(store, PROPERTIES_VALUE), store, FRIENDLY_NAME, mut value) >= 0 {
+        if value.kind == VALUE_IS_TEXT { name = wide_text(value.data) }
+        let _ = WinThread.clear(mut value)
+    }
+    com_release(store)
+    name
+}
+
+/// The id of the default device, or nothing. Role 0 is the one for programs in general.
+priv fn default_id(enumerator: u64, direction: Direction) -> str needs { WinThread, Com, std.Unsafe } {
+    let device: u64 = 0
+    if Com.endpoints(method(enumerator, ENUMERATOR_DEFAULT), enumerator, flow_of(direction), 0, mut device) < 0 { return "" }
+    let id = device_id(device)
+    com_release(device)
+    id
+}
+
+/// The active devices of one direction. The caller releases each.
+priv fn active_devices(enumerator: u64, direction: Direction) -> Vec<u64> needs { Com, std.Unsafe } fails { AudioError } {
+    let list: u64 = 0
+    com_check("EnumAudioEndpoints", Com.endpoints(method(enumerator, ENUMERATOR_ENDPOINTS), enumerator, flow_of(direction), DEVICE_ACTIVE, mut list))?
+    let found: Vec<u64> = []
+    let count: u32 = 0
+    if Com.get_u32(method(list, COLLECTION_COUNT), list, mut count) < 0 { count = 0 }
+    for i in 0..count {
+        let device: u64 = 0
+        if Com.item(method(list, COLLECTION_ITEM), list, i, mut device) >= 0 { found.push(device) }
+    }
+    com_release(list)
+    found
+}
+
+/// An audio client of `device`. `.1` says whether it is an `IAudioClient3`, which came with
+/// Windows 10 and offers short periods.
+priv fn new_client(device: u64) -> (u64, bool) needs { Com, std.Unsafe } fails { AudioError } {
+    let client: u64 = 0
+    if Com.activate(method(device, DEVICE_ACTIVATE), device, ID_CLIENT3, CONTEXT_ALL, 0, mut client) >= 0 { return (client, true) }
+    com_check("IMMDevice.Activate", Com.activate(method(device, DEVICE_ACTIVATE), device, ID_CLIENT, CONTEXT_ALL, 0, mut client))?
+    (client, false)
+}
+
+@derive(Copy)
+priv struct MixFormat { rate: u32, channels: u32, speakers: u32 }
+
+/// The format the audio engine mixes in.
+priv fn mix_format(client: u64) -> MixFormat needs { WinThread, Com, std.Unsafe } fails { AudioError } {
+    let at: u64 = 0
+    com_check("GetMixFormat", Com.get_u64(method(client, CLIENT_MIX_FORMAT), client, mut at))?
+    let head = std.ffi.Ptr.from_raw<WaveHead>(at).read()
+    let speakers = if head.tag == TAG_EXTENSIBLE { std.ffi.Ptr.from_raw<WaveFormat>(at).read().speakers } else { 0 }
+    WinThread.free(at)
+    MixFormat { rate: head.rate, channels: head.channels.to_u32(), speakers }
+}
+
+@derive(Copy)
+priv struct Periods { step: u32, low: u32, high: u32 }
+
+priv fn ticks_to_frames(ticks: i64, rate: u32) -> u32 { (ticks.to_f64() * rate.to_f64() / TICKS_PER_SECOND + 0.5).to_u32() }
+
+/// The buffer sizes the device allows in the mix format. The old interface has only one.
+priv fn periods(client: u64, is_new: bool, mix: MixFormat) -> Periods needs { Com, std.Unsafe } fails { AudioError } {
+    if is_new {
+        let normal: u32 = 0
+        let step: u32 = 0
+        let low: u32 = 0
+        let high: u32 = 0
+        let format = float_format(mix.rate, mix.channels, mix.speakers)
+        let status = Com.engine_period(method(client, CLIENT3_PERIODS), client, format, mut normal, mut step, mut low, mut high)
+        if status >= 0 && step > 0 && low > 0 { return Periods { step, low, high } }
+    }
+    let normal: i64 = 0
+    let smallest: i64 = 0
+    com_check("GetDevicePeriod", Com.get_periods(method(client, CLIENT_PERIODS), client, mut normal, mut smallest))?
+    let frames = ticks_to_frames(normal, mix.rate)
+    Periods { step: 1, low: frames, high: frames }
+}
+
+/// The period to ask for: a whole number of steps, not under `wanted`, inside the limits.
+priv fn fit_period(wanted: u32, p: Periods) -> u32 {
+    let asked = std.num.clamp(wanted, p.low, std.num.max(p.low, p.high))
+    std.num.min((asked + p.step - 1) / p.step * p.step, std.num.max(p.low, p.high))
+}
+
+priv fn describe_win(device: u64, direction: Direction, default: str) -> Device needs { WinThread, Com, std.Unsafe } fails { AudioError } {
+    let (client, is_new) = new_client(device)?
+    let asked = try {
+        let mix = mix_format(client)?
+        (mix, periods(client, is_new, mix)?)
+    }
+    com_release(client)
+    let (mix, period) = asked?
+    let id = device_id(device)
+    let input = direction is .Input
+    let is_default = id != "" && id == default
+    Device {
+        id, name: device_name(device)
+        output_channels: if input { 0 } else { mix.channels }, input_channels: if input { mix.channels } else { 0 }
+        // Shared mode has the one rate that is set in the control panel.
+        rate: mix.rate.to_f64(), rates: [mix.rate.to_f64()]
+        min_buffer_frames: period.low, max_buffer_frames: period.high
+        default_output: is_default && !input, default_input: is_default && input
+    }
+}
+
+/// Every active device. One that disappears while it is being asked is left out.
+priv fn win_devices(enumerator: u64) -> Vec<Device> needs { WinThread, Com, std.Unsafe } fails { AudioError } {
+    let found: Vec<Device> = []
+    for direction in [Direction.Output, Direction.Input] {
+        let default = default_id(enumerator, direction)
+        for device in active_devices(enumerator, direction)? {
+            if (try describe_win(device, direction, default)) is .Ok(d) { found.push(d) }
+            com_release(device)
+        }
+    }
+    found
+}
+
+/// The device in `config`. The caller releases it.
+priv fn find_win_device(enumerator: u64, config: StreamConfig, direction: Direction) -> u64 needs { WinThread, Com, std.Unsafe } fails { AudioError } {
+    let .Some(wanted) = config.device else {
+        let device: u64 = 0
+        com_check("GetDefaultAudioEndpoint", Com.endpoints(method(enumerator, ENUMERATOR_DEFAULT), enumerator, flow_of(direction), 0, mut device))?
+        return device
+    }
+    let chosen = pick_win(active_devices(enumerator, direction)?, wanted)
+    if chosen != 0 { return chosen }
+    let other = pick_win(active_devices(enumerator, if direction is .Input { .Output } else { .Input })?, wanted)
+    if other == 0 { fail AudioError.NoDevice }
+    com_release(other)
+    fail AudioError.WrongDirection
+}
+
+/// The device that `wanted` names, or 0. Releases the others.
+priv fn pick_win(devices: [u64], wanted: str) -> u64 needs { WinThread, Com, std.Unsafe } {
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    for d in devices {
+        ids.push(device_id(d))
+        names.push(device_name(d))
+    }
+    let index = pick(ids, names, wanted)
+    let chosen: u64 = 0
+    for i in 0..devices.len() {
+        if index == Option<u64>.Some(i) { chosen = devices[i] } else { com_release(devices[i]) }
+    }
+    chosen
+}

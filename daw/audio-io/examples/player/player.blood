@@ -1,0 +1,93 @@
+/// The main thread's half: a stream, its engine, and the queues to it.
+namespace rtaudio
+
+/// A playing engine. End it with `Player.close`, which gives the counters back.
+pub linear struct Player {
+    priv stream: audio_io.Stream
+    priv engine: u64
+    priv links: std.sync.Shared<Links>
+    priv reader: realtime.LatestReader
+    /// Commands refused because the queue was full.
+    pub refused: u64
+}
+
+/// Puts the engine where the callback can claim it. The slot table holds 65,535 boxes; when it is
+/// full the engine is freed and the handle is 0, which plays silence.
+priv fn box_engine(move engine: Engine) -> u64 {
+    match std.hot.try_box_new_shared(move engine) {
+        .Ok(handle) => handle
+        .Err(back) => { let _ = Engine.close(move back); 0 }
+    }
+}
+
+priv fn drop_engine(handle: u64) -> Option<Stats> {
+    match std.hot.try_box_into_inner<Engine>(handle) {
+        .Some(engine) => .Some(Engine.close(move engine))
+        .None => .None
+    }
+}
+
+/// Starts the default output at `rate` with buffers of about `frames`.
+pub fn Player.open(rate: f64, frames: u32) -> Player needs { audio_io.AudioHost, Callbacks } fails { audio_io.AudioError } {
+    let links = std.sync.Shared.new(Links.new())
+    let engine = box_engine(Engine.new(rate.to_f32(), links.share()))
+    let config = audio_io.StreamConfig { rate: .Some(rate), buffer_frames: frames }
+    match try audio_io.AudioHost.open_output(config, Callbacks.render(), engine) {
+        .Ok(stream) => Player { stream, engine, links, reader: realtime.LatestReader.new(), refused: 0 }
+        .Err(e) => {
+            let _ = drop_engine(engine)
+            links.release()
+            fail e
+        }
+    }
+}
+
+/// Queues a command. Never waits; a full queue is counted and answered with `false`.
+pub fn Player.send(mut p: Player, command: Command) -> bool {
+    let words = command.to_words()
+    let sent = p.links.with { l => l.commands.push(words) }
+    if !sent { p.refused += 1 }
+    sent
+}
+
+/// Sends a new table. The old one comes back through `collect`.
+pub fn Player.send_table(mut p: Player, move table: Vec<f32>) -> bool {
+    let handle = std.hot.box_new_shared(move table)
+    if p.send(.SwapTable { handle }) { return true }
+    std.hot.box_drop<Vec<f32>>(handle)
+    false
+}
+
+/// Frees what the audio thread gave back. Returns how many boxes.
+pub fn Player.collect(p: Player) -> u64 {
+    let freed: u64 = 0
+    while (p.links.with { l => l.garbage.pop() }) is .Some(words) {
+        if std.hot.try_box_drop<Vec<f32>>(words[0]) { freed += 1 }
+    }
+    freed
+}
+
+/// The newest state from the audio thread, if there is one since the last call.
+pub fn Player.state(mut p: Player) -> Option<[u64; 8]> {
+    let reader = p.reader
+    let out = p.links.with { l => reader.take(l.state) }
+    p.reader = reader
+    out
+}
+
+/// Stops the stream, frees everything, and returns the audio thread's counters. `.None` when the
+/// callback trapped and took the engine with it.
+pub fn Player.close(move p: Player) -> Option<Stats> needs { audio_io.AudioHost } {
+    let Player { stream, engine, links, .. } = move p
+    audio_io.AudioHost.close(move stream)
+    // Boxes still in the queues belong to nobody now.
+    for queue in 0..2u64 {
+        while (links.with { l => if queue == 0 { l.garbage.pop() } else { l.commands.pop() } }) is .Some(words) {
+            let handle = if queue == 0 { words[0] } else { match Command.from_words(words) { .Some(.SwapTable { handle }) => handle, _ => 0 } }
+            let _ = std.hot.try_box_drop<Vec<f32>>(handle)
+        }
+    }
+    let stats = drop_engine(engine)
+    links.release()
+    stats
+}

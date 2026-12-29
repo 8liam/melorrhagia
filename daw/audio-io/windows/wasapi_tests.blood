@@ -1,0 +1,166 @@
+/// The Windows host. The first tests are arithmetic and run on every system. The rest need
+/// Windows, and most of those a sound device, without which they only check the refusal.
+namespace audio_io
+
+test "a period is a whole number of steps inside the limits" {
+    let p = Periods { step: 32, low: 128, high: 480 }
+    assert fit_period(1, p) == 128
+    assert fit_period(128, p) == 128
+    assert fit_period(129, p) == 160
+    assert fit_period(4096, p) == 480
+    assert fit_period(256, Periods { step: 1, low: 480, high: 480 }) == 480
+}
+
+test "a frame's play time follows from the device clock" {
+    // The device has played half a second, read at tick 10,000,000 (one second).
+    assert play_time(24_000, 48_000, 10_000_000, 24_480, 48_000.0) == 1_010_000_000
+    // The clock can count bytes.
+    assert play_time(24_000 * 8, 48_000 * 8, 10_000_000, 24_000, 48_000.0) == 1_000_000_000
+    // A frame that should have played already plays now.
+    assert play_time(24_000, 48_000, 10_000_000, 0, 48_000.0) == 1_000_000_000
+}
+
+test "what a Windows thread answers reaches the app" {
+    let handle = std.hot.box_new_shared(new_reply())
+    let reply = new_reply()
+    reply.error = .Some(.NoDevice)
+    assert put_reply(handle, move reply)
+    let got = std.hot.box_into_inner<WinReply>(handle)
+    assert got.error == .Some(.NoDevice)
+    assert !put_reply(handle, new_reply())
+}
+
+test "structures have the sizes of the Windows headers" {
+    assert std.mem.size_of<Guid>() == 16
+    assert std.mem.size_of<WaveFormat>() == 40
+    assert std.mem.size_of<WaveHead>() == 16
+    assert std.mem.size_of<PropertyKey>() == 20
+    assert std.mem.size_of<PropertyValue>() == 24
+    assert std.mem.size_of<WinEvents>() == 16
+    let f = float_format(48_000, 6, 63)
+    assert f.bytes_per_frame == 24 && f.bytes_per_second == 1_152_000 && f.extra == 22
+    assert ticks_to_frames(100_000, 48_000) == 480 && ticks_to_frames(100_000, 44_100) == 441
+}
+
+@target(os: "windows")
+extern service WinTestCallbacks {
+    @c_symbol("audio_io_test_quiet")
+    fn quiet() -> std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>
+    @c_symbol("audio_io_test_quit_win")
+    fn quit() -> std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>
+    @c_symbol("audio_io_test_listen")
+    fn listen() -> std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>
+}
+
+/// Keeps silence. Keeps the last block's time and count in the box `state`.
+@target(os: "windows")
+@c_fn("audio_io_test_quiet")
+pub fn test_quiet(state: u64, mut _out: [f32], info: BlockInfo) -> u32 {
+    let _ = std.hot.try_with_box_mut<[u64; 2], ()>(state) { mut seen =>
+        seen[0] += 1
+        seen[1] = info.time_ns
+    }
+    1
+}
+
+@target(os: "windows")
+@c_fn("audio_io_test_quit_win")
+pub fn test_quit_win(_state: u64, mut out: [f32], _info: BlockInfo) -> u32 {
+    for x in mut out { x = 0.00001 }
+    0
+}
+
+@target(os: "windows")
+@c_fn("audio_io_test_listen")
+pub fn test_listen(_state: u64, _samples: [f32], _info: BlockInfo) -> u32 { 1 }
+
+/// Whether the stream says within a second that its callback gave up.
+priv fn win_wait_failed(stream: Stream) -> bool needs { std.sys.Clock } {
+    for _ in 0..200 {
+        std.time.sleep(std.time.millis(5))
+        if stream.events().callback_failed { return true }
+    }
+    false
+}
+
+priv fn win_wait(stream: Stream, blocks: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..400 {
+        if stream.callbacks() >= blocks { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+@target(os: "windows")
+test "Windows lists its devices, and a watch starts and ends" {
+    provide { WinSystem, WinCallbacks } {
+        provide { WasapiHost } {
+            let devices = AudioHost.devices()?
+            dbg(devices.len())
+            for d in devices {
+                assert d.id != "" && d.name != "" && d.rate > 0.0 && d.min_buffer_frames > 0
+                assert (d.output_channels == 0) != (d.input_channels == 0)
+                dbg("${d.name}: ${d.output_channels} out, ${d.input_channels} in, ${d.rate} Hz, ${d.min_buffer_frames} to ${d.max_buffer_frames} frames")
+            }
+            let watch = AudioHost.watch()?
+            assert !AudioHost.changed(watch)
+            AudioHost.unwatch(move watch)
+        }
+    }
+}
+
+@target(os: "windows")
+test "a Windows device that is not there is refused" {
+    provide { WinSystem, WinCallbacks, WinTestCallbacks } {
+        provide { WasapiHost } {
+            let refused = match try AudioHost.open_output(StreamConfig { device: .Some("no such device") }, WinTestCallbacks.quiet(), 0) {
+                .Ok(stream) => { AudioHost.close(move stream); false }
+                .Err(e) => {
+                    dbg(e.clone())
+                    e is .NoDevice
+                }
+            }
+            assert refused
+        }
+    }
+}
+
+@target(os: "windows")
+test "the default Windows output plays, converts a rate, and survives a callback that gives up" {
+    provide { WinSystem, WinCallbacks, WinTestCallbacks, std.sys.Clock.Live } {
+        provide { WasapiHost } {
+            let there = false
+            for d in AudioHost.devices()? { if d.default_output { there = true } }
+            if !there { dbg("no output device on this machine"); return }
+            for rate in [Option<f64>.None, .Some(32_000.0)] {
+                let seen = std.hot.box_new_shared<[u64; 2]>([0, 0])
+                let stream = AudioHost.open_output(StreamConfig { rate, buffer_frames: 128 }, WinTestCallbacks.quiet(), seen)?
+                dbg(stream.info.clone())
+                assert win_wait(stream, 50)
+                assert !stream.events().device_lost
+                AudioHost.close(move stream)
+                let got = std.hot.box_into_inner<[u64; 2]>(seen)
+                let now = std.perf.now_ns()
+                assert got[1] + 500_000_000 > now && got[1] < now + 500_000_000
+            }
+            let stream = AudioHost.open_output(StreamConfig {}, WinTestCallbacks.quit(), 0)?
+            assert win_wait(stream, 1)
+            assert win_wait_failed(stream) && stream.callbacks() == 1
+            AudioHost.close(move stream)
+        }
+    }
+}
+
+@target(os: "windows")
+test "the default Windows input delivers blocks" {
+    provide { WinSystem, WinCallbacks, WinTestCallbacks, std.sys.Clock.Live } {
+        provide { WasapiHost } {
+            let there = false
+            for d in AudioHost.devices()? { if d.default_input { there = true } }
+            if !there { dbg("no input device on this machine"); return }
+            let stream = AudioHost.open_input(StreamConfig { channels: .None }, WinTestCallbacks.listen(), 0)?
+            assert win_wait(stream, 10)
+            AudioHost.close(move stream)
+        }
+    }
+}

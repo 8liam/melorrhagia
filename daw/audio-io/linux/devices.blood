@@ -1,0 +1,131 @@
+/// Device questions to ALSA.
+///
+/// A card is listed once per device, as `plughw:CARD=..,DEV=..`: ALSA then converts the sample
+/// format, and nothing else shares the card. Names without a card are what the system's
+/// configuration offers, such as `default`, `pipewire` and `pulse`.
+namespace audio_io
+
+priv const DEFAULT_DEVICE: str = "default"
+priv const HARDWARE: str = "hw:"
+priv const CONVERTED: str = "plughw:"
+/// Plugins that change a stream or throw it away. None is a place to play to.
+priv const NOT_DEVICES: [str; 9] = ["null", "lavrate", "samplerate", "speexrate", "speex", "upmix", "vdownmix", "oss", "usbstream"]
+/// A plugin allows any number of channels. More than this is not a real answer.
+priv const MAX_CHANNELS: u32 = 64
+priv const DEFAULT_CHANNELS: u32 = 2
+
+priv struct AlsaName { id: str, name: str, output: bool, input: bool }
+
+/// Copies a string ALSA allocated, and frees it.
+priv fn take_text(text: Option<Address>) -> str needs { LinuxSystem } {
+    let .Some(at) = text else { return "" }
+    let length = LinuxSystem.length(at)
+    let bytes: Vec<u8> = Vec.filled(length, 0)
+    let _ = LinuxSystem.copy_bytes(mut bytes, at, length)
+    LinuxSystem.free(at)
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// The device behind a hint, or `.None` when it is not one to offer. `direction` is `Input`,
+/// `Output`, or empty for both.
+priv fn alsa_name(name: str, description: str, direction: str) -> Option<AlsaName> {
+    for refused in NOT_DEVICES { if name == refused { return .None } }
+    let hardware = name.starts_with(HARDWARE)
+    if name == "" || (!hardware && name.contains(":")) { return .None }
+    let id = if hardware { "$CONVERTED${name[HARDWARE.len()..name.len()]}" } else { name.clone() }
+    // ALSA puts the card and the device on two lines.
+    let label = if description == "" { id.clone() } else { description.replace("\n", ", ") }
+    .Some(AlsaName { id, name: label, output: direction != "Input", input: direction != "Output" })
+}
+
+priv fn alsa_names() -> Vec<AlsaName> needs { Alsa, LinuxSystem } fails { AudioError } {
+    let list: u64 = 0
+    let _ = alsa_check("snd_device_name_hint", Alsa.hints(-1, std.ffi.cstr_static("pcm"), mut list))?
+    defer { let _ = Alsa.free_hints(list) }
+    let found: Vec<AlsaName> = []
+    let at = list
+    while true {
+        // The list is an array of addresses that ends with 0.
+        let word: [u8; 8] = [0; 8]
+        let _ = LinuxSystem.copy_bytes(mut word, Address { raw: at }, 8)
+        let entry: u64 = 0
+        for i in 0..8 { entry = entry | (word[i].to_u64() << (i * 8)) }
+        if entry == 0 { break }
+        let name = take_text(Alsa.hint(entry, std.ffi.cstr_static("NAME")))
+        let description = take_text(Alsa.hint(entry, std.ffi.cstr_static("DESC")))
+        let direction = take_text(Alsa.hint(entry, std.ffi.cstr_static("IOID")))
+        if alsa_name(name, description, direction) is .Some(d) { found.push(d) }
+        at += 8
+    }
+    found
+}
+
+priv fn open_pcm(id: str, direction: Direction) -> u64 needs { Alsa } fails { AudioError } {
+    let pcm: u64 = 0
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(id) catch { std.Malformed { .. } => fail AudioError.NoDevice }
+        let _ = alsa_check("snd_pcm_open", Alsa.open(mut pcm, name, if direction is .Input { 1 } else { 0 }, PCM_NONBLOCK))?
+    }
+    pcm
+}
+
+@derive(Copy)
+priv struct AlsaRange { channels: u32, min_frames: u32, max_frames: u32 }
+
+/// The hardware's own limits, without ALSA's conversion.
+priv fn hardware_id(id: str) -> str {
+    if id.starts_with(CONVERTED) { "$HARDWARE${id[CONVERTED.len()..id.len()]}" } else { id.clone() }
+}
+
+priv fn ask_range(id: str, direction: Direction, mut rates: Vec<f64>) -> AlsaRange needs { Alsa } fails { AudioError } {
+    let pcm = open_pcm(hardware_id(id), direction)?
+    defer { let _ = Alsa.close(pcm) }
+    let params: u64 = 0
+    let _ = alsa_check("snd_pcm_hw_params_malloc", Alsa.hw_new(mut params))?
+    defer Alsa.hw_free(params)
+    let _ = alsa_check("snd_pcm_hw_params_any", Alsa.hw_any(pcm, params))?
+    let channels: u32 = 0
+    let low: u64 = 0
+    let high: u64 = 0
+    let _ = alsa_check("channels", Alsa.hw_max_channels(params, mut channels))?
+    let _ = alsa_check("smallest period", Alsa.hw_min_period(params, mut low, 0))?
+    let _ = alsa_check("largest period", Alsa.hw_max_period(params, mut high, 0))?
+    for rate in COMMON_RATES {
+        if Alsa.hw_test_rate(pcm, params, rate, 0) == 0 && !rates.contains(rate.to_f64()) { rates.push(rate.to_f64()) }
+    }
+    let limit = std.u32.MAX.to_u64()
+    AlsaRange {
+        channels: if channels > MAX_CHANNELS { DEFAULT_CHANNELS } else { channels }
+        min_frames: std.num.min(low, limit).to_u32(), max_frames: std.num.min(high, limit).to_u32()
+    }
+}
+
+/// Another program can hold a card for itself. It stays listed, with ordinary values.
+priv const BUSY_RANGE: AlsaRange = AlsaRange { channels: 2, min_frames: 64, max_frames: 4096 }
+
+priv fn describe_alsa(d: AlsaName) -> Device needs { Alsa } {
+    let rates: Vec<f64> = []
+    let output = if d.output { ask_range(d.id, .Output, mut rates) ?? BUSY_RANGE } else { AlsaRange { channels: 0, min_frames: 0, max_frames: 0 } }
+    let input = if d.input { ask_range(d.id, .Input, mut rates) ?? BUSY_RANGE } else { AlsaRange { channels: 0, min_frames: 0, max_frames: 0 } }
+    let range = if d.output { output } else { input }
+    let is_default = d.id == DEFAULT_DEVICE
+    // ALSA does not say what a card runs at until it is opened with a rate.
+    let rate = if rates.len() == 0 || rates.contains(48_000.0) { 48_000.0 } else { rates[0] }
+    Device {
+        id: d.id.clone(), name: d.name.clone(), output_channels: output.channels, input_channels: input.channels
+        rate, rates, min_buffer_frames: range.min_frames, max_buffer_frames: range.max_frames
+        default_output: is_default && d.output, default_input: is_default && d.input
+    }
+}
+
+priv fn alsa_devices() -> Vec<Device> needs { Alsa, LinuxSystem } fails { AudioError } { [describe_alsa(d) for d in alsa_names()?] }
+
+/// The id to open. A name ALSA's list does not have is tried as it is, because a configuration
+/// file can define devices that no hint announces.
+priv fn alsa_id(config: StreamConfig) -> str needs { Alsa, LinuxSystem } {
+    let .Some(wanted) = config.device else { return DEFAULT_DEVICE.clone() }
+    let known = alsa_names() ?? []
+    let ids: Vec<str> = [d.id.clone() for d in known]
+    let names: Vec<str> = [d.name.clone() for d in known]
+    match pick(ids, names, wanted) { .Some(i) => ids[i].clone(), .None => wanted.clone() }
+}
