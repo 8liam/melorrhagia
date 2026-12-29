@@ -1,0 +1,164 @@
+/// Checks every built-in effect against the same rules. A new processor is covered as soon as it is
+/// in the catalog.
+///
+/// Of the ids Rust's `ids are unique and namespaced` names, only the ported ones are expected here.
+namespace plugin.builtins
+
+const FRAMES: u64 = 24_000
+/// Nothing may pass this, even with every gain at its maximum (five EQ bands at +18 dB add up to
+/// about 90 dB, 40 000 times).
+const SANE_PEAK: f32 = 1.0e6
+/// A parameter no processor has.
+const UNKNOWN_PARAM: u32 = 9999
+
+/// Every entry of `kind`.
+priv fn of_kind(kind: plugin.ProcessorKind) -> Vec<Entry> {
+    [entry for entry in catalog() if (entry.info)().kind == kind]
+}
+
+/// A rig that plays a fresh instance of `entry`.
+fn rig_of(entry: Entry) -> testkit.Rig<AnyProcessor> { testkit.Rig.new((entry.build)(), (entry.params)()) }
+
+priv fn signals() -> Vec<Vec<f32>> {
+    [
+        testkit.sweep(20.0, 20_000.0, 0.8, FRAMES),
+        testkit.noise(1.0, FRAMES, 99),
+        testkit.impulse(0, FRAMES),
+        testkit.silence(FRAMES),
+        testkit.sine(55.0, 1.0, FRAMES),
+    ]
+}
+
+/// Plays every signal and adds `label` to `failures` when one comes out broken.
+priv fn run_all(
+    mut rig: testkit.Rig<AnyProcessor>,
+    inputs: [Vec<f32>],
+    label: str,
+    mut failures: Vec<str>,
+) {
+    for signal in inputs {
+        let out = rig.run(plugin.Stereo { left: signal, right: signal }, [])
+        let loudest = testkit.peak(out.left).max(testkit.peak(out.right))
+        if !testkit.is_finite(out.left) || !testkit.is_finite(out.right) || loudest >= SANE_PEAK {
+            failures.push("$label: peak $loudest")
+        }
+    }
+}
+
+test "ids are unique and namespaced" {
+    let seen: std.Set<str> = .new()
+    for info in infos() {
+        assert info.id.text.starts_with(plugin.BUILTIN_PREFIX)
+        assert seen.insert(info.id.text.clone())
+    }
+    assert seen.contains(plugin.DELAY_ID)
+}
+
+test "descriptors are sound" {
+    for entry in of_kind(.Effect) {
+        let ids: std.Set<plugin.ParamId> = .new()
+        for param in (entry.params)() {
+            assert ids.insert(param.id)
+            assert param.min <= param.default && param.default <= param.max
+            assert param.min < param.max
+            if param.kind is .Choice { labels } { assert labels.len().to_f64() == param.max + 1.0 }
+            assert !param.format(param.default).is_empty()
+        }
+    }
+}
+
+test "defaults stay finite on every test signal" {
+    let inputs = signals()
+    let failures: Vec<str> = []
+    for entry in of_kind(.Effect) {
+        let rig = rig_of(entry)
+        run_all(mut rig, inputs, (entry.info)().name, mut failures)
+    }
+    assert std.text.join(failures, ", ") == ""
+}
+
+test "every parameter at its limits stays finite" {
+    let inputs = signals()
+    let failures: Vec<str> = []
+    for entry in of_kind(.Effect) {
+        let name = (entry.info)().name.clone()
+        let params = (entry.params)()
+        for at_max in [false, true] {
+            let rig = rig_of(entry)
+            for param in params { rig.set(param.id.raw, if at_max { param.max } else { param.min }) }
+            run_all(mut rig, inputs, "$name, all at max: $at_max", mut failures)
+        }
+        // One parameter at a time against the defaults.
+        for param in params {
+            for value in [param.min, param.max] {
+                let rig = rig_of(entry)
+                rig.set(param.id.raw, value)
+                run_all(mut rig, inputs, "$name, ${param.name} at $value", mut failures)
+            }
+        }
+    }
+    assert std.text.join(failures, ", ") == ""
+}
+
+test "out of range values are clamped" {
+    let inputs = signals()
+    let failures: Vec<str> = []
+    for entry in of_kind(.Effect) {
+        let rig = rig_of(entry)
+        for param in (entry.params)() {
+            for value in [std.f64.MAX, std.f64.MIN, std.f64.NAN, param.default] { rig.set(param.id.raw, value) }
+        }
+        run_all(mut rig, inputs, (entry.info)().name, mut failures)
+    }
+    assert std.text.join(failures, ", ") == ""
+}
+
+test "reset and unknown params are harmless" {
+    let inputs = signals()
+    let failures: Vec<str> = []
+    for entry in of_kind(.Effect) {
+        let rig = rig_of(entry)
+        rig.set(UNKNOWN_PARAM, 1.0)
+        let left = testkit.noise(1.0, 2000, 4)
+        let right = testkit.noise(1.0, 2000, 5)
+        let _ = rig.run(plugin.Stereo { left, right }, [])
+        rig.reset()
+        run_all(mut rig, inputs, (entry.info)().name, mut failures)
+    }
+    assert std.text.join(failures, ", ") == ""
+}
+
+test "an unprepared effect passes audio through" {
+    let input = testkit.noise(0.5, 256, 1)
+    for entry in of_kind(.Effect) {
+        let processor = (entry.build)()
+        plugin.apply_params(mut processor, (entry.params)(), plugin.ProcessorState {})
+        let left = testkit.silence(256)
+        let right = testkit.silence(256)
+        let block = plugin.Block {
+            frames: 256,
+            input: plugin.Stereo { left: input, right: input },
+            events: [],
+            transport: plugin.TransportInfo {},
+        }
+        plugin.Processor.process(mut processor, block, mut left[..], mut right[..])
+        assert left == input
+    }
+}
+
+// A burst then silence: every tail must reach exact zero or stay normal, never denormal, so the mix
+// stays fast and renders hold no subnormals.
+test "tails after a burst never go denormal" {
+    let burst = testkit.sine(220.0, 0.4, testkit.frames(0.25))
+    let signal = testkit.silence(testkit.frames(4.25))
+    for n in 0..burst.len() { signal[n] = burst[n] }
+    let failures: Vec<str> = []
+    for entry in of_kind(.Effect) {
+        let rig = rig_of(entry)
+        let out = rig.run(plugin.Stereo { left: signal, right: signal }, [])
+        if !testkit.has_no_subnormals(out.left) || !testkit.has_no_subnormals(out.right) {
+            failures.push((entry.info)().name.clone())
+        }
+    }
+    assert std.text.join(failures, ", ") == ""
+}

@@ -2,9 +2,11 @@
 //! code to reproduce. `daw/parity.sh` runs it and then compares.
 //!
 //!     cargo run --release -p studio-project --example goldens -- target/goldens
-//!     cargo run --release -p studio-project --example goldens -- --speed openstudio.delay
+//!     cargo run --release -p studio-project --example goldens -- --speed openstudio.delay kit.voices
 
 mod audio;
+mod kit;
+mod legacy;
 mod maths;
 
 use std::error::Error;
@@ -17,6 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [folder] => {
             let folder = Path::new(folder);
             maths::write(&folder.join("maths"))?;
+            kit::write(&folder.join("kit"))?;
             audio::write(&folder.join("audio"))
         }
         _ => Err("usage: goldens FOLDER | goldens --speed ID...".into()),
