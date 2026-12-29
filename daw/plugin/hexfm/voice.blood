@@ -1,0 +1,208 @@
+/// One voice of Hex FM and the patch it plays.
+namespace plugin.hexfm
+
+/// Values read once per render from the parameters. Lists go by operator.
+struct Patch {
+    ratios: [f64; 6]
+    /// The frequency of an operator that ignores the key.
+    fixed: [Option<f64>; 6]
+    levels: [f64; 6]
+    velocity: [f64; 6]
+    ring: [f64; 6]
+    envelopes: [kit.Adsr; 6]
+    /// Cycles of phase that a source at full scale adds, by destination and then source.
+    matrix: [[f64; 6]; 6]
+    gate: kit.Adsr
+    filter: Option<kit.FilterMode>
+    filter_env: kit.Adsr
+    shape: FilterShape
+    gain: f64
+    rate: f64
+}
+
+/// The envelope whose four times start at parameter `first`.
+priv fn adsr_of(params: [f64], first: u64, rate: f64) -> kit.Adsr {
+    kit.Adsr.new(params[first], params[first + 1], params[first + 2], params[first + 3], rate)
+}
+
+/// The parameter `field` of every operator.
+priv fn each_op(params: [f64], field: u64) -> [f64; 6] {
+    let values: [f64; 6] = [0.0; 6]
+    for op in 0..OPERATORS { values[op] = params[op * OP_STRIDE + field] }
+    values
+}
+
+fn Patch.new(params: [f64], rate: f64) -> Patch {
+    let releases = each_op(params, OP_RELEASE)
+    let longest = 0.0f64
+    for op in 0..OPERATORS { longest = longest.max(releases[op]) }
+    let gate = kit.Adsr.new(GATE_ATTACK_MS, 1.0, 1.0, longest, rate)
+    let patch = Patch {
+        ratios: each_op(params, OP_RATIO),
+        fixed: [.None; 6],
+        levels: each_op(params, OP_LEVEL),
+        velocity: each_op(params, OP_VELOCITY),
+        ring: each_op(params, OP_RING),
+        envelopes: [gate; 6],
+        matrix: [[0.0; 6]; 6],
+        gate,
+        filter: match params[FILTER_TYPE].to_u64() {
+            0 => .None,
+            mode => .Some(kit.FilterMode.of(mode - 1)),
+        },
+        filter_env: adsr_of(params, FILTER_ENVELOPE, rate),
+        shape: FilterShape.new(params, rate),
+        gain: params[LEVEL],
+        rate,
+    }
+    for op in 0..OPERATORS {
+        let base = op * OP_STRIDE
+        patch.ratios[op] *= kit.ratio(params[base + OP_FINE] / 100.0)
+        if kit.is_on(params[base + OP_FIXED]) { patch.fixed[op] = .Some(params[base + OP_FIXED_FREQ]) }
+        patch.envelopes[op] = adsr_of(params, base + OP_ENVELOPE, rate)
+        for source in 0..OPERATORS {
+            patch.matrix[op][source] = params[MATRIX + op * OPERATORS + source] * MAX_INDEX / std.f64.TAU
+        }
+    }
+    patch
+}
+
+/// The filter's parameters, to compute its coefficients per voice.
+@derive(Copy)
+struct FilterShape {
+    cutoff: f64
+    key_track: f64
+    env_amount: f64
+    damping: f64
+    rate: f64
+}
+
+priv fn FilterShape.new(params: [f64], rate: f64) -> FilterShape {
+    FilterShape {
+        cutoff: params[FILTER_CUTOFF],
+        key_track: params[FILTER_KEY],
+        env_amount: params[FILTER_ENV],
+        damping: MAX_DAMPING - (MAX_DAMPING - MIN_DAMPING) * params[FILTER_RESONANCE],
+        rate,
+    }
+}
+
+/// The filter for a key and envelope level.
+priv fn FilterShape.at(shape: FilterShape, key: f64, env: f64) -> kit.Filter {
+    let semitones = (key - KEY_PIVOT) * shape.key_track + env * shape.env_amount
+    kit.Filter.new(shape.cutoff * kit.ratio(semitones), shape.damping, shape.rate)
+}
+
+@derive(Copy)
+struct Voice {
+    phases: [f64; 6]
+    envelopes: [kit.Envelope; 6]
+    /// Each operator's last output, and the one before.
+    newest: [f64; 6]
+    older: [f64; 6]
+    filter_env: kit.Envelope
+    filter: kit.FilterState
+}
+
+impl std.Default for Voice {
+    fn default() -> Self {
+        Voice {
+            phases: [0.0; 6],
+            envelopes: [kit.Envelope.new(); 6],
+            newest: [0.0; 6],
+            older: [0.0; 6],
+            filter_env: kit.Envelope.new(),
+            filter: kit.FilterState.new(),
+        }
+    }
+}
+
+fn Voice.trigger(mut voice: Voice) {
+    for op in 0..OPERATORS { voice.envelopes[op].trigger() }
+    voice.filter_env.trigger()
+}
+
+fn Voice.release(mut voice: Voice) {
+    for op in 0..OPERATORS { voice.envelopes[op].release() }
+    voice.filter_env.release()
+}
+
+/// Whether an operator that is heard still sounds.
+fn Voice.is_heard(voice: Voice, patch: Patch) -> bool {
+    for op in 0..OPERATORS {
+        if patch.levels[op] > 0.0 && voice.envelopes[op].active() { return true }
+    }
+    false
+}
+
+/// What one note makes of the patch, by operator.
+@derive(Copy)
+struct Pitch {
+    steps: [f64; 6]
+    /// Level after velocity.
+    scale: [f64; 6]
+}
+
+fn Pitch.new(patch: Patch, key: f64, velocity: f64) -> Pitch {
+    let base = kit.hz(key)
+    let pitch = Pitch { steps: [0.0; 6], scale: [0.0; 6] }
+    for op in 0..OPERATORS {
+        pitch.steps[op] = (patch.fixed[op] ?? base * patch.ratios[op]) / patch.rate
+        pitch.scale[op] = 1.0 - patch.velocity[op] * (1.0 - velocity)
+    }
+    pitch
+}
+
+/// The operators' next frame, mixed at their levels.
+@inline
+priv fn Voice.operators(mut voice: Voice, patch: Patch, pitch: Pitch) -> f64 {
+    // Operators below `op` have their new output already, the others still their last one.
+    let latest = voice.newest
+    let mix = 0.0f64
+    for op in 0..OPERATORS {
+        let modulation = 0.0f64
+        for source in 0..OPERATORS {
+            let amount = patch.matrix[op][source]
+            if amount == 0.0 { continue }
+            let input = if source == op { 0.5 * (voice.newest[op] + voice.older[op]) } else { latest[source] }
+            modulation += amount * input
+        }
+        let level = voice.envelopes[op].next(patch.envelopes[op]) * pitch.scale[op]
+        let step = pitch.steps[op]
+        let value = if step < MAX_STEP { kit.sine(voice.phases[op] + modulation) * level } else { 0.0 }
+        // A muted operator keeps running, so it is not reset when a bend brings it back.
+        voice.phases[op] = (voice.phases[op] + step.min(MAX_STEP)).fract()
+        let ring = patch.ring[op]
+        if ring > 0.0 {
+            let carrier = (modulation * std.f64.TAU / MAX_INDEX).clamp(-1.0, 1.0)
+            value *= 1.0 - ring + ring * carrier
+        }
+        latest[op] = value
+        mix += value * patch.levels[op]
+    }
+    voice.older = voice.newest
+    voice.newest = latest
+    mix
+}
+
+/// Adds a voice that plays `key` into `out`.
+fn add_voice(mut slot: kit.Slot<Voice>, patch: Patch, pitch: Pitch, key: f64, mut out: [f32]) {
+    let (voice, amp) = (slot.data, slot.amp)
+    let filter = patch.shape.at(key, 0.0)
+    for n in 0..out.len() {
+        if !amp.active() { break }
+        let _ = amp.next(patch.gate)
+        let level = voice.filter_env.next(patch.filter_env)
+        let mix = voice.operators(patch, pitch)
+        if patch.filter is .Some(mode) {
+            if n % FILTER_INTERVAL == 0 { filter = patch.shape.at(key, level) }
+            mix = voice.filter.next(mix, filter, mode)
+            voice.filter.flush(FLUSH)
+        }
+        out[n] += (mix * patch.gain).to_f32()
+    }
+    // The voice ends once every audible operator has finished.
+    if amp.released() && !voice.is_heard(patch) { amp = kit.Envelope.new() }
+    slot.data = voice
+    slot.amp = amp
+}
