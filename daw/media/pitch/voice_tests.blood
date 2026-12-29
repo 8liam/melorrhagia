@@ -1,0 +1,186 @@
+/// A synthetic singer and measures that share nothing with the detector.
+namespace media.pitch
+
+const RATE: u32 = 48_000
+/// Formants of an "ah": centre and bandwidth in Hz.
+priv const FORMANTS: [(f64, f64); 4] = [(730.0, 90.0), (1_090.0, 110.0), (2_440.0, 160.0), (3_500.0, 220.0)]
+/// Harmonics up to here are heard as the vowel.
+priv const VOWEL_HZ: f64 = 4_500.0
+
+/// What is sung: a key at each time in seconds, or a rest.
+@derive(Copy)
+enum Song {
+    /// One key.
+    Held(f64),
+    /// Two notes, a rest, then a third with vibrato.
+    Phrase,
+    /// `first` up to `at` seconds, then `second`.
+    Step { first: f64, at: f64, second: f64 },
+    /// A note three semitones lower for 0.4 seconds, then `key` with vibrato that sags by `sag`
+    /// over the `release` seconds from 0.9 on.
+    Release { key: f64, release: f64, sag: f64 },
+}
+
+fn past_end(at: f64, release: f64) -> f64 { ((at - 0.9) / release).clamp(0.0, 1.0) }
+
+priv fn Song.key(song: Song, at: f64) -> Option<f64> {
+    match song {
+        .Held(key) => .Some(key),
+        .Phrase => {
+            if at < 0.1 { return .None }
+            if at < 0.6 { return .Some(57.0) }
+            if at < 1.1 { return .Some(60.2) }
+            if at < 1.4 || at >= 2.2 { return .None }
+            .Some(62.0 + 0.8 * (std.f64.TAU * 5.5 * at).sin())
+        }
+        .Step { first, at: edge, second } => .Some(if at < edge { first } else { second }),
+        .Release { key, release, sag } => {
+            if at < 0.4 { return .Some(key - 3.0) }
+            .Some(key + 0.8 * (std.f64.TAU * 5.0 * at).sin() - sag * past_end(at, release))
+        }
+    }
+}
+
+/// Level and phase the vocal tract gives a frequency.
+fn tract(hz: f64) -> (f64, f64) {
+    // The voice itself falls by 6 dB per octave.
+    let (level, phase) = (100.0 / hz, 0.0f64)
+    for (center, width) in FORMANTS {
+        let (re, im) = (1.0 - hz / center * (hz / center), hz * width / (center * center))
+        level *= 1.0 / (re * re + im * im).sqrt()
+        phase -= std.f64.atan2(im, re)
+    }
+    (level, phase)
+}
+
+/// A sung vowel.
+fn voice(seconds: f64, song: Song) -> media.edit.AudioDoc {
+    let rate = RATE.to_f64()
+    let frames = (seconds * rate).to_u64()
+    let plane: Vec<f32> = Vec.with_capacity(frames)
+    let (phase, level, hz) = (0.0f64, 0.0f64, 200.0f64)
+    // The tract at each harmonic of the pitch, kept while it does not change.
+    let tuned = 0.0f64
+    let harmonics: Vec<(f64, f64)> = []
+    for frame in 0..frames {
+        let key = song.key(frame.to_f64() / rate)
+        if key is .Some(sung) { hz = hz_of(sung) }
+        // 5 ms fades around rests.
+        let step = 1.0 / (0.005 * rate)
+        level = if key is .Some(_) { (level + step).min(1.0) } else { (level - step).max(0.0) }
+        phase = (phase + hz / rate).fract()
+        if hz != tuned {
+            harmonics.clear()
+            let harmonic = 1.0f64
+            while harmonic * hz < 8_000.0 {
+                harmonics.push(tract(harmonic * hz))
+                harmonic += 1.0
+            }
+            tuned = hz
+        }
+        let sum = 0.0f64
+        if level > 0.0 {
+            for n in 0..harmonics.len() {
+                let (gain, shift) = harmonics[n]
+                sum += gain * (std.f64.TAU * phase * (n + 1).to_f64() + shift).cos()
+            }
+        }
+        plane.push((sum * level * 0.1).to_f32())
+    }
+    media.edit.AudioDoc { sample_rate: RATE, planes: [plane] }
+}
+
+/// Amplitude of `samples` at `hz` through a Hann window.
+priv fn amplitude(samples: [f32], hz: f64) -> f64 {
+    let (re, im) = (0.0f64, 0.0f64)
+    let length = samples.len().to_f64()
+    // Turned on by one step at a time; exact enough for a hundredth of a dB.
+    let (step_s, step_c) = (std.f64.TAU * hz / RATE.to_f64()).sin_cos()
+    let (hann_s, hann_c) = (std.f64.TAU / length).sin_cos()
+    let (s, c, hs, hc) = (0.0f64, 1.0f64, 0.0f64, 1.0f64)
+    for sample in samples {
+        let value = sample.to_f64() * (0.5 - 0.5 * hc)
+        re += value * c
+        im += value * s
+        let (next_s, next_c) = (s * step_c + c * step_s, c * step_c - s * step_s)
+        s = next_s
+        c = next_c
+        let (next_s, next_c) = (hs * hann_c + hc * hann_s, hc * hann_c - hs * hann_s)
+        hs = next_s
+        hc = next_c
+    }
+    4.0 * (re * re + im * im).sqrt() / length
+}
+
+/// The pitch near `expected` in MIDI keys whose harmonics are loudest.
+fn heard(samples: [f32], expected: f64) -> f64 {
+    let middle = expected
+    for step in [0.02f64, 0.001] {
+        let (best, most) = (middle, -1.0f64)
+        for index in 0..41 {
+            let key = middle + (index.to_f64() - 20.0) * step
+            let power = 0.0f64
+            for harmonic in 1..7 {
+                let level = amplitude(samples, hz_of(key) * harmonic.to_f64())
+                power += level * level
+            }
+            if power > most {
+                best = key
+                most = power
+            }
+        }
+        middle = best
+    }
+    middle
+}
+
+/// How far the vowel moved, in semitones, and how well it still fits, in
+/// dB RMS: the harmonics of `samples` against the tract scaled in
+/// frequency.
+fn formant_move(samples: [f32], key: f64) -> (f64, f64) {
+    let harmonics: Vec<(f64, f64)> = []
+    let hz = hz_of(key)
+    while hz < VOWEL_HZ {
+        harmonics.push((hz, 20.0 * amplitude(samples, hz).max(1e-9).log10()))
+        hz += hz_of(key)
+    }
+    let count = harmonics.len().to_f64()
+    let (best, least) = (0.0f64, std.f64.INFINITY)
+    for index in 0..181 {
+        let moved = (index.to_f64() - 90.0) * 0.1
+        let scale = std.f64.pow(2.0, moved / 12.0)
+        let away = [db - 20.0 * tract(hz / scale).0.log10() for (hz, db) in harmonics]
+        let (mean, square) = (0.0f64, 0.0f64)
+        for value in away { mean += value / count }
+        for value in away { square += (value - mean) * (value - mean) }
+        let error = (square / count).sqrt()
+        if error < least {
+            best = moved
+            least = error
+        }
+    }
+    (best, least)
+}
+
+fn seconds(at: f64) -> u64 { (at * RATE.to_f64()).round().to_u64() }
+
+/// Loudest difference between two signals.
+fn difference(a: [f32], b: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for n in 0..std.num.min(a.len(), b.len()) { most = most.max((a[n] - b[n]).abs()) }
+    most
+}
+
+/// A second channel with the first one at half the level.
+fn with_quiet_copy(mut audio: media.edit.AudioDoc) {
+    let quiet = [value * 0.5 for value in audio.planes[0]]
+    audio.planes.push(quiet)
+}
+
+test "the singer is in tune and has its formants" {
+    let audio = voice(1.0, .Held(57.0))
+    let middle = audio.planes[0][seconds(0.1)..seconds(0.9)]
+    assert (heard(middle, 57.1) - 57.0).abs() < 0.002
+    let (moved, error) = formant_move(middle, 57.0)
+    assert moved.abs() < 0.05 && error < 0.2
+}

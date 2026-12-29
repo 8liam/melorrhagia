@@ -20,6 +20,8 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
+| `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
+| The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{pads,slicer,wavetable,convolver,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,convolver,atlas}` | The blobs that projects hold. The sound is missing: B3, B4, B6 and B7 go on in the same folders |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. The case of `hosting.Processor` in the enum of processors belongs to C2 |
@@ -41,6 +43,17 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `Arc<NoteCurves>` | `Box<NoteCurves>` |
 | `load_project(path)`, `save_project(project, path)` | both take the folder of the packs as their last argument |
 
+### What changed in media and library
+
+| Rust | Blood |
+|---|---|
+| `studio_media::{compute_peaks, time_stretch, ..}` | `media.signal`, a package without capabilities |
+| `edit::{AudioDoc, EditSession, apply_op}`, `pitch::PitchDoc` | `media.edit` and `media.pitch`, without capabilities too. Reading and saving files is in `media`: `load_audio`, `save_session`, `open_voice`, `save_render` |
+| one `AudioEditError` | `media.edit.AudioEditError` and `media.pitch.PitchError` for the audio, `media.AudioFileError` for the files |
+| `Arc<PitchTrack>` in a `PitchDoc` | a field. For undo keep the `sheet()` and `restore` it |
+| a thread per channel for noise reduction | one thread, with the same processor time |
+| `walkdir` and its order | the order of a scan is the one of the file system |
+
 ## Taken
 
 A task is taken when its branch is on `origin` or it is listed here. Add a line when you start one.
@@ -49,10 +62,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 |---|---|
 | B17 | `port/ui-base` |
 | The device driver for C2 | `port/audio-io` |
-| Decoding MP3, part of B15 | `port/codec-mp3` |
-| Decoding Vorbis, AAC and PCM, part of B15 | `port/codecs` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
-| The rest of B15 | `port/media` |
 
 ## Order
 

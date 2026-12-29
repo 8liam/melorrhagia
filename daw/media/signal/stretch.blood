@@ -1,0 +1,142 @@
+/// Waveform similarity overlap-add (WSOLA). Grains of the input are laid
+/// down at a fixed output hop; each grain is taken near its nominal input
+/// position where it best continues the previous grain, so the waveform
+/// stays in phase and the pitch does not change.
+namespace media.signal
+
+/// `buffer` played `ratio` times as long at the same pitch. A ratio of 2.0
+/// doubles the length. Runs off the audio thread: it allocates.
+pub fn time_stretch(buffer: core.SampleBuffer, ratio: f64) -> core.SampleBuffer {
+    let channels = std.num.max(buffer.channels, 1).to_u64()
+    let frames_in = buffer.frames
+    let frames_out = (frames_in.to_f64() * ratio.max(0.0)).round().to_u64()
+    if frames_in == 0 || frames_out == 0 || buffer.data.len() / channels < frames_in {
+        return core.SampleBuffer { sample_rate: buffer.sample_rate, channels: buffer.channels, frames: 0, data: [] }
+    }
+    let window = grain_length(buffer.sample_rate)
+    let hop = window / 2
+    let tolerance = window / STRETCH_TOLERANCE_DIVISOR
+    let analysis_hop = hop.to_f64() / ratio
+    let guide = mono(buffer.data[..frames_in * channels], channels, frames_in)
+    let weights = [0.5f32 - 0.5 * (std.f32.TAU * i.to_f32() / window.to_f32()).cos() for i in 0..window]
+    // Nothing plays under the first grain's rise, so it starts at full
+    // level and keeps the attack.
+    let first_weights = [if i < hop { 1.0f32 } else { weights[i] } for i in 0..window]
+
+    let span = frames_out + window
+    let output: Vec<f32> = Vec.filled(span * channels, 0.0)
+    let weight_sum: Vec<f32> = Vec.filled(span, 0.0)
+    let start = 0
+    let at = 0
+    while at < frames_out {
+        let grain = at / hop
+        // Late grains stay where the input still covers the rest of the
+        // output, so the end plays at full level instead of running dry.
+        let latest = frames_in.saturating_sub(std.num.min(window, frames_out - at))
+        let nominal = std.num.min((grain.to_f64() * analysis_hop).round().to_u64(), latest)
+        start = if grain == 0 { nominal } else { best_match(guide, start + hop, nominal, tolerance, hop, latest) }
+        let covered = std.num.min(frames_in.saturating_sub(start), window)
+        let shape = if grain == 0 { first_weights[..covered] } else { weights[..covered] }
+        for channel in 0..channels {
+            let source = channel * frames_in + start
+            let target = channel * span + at
+            add_weighted(buffer.data[source..source + covered], shape, mut output[target..target + covered])
+        }
+        add_values(shape, mut weight_sum[at..at + covered])
+        at += hop
+    }
+    let data: Vec<f32> = Vec.with_capacity(frames_out * channels)
+    for channel in 0..channels {
+        let plane = output[channel * span..channel * span + frames_out]
+        let sums = weight_sum[..frames_out]
+        for i in 0..frames_out { data.push(plane[i] / sums[i].max(STRETCH_WEIGHT_FLOOR)) }
+    }
+    core.SampleBuffer { sample_rate: buffer.sample_rate, channels: buffer.channels, frames: frames_out, data }
+}
+
+priv fn add_weighted(source: [f32], weights: [f32], mut out: [f32]) requires source.len() == out.len() && weights.len() == out.len() {
+    for i in 0..out.len() { out[i] += source[i] * weights[i] }
+}
+
+priv fn add_values(values: [f32], mut out: [f32]) requires values.len() == out.len() {
+    for i in 0..out.len() { out[i] += values[i] }
+}
+
+priv fn grain_length(sample_rate: u32) -> u64 {
+    let frames = (sample_rate.to_f64() * STRETCH_WINDOW_SECONDS).to_u64()
+    std.num.max(frames, STRETCH_MIN_WINDOW) / 2 * 2
+}
+
+priv fn mono(data: [f32], channels: u64, frames: u64) -> Vec<f32> {
+    let scale = 1.0 / channels.to_f32()
+    let sum: Vec<f32> = Vec.filled(frames, 0.0)
+    for channel in 0..channels { add_values(data[channel * frames..(channel + 1) * frames], mut sum) }
+    for i in 0..frames { sum[i] *= scale }
+    sum
+}
+
+/// The start within `tolerance` of `nominal`, no later than `latest`, whose first `length` frames
+/// look most like the frames at `natural`, the previous grain's continuation.
+/// Audio past the end of `guide` counts as silence. Candidates are scored a
+/// block at a time with vectors; each one's products are still added in the
+/// same order, so the scores are the same.
+fn best_match(guide: [f32], natural: u64, nominal: u64, tolerance: u64, length: u64, latest: u64) -> u64 {
+    let low = nominal.saturating_sub(tolerance)
+    let high = std.num.max(std.num.min(nominal + tolerance, latest), low)
+    let best = nominal
+    let best_score = std.f32.NEG_INFINITY
+    // Past the end of `guide` there is nothing left to compare with.
+    let heard = std.num.min(length, guide.len().saturating_sub(natural))
+    let wanted = guide[std.num.min(natural, guide.len())..std.num.min(natural, guide.len()) + heard]
+    let first = low
+    while first <= high {
+        let scores = score_block(guide, wanted, first)
+        for i in 0..std.num.min(STRETCH_MATCH_BLOCK, high + 1 - first) {
+            if scores[i] > best_score {
+                best = first + i
+                best_score = scores[i]
+            }
+        }
+        first += STRETCH_MATCH_BLOCK
+    }
+    best
+}
+
+/// How well the frames from `first`, `first + 1` and so on match `wanted`.
+priv fn score_block(guide: [f32], wanted: [f32], first: u64) -> [f32; 32] {
+    // Offsets where all 32 candidates lie inside `guide`.
+    let room = (guide.len() + 1).saturating_sub(first + STRETCH_MATCH_BLOCK)
+    let whole = std.num.min(wanted.len(), room)
+    let zero = std.simd.f32x4.splat(0.0)
+    let (s0, s1, s2, s3, s4, s5, s6, s7) = (zero, zero, zero, zero, zero, zero, zero, zero)
+    let offset = 0
+    while offset < whole {
+        let frame = std.simd.f32x4.splat(wanted[offset])
+        let frames = guide[first + offset..first + offset + STRETCH_MATCH_BLOCK]
+        s0 = s0 + frame * std.simd.f32x4.load_slice(frames, 0)
+        s1 = s1 + frame * std.simd.f32x4.load_slice(frames, 4)
+        s2 = s2 + frame * std.simd.f32x4.load_slice(frames, 8)
+        s3 = s3 + frame * std.simd.f32x4.load_slice(frames, 12)
+        s4 = s4 + frame * std.simd.f32x4.load_slice(frames, 16)
+        s5 = s5 + frame * std.simd.f32x4.load_slice(frames, 20)
+        s6 = s6 + frame * std.simd.f32x4.load_slice(frames, 24)
+        s7 = s7 + frame * std.simd.f32x4.load_slice(frames, 28)
+        offset += STRETCH_MATCH_STRIDE
+    }
+    let scores: [f32; 32] = [0.0; 32]
+    std.simd.f32x4.store_slice(s0, mut scores, 0)
+    std.simd.f32x4.store_slice(s1, mut scores, 4)
+    std.simd.f32x4.store_slice(s2, mut scores, 8)
+    std.simd.f32x4.store_slice(s3, mut scores, 12)
+    std.simd.f32x4.store_slice(s4, mut scores, 16)
+    std.simd.f32x4.store_slice(s5, mut scores, 20)
+    std.simd.f32x4.store_slice(s6, mut scores, 24)
+    std.simd.f32x4.store_slice(s7, mut scores, 28)
+    while offset < wanted.len() {
+        for i in 0..std.num.min(STRETCH_MATCH_BLOCK, guide.len().saturating_sub(first + offset)) {
+            scores[i] += wanted[offset] * guide[first + offset + i]
+        }
+        offset += STRETCH_MATCH_STRIDE
+    }
+    scores
+}

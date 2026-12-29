@@ -1,0 +1,188 @@
+/// Noise reduction by spectral subtraction with a learned noise profile.
+namespace media.edit
+
+/// The mean power of each frequency bin of some noise, one list per channel.
+@derive(Eq)
+pub struct NoiseProfile {
+    priv power: Vec<Vec<f32>>
+}
+
+/// Transforms and buffers for one channel, `media.signal.SPECTRA_FRAMES` windows at a time.
+/// The window is applied before the forward and after the inverse transform.
+struct Stft {
+    spectra: media.signal.Spectra
+    size: u64
+    hop: u64
+    window: Vec<f32>
+    /// Windows, one after another.
+    frames: Vec<f32>
+    re: Vec<f32>
+    im: Vec<f32>
+}
+
+fn Stft.new(move window: Vec<f32>, hop: u64) -> Stft {
+    let size = window.len()
+    let spectra = media.signal.Spectra.new(size)
+    let count = media.signal.SPECTRA_FRAMES
+    let bins = spectra.bins()
+    Stft {
+        spectra,
+        size,
+        hop,
+        window,
+        frames: Vec.filled(count * size, 0.0),
+        re: Vec.filled(count * bins, 0.0),
+        im: Vec.filled(count * bins, 0.0),
+    }
+}
+
+/// Transforms the windows from the one at `start` on. Any may lie before or past the audio;
+/// frames outside it are silent.
+fn Stft.analyze(mut stft: Stft, plane: [f32], start: i64) {
+    let size = stft.size
+    for index in 0..media.signal.SPECTRA_FRAMES {
+        let from = start + (index * stft.hop).to_i64()
+        let window = stft.window[0..size]
+        let frame = stft.frames.slice_mut(index * size, (index + 1) * size)
+        // The part of the window that lies in the audio.
+        let first = std.num.min(std.num.max(-from, 0).to_u64(), size)
+        let last = std.num.clamp(plane.len().to_i64() - from, first.to_i64(), size.to_i64()).to_u64()
+        for n in 0..first { frame[n] = 0.0 }
+        for n in last..size { frame[n] = 0.0 }
+        if first < last {
+            let begin = (from + first.to_i64()).to_u64()
+            let audio = plane[begin..begin + last - first]
+            for n in 0..audio.len() { frame[first + n] = audio[n] * window[first + n] }
+        }
+    }
+    stft.spectra.forward(stft.frames, mut stft.re, mut stft.im)
+}
+
+/// Turns the spectra back and adds them, windowed again and times `scale`, to `output`. The first
+/// one starts at frame `start` of it; what lies outside is dropped.
+fn Stft.synthesize(mut stft: Stft, mut output: [f32], start: i64, scale: f32) {
+    let size = stft.size
+    stft.spectra.inverse(stft.re, stft.im, mut stft.frames)
+    for index in 0..media.signal.SPECTRA_FRAMES {
+        let from = start + (index * stft.hop).to_i64()
+        let window = stft.window[0..size]
+        let frame = stft.frames[index * size..(index + 1) * size]
+        let first = std.num.min(std.num.max(-from, 0).to_u64(), size)
+        let last = std.num.clamp(output.len().to_i64() - from, first.to_i64(), size.to_i64()).to_u64()
+        if first < last {
+            let begin = (from + first.to_i64()).to_u64()
+            for n in 0..last - first { output[begin + n] += frame[first + n] * window[first + n] * scale }
+        }
+    }
+}
+
+/// A Hann window that repeats every `size` frames.
+priv fn hann(size: u64) -> Vec<f32> {
+    [0.5 - 0.5 * (std.f32.TAU * index.to_f32() / size.to_f32()).cos() for index in 0..size]
+}
+
+/// Learns the noise in `range` of `planes`. The range must hold at
+/// least one window.
+fn NoiseProfile.learn(planes: Vec<Vec<f32>>, range: FrameRange) -> NoiseProfile {
+    let stft = Stft.new(hann(NOISE_WINDOW), NOISE_HOP)
+    let bins = stft.spectra.bins()
+    let windows = (range.len() - NOISE_WINDOW) / NOISE_HOP + 1
+    let scale = 1.0 / windows.to_f32()
+    let profile = NoiseProfile { power: [] }
+    for plane in planes {
+        let noise = plane[range.start..range.end]
+        let power: Vec<f32> = Vec.filled(bins, 0.0)
+        let window = 0
+        while window < windows {
+            stft.analyze(noise, (window * NOISE_HOP).to_i64())
+            for index in 0..std.num.min(media.signal.SPECTRA_FRAMES, windows - window) {
+                let re = stft.re[index * bins..(index + 1) * bins]
+                let im = stft.im[index * bins..(index + 1) * bins]
+                for bin in 0..bins { power[bin] += re[bin] * re[bin] + im[bin] * im[bin] }
+            }
+            window += media.signal.SPECTRA_FRAMES
+        }
+        for bin in 0..bins { power[bin] *= scale }
+        profile.power.push(power)
+    }
+    profile
+}
+
+/// Lowers this noise in `range` of `planes`.
+fn NoiseProfile.reduce(profile: NoiseProfile, mut planes: Vec<Vec<f32>>, range: FrameRange, amount: f32) {
+    if profile.power.is_empty() { return }
+    for channel in 0..planes.len() {
+        // A profile learned from fewer channels covers the rest.
+        let noise = std.num.min(channel, profile.power.len() - 1)
+        let cleaned = clean(planes[channel], range, profile.power[noise], amount)
+        planes[channel].items.copy_from_slice(range.start, cleaned, 0, cleaned.len())
+    }
+}
+
+/// `range` of `plane` with `noise` subtracted. Windows reach past both ends
+/// of the range, so the audio around it steers the first and last frames.
+priv fn clean(plane: [f32], range: FrameRange, noise: [f32], amount: f32) -> Vec<f32> {
+    let floor = std.f32.pow(10.0, -NOISE_FLOOR_DB * amount / DB_PER_DECADE)
+    let stft = Stft.new(hann(NOISE_WINDOW), NOISE_HOP)
+    let bins = noise.len()
+    // The squared windows of all overlapping hops add up to a constant, and
+    // the inverse transform scales by the window length.
+    let squares: f32 = 0.0
+    for gain in stft.window { squares += gain * gain }
+    let scale = 1.0 / (squares / NOISE_HOP.to_f32() * NOISE_WINDOW.to_f32())
+    let output: Vec<f32> = Vec.filled(range.len(), 0.0)
+    let gains: Vec<f32> = Vec.filled(bins, floor)
+    let lead = NOISE_WINDOW - NOISE_HOP
+    let end = range.len() + lead
+    let hop = 0
+    while hop < end {
+        // Position of these windows relative to the start of the range.
+        let offset = hop.to_i64() - lead.to_i64()
+        stft.analyze(plane, range.start.to_i64() + offset)
+        for index in 0..media.signal.SPECTRA_FRAMES {
+            // Windows past the end start after the last frame, so they add nothing.
+            subtract(
+                mut stft.re[index * bins..(index + 1) * bins],
+                mut stft.im[index * bins..(index + 1) * bins],
+                noise,
+                mut gains,
+                floor,
+            )
+        }
+        stft.synthesize(mut output, offset, scale)
+        hop += media.signal.SPECTRA_FRAMES * NOISE_HOP
+    }
+    output
+}
+
+/// Scales every bin of one spectrum by what is left of its power without `noise`, but by no less
+/// than the falling gain of the window before.
+priv fn subtract(mut re: [f32], mut im: [f32], noise: [f32], mut gains: [f32], floor: f32) {
+    let bins = re.len()
+    let (one, zero) = (std.simd.f32x4.splat(1.0), std.simd.f32x4.splat(0.0))
+    let (times, release) = (std.simd.f32x4.splat(NOISE_OVERSUBTRACTION), std.simd.f32x4.splat(NOISE_RELEASE))
+    let least = std.simd.f32x4.splat(floor)
+    let bin = 0u64
+    while bin + 4 <= bins {
+        let (r, i) = (std.simd.f32x4.load_slice(re, bin), std.simd.f32x4.load_slice(im, bin))
+        let power = r * r + i * i
+        let left = one - times * std.simd.f32x4.load_slice(noise, bin) / power
+        // A silent bin divides by zero, which never comes out above zero.
+        let kept = std.simd.f32x4.select(left > zero, left, zero).sqrt()
+        let falling = std.simd.f32x4.load_slice(gains, bin) * release
+        let gain = std.simd.f32x4.select(kept > falling, kept, falling)
+        let gain = std.simd.f32x4.select(gain > least, gain, least)
+        gain.store_slice(mut gains, bin)
+        (r * gain).store_slice(mut re, bin)
+        (i * gain).store_slice(mut im, bin)
+        bin += 4
+    }
+    while bin < bins {
+        let power = re[bin] * re[bin] + im[bin] * im[bin]
+        let kept = if power > 0.0 { (1.0 - NOISE_OVERSUBTRACTION * noise[bin] / power).max(0.0).sqrt() } else { 0.0 }
+        gains[bin] = kept.max(gains[bin] * NOISE_RELEASE).max(floor)
+        re[bin] *= gains[bin]
+        im[bin] *= gains[bin]
+        bin += 1
+    }
+}

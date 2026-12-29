@@ -1,0 +1,157 @@
+/// What the edits do to the pitch and the time of each moment.
+namespace media.pitch
+
+/// The scale note nearest `pitch`, a tie going to the lower one.
+priv fn snap_to(scale: core.Scale, pitch: f32) -> f32 {
+    let nearest = pitch.round().to_i64()
+    let reach = OCTAVE.to_i64()
+    let best: Option<f32> = .None
+    for key in nearest - reach..nearest + reach + 1 {
+        if key < 0 || key.to_f32() > KEY_MAX || !scale.contains(key.to_u8()) { continue }
+        let key = key.to_f32()
+        if best is .Some(kept) && (key - pitch).abs() >= (kept - pitch).abs() { continue }
+        best = .Some(key)
+    }
+    best ?? pitch
+}
+
+/// The pitch a note is centred on after its edits, in MIDI keys.
+pub fn PitchDoc.target(doc: PitchDoc, note: core.PitchNote) -> f32 {
+    let moved = note.center + note.shift
+    let amount = note.correction ?? doc.settings.correction
+    moved + amount * (snap_to(doc.settings.scale, moved) - moved)
+}
+
+/// The scale note nearest `key`, for snapped moves.
+pub fn PitchDoc.snap(doc: PitchDoc, key: f32) -> f32 { snap_to(doc.settings.scale, key) }
+
+/// The hops of the track a note covers.
+pub fn PitchDoc.hops(doc: PitchDoc, note: core.PitchNote) -> media.edit.FrameRange {
+    let hop = doc.track.hop
+    let end = std.num.min((note.end + hop - 1) / hop, doc.track.pitch.len())
+    media.edit.FrameRange.new(std.num.min(note.start / hop, end), end)
+}
+
+/// Semitones the audio at each hop of the source moves, glides between
+/// touching notes included. Hops outside every note stay at 0.
+pub fn PitchDoc.shifts(doc: PitchDoc) -> Vec<f32> {
+    let shifts: Vec<f32> = Vec.filled(doc.track.pitch.len(), 0.0)
+    let hops_per_second = doc.track.sample_rate.to_f64() / doc.track.hop.to_f64()
+    let reach = (DRIFT_SECONDS * hops_per_second / 2.0).round().to_u64()
+    for note in doc.notes {
+        let hops = doc.hops(note)
+        let moved = doc.target(note) - note.center
+        // The movement of the voice around the centre: the slow part is drift, the rest vibrato.
+        let away: Vec<f32> = Vec.with_capacity(hops.len())
+        for pitch in doc.track.pitch[hops.start..hops.end] {
+            away.push(if pitch is .Some(key) { key - note.center } else { 0.0 })
+        }
+        for at in 0..away.len() {
+            let near = away[at.saturating_sub(reach)..std.num.min(at + reach + 1, away.len())]
+            let sum: f32 = 0.0
+            for value in near { sum += value }
+            let drift = sum / near.len().to_f32()
+            let vibrato = away[at] - drift
+            shifts[hops.start + at] = moved + (note.drift - 1.0) * drift + (note.vibrato - 1.0) * vibrato
+        }
+    }
+    doc.glide(mut shifts)
+    shifts
+}
+
+/// Blends the shifts of touching notes over the transition time.
+priv fn PitchDoc.glide(doc: PitchDoc, mut shifts: [f32]) {
+    let seconds = doc.settings.transition_ms.to_f64() / MS_PER_SECOND
+    let hops_per_second = doc.track.sample_rate.to_f64() / doc.track.hop.to_f64()
+    let longest = (seconds * hops_per_second / 2.0).round().to_u64()
+    let plain = shifts.to_vec()
+    for n in 1..doc.notes.len() {
+        let (left, right) = (doc.hops(doc.notes[n - 1]), doc.hops(doc.notes[n]))
+        if doc.notes[n - 1].end != doc.notes[n].start || left.is_empty() || right.is_empty() { continue }
+        let half = std.num.min(longest, std.num.min(left.len() / 2, right.len() / 2))
+        let edge = right.start
+        for at in edge - half..edge + half {
+            let t = ((at + half - edge).to_f32() + 0.5) / (2 * half).to_f32()
+            let weight = t * t * (3.0 - 2.0 * t)
+            let before = plain[std.num.min(at, edge - 1)]
+            let after = plain[std.num.max(at, edge)]
+            shifts[at] = before + (after - before) * weight
+        }
+    }
+}
+
+/// Frames of the result. It keeps the source length unless the last
+/// note was stretched past it.
+pub fn PitchDoc.out_frames(doc: PitchDoc) -> u64 {
+    let last = if doc.notes.is_empty() { 0 } else { doc.notes[doc.notes.len() - 1].out_end }
+    std.num.max(last, doc.track.frames)
+}
+
+/// The notes of the result, for a MIDI pattern. The loudest note gets
+/// full velocity.
+pub fn PitchDoc.sung_notes(doc: PitchDoc) -> Vec<core.HeardNote> {
+    let levels = [doc.level_of(note) for note in doc.notes]
+    let loudest = std.f32.MIN_POSITIVE
+    for level in levels { loudest = loudest.max(level) }
+    [
+        core.HeardNote {
+            start: doc.notes[n].out_start,
+            end: doc.notes[n].out_end,
+            key: doc.target(doc.notes[n]).round().clamp(0.0, KEY_MAX).to_u8(),
+            velocity: (levels[n] / loudest).sqrt().clamp(VELOCITY_MIN, 1.0),
+            bend: [],
+        }
+        for n in 0..doc.notes.len()
+    ]
+}
+
+/// The mean level of a note after its gain.
+priv fn PitchDoc.level_of(doc: PitchDoc, note: core.PitchNote) -> f32 {
+    let hops = doc.hops(note)
+    let sum: f32 = 0.0
+    for level in doc.track.level[hops.start..hops.end] { sum += level }
+    sum / std.num.max(hops.len(), 1).to_f32() * db_gain(note.gain_db)
+}
+
+/// The linear gain of `db`.
+fn db_gain(db: f32) -> f32 { std.f32.pow(10.0, db / media.edit.DB_PER_DECADE) }
+
+/// Piecewise linear map between source and result frames.
+struct TimeMap {
+    /// Matching source and result frames, in order: the file's ends and
+    /// every note edge. Time runs evenly between two of them.
+    source: Vec<f64>
+    result: Vec<f64>
+}
+
+/// The time map of the notes.
+fn PitchDoc.time_map(doc: PitchDoc) -> TimeMap {
+    let map = TimeMap { source: [0.0], result: [0.0] }
+    for note in doc.notes {
+        map.source.push(note.start.to_f64())
+        map.result.push(note.out_start.to_f64())
+        map.source.push(note.end.to_f64())
+        map.result.push(note.out_end.to_f64())
+    }
+    map.source.push(doc.track.frames.to_f64())
+    map.result.push(doc.out_frames().to_f64())
+    map
+}
+
+/// `at` on the other side of the map, and how fast that side runs there.
+priv fn convert(at: f64, from: [f64], to: [f64]) -> (f64, f64) {
+    // The last pair that starts at or before `at` and has a length, so
+    // a stretch squeezed to nothing is skipped.
+    let next = std.num.clamp(from.partition_point({ anchor => anchor <= at }), 1, from.len() - 1)
+    let length = from[next] - from[next - 1]
+    if length <= 0.0 { return (to[next], 1.0) }
+    let rate = (to[next] - to[next - 1]) / length
+    (to[next - 1] + (at - from[next - 1]) * rate, rate)
+}
+
+/// The source frame heard at result frame `at`.
+fn TimeMap.to_source(map: TimeMap, at: f64) -> f64 { convert(at, map.result, map.source).0 }
+
+/// Where source frame `at` is heard, and how much longer the audio
+/// around it takes.
+fn TimeMap.to_result(map: TimeMap, at: f64) -> (f64, f64) { convert(at, map.source, map.result) }

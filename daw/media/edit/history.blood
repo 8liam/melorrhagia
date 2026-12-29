@@ -1,0 +1,162 @@
+/// Open audio with its clipboard, undo and redo.
+namespace media.edit
+
+/// Audio being edited. Each edit keeps the frames it changed as they were,
+/// so undo and redo are exact. `media.open_session` makes one from a file and
+/// `media.save_session` writes it.
+pub struct EditSession {
+    priv doc: AudioDoc
+    priv source: Option<str>
+    priv memory: EditMemory
+    /// Oldest first.
+    priv undo: Vec<Patch>
+    priv redo: Vec<Patch>
+    priv dirty: bool
+}
+
+/// One undo or redo step: `planes` go back in place of the `replaces`
+/// frames from `start`.
+struct Patch {
+    start: u64
+    replaces: u64
+    planes: Vec<Vec<f32>>
+}
+
+/// The frames `op` will change, copied before it runs. `replaces` is
+/// set once the op's result has a length. A range that does not fit gives an empty patch: the op
+/// fails anyway.
+priv fn Patch.before(doc: AudioDoc, op: EditOp) -> Patch {
+    let range = touched(doc, op)
+    let fits = range.start <= range.end && range.end <= doc.frames()
+    Patch {
+        start: range.start,
+        replaces: 0,
+        planes: if fits { doc.slice(range).planes } else { [] },
+    }
+}
+
+priv fn Patch.frames(patch: Patch) -> u64 { if patch.planes.is_empty() { 0 } else { patch.planes[0].len() } }
+
+priv fn Patch.samples(patch: Patch) -> u64 { patch.frames() * patch.planes.len() }
+
+/// Puts the frames back. The patch then holds what they replaced, so
+/// swapping again reverts it.
+priv fn Patch.exchange(mut patch: Patch, mut doc: AudioDoc) {
+    let held = patch.frames()
+    let end = patch.start + patch.replaces
+    for channel in 0..std.num.min(doc.planes.len(), patch.planes.len()) {
+        let replaced = doc.planes[channel][patch.start..end].to_vec()
+        splice(mut doc.planes[channel], patch.start, patch.replaces, patch.planes[channel])
+        patch.planes[channel] = replaced
+    }
+    patch.replaces = held
+}
+
+/// The frames an op may change, as they are before it.
+priv fn touched(doc: AudioDoc, op: EditOp) -> FrameRange {
+    match op {
+        .Copy { .. } | .LearnNoise { .. } => FrameRange.new(0, 0),
+        .Paste { at } | .InsertSilence { at, .. } => FrameRange.new(at, at),
+        .Trim { .. } => doc.all(),
+        .Cut { range }
+        | .Delete { range }
+        | .Silence { range }
+        | .Normalize { range, .. }
+        | .NormalizeLoudness { range, .. }
+        | .RemoveDc { range }
+        | .CrossfadeLoop { range, .. }
+        | .ReduceNoise { range, .. }
+        | .Reverse { range }
+        | .Isolate { range, .. }
+        | .FadeIn { range, .. }
+        | .FadeOut { range, .. }
+        | .Gain { range, .. } => range,
+    }
+}
+
+/// A session over `doc`, read from `source` if it came from a file.
+pub fn EditSession.new(move doc: AudioDoc, move source: Option<str>) -> EditSession {
+    EditSession { doc, source, memory: EditMemory {}, undo: [], redo: [], dirty: false }
+}
+
+/// The audio now.
+pub fn EditSession.doc(session: EditSession) -> view AudioDoc { session.doc }
+
+/// The file the audio came from.
+pub fn EditSession.source(session: EditSession) -> Option<str> { session.source.clone() }
+
+/// Whether there are edits not saved yet.
+pub fn EditSession.is_dirty(session: EditSession) -> bool { session.dirty }
+
+/// Notes that the audio is in a file as it is now.
+pub fn EditSession.mark_saved(mut session: EditSession) { session.dirty = false }
+
+/// Whether something was cut or copied.
+pub fn EditSession.has_clipboard(session: EditSession) -> bool { session.memory.clipboard is .Some(_) }
+
+/// Whether `undo` would do something.
+pub fn EditSession.can_undo(session: EditSession) -> bool { !session.undo.is_empty() }
+
+/// Whether `redo` would do something.
+pub fn EditSession.can_redo(session: EditSession) -> bool { !session.redo.is_empty() }
+
+/// Whether a noise profile was learned.
+pub fn EditSession.has_noise_profile(session: EditSession) -> bool { session.memory.noise is .Some(_) }
+
+/// Applies one edit as one undo step. Copy and learning noise record no
+/// step. A new step drops the redo steps.
+pub fn EditSession.apply(mut session: EditSession, op: EditOp) fails { AudioEditError } {
+    if !op.changes_audio() {
+        apply_op(mut session.doc, mut session.memory, op)?
+        return
+    }
+    let step = Patch.before(session.doc, op)
+    let before = session.doc.frames()
+    apply_op(mut session.doc, mut session.memory, op)?
+    step.replaces = (step.frames() + session.doc.frames()).saturating_sub(before)
+    session.undo.push(step)
+    session.redo.clear()
+    session.trim_history()
+    session.dirty = true
+}
+
+/// Inserts `clip` at a frame as one undo step, keeping the clipboard.
+pub fn EditSession.insert(mut session: EditSession, move clip: AudioDoc, at: u64) fails { AudioEditError } {
+    let kept: Option<AudioDoc> = .Some(clip)
+    std.mem.swap(mut kept, mut session.memory.clipboard)
+    let inserted = try session.apply(.Paste { at })
+    session.memory.clipboard = kept
+    inserted?
+}
+
+/// Goes back one step.
+pub fn EditSession.undo(mut session: EditSession) fails { AudioEditError } {
+    let step = session.undo.pop() catch { _ => fail .NoHistory("undo") }
+    step.exchange(mut session.doc)
+    session.redo.push(step)
+    session.dirty = true
+}
+
+/// Goes forward one undone step.
+pub fn EditSession.redo(mut session: EditSession) fails { AudioEditError } {
+    let step = session.redo.pop() catch { _ => fail .NoHistory("redo") }
+    step.exchange(mut session.doc)
+    session.undo.push(step)
+    session.dirty = true
+}
+
+/// Samples all undo and redo steps hold together.
+pub fn EditSession.history_samples(session: EditSession) -> u64 {
+    let sum = 0u64
+    for step in session.undo { sum += step.samples() }
+    for step in session.redo { sum += step.samples() }
+    sum
+}
+
+/// Drops the oldest steps past the step limit or the sample budget.
+priv fn EditSession.trim_history(mut session: EditSession) {
+    while session.undo.len() > HISTORY_STEPS
+        || (session.undo.len() > 1 && session.history_samples() > HISTORY_SAMPLE_BUDGET) {
+        session.undo.drop_front(1)
+    }
+}

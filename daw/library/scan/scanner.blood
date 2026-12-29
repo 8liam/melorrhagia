@@ -1,0 +1,137 @@
+/// Walks a library folder.
+namespace library
+
+/// Scans a folder, passing batches to `sink`. Blocking.
+pub fn scan_folder(folder: LibraryFolder, sink: (move ScanBatch) -> ()) -> ScanSummary
+    needs { std.Log, std.sys.Fs } fails { LibraryError } {
+    folder.scan_until(
+        { => false },
+        { move batch =>
+            sink(move batch)
+            true
+        },
+    )? ?? ScanSummary {}
+}
+
+/// A folder being walked: its entries and the next one to look at.
+struct Walk {
+    path: str
+    entries: Vec<std.sys.DirEntry>
+    next: u64 = 0
+    /// The id its entries name as their parent.
+    id: EntryId
+    /// Its record, until a file below it sends it off. So empty branches never enter the UI index.
+    record: Option<LibraryEntry>
+}
+
+/// The configured root stays visible even when empty or temporarily offline.
+pub fn LibraryFolder.root_entry(folder: LibraryFolder) -> LibraryEntry {
+    LibraryEntry {
+        id: EntryId { raw: 0 },
+        parent: .None,
+        name: folder.display_name.clone(),
+        kind: .Folder,
+        path: folder.path.clone(),
+    }
+}
+
+/// Scans until finished, cancelled, or the batch sink answers false. Entries come in the order the
+/// file system lists them; the index sorts them.
+pub fn LibraryFolder.scan_until(
+    folder: LibraryFolder,
+    cancelled: () -> bool,
+    sink: (move ScanBatch) -> bool,
+) -> Option<ScanSummary> needs { std.Log, std.sys.Fs } fails { LibraryError } {
+    let stat = std.sys.Fs.stat(folder.path) catch { e => fail LibraryError.io(folder.path, e) }
+    if stat.kind != .Dir { fail .NotDirectory(folder.path.clone()) }
+
+    let summary = ScanSummary {}
+    let batch: Vec<LibraryEntry> = Vec.with_capacity(SCAN_BATCH_SIZE)
+    let next_id: u32 = 1
+    let walks: Vec<Walk> = []
+    walks.push(Walk {
+        path: folder.path.clone(),
+        entries: list(folder.path, mut summary),
+        id: EntryId { raw: 0 },
+        record: .Some(folder.root_entry()),
+    })
+    while !walks.is_empty() {
+        let last = walks.len() - 1
+        if walks[last].next == walks[last].entries.len() {
+            walks.truncate(last)
+            continue
+        }
+        let name = walks[last].entries[walks[last].next].name.clone()
+        let is_dir = walks[last].entries[walks[last].next].kind == .Dir
+        let is_file = walks[last].entries[walks[last].next].kind == .File
+        walks[last].next += 1
+        if name.starts_with(".") { continue }
+        if cancelled() { return .None }
+        let found: Option<EntryKind> = if is_dir { .Some(.Folder) } else if is_file { file_kind(name) } else { .None }
+        let .Some(kind) = found else { continue }
+        let id = EntryId { raw: next_id }
+        next_id += 1
+        let path = std.path.join(walks[last].path, name)
+        let record = LibraryEntry { id, parent: .Some(walks[last].id), name, kind, path }
+        if is_dir {
+            let entries = list(record.path, mut summary)
+            walks.push(Walk { path: record.path.clone(), entries, id, record: .Some(record) })
+            continue
+        }
+        for i in 0..walks.len() {
+            if std.mem.take(mut walks[i].record) is .Some(above) {
+                summary.folders += 1
+                batch.push(above.clone())
+                if !flush(folder, mut batch, SCAN_BATCH_SIZE, sink) { return .None }
+            }
+        }
+        summary.files += 1
+        batch.push(record)
+        if !flush(folder, mut batch, SCAN_BATCH_SIZE, sink) { return .None }
+    }
+    if flush(folder, mut batch, 1, sink) { .Some(summary) } else { .None }
+}
+
+/// Sends the batch when it holds at least `count` entries. False when the sink wants no more.
+priv fn flush(
+    folder: LibraryFolder,
+    mut batch: Vec<LibraryEntry>,
+    count: u64,
+    sink: (move ScanBatch) -> bool,
+) -> bool {
+    if batch.len() < count { return true }
+    let entries = std.mem.replace(mut batch, Vec.with_capacity(SCAN_BATCH_SIZE))
+    sink(ScanBatch { folder: folder.id, entries })
+}
+
+/// What `path` holds. A folder that cannot be read, and every name that is no text, counts as an
+/// error.
+priv fn list(path: str, mut summary: ScanSummary) -> Vec<std.sys.DirEntry> needs { std.Log, std.sys.Fs } {
+    try {
+        let std.os.DirListing { entries, invalid } = std.sys.Fs.list_lossless(path)?
+        if !invalid.is_empty() {
+            summary.errors += invalid.len()
+            std.Log.warn("skipped library entries whose names are no text", [.Str("path", path)])
+        }
+        entries
+    } catch {
+        std.sys.IoError { path: at, kind } => {
+            summary.errors += 1
+            std.Log.warn("could not scan library entry: $kind", [.Str("path", at)])
+            []
+        }
+    }
+}
+
+/// What a file is by its extension, or `None` for one the browser does not list.
+priv fn file_kind(name: str) -> Option<EntryKind> {
+    let extension = std.path.extension_view_in(std.path.host_flavor(), name)?
+    if library.presets.is_preset(name) { return .Some(.Preset) }
+    for known in PROJECT_EXTENSIONS { if std.text.eq_ignore_ascii_case(extension, known) { return .Some(.Project) } }
+    for known in AUDIO_EXTENSIONS {
+        for spelling in known.extensions {
+            if std.text.eq_ignore_ascii_case(extension, spelling) { return .Some(.Audio(known.format)) }
+        }
+    }
+    .None
+}
