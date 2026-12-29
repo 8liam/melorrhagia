@@ -1,0 +1,275 @@
+/// Compares the songs that both sides compile from the same project files, and how the songs that this
+/// side opens and compiles sound.
+namespace parity
+
+const PACKS_FILE: str = "packs"
+
+/// The song that is opened, decoded, compiled and played here, from its first to its last frame.
+const DECODED_HERE: str = "night-drive"
+/// Rust's resampler makes its filter with another window table.
+priv const DECODED_LIMIT_DB: f64 = -119.0
+
+/// One step of an `f32` near full scale is -138.5 dB. Stretching takes a sine from the maths library,
+/// which may be one such step away.
+priv const STRETCHED_LIMIT_DB: f64 = -138.0
+/// The songs come from the two demos and play the effects whose maths differ, see `SONG_EXCEPTIONS`.
+priv const HEARD_LIMIT_DB: f64 = -114.0
+
+/// Most differences of a song that are printed.
+priv const SHOWN_FIELDS: u64 = 5
+
+/// A song and the buffers it names, in the order of their slots.
+struct Compiled {
+    song: core.RenderSong
+    buffers: Vec<core.SampleBuffer>
+}
+
+/// The sample packs, which project files refer to.
+priv fn packs_of(folder: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.bytes.to_str(std.sys.Fs.read(std.path.join(folder, PACKS_FILE))?) ?? ""
+    if root == "" { .None } else { .Some(root) }
+}
+
+/// Decodes the samples of `model`, without those that are not there. Release it.
+priv fn decoded_samples(model: core.Project) -> core.SamplePool needs { std.sys.Fs } {
+    let pool = core.SamplePool.new()
+    for sample in model.samples {
+        let buffer = media.decode_file(sample.path, SONG_RATE) catch { _ => continue }
+        pool.insert(sample.id, buffer)
+    }
+    pool
+}
+
+/// The samples as Rust decoded them. The two resamplers differ by about -120 dB, which may move a splice
+/// of a time stretch: with the same input the stretches are equal. Release it.
+priv fn golden_samples(model: core.Project, golden: SongCase) -> core.SamplePool {
+    let pool = core.SamplePool.new()
+    for i in 0..std.num.min(model.channels.len(), golden.song.channels.len()) {
+        let sample: Option<core.SampleId> = match model.channels[i].kind {
+            .Sampler { sample: played, .. } => played,
+            .AudioClip { sample: played } => .Some(played),
+            .Instrument { .. } | .Layer { .. } => .None,
+        }
+        let .Some(id) = sample else { continue }
+        let .Some(slot) = golden.song.channels[i].sample else { continue }
+        pool.insert(id, golden.samples[slot.raw.to_u64()].clone())
+    }
+    pool
+}
+
+/// Compiles `model` the way the app does.
+priv fn compiled_here(model: core.Project, pool: core.SamplePool, packs: Option<str>) -> Compiled
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    let (renderer, handle) = engine.Renderer.new(SONG_RATE, engine.MAX_BLOCK_FRAMES)
+    let host = project.processors.ProcessorHost.new(song_setup(), packs)
+    assert project.processors.deliver(mut handle, host.sync(model))
+    host.confirm_delivered()
+    let cache = project.compile.StretchCache.new()
+    let _ = project.processors.run_stretches(model, pool, mut cache)
+    let bank = project.processors.SoundBank.new()
+    let sounds = bank.load(model, pool, mut cache, mut handle)
+    assert bank.is_complete()
+    let song = project.compile.compile_song(model, sounds, host.slots())
+    let named = Map.with_capacity<core.SampleSlot, core.SampleBuffer>(bank.len())
+    for sample in model.samples {
+        let .Some(slot) = sounds.sample(sample.id) else { continue }
+        if pool.share(sample.id) is .Some(buffer) { named.insert(slot, taken(move buffer)) }
+    }
+    for need in project.compile.needed_stretches(model, pool) {
+        let .Some(slot) = sounds.stretched(need.key) else { continue }
+        if cache.share(need.key) is .Some(buffer) { named.insert(slot, taken(move buffer)) }
+    }
+    cache.release()
+    renderer.close()
+    handle.close()
+    host.close()
+    renumbered(song, named)
+}
+
+/// A copy of a shared buffer, which is let go.
+priv fn taken(move buffer: std.sync.Shared<core.SampleBuffer>) -> core.SampleBuffer {
+    let copy = buffer.with({ held => held.clone() })
+    std.sync.Shared.release(move buffer)
+    copy
+}
+
+/// `song` with its buffers numbered in the order it names them, as the Rust example numbers them.
+priv fn renumbered(song: core.RenderSong, named: Map<core.SampleSlot, core.SampleBuffer>) -> Compiled {
+    let made = Compiled { song: song.clone(), buffers: [] }
+    let known: Map<core.SampleSlot, core.SampleSlot> = Map.new()
+    for i in 0..song.channels.len() {
+        if song.channels[i].sample is .Some(slot) {
+            made.song.channels[i].sample = .Some(place(slot, named, mut known, mut made.buffers))
+        }
+    }
+    for i in 0..song.clip_buffers.len() {
+        made.song.clip_buffers[i] = place(song.clip_buffers[i], named, mut known, mut made.buffers)
+    }
+    made
+}
+
+priv fn place(
+    slot: core.SampleSlot,
+    named: Map<core.SampleSlot, core.SampleBuffer>,
+    mut known: Map<core.SampleSlot, core.SampleSlot>,
+    mut buffers: Vec<core.SampleBuffer>,
+) -> core.SampleSlot {
+    if known.lookup(slot) is .Some(place) { return place }
+    let next = core.SampleSlot { raw: buffers.len().to_u32() }
+    // The song names a sound that nobody loaded.
+    let buffer = named.get(slot) catch { _ => return slot }
+    buffers.push(buffer)
+    known.insert(slot, next)
+    next
+}
+
+/// The fields of two songs that differ, each with the first place.
+priv fn fields_apart(golden: core.RenderSong, ours: core.RenderSong) -> Vec<str> {
+    let apart: Vec<str> = []
+    if golden.tempo != ours.tempo { apart.push("tempo") }
+    if golden.time_signature != ours.time_signature { apart.push("time signature") }
+    if golden.song_length != ours.song_length { apart.push("length") }
+    if golden.loop_region != ours.loop_region { apart.push("loop region") }
+    if golden.tempo_map != ours.tempo_map { apart.push("tempo map") }
+    add_apart("channel", golden.channels, ours.channels, mut apart)
+    add_apart("pattern", golden.patterns, ours.patterns, mut apart)
+    add_apart("clip", golden.clips, ours.clips, mut apart)
+    add_apart("mixer track", golden.mixer, ours.mixer, mut apart)
+    add_apart("marker", golden.markers, ours.markers, mut apart)
+    add_apart("automation lane", golden.automation, ours.automation, mut apart)
+    add_apart("clip buffer", golden.clip_buffers, ours.clip_buffers, mut apart)
+    add_apart("controller", golden.controllers, ours.controllers, mut apart)
+    if golden.performance.enabled != ours.performance.enabled { apart.push("performance mode") }
+    if golden.performance.quantize != ours.performance.quantize { apart.push("launch grid") }
+    add_apart("launch slot", golden.performance.slots, ours.performance.slots, mut apart)
+    add_apart("note curve", golden.curves, ours.curves, mut apart)
+    if apart.is_empty() && golden != ours { apart.push("a field that this report does not name") }
+    apart
+}
+
+/// The time at places from the start of `song` to its end, as the Rust example writes it.
+priv fn seconds_of(song: core.RenderSong) -> Vec<f64> {
+    [song.tempo_map.seconds_at((song.song_length.raw * step / TEMPO_STEPS).to_f64()) for step in 0..=TEMPO_STEPS]
+}
+
+priv fn add_apart<T: Eq + Show>(name: str, golden: [T], ours: [T], mut apart: Vec<str>) {
+    if golden.len() != ours.len() { apart.push("${ours.len()} ${name}s, Rust: ${golden.len()}") }
+    for i in 0..std.num.min(golden.len(), ours.len()) {
+        if golden[i] == ours[i] { continue }
+        apart.push("$name $i is ${ours[i]}\n      Rust: ${golden[i]}")
+        return
+    }
+}
+
+/// How far the sounds of the two songs are apart, `.None` when they do not even have the same shape.
+priv fn sounds_apart(golden: [core.SampleBuffer], ours: [core.SampleBuffer]) -> Option<Difference> {
+    if golden.len() != ours.len() { return .None }
+    let difference = Difference {}
+    for i in 0..golden.len() {
+        let same_rate = golden[i].sample_rate == ours[i].sample_rate
+        if !same_rate || golden[i].channels != ours[i].channels || golden[i].frames != ours[i].frames { return .None }
+        difference.add(golden[i].data, ours[i].data)
+    }
+    .Some(difference)
+}
+
+/// Opens, compiles and plays every project in `folder`. Returns how many came out different.
+fn check_compile(folder: str) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, serde.Error, plugin.PluginError, project.ProjectError } {
+    let packs = packs_of(folder)?
+    let failed: u64 = 0
+    std.sys.Stdio.write_out("project, song, null level of its buffers, null level of its sound\n")?
+    for stem in song_stems(folder)? {
+        let golden = read_song_case(folder, stem)?
+        let sound = read_audio(std.path.join(folder, "$stem$AUDIO_SUFFIX"))?
+        let file = std.path.join(std.path.join(folder, "in"), "$stem.osp")
+        provide { std.Log.Null, engine.NoGuests, project.processors.NoPlugins } {
+            let model = project.load_project(file, packs)?.project
+            let pool = if stem == DECODED_HERE { decoded_samples(model) } else { golden_samples(model, golden) }
+            let ours = compiled_here(model, pool, packs)
+            let apart = fields_apart(golden.song, ours.song)
+            if golden.seconds != seconds_of(ours.song) { apart.push("seconds of the tempo map") }
+            let buffers = sounds_apart(golden.samples, ours.buffers)
+            let played = golden.play_here(model, pool, packs)
+            pool.release()
+            let heard = Difference.between(sound, played)
+            let good = apart.is_empty() && within_limit(buffers, if stem == DECODED_HERE { DECODED_LIMIT_DB } else { STRETCHED_LIMIT_DB }) && within_limit(.Some(heard), HEARD_LIMIT_DB)
+            if !good { failed += 1 }
+            let song = if apart.is_empty() { "equal" } else { "${apart.len()} fields differ" }
+            let level = match buffers {
+                .Some(found) => "${golden.samples.len()} ${found.level()}",
+                .None => "${ours.buffers.len()} of another shape, Rust: ${golden.samples.len()}",
+            }
+            let length = golden.frames / SONG_RATE.to_u64()
+            std.sys.Stdio.write_out("$stem, $song, $level, $length s ${heard.level()}\n")?
+            for i in 0..std.num.min(apart.len(), SHOWN_FIELDS) { std.sys.Stdio.write_out("    ${apart[i]}\n")? }
+        }
+    }
+    std.sys.Stdio.write_out("$failed projects failed\n")?
+    failed
+}
+
+priv fn within_limit(difference: Option<Difference>, limit_db: f64) -> bool {
+    let .Some(found) = difference else { return false }
+    (found.null_db() ?? limit_db) <= limit_db
+}
+
+/// The sound of `model`, opened and compiled here, for as long as the golden one.
+priv fn SongCase.play_here(case: SongCase, model: core.Project, pool: core.SamplePool, packs: Option<str>) -> Audio
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    let (renderer, handle) = engine.Renderer.new(SONG_RATE, engine.MAX_BLOCK_FRAMES)
+    let host = project.processors.load_offline(model, pool, packs, song_setup(), mut renderer, mut handle)
+    let (audio, _) = case.render_with(Player { renderer, handle, next: 0 })
+    host.close()
+    audio
+}
+
+/// Compiles in one run: one alone is too short to time.
+priv const COMPILES: u64 = 50
+const SPEED_PROJECTS: [str; 4] = ["5000-notes", "4000-audio-clips", "looped-envelopes", "night-drive"]
+
+/// Prints what `goldens --compile-speed` prints: milliseconds for opening a project, and for compiling
+/// its song after an edit that changes no sound.
+fn print_compile_speed(folder: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, project.ProjectError } {
+    let packs = packs_of(folder)?
+    for name in SPEED_PROJECTS {
+        let file = std.path.join(folder, "$name.osp")
+        provide { std.Log.Null, engine.NoGuests, project.processors.NoPlugins } {
+            let watch = Watch.new("load $name")
+            while watch.next()? { watch.done(project.load_project(file, packs)?.project.channels.len()) }
+            let model = project.load_project(file, packs)?.project
+            let pool = decoded_samples(model)
+            time_compile(name, model, pool, packs)
+            pool.release()
+        }
+    }
+}
+
+priv fn time_compile(name: str, model: core.Project, pool: core.SamplePool, packs: Option<str>)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let (renderer, handle) = engine.Renderer.new(SONG_RATE, engine.MAX_BLOCK_FRAMES)
+    let host = project.processors.ProcessorHost.new(song_setup(), packs)
+    assert project.processors.deliver(mut handle, host.sync(model))
+    host.confirm_delivered()
+    let cache = project.compile.StretchCache.new()
+    let _ = project.processors.run_stretches(model, pool, mut cache)
+    let bank = project.processors.SoundBank.new()
+    let _ = bank.load(model, pool, mut cache, mut handle)
+    let watch = Watch.new("compile $name $COMPILES times")
+    while watch.next() catch { _ => false } {
+        let clips: u64 = 0
+        for _ in 0..COMPILES {
+            // The app does both after an edit: the Rust code looks the sounds up while it compiles.
+            let sounds = bank.load(model, pool, mut cache, mut handle)
+            clips += project.compile.compile_song(model, sounds, host.slots()).clips.len()
+        }
+        watch.done(clips)
+    }
+    cache.release()
+    renderer.close()
+    handle.close()
+    host.close()
+}
