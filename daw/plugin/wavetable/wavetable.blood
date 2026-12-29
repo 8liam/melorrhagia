@@ -1,0 +1,175 @@
+/// The Wavetable processor.
+namespace plugin.wavetable
+
+pub struct WavetableSynth {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv tempo: f64 = 0.0
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    priv tables: TableSet
+    priv voices: kit.Voices<Voice>
+    priv held: HeldNotes
+    /// Pitch bend of each MIDI channel, in semitones.
+    priv bends: [f64; 16] = [0.0; 16]
+    priv last_key: Option<f64> = .None
+    /// Phases of the LFOs that do not restart with each note.
+    priv free_lfo: [f64; 2] = [0.0; 2]
+    noise: kit.Noise = kit.Noise.new()
+}
+
+/// A synth without imported files.
+pub fn new() -> WavetableSynth { with_files([.None, .None]) }
+
+priv fn with_files(files: [Option<plugin.wavetable_file.Cycles>]) -> WavetableSynth {
+    WavetableSynth {
+        params: kit.defaults(SPECS),
+        tables: TableSet.new(files),
+        voices: kit.Voices.new(),
+        held: HeldNotes.new(),
+    }
+}
+
+/// The files the state in `blob` names.
+pub fn files_of(blob: plugin.StateBlob) -> Vec<str> fails { plugin.PluginError } {
+    plugin.wavetable_file.files_of(plugin.WAVETABLE_ID, blob)?
+}
+
+/// The synth a project saved in `blob`, with its files found in `files`. An oscillator whose file could not
+/// be read plays its built-in table.
+pub fn restored(blob: plugin.StateBlob, files: [kit.SampleFile]) -> WavetableSynth fails { plugin.PluginError } {
+    with_files(plugin.wavetable_file.load(plugin.WAVETABLE_ID, blob, files)?)
+}
+
+/// Cycles of the file each oscillator imports, for the editor's `layout.Display.Frames`.
+pub fn WavetableSynth.imported_frames(p: WavetableSynth) -> Vec<Option<Vec<Vec<f32>>>> {
+    [p.tables.imported_overview(osc) for osc in 0..OSCILLATORS]
+}
+
+/// The bend a note on `channel` hears: the master channel's, plus its own when it plays on another, as MPE
+/// does.
+priv fn WavetableSynth.channel_bend(p: WavetableSynth, channel: u8) -> f64 {
+    let master = p.bends[MASTER_CHANNEL]
+    let at = channel.to_u64()
+    if at == MASTER_CHANNEL { return master }
+    master + (if at < MIDI_CHANNELS { p.bends[at] } else { 0.0 })
+}
+
+priv fn WavetableSynth.patch(p: WavetableSynth) -> Patch { Patch.new(p.params, p.rate, p.tempo) }
+priv fn WavetableSynth.mode(p: WavetableSynth) -> u64 { p.params[VOICE_MODE].to_u64() }
+priv fn WavetableSynth.glide_frames(p: WavetableSynth) -> f64 { p.params[GLIDE] * 0.001 * p.rate }
+
+priv fn WavetableSynth.note_on(mut p: WavetableSynth, note: plugin.NoteEvent) {
+    if p.mode() == MODE_POLY {
+        p.start_voice(note, p.params[POLYPHONY].to_u64())
+    } else {
+        let legato = p.mode() == MODE_LEGATO && p.held.count > 0
+        p.held.push(note)
+        for at in 1..p.voices.slots.len() { p.voices.slots[at].amp.release() }
+        if p.voices.slots[0].amp.active() {
+            p.move_voice(Held { note, expression: kit.VoiceExpression.new() }, !legato)
+        } else {
+            p.start_voice(note, 1)
+        }
+    }
+    p.last_key = .Some(note.pitch())
+}
+
+/// Starts `note` on one of the first `limit` voices.
+priv fn WavetableSynth.start_voice(mut p: WavetableSynth, note: plugin.NoteEvent, limit: u64) {
+    let patch = p.patch()
+    let glide = Glide { from: p.last_key, frames: p.glide_frames() }
+    let at = p.voices.start(note, limit)
+    p.voices.slots[at].data.start(patch, note.pitch(), velocity_of(note), glide, p.free_lfo, mut p.noise)
+}
+
+/// Moves the mono voice on to `held`.
+priv fn WavetableSynth.move_voice(mut p: WavetableSynth, held: Held, retrigger: bool) {
+    let patch = p.patch()
+    let glide = p.glide_frames()
+    p.voices.slots[0].note = .Some(held.note)
+    p.voices.slots[0].expression = held.expression
+    p.voices.slots[0].data.retarget(patch, held.note.pitch(), velocity_of(held.note), glide, retrigger)
+    if retrigger { p.voices.slots[0].amp.trigger() }
+}
+
+priv fn velocity_of(note: plugin.NoteEvent) -> f64 { note.velocity.clamp(0.0, 1.0).to_f64() }
+
+priv fn WavetableSynth.note_off(mut p: WavetableSynth, note: plugin.NoteEvent) {
+    if p.mode() == MODE_POLY { return p.voices.release(note) }
+    let ends_last = if p.held.last() is .Some(was) { was.note.is_ended_by(note) } else { false }
+    p.held.remove(note)
+    let .Some(back) = p.held.last() else { return p.voices.release_all() }
+    if !ends_last { return }
+    if p.voices.slots[0].amp.active() { p.move_voice(back, p.mode() != MODE_LEGATO) }
+    p.last_key = .Some(back.note.pitch())
+}
+
+impl kit.Segmented for WavetableSynth {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.note_on(note),
+            .NoteOff(note) => p.note_off(note),
+            .AllNotesOff => {
+                p.held.count = 0
+                p.voices.release_all()
+            }
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(event) => {
+                p.held.express(event)
+                p.voices.express(event)
+            }
+            .PitchBend { channel, value } => {
+                if channel.to_u64() < MIDI_CHANNELS { p.bends[channel.to_u64()] = kit.bend_semitones(value) }
+            }
+        }
+    }
+
+    fn render(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let patch = p.patch()
+        for lfo in 0..LFOS {
+            p.free_lfo[lfo] = (p.free_lfo[lfo] + patch.lfos[lfo].step * block.frames.to_f64()).fract()
+        }
+        for at in 0..p.voices.slots.len() {
+            if !p.voices.slots[at].amp.active() { continue }
+            let .Some(note) = p.voices.slots[at].note else { continue }
+            let bend = p.channel_bend(note.channel)
+            render_voice(mut p.voices.slots[at], patch, p.tables, bend, mut left, mut right)
+        }
+        let level = p.params[LEVEL].to_f32()
+        for n in 0..left.len() {
+            left[n] *= level
+            right[n] *= level
+        }
+    }
+}
+
+/// The output stage of one channel: a soft limit, and no subnormal numbers.
+priv fn finish(mut samples: [f32]) {
+    for n in 0..samples.len() {
+        let clipped = kit.output(samples[n].to_f64())
+        samples[n] = if clipped.abs() < std.f32.MIN_POSITIVE { 0.0 } else { clipped }
+    }
+}
+
+impl plugin.Processor for WavetableSynth {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) { p.rate = std.num.max(setup.sample_rate, 1).to_f64() }
+
+    fn reset(mut p: Self) {
+        p.voices.reset()
+        p.held.count = 0
+        p.bends = [0.0; 16]
+        p.last_key = .None
+        p.free_lfo = [0.0; 2]
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        p.tempo = block.transport.tempo
+        kit.run(mut p, block, mut left, mut right)
+        finish(mut left)
+        finish(mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) { kit.set(SPECS, mut p.params[..], id, value) }
+}

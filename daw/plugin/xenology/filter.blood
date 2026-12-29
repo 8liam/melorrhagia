@@ -1,0 +1,148 @@
+/// A partial's filter: the shared state-variable filter in four modes, or a four-stage ladder.
+namespace plugin.xenology
+
+/// Ladder output makeup per unit of feedback.
+priv const LADDER_MAKEUP: f64 = 0.3
+
+/// Filter coefficients, refreshed at control rate.
+@derive(Copy)
+struct FilterCoeffs {
+    /// One of `FILTER_LABELS`, with only its own coefficients worked out.
+    kind: u64
+    svf: kit.Filter
+    damping: f64
+    boost: f64
+    ladder: f64
+    feedback: f64
+}
+
+fn FilterCoeffs.new(kind: u64, frequency: f64, peak: f64, rate: f64) -> FilterCoeffs {
+    let resonance = peak.clamp(0.0, 1.0)
+    let cutoff = frequency.clamp(MIN_CUTOFF, rate * MAX_CUTOFF_RATIO)
+    let damping = SVF_DAMPING.0 + (SVF_DAMPING.1 - SVF_DAMPING.0) * resonance
+    let coeffs = FilterCoeffs {
+        kind,
+        svf: IDLE_FILTER,
+        damping,
+        boost: PEAK_BOOST.0 + PEAK_BOOST.1 * resonance,
+        ladder: 0.0,
+        feedback: resonance * LADDER_MAX_FEEDBACK,
+    }
+    match kind {
+        FILTER_OFF => {}
+        FILTER_LADDER => {
+            let g = dsp.tan(std.f64.PI * cutoff / rate)
+            coeffs.ladder = g / (1.0 + g)
+        }
+        _ => coeffs.svf = kit.Filter.new(cutoff, damping, rate),
+    }
+    coeffs
+}
+
+/// For the kinds that do not use it.
+priv const IDLE_FILTER: kit.Filter = kit.Filter.new(MIN_CUTOFF, SVF_DAMPING.0, kit.DEFAULT_RATE)
+
+/// The memory of either filter.
+@derive(Copy)
+struct FilterRun {
+    svf: kit.FilterState = kit.FilterState.new()
+    ladder: [f64; 4] = [0.0; 4]
+}
+
+/// Filters `signal` in place.
+fn FilterRun.run(mut run: FilterRun, coeffs: FilterCoeffs, mut signal: [f64]) {
+    match coeffs.kind {
+        FILTER_LOW => svf_run(mut run.svf, coeffs, .Low, 0.0, 1.0, mut signal),
+        FILTER_HIGH => svf_run(mut run.svf, coeffs, .High, 0.0, 1.0, mut signal),
+        FILTER_BAND => svf_run(mut run.svf, coeffs, .Band, 0.0, coeffs.damping, mut signal),
+        FILTER_PEAK => svf_run(mut run.svf, coeffs, .Band, 1.0, coeffs.boost * coeffs.damping, mut signal),
+        FILTER_LADDER => ladder_run(mut run.ladder, coeffs, mut signal),
+        _ => {}
+    }
+    run.flush()
+}
+
+/// Rust does this after every frame. Once a control tick is as good: no state gets from here to a denormal
+/// in 16 frames.
+priv fn FilterRun.flush(mut run: FilterRun) {
+    run.svf.flush(FLUSH)
+    for stage in 0..run.ladder.len() { if run.ladder[stage].abs() < FLUSH { run.ladder[stage] = 0.0 } }
+}
+
+/// `dry` of the input and `wet` of the filter's `mode`.
+@inline(always)
+priv fn svf_run(
+    mut memory: kit.FilterState,
+    coeffs: FilterCoeffs,
+    mode: kit.FilterMode,
+    dry: f64,
+    wet: f64,
+    mut signal: [f64],
+) {
+    let state = memory
+    let filter = coeffs.svf
+    for n in 0..signal.len() {
+        let filtered = wet * state.next(signal[n], filter, mode)
+        signal[n] = if dry == 0.0 { filtered } else { signal[n] + filtered }
+    }
+    memory = state
+}
+
+priv fn ladder_run(mut memory: [f64; 4], coeffs: FilterCoeffs, mut signal: [f64]) {
+    let stages = Stages.of(memory)
+    let makeup = coeffs.makeup()
+    for n in 0..signal.len() { signal[n] = stages.next(signal[n], coeffs.ladder, coeffs.feedback) * makeup }
+    memory = stages.memory()
+}
+
+/// Filters two signals in place, each with a ladder of its own. One loop for both: every frame of a ladder
+/// waits for the one before, and meanwhile the processor works on the other ladder.
+fn run_ladders(
+    mut first: FilterRun,
+    mut second: FilterRun,
+    coeffs: (FilterCoeffs, FilterCoeffs),
+    mut one: [f64],
+    mut two: [f64],
+) {
+    let (low, high) = (Stages.of(first.ladder), Stages.of(second.ladder))
+    let (near, far) = coeffs
+    let (near_makeup, far_makeup) = (near.makeup(), far.makeup())
+    for n in 0..one.len() {
+        one[n] = low.next(one[n], near.ladder, near.feedback) * near_makeup
+        two[n] = high.next(two[n], far.ladder, far.feedback) * far_makeup
+    }
+    first.ladder = low.memory()
+    second.ladder = high.memory()
+    first.flush()
+    second.flush()
+}
+
+priv fn FilterCoeffs.makeup(coeffs: FilterCoeffs) -> f64 { 1.0 + LADDER_MAKEUP * coeffs.feedback }
+
+/// The memory of a ladder in a loop, where an array would go through the cache.
+@derive(Copy)
+struct Stages { a: f64, b: f64, c: f64, d: f64 }
+
+@inline(always)
+priv fn Stages.of(memory: [f64; 4]) -> Stages { Stages { a: memory[0], b: memory[1], c: memory[2], d: memory[3] } }
+
+@inline(always)
+priv fn Stages.memory(stages: Stages) -> [f64; 4] { [stages.a, stages.b, stages.c, stages.d] }
+
+@inline(always)
+priv fn Stages.next(mut stages: Stages, input: f64, g: f64, feedback: f64) -> f64 {
+    let x = dsp.tanh(input - feedback * stages.d)
+    x = climbed(mut stages.a, x, g)
+    x = climbed(mut stages.b, x, g)
+    x = climbed(mut stages.c, x, g)
+    climbed(mut stages.d, x, g)
+}
+
+/// One stage of the ladder.
+@inline(always)
+priv fn climbed(mut stage: f64, x: f64, g: f64) -> f64 {
+    let v = (x - stage) * g
+    let out = v + stage
+    stage = out + v
+    out
+}

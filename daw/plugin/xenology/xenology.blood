@@ -1,0 +1,189 @@
+/// The Xenology processor.
+namespace plugin.xenology
+
+pub struct Xenology {
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    priv bank: WaveBank
+    priv fx: Fx
+    priv voices: Vec<Voice>
+    priv held: kit.HeldNotes = kit.HeldNotes.new()
+    priv age: u64 = 0
+    /// Pitch bend in semitones.
+    priv bend: f64 = 0.0
+    priv tempo: f64 = 0.0
+    /// Pitch of the last note, where the next one glides from.
+    priv last_key: Option<f64> = .None
+    priv noise: kit.Noise = kit.Noise.new()
+}
+
+pub fn new() -> Xenology {
+    Xenology {
+        params: kit.defaults(SPECS),
+        bank: WaveBank.new(),
+        fx: Fx.new(),
+        voices: [Voice.new(index.to_u32() + 1) for index in 0..VOICES],
+    }
+}
+
+priv fn Xenology.tone(p: Xenology) -> Tone { Tone.new(p.params, p.rate, p.tempo, p.bend) }
+priv fn Xenology.mode(p: Xenology) -> u64 { p.params[VOICE_MODE].to_u64() }
+priv fn Xenology.unison(p: Xenology) -> u64 { std.num.clamp(p.params[UNISON].to_u64(), 1, MAX_UNISON) }
+priv fn Xenology.glide_frames(p: Xenology) -> f64 { p.params[PORTAMENTO] * 0.001 * p.rate }
+
+/// What starts unison copy `copy` of `note`, gliding from `from` if it is given.
+priv fn Xenology.start_of(p: Xenology, note: plugin.NoteEvent, from: Option<f64>, copy: u64) -> Start {
+    let count = p.unison()
+    let position = if count < 2 { 0.0 } else { copy.to_f64() / (count - 1).to_f64() * 2.0 - 1.0 }
+    Start {
+        note,
+        from,
+        frames: p.glide_frames(),
+        detune: position * p.params[UNISON_DETUNE] * 0.5 / 100.0,
+        pan: position * UNISON_PAN,
+    }
+}
+
+/// A free voice, else the oldest releasing one, else the oldest.
+priv fn Xenology.allocate(p: Xenology) -> u64 {
+    let best = 0
+    let best_rank = std.u64.MAX
+    for at in 0..p.voices.len() {
+        let rank = if !p.voices[at].active() { 0u64 } else if p.voices[at].released() { 1 } else { 2 }
+        if rank < best_rank || (rank == best_rank && p.voices[at].age < p.voices[best].age) {
+            best = at
+            best_rank = rank
+        }
+    }
+    best
+}
+
+priv fn Xenology.note_on(mut p: Xenology, note: plugin.NoteEvent) {
+    let tone = p.tone()
+    if !tone.plays_any(note.key.to_f64(), velocity_127(note)) { return }
+    if p.mode() == MODE_POLY {
+        for copy in 0..p.unison() {
+            let start = p.start_of(note, p.last_key, copy)
+            let at = p.allocate()
+            p.age += 1
+            p.voices[at].stop()
+            p.voices[at].age = p.age
+            p.voices[at].start(tone, start, mut p.noise)
+        }
+    } else {
+        let legato = p.mode() == MODE_LEGATO && !p.held.is_empty() && p.is_sounding()
+        p.held.push(note)
+        for at in p.unison()..p.voices.len() { p.voices[at].release() }
+        p.play_mono(note, tone, legato)
+    }
+    p.last_key = .Some(note.pitch())
+}
+
+/// Whether one of the voices of the mono modes sounds.
+priv fn Xenology.is_sounding(p: Xenology) -> bool {
+    for at in 0..p.unison() { if p.voices[at].active() { return true } }
+    false
+}
+
+/// Plays `note` on the voices of the mono modes: glides them there, or starts them again.
+priv fn Xenology.play_mono(mut p: Xenology, note: plugin.NoteEvent, tone: Tone, legato: bool) {
+    let glide = p.glide_frames()
+    for copy in 0..p.unison() {
+        if legato {
+            p.voices[copy].glide_to(note, glide)
+            continue
+        }
+        let from: Option<f64> = if p.voices[copy].active() { .Some(p.voices[copy].key) } else { .None }
+        let start = p.start_of(note, from, copy)
+        p.voices[copy].start(tone, start, mut p.noise)
+    }
+}
+
+priv fn Xenology.note_off(mut p: Xenology, end: plugin.NoteEvent) {
+    if p.mode() == MODE_POLY {
+        for at in 0..p.voices.len() {
+            if p.voices[at].note is .Some(note) && note.is_ended_by(end) { p.voices[at].release() }
+        }
+        return
+    }
+    let ends_last = if p.held.last() is .Some(was) { was.is_ended_by(end) } else { false }
+    p.held.remove(end)
+    let .Some(back) = p.held.last() else {
+        for at in 0..p.unison() { p.voices[at].release() }
+        return
+    }
+    if !ends_last { return }
+    p.play_mono(back, p.tone(), p.mode() == MODE_LEGATO)
+    p.last_key = .Some(back.pitch())
+}
+
+impl kit.Segmented for Xenology {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.note_on(note),
+            .NoteOff(note) => p.note_off(note),
+            .AllNotesOff => {
+                p.held.clear()
+                for at in 0..p.voices.len() { p.voices[at].release() }
+            }
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(event) => {
+                for at in 0..p.voices.len() {
+                    if p.voices[at].released() { continue }
+                    if p.voices[at].note is .Some(note) && event.is_for(note) { p.voices[at].expression.apply(event) }
+                }
+            }
+            .PitchBend { value, .. } => p.bend = kit.bend_semitones(value),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        if !p.voices.any({ voice => voice.active() }) { return }
+        let tone = p.tone()
+        for at in 0..p.voices.len() { p.voices[at].render(tone, p.bank, mut left, mut right) }
+        let level = p.params[LEVEL].to_f32()
+        for n in 0..left.len() {
+            left[n] *= level
+            right[n] *= level
+        }
+    }
+}
+
+/// The output stage of one channel: a soft limit, and no subnormal numbers.
+priv fn finish(mut samples: [f32]) {
+    for n in 0..samples.len() {
+        let clipped = kit.output(samples[n].to_f64())
+        samples[n] = if clipped.abs() < std.f32.MIN_POSITIVE { 0.0 } else { clipped }
+    }
+}
+
+impl plugin.Processor for Xenology {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.rate = std.num.max(setup.sample_rate, 1).to_f64()
+        p.fx.prepare(setup)
+    }
+
+    fn reset(mut p: Self) {
+        for at in 0..p.voices.len() { p.voices[at].stop() }
+        p.held.clear()
+        p.last_key = .None
+        p.fx.reset()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        p.tempo = block.transport.tempo
+        kit.run(mut p, block, mut left, mut right)
+        p.fx.process(block.transport, mut left, mut right)
+        finish(mut left)
+        finish(mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        kit.set(SPECS, mut p.params[..], id, value)
+        let index = id.raw.to_u64()
+        if index < p.params.len() { p.fx.set(index, p.params[index]) }
+    }
+}

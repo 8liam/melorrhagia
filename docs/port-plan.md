@@ -32,7 +32,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `controller`, `midi`, `package`, `presets`, `settings` and `templates` of `crates/project` | `daw/project/{controller,midi,package,presets,settings,templates}`, the preset format in `daw/plugin/preset`, zip archives in `daw/utils/zip` | Done. The tags of factory presets come from B14, and FL Studio import is B18 |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
-| Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders |
+| `builtin/{wavetable,wavetable_file,xenology,atlas,stack}` | `daw/plugin/{wavetable,wavetable_file,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. Presets are B14. Prism (B5) reads its files with `daw/plugin/wavetable_file` too |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
@@ -117,6 +117,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | B4 | `port/reverbs` |
 | B3, B10 | `port/instruments-a` |
 | B2, B13 | `port/effects-b` |
+| B6, B7 | `port/synths-a` |
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
 | C2 | `port/engine-driver` |
@@ -188,8 +189,8 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B3 | sampler, pads, slicer, drums, kick (done) | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
 | B5 | prism | 6,532 | 49 |
-| B6 | wavetable with its file reader, xenology | 7,348 | 45 |
-| B7 | atlas, stack | 7,147 | 41 |
+| B6, done | wavetable with its file reader, xenology | 7,348 | 45 |
+| B7, done | atlas, stack | 7,147 | 41 |
 | B8, done | weave, tideline | 4,933 | 45 |
 | B9, done | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze (done) | 4,991 | 42 |
