@@ -614,7 +614,7 @@ No block was late and the added latency was 0 samples, with other builds running
 
 `cargo test -p studio-hosting --test sandbox` runs a test plugin in a real helper process and makes it crash, panic, hang and fail to load.
 
-`cargo test -p studio-hosting --test export_render` renders projects through the WAV export path with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `MELORRHAGIA_TEST_PLUGINS` at a folder with the plugin files; without it the test is skipped. The format crates have smoke tests gated the same way.
+`cargo test -p studio-hosting --test export_render` renders projects through the WAV export path with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `MELORRHAGIA_TEST_PLUGINS` at a folder with the plugin files; without it the test is skipped. The Blood port has the same test: `blood test daw/project/hosted -k "through an export"`, with the same variable. The format crates have smoke tests gated the same way.
 
 `cargo test -p studio-host-au` runs Apple's AUDelay and DLSMusicDevice with no setup, on any Mac: rendering, notes to the instrument, state save and restore, and the host callbacks read back from a real unit. `cargo test -p studio-mcp --test hosted` drives the `melorrhagia-mcp` binary in headless mode: it lists the Apple units, adds DLSMusicDevice as an instrument channel and AUDelay on the master, sets and reads back AUDelay's wet/dry mix, renders, saves, reopens and renders again.
 

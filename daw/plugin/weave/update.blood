@@ -1,6 +1,26 @@
 /// Bringing a running chain in line with the project.
 namespace plugin.weave
 
+/// What an update did, and what the host has to do about the UI-thread halves of the nodes.
+pub struct Update {
+    /// Whether the running graph follows the project now. When it cannot, the whole chain has to be
+    /// created again: nothing runs the graph, too much is waiting, or the first plugin that may
+    /// allocate comes in.
+    pub followed: bool
+    /// `control` handles nothing uses any more.
+    pub closed: Vec<u64> = []
+    /// Parameters that moved in nodes with a `control` handle, so that their windows can show it.
+    pub moved: Vec<NodeParam> = []
+}
+
+/// A parameter of a node.
+@derive(Copy, Eq, Show)
+pub struct NodeParam {
+    pub control: u64
+    pub id: plugin.ParamId
+    pub value: f64
+}
+
 /// Every node with its range if it is a key filter, and every cable: what needs a new graph when it
 /// changes.
 priv fn same_wiring(a: plugin.Chain, b: plugin.Chain) -> bool {
@@ -33,61 +53,71 @@ priv fn note_cables(chain: plugin.Chain) -> Vec<plugin.CableEnds> {
 }
 
 /// Whether a node keeps its instance in `next`.
-priv fn ChainController.keeps<P, W: Workshop<P>>(
+priv fn ChainController.keeps<P>(
     x: ChainController<P>,
-    workshop: W,
     next: plugin.Chain,
     id: plugin.NodeId,
+    sandboxes: |plugin.ProcessorConfig| -> bool,
 ) -> bool {
     if x.reload.contains(id) || !x.nodes.any({ node => node.id == id }) { return false }
     let .Some(old) = x.chain.processor(id) else { return false }
     let .Some(new) = next.processor(id) else { return false }
     old.processor == new.processor
         && old.state.blob == new.state.blob
-        && x.sandboxed(id) == workshop.sandboxes(new)
+        && x.sandboxed(id) == sandboxes(new)
 }
 
 /// The configuration to create a node with again: `config`, with the last state of the running node
 /// unless the project replaced it.
-priv fn ChainController.latest<P, W: Workshop<P>>(
+priv fn ChainController.latest<P>(
     x: ChainController<P>,
-    mut workshop: W,
     id: plugin.NodeId,
     config: plugin.ProcessorConfig,
+    saved: |u64| -> Option<plugin.StateBlob>,
 ) -> plugin.ProcessorConfig {
     let latest = config.clone()
     let .Some(old) = x.chain.processor(id) else { return latest }
     if old.processor != config.processor || old.state.blob != config.state.blob { return latest }
-    if workshop.saved(id) is .Some(blob) { latest.state.blob = blob.clone() }
+    if x.own_data(id, saved) is .Some(blob) { latest.state.blob = blob }
     latest
 }
 
 /// Brings the running graph in line with `state`. Nodes that stay keep
 /// their instance, so their sound and a plugin's unsaved state carry on.
-/// Returns false when it cannot, and the whole chain has to be created
-/// again: nothing runs the graph, too much is waiting, or the first
-/// plugin that may allocate comes in.
-pub fn ChainController.update<P: plugin.Processor + std.Portable + std.Storable, W: Workshop<P>>(
+/// `sandboxes` and `saved` are as in `needs_update` and `capture`, and `make` creates and prepares a
+/// node.
+pub fn ChainController.update<P: plugin.Processor + std.Portable + std.Storable>(
     mut x: ChainController<P>,
-    mut workshop: W,
     state: plugin.ProcessorState,
-) -> bool {
+    sandboxes: |plugin.ProcessorConfig| -> bool,
+    saved: |u64| -> Option<plugin.StateBlob>,
+    make: |Order| -> Made<P>,
+) -> Update {
     let played = x.free_garbage()
-    let .Some(next) = plugin.chain_of(x.id, state) else { return false }
-    if !played { return false }
+    let .Some(next) = plugin.chain_of(x.id, state) else { return Update { followed: false } }
+    if !played { return Update { followed: false } }
     let processors: Vec<Fresh<P>> = []
     let instances: Vec<NodeInstance> = []
     for node in next.nodes {
-        let .Plugin(saved) = node.kind else { continue }
-        if x.keeps(workshop, next, node.id) { continue }
-        let config = x.latest(mut workshop, node.id, saved.config)
-        instances.push(part(node.id, workshop.make(node.id, config, x.setup), mut processors))
+        let .Plugin(wanted) = node.kind else { continue }
+        if x.keeps(next, node.id, sandboxes) { continue }
+        let config = x.latest(node.id, wanted.config, saved)
+        let made = make(Order { node: node.id, config, setup: x.setup })
+        instances.push(part(node.id, made, mut processors))
     }
-    if x.realtime_safe && processors.any({ fresh => !plugin.Processor.realtime_safe(fresh.processor) }) { return false }
+    if x.realtime_safe && processors.any({ fresh => !plugin.Processor.realtime_safe(fresh.processor) }) {
+        return x.give_up(instances, processors)
+    }
     let rewire = !instances.is_empty() || !same_wiring(x.chain, next) || x.chain.links != next.links
     let changes: Vec<Message<P>> = []
     x.value_changes(next, instances, rewire, mut changes)
-    if !x.has_room(changes.len()) { return false }
+    if !x.has_room(changes.len()) { return x.give_up(instances, processors) }
+    let moved = x.moves_of(changes)
+    let closed: Vec<u64> = []
+    for node in x.nodes {
+        let stays = next.processor(node.id) is .Some(_) && !instances.any({ fresh => fresh.id == node.id })
+        if !stays && node.control != 0 { closed.push(node.control) }
+    }
     x.nodes.retain { node =>
         next.processor(node.id) is .Some(_) && !instances.any({ fresh => fresh.id == node.id })
     }
@@ -105,7 +135,28 @@ pub fn ChainController.update<P: plugin.Processor + std.Portable + std.Storable,
     x.reload.clear()
     x.params = params_of(x.id, next)
     x.chain = next
-    true
+    Update { followed: true, closed, moved }
+}
+
+/// Keeps the nodes made for an update that cannot happen, to be ended.
+priv fn ChainController.give_up<P>(
+    mut x: ChainController<P>,
+    instances: [NodeInstance],
+    move processors: Vec<Fresh<P>>,
+) -> Update {
+    for fresh in move processors { x.retired.push(fresh.processor) }
+    Update { followed: false, closed: [made.control for made in instances if made.control != 0] }
+}
+
+/// The parameter changes among `changes` that a window may show.
+priv fn ChainController.moves_of<P>(x: ChainController<P>, changes: [Message<P>]) -> Vec<NodeParam> {
+    let all: Vec<NodeParam> = []
+    for change in changes {
+        let .Param { node, id, value } = change else { continue }
+        let .Some(instance) = x.node(node) else { continue }
+        if instance.control != 0 { all.push(NodeParam { control: instance.control, id, value }) }
+    }
+    all
 }
 
 /// Whether `count` messages and a graph fit.
