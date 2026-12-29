@@ -1,0 +1,321 @@
+/// Renders, stems and bounces of a small song.
+namespace control.session
+
+test "a song built with requests survives save and load" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let save = "{'session':{'op':'save','path':'/work/song.osp'}}"
+        let _ = ask(mut song.session, save)?
+        let loaded = new_session()
+        let opened = ask(mut loaded, "{'session':{'op':'open','path':'/work/song.osp'}}")?
+        let .Opened { missing_samples, .. } = opened else { fail control.ControlError.LiveOnly }
+        assert missing_samples.is_empty()
+        let ask_all = "{'query':{'query':'snapshot'}}"
+        let answer = ask(mut loaded, ask_all)?
+        assert answer == ask(mut song.session, ask_all)?
+        let _ = ask(mut loaded, "{'session':{'op':'save','path':'/work/again.osp'}}")?
+        assert std.sys.Fs.read("/work/song.osp")? == std.sys.Fs.read("/work/again.osp")?
+
+        let .Snapshot(summary) = answer else { fail control.ControlError.LiveOnly }
+        for pattern in summary.patterns {
+            if pattern.id != song.drums { continue }
+            for lane in pattern.lanes {
+                if lane.channel == song.kick { assert lane.steps == .Some("x...x...x...x...") }
+                if lane.channel == song.lead { assert lane.key_range == .Some((60, 72)) }
+            }
+        }
+        assert summary.info.song_length.raw == 2 * BAR
+        assert [track.index.raw for track in summary.mixer] == [0, 1, 2, 3]
+        assert summary.automation.len() == 1
+        for channel in loaded.model.channels {
+            if channel.name != "Prism" { continue }
+            let config = slicer_of(loaded, channel.id)
+            let .Some(tables) = plugin.wavetable_file.WavetableFiles.from_blob(config.state.blob) else {
+                fail control.ControlError.LiveOnly
+            }
+            assert tables.a == .None
+            if tables.b is .Some(table) { assert table.ends_with("pad loop.wav") } else { assert false }
+        }
+    }
+}
+
+test "a song renders to an audible file" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let report = render(mut song.session, "/work/song.wav", "")?
+        assert report.skipped_samples.is_empty() && report.seconds >= 4.0 && report.peak > 0.01
+        let file = wav.decode(std.sys.Fs.read("/work/song.wav")?, 1 << 24)?
+        assert file.sample_rate == TEST_RATE
+    }
+}
+
+test "stems sum to the master, with the gain of the master" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        for (dir, level) in [("/work/plain", ""), ("/work/loud", ",'level':{'normalize':{'ceiling_dbfs':-1}}")] {
+            std.sys.Fs.make_dir_all(dir)?
+            let stems = "'op':'render_stems','dir':'$dir','name':'Song','bit_depth':'float32'$level"
+            let answer = ask(mut song.session, "{'session':{$stems}}")?
+            let .StemsRendered(report) = answer else { fail control.ControlError.LiveOnly }
+            assert [stem.track.raw for stem in report.stems] == [0, 1, 2, 3]
+            assert report.stems[0].path == "$dir/Song - Master.wav"
+            assert report.stems[1].path == "$dir/Song - 01 Insert 1.wav"
+            let gain = report.stems[0].loudness.gain_db
+            assert (gain != 0.0) == !level.is_empty()
+            let master = read_sound(report.stems[0].path)?
+            let sum: Vec<f32> = Vec.filled(master.len(), 0.0)
+            for stem in report.stems {
+                if stem.track.raw == 0 { continue }
+                assert stem.peak > 0.0 && stem.loudness.gain_db == gain
+                let samples = read_sound(stem.path)?
+                assert samples.len() == master.len()
+                for n in 0..samples.len() { sum[n] += samples[n] }
+            }
+            assert worst_difference(master, sum) < 1e-3
+        }
+    }
+}
+
+test "the format of a render comes from the extension" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let plain = render(mut song.session, "/work/song.wav", "")?
+        for name in ["song.flac", "song.mp3", "song.ogg"] {
+            let report = render(mut song.session, "/work/$name", "")?
+            assert report.frames == plain.frames
+            let decoded = media.decode_file("/work/$name", TEST_RATE)?
+            assert (decoded.frames.to_i64() - plain.frames.to_i64()).abs() <= 3 * 1_152
+        }
+        let refused = "{'session':{'op':'render','path':'/work/song.aiff'}}"
+        assert refusal(mut song.session, refused) is .Invalid(.UnknownFormat(_))
+        let float = "{'session':{'op':'render','path':'/work/float.flac','bit_depth':'float32'}}"
+        assert refusal(mut song.session, float) is .Invalid(.FloatDepth(_))
+        // Built-in filters break far below audio rates, so a tiny rate is refused.
+        let slow = "{'session':{'op':'render','path':'/work/slow.wav','sample_rate':1}}"
+        assert refusal(mut song.session, slow) is .Invalid(.SampleRate(_))
+    }
+}
+
+test "a loop region render covers only the region" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let looped = ",'tail':'cut','range':'loop_region'"
+        let request = "{'session':{'op':'render','path':'/work/region.wav'$looped}}"
+        assert refusal(mut song.session, request) is .Invalid(.NoLoopRegion)
+        let set = "'op':'set_loop_region','start':${BAR / 2},'end':$BAR"
+        let _ = ask(mut song.session, "{'command':{$set}}")?
+        let report = render(mut song.session, "/work/region.wav", looped)?
+        // Half a bar at 120 BPM is one second.
+        assert (report.frames.to_i64() - 48_000).abs() <= 1 && report.peak > 0.0
+    }
+}
+
+test "consolidate replaces clips with audio in one undo step" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let _ = ask(mut song.session, "{'session':{'op':'save','path':'/work/song.osp'}}")?
+        let before = song.session.model.clone()
+        let ids: Vec<core.ClipId> = []
+        for clip in before.playlist.clips { if clip.source is .Pattern { .. } { ids.push(clip.id) } }
+        assert ids.len() == 2
+        let clips = "'clips':[${ids[0].raw},${ids[1].raw}]"
+        let answer = ask(mut song.session, "{'session':{'op':'consolidate',$clips}}")?
+        let .Consolidated { path, clip, track, start, length, replaced, .. } = answer else {
+            fail control.ControlError.LiveOnly
+        }
+        assert path == "/work/Rendered/Consolidated 1.wav" && exists(path)
+        assert start.raw == 0 && track == before.playlist.tracks[0].id && replaced == ids
+        // Two bars plus the one second tail, at 120 BPM.
+        assert length.raw == 2 * BAR + 2 * 96
+        let .Some(placed) = song.session.model.clip(clip) else { fail control.ControlError.LiveOnly }
+        assert placed.start.raw == 0 && placed.track == track
+        assert song.session.model.playlist.clips.all({ one => !ids.contains(one.id) })
+
+        undo(mut song.session)?
+        assert song.session.model.playlist == before.playlist
+        assert song.session.model.channels == before.channels
+    }
+}
+
+test "a bounced pattern nulls against the pattern" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/kick.wav", 0.2, 60.0)?
+        let session = session_at_120()?
+        let _ = ask(mut session, "{'command':{'op':'set_mpe','mode':'lower','members':5}}")?
+        let (kick, lead) = add_players(mut session)?
+        let pattern = add_drums(mut session, kick, lead)?
+        place(mut session, pattern)?
+        let original = render_left(mut session, 2 * BAR)?
+        let _ = ask(mut session, "{'session':{'op':'save','path':'/work/song.osp'}}")?
+        let tracks = session.model.playlist.tracks.clone()
+        let bounce = "'op':'bounce_pattern','pattern':${pattern.raw},'track':${tracks[1].id.raw},'start':0"
+        let answer = ask(mut session, "{'session':{$bounce}}")?
+        let .Consolidated { path, track, start, replaced, .. } = answer else { fail control.ControlError.LiveOnly }
+        // The pattern clip stays.
+        assert exists(path) && track == tracks[1].id && start.raw == 0 && replaced.is_empty()
+        let mute = "'op':'set_playlist_track','track':${tracks[0].id.raw},'setting':{'muted':true}"
+        let _ = ask(mut session, "{'command':{$mute}}")?
+        let audio = render_left(mut session, 2 * BAR)?
+        let peak = peak_of(original)
+        assert peak > 0.01 && worst_difference(original, audio) < peak * 1e-3
+    }
+}
+
+test "every format decodes back to the render" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let reference = render(mut song.session, "/work/reference.wav", ",'tail':'cut','bit_depth':'float32'")?
+        let wanted = read_sound(reference.path)?
+        for (name, depth, scale) in [
+            ("a.wav", "pcm16", 32_767.0f32),
+            ("b.wav", "pcm24", 8_388_607.0),
+            ("a.flac", "pcm16", 32_767.0),
+            ("b.flac", "pcm24", 8_388_607.0),
+        ] {
+            let _ = render(mut song.session, "/work/$name", ",'tail':'cut','bit_depth':'$depth'")?
+            let decoded = media.decode_file("/work/$name", TEST_RATE)?
+            assert decoded.frames * 2 == wanted.len()
+            // Rounding is half a step and the dither at most one more; the decoder divides by
+            // 2^(bits-1), one step more at full scale. Integer files clip at full scale.
+            let worst: f32 = 0.0
+            for frame in 0..decoded.frames {
+                for channel in 0..2u64 {
+                    let sample = decoded.data[channel * decoded.frames + frame]
+                    worst = worst.max((sample - wanted[frame * 2 + channel].clamp(-1.0, 1.0)).abs() * scale)
+                }
+            }
+            assert worst <= 2.6
+        }
+        let loudness = engine.export.measure_loudness(wanted, TEST_RATE).integrated_lufs ?? 0.0
+        for name in ["song.mp3", "song.ogg"] {
+            let _ = render(mut song.session, "/work/$name", ",'tail':'cut'")?
+            let decoded = media.decode_file("/work/$name", TEST_RATE)?
+            // Encoder delay and padding add a few frames at most.
+            assert (decoded.frames.to_i64() - (wanted.len() / 2).to_i64()).abs() <= 3 * 1_152
+            let both: Vec<f32> = []
+            for frame in 0..decoded.frames {
+                both.push(decoded.data[frame])
+                both.push(decoded.data[decoded.frames + frame])
+            }
+            let heard = engine.export.measure_loudness(both, TEST_RATE).integrated_lufs ?? 0.0
+            assert (heard - loudness).abs() < 0.5
+        }
+    }
+}
+
+test "a loudness target is reported and measured in the file" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let target = ",'bit_depth':'float32','level':{'loudness':{'lufs':-16,'true_peak_dbtp':-1}}"
+        let report = render(mut song.session, "/work/loud.wav", target)?
+        let lufs = report.loudness.integrated_lufs ?? 0.0
+        let true_peak = report.loudness.true_peak_dbtp ?? 0.0
+        assert true_peak <= -1.0 + 1e-3
+        assert (lufs + 16.0).abs() < 0.01 || (true_peak + 1.0).abs() < 0.01
+        let file = engine.export.measure_loudness(read_sound("/work/loud.wav")?, TEST_RATE)
+        assert ((file.integrated_lufs ?? 0.0) - lufs).abs() < 0.01
+
+        let normal = ",'bit_depth':'float32','level':{'normalize':{'ceiling_dbfs':0}}"
+        assert (render(mut song.session, "/work/normal.wav", normal)?.peak - 1.0).abs() < 1e-4
+        let bad = ",'level':{'loudness':{'lufs':3,'true_peak_dbtp':-1}}"
+        let error = refusal(mut song.session, "{'session':{'op':'render','path':'/work/bad.wav'$bad}}")
+        if error is .Invalid(.Level { name, .. }) { assert name == "lufs" } else { assert false }
+    }
+}
+
+test "pattern mode renders only the pattern" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let only = ",'tail':'cut','pattern':${song.drums.raw}"
+        let report = render(mut song.session, "/work/drums.wav", only)?
+        // One bar of 16 steps at 120 BPM is two seconds.
+        assert (report.seconds - 2.0).abs() < 0.01 && report.peak > 0.01
+        let missing = "{'session':{'op':'render','path':'/work/none.wav','pattern':9999}}"
+        assert refusal(mut song.session, missing).code() == .NotFound
+    }
+}
+
+test "solo renders made together match those made alone" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let song = build()?
+        let models: Vec<core.Project> = [song.session.model.clone()]
+        for track in engine.export.stem_tracks(song.session.model) {
+            models.push(engine.export.isolate_track(song.session.model, track))
+        }
+        let renderer = control.render.SongRenderer.new(song.session.model, .None, TEST_RATE, .Song, .Cut)?
+        defer renderer.release()
+        let together = renderer.render_each(models, control.render.WholeSong {})?
+        assert together.len() == models.len() && models.len() > 3
+        for n in 0..models.len() { assert renderer.render(models[n])? == together[n] }
+    }
+}
+
+/// A sandboxed plugin whose helper process ends while it loads.
+priv layer Failing: project.processors.Plugins {
+    fn sandboxes(_config: plugin.ProcessorConfig) -> bool { true }
+    fn create(config: plugin.ProcessorConfig, _setup: plugin.ProcessSetup)
+        -> Result<project.processors.Guest, plugin.PluginError> {
+        .Err(.CreateFailed { id: config.processor.clone(), reason: "killed by signal 11" })
+    }
+    fn save_blob(_controller: u64) -> Option<plugin.StateBlob> { .None }
+    fn load_blob(_controller: u64, _blob: plugin.StateBlob) -> bool { false }
+    fn idle(_controller: u64) {}
+    fn drain_param_changes(_controller: u64, mut _out: Vec<project.processors.ParamChange>) {}
+    fn host_param_changed(_controller: u64, _id: plugin.ParamId, _value: f64) {}
+    fn format_value(_controller: u64, _id: plugin.ParamId, _value: f64) -> Option<str> { .None }
+    fn has_editor(_controller: u64) -> bool { false }
+    fn editor_open(_controller: u64) -> bool { false }
+    fn open_editor(_controller: u64, _title: str) -> Result<(), plugin.PluginError> { .Ok(()) }
+    fn close_editor(_controller: u64) {}
+    fn sandbox(_controller: u64) -> project.processors.SandboxStatus { .Running }
+    fn set_offline(_processor: u64) {}
+    fn discard(_processor: u64) {}
+    fn close(_controller: u64) {}
+}
+
+test "a render with a crashed plugin fails and leaves no file" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests, Failing,
+    } {
+        let song = build()?
+        let slot = song.session.model.allocate_effect_slot_id()
+        let config = plugin.ProcessorConfig { sandbox: .Some(true), ..plugin.ProcessorConfig.new("clap:test.failing") }
+        song.session.model.mixer.tracks[0].effects.push(core.EffectSlot.new(slot, config))
+        let error = refusal(mut song.session, "{'session':{'op':'render','path':'/work/crashed.wav'}}")
+        assert error is .PluginCrashed { .. } && "$error".contains("killed by signal 11")
+        assert !exists("/work/crashed.wav")
+    }
+}
