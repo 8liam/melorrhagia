@@ -243,7 +243,7 @@ fn write_disk_formats(folder: &Path, source: &AudioDoc) -> Result<(), Box<dyn Er
 }
 
 /// Tones, noise and hits, different on both sides.
-fn signal() -> AudioDoc {
+pub fn signal() -> AudioDoc {
     let rate = f64::from(RATE);
     let mut state = 0x2545_f491_u32;
     let mut noise = move || {
@@ -279,7 +279,7 @@ fn signal() -> AudioDoc {
 }
 
 /// Two sung notes, a rest, and a third note with vibrato.
-fn voice() -> AudioDoc {
+pub fn voice() -> AudioDoc {
     let rate = f64::from(RATE);
     let mut phase = 0.0;
     let mut level = 0.0_f64;
