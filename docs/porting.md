@@ -68,6 +68,7 @@ daw/project           reading, checking and writing `.osp` files
 daw/project/compile   a project as the song that the engine plays
 daw/project/history   undo and redo
 daw/project/processors  keeps processors and sounds of the engine in step with a project
+daw/state             everything the interface reads, and every way to change it
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface

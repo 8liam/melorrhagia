@@ -17,6 +17,221 @@ A gpui view is an object that owns state, handles events in closures and paints 
 
 `ui` calls `draw` after a message, never on its own. So a panel at rest costs nothing.
 
+## How the app fits together
+
+The Rust app has about 20 gpui entities that watch each other. Here there is one value and one loop.
+
+| Part | Package | What it is |
+| --- | --- | --- |
+| `Studio` | `state` | everything the interface reads: project, workspace, library, samples, what the engine said last. Plain data. None of its functions reads a file, a clock or the engine |
+| `Rig` | `state.rig` | everything that touches the world: the engine and its device, the instances of the plugins, decoded audio, files, workers |
+| a panel | its own | its own state, its own messages, and functions that take the `Studio` |
+| the app | `app` | the window, one `Studio`, one field for each panel, and `panels.blood`, the one file that joins them |
+
+One turn of the loop in `app/main.blood`:
+
+1. The window hands over events. Each becomes a message, `on` runs, and panels change the `Studio`. What they want from the world is written down in it as an `Order`.
+2. `rig.serve` takes the orders, sends the song if an edit made it stale, collects what workers finished, and copies the state of the engine into the `Studio`.
+3. The app takes the `News`, such as "another project is open", and hands them to the panels.
+4. The window draws if a message came or a live value moved, and sleeps if not.
+
+### 1. Who owns what
+
+The app owns the `Studio` and passes it down: `view` to a panel that draws, `mut` to a panel that handles a message. Nothing is copied, and nobody needs to be told that something changed.
+
+| What | Where |
+| --- | --- |
+| project, history, file name, unsaved mark | `s.project()`, `s.is_dirty()`, `s.path()`; change with `s.apply(edit)` |
+| selection, tools, play mode, snap, open panels, hint | `s.workspace`; change with `s.set_mode`, `s.select_channel`, `s.set_hint` and so on |
+| browser folders and search | `s.library` |
+| waveforms and lengths of samples | `s.samples`. The audio itself is in the rig |
+| playhead, meters, parameters, health, crashed plugins | `s.engine` |
+| the open menu, tooltip and focus | the one `bloodkit.Touch` of the window, in the app |
+| dialogs | the app, as one `Option<Dialog>`. A panel asks for one with a message or `News` |
+| scroll, zoom, a drag that is under way, what is folded | the panel |
+
+A panel keeps nothing that the project knows. Example: the name of a channel.
+
+```blood
+fn Rack.name_line(_r: Rack, s: state.Studio, at: u64) -> view str from { s } { s.project().channels[at].name }
+```
+
+### 2. A panel is a package
+
+A panel has a struct for its state, a `Msg` enum, and these functions. Leave out what it does not need.
+
+```blood
+/// Two buttons and the tempo.
+namespace toolbar
+
+pub enum Msg { Touch(bloodkit.Event), Play }
+
+pub struct Toolbar { typed: str = "" }
+
+fn sent(e: bloodkit.Event) -> Msg { .Touch(e) }
+
+/// The boxes. `touch` belongs to the window.
+pub fn Toolbar.view(t: Toolbar, mut v: ui.View<Msg>, s: state.Studio, touch: bloodkit.Touch) { .. }
+
+/// One canvas. The app calls it for the families from `FAMILIES` on.
+pub fn Toolbar.paint(t: Toolbar, mut b: bloodkit.Brush, spot: ui.CanvasSpot, s: state.Studio, look: Look) { .. }
+
+pub fn Toolbar.on(mut t: Toolbar, msg: Msg, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>) { .. }
+
+/// Something happened that is no value to look up.
+pub fn Toolbar.told(mut t: Toolbar, news: state.News, s: state.Studio) { .. }
+```
+
+`v.scope` and `cmds.scope` turn the messages of the panel into those of the app, so the panel never names the app. The app joins it in one file, with one line in each place:
+
+```blood
+// app/panels.blood
+pub enum Msg { Toolbar(toolbar.Msg), Levels(levels.Msg) }          // one variant
+pub struct Panels { toolbar: toolbar.Toolbar, levels: levels.Levels }  // one field
+
+// in `view`
+v.scope({ move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v, s, touch) }
+// in `on`
+.Toolbar(m) => cmds.scope({ move m => Msg.Toolbar(m) }) { mut c => p.toolbar.on(m, mut s, mut touch, mut c) }
+// in `paint`
+toolbar.FAMILIES => p.toolbar.paint(mut b, spot, s, look)
+```
+
+Canvas families are numbers of the whole window, so each panel gets a hundred of them. `spot.id.family / 100` finds the panel. Take the next free number and add it to this table in the same change:
+
+| From | Panel | From | Panel |
+| --- | --- | --- | --- |
+| 100 | toolbar | 600 | mixer |
+| 200 | levels, until the rack is there | 700 | browser |
+| 300 | channel rack | 800 | performance |
+| 400 | playlist | 900 | dialogs |
+| 500 | piano roll | 1000 and up | the kit |
+
+An editor window counts on its own, because it is a window of its own.
+
+### 3. One way to change the project
+
+`s.apply(edit)` is the only door. It changes the project, writes the inverse into the history, raises counts, lets go of a selection that is gone, asks for samples nobody has decoded, and marks the song stale. The rig compiles the song once at the end of the turn, for any number of edits, and sends it.
+
+```blood
+.Touch(e) => {
+    let turn = touch.turn(e, l.fader(s, at).range)
+    // Every move goes to the engine and is no undo step.
+    if turn.changed { s.send(.SetChannelParam { channel: at.to_u32(), param: .Volume, value: turn.value }) }
+    // The end of the gesture is one.
+    if turn.committed { let _ = try s.apply(.SetChannel { id, field: .Volume(turn.value) }) }
+}
+```
+
+`s.undo()`, `s.redo()` and `s.undo_toggle()` take the same way back. `s.apply_all(label, edits)` makes one step of several edits. Ids for new things come from `s.allocate`.
+
+A view knows from `s.revs` that it has to paint. Each area of the project has a count that only goes up: `channels`, `notes`, `patterns`, `playlist`, `mixer`, `tempo`, `samples`, and `workspace`, `library`, `audio`, `processors` for the rest. Put the counts of what a canvas shows into its `rev`, next to its own scroll and size:
+
+```blood
+let rev = bloodkit.Rev {}.num(s.revs.channels).num(s.revs.workspace).num(at).state(touch.state(spot)).count()
+v.painted("level", size, id(LEVEL, at), rev)
+```
+
+The kit copies a canvas whose `rev` is that of the frame before. With no message and no live value there is no frame at all. `bloodkit.Seat` tells in a test how many canvases were painted.
+
+### 4. Work in the background
+
+A function of `Studio` that takes time returns a `Ticket` and writes an `Order`. The rig hands the work to a worker. The result comes back at the start of a later turn, on the UI thread, through another function of `Studio`, which checks whether it is still wanted. Whoever asked finds the ticket in the news.
+
+```blood
+// The browser drops a file on the playlist.
+p.waiting = .Some((s.load_sample(path), track, tick))
+
+// Later, in `told`.
+.SampleReady { ticket, id } => if p.waiting is .Some((asked, track, tick)) && asked == ticket { .. }
+.Finished { ticket, failure: .Some(why) } => ..
+```
+
+There are two lanes. Files go through one worker in the order they were asked for: save, open, settings. An older save can therefore never overwrite a newer one. Decoding, peaks, stretching, scans, analysis and export go to a pool of the other cores.
+
+Stale answers are the state's business and not the caller's: a file opened after an edit is dropped with `Superseded`, a sample of a project that is gone is thrown away, and a slow preview does not play over a later one.
+
+A panel with work of its own, such as the pitch editor, makes a `state.rig.Crew<Job, Done>`: a queue of jobs, a queue of results, and one plain function that turns the first into the second. In a test nothing runs beside: `crew.pump()` does the waiting jobs at once.
+
+### 5. Values 60 times a second
+
+The engine publishes a small state after each block. `rig.serve` copies the newest into `s.engine.state` and raises one of three counts: `transport` for play, record and launches, `playhead`, and `meters`. No message is sent and `draw` does not run.
+
+`advance` of the app returns true while one of the three moved. Then only the canvases marked `live` are painted again:
+
+```blood
+v.painted_live("playhead", size, id(PLAYHEAD))
+v.painted_live("meter", size, id(METER, at))
+```
+
+So a grid with 2,000 clips is one canvas with a `rev`, and the playhead over it is another one that is live. When everything is silent the counts stand still, `advance` returns false, and the loop looks at the engine only 20 times a second without drawing.
+
+Text that follows a live value, such as the position in the toolbar, is painted on a live canvas too. A panel that must rebuild its boxes when playback starts puts `revs.transport` into the news it wants, or asks for `cmds` like any other change.
+
+### 6. Keys, menus, dialogs, drags, tooltips and windows
+
+There is one enum of everything a user can ask for by name, `state.Command`. A key, a menu item, a toolbar button, the command palette and the control server all make a `Command`, and `app.run(command)` is the one place that carries it out.
+
+```blood
+// app/keys.blood: the table of keys
+(.Space, ui.Mods {}, .PlayStop),
+(.S, ui.Mods { cmd: true }, .Save),
+
+// app/run.blood
+.PlayStop => if s.engine.state.playing { s.send(.Stop) } else { s.play() },
+.Save => p.saving = .Some(s.save()),
+```
+
+- **Keys.** The app puts the table into `v.key`. The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
+- **Menus.** `state.MAIN_MENU` is the menu as data. The native bar, the toolbar menu and the tests read the same list. `ToggleState.of(s.workspace)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app draws the open menu, one for the window, last in the root stack.
+- **Dialogs.** The app has `dialog: Option<Dialog>` and draws it over everything. A panel asks through `Command` or `News.OpenLinkDialog`. The answer is a message like any other.
+- **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app keeps `carried: Option<state.Dragged>`, the payload. The panel under the pointer gets it with the `Up`.
+- **Tooltips.** Each panel answers `tip(id, s) -> Option<str>` for its canvases. The app draws the one tip.
+- **A second window** is another `Host` with its own app struct, for a plugin editor or the settings. All hosts share one `Studio` in the loop, see [Several windows](#several-windows).
+
+### 7. The control server
+
+The server reads its socket on a thread of its own and puts each request with a place for the answer into a queue. The loop takes them at the start of a turn, before it draws, and runs them with the functions a click calls:
+
+```blood
+for request in server.waiting() {
+    let answer = match request.command {
+        .SetTempo { bpm } => done(try s.apply(.SetTempo { tempo: bpm })),
+        .Undo => named(s.undo()),
+        .Play => run(mut app, .PlayStop),
+        ..
+    }
+    server.reply(request, answer)
+}
+if served { host.scene.invalidate() }
+```
+
+A command from outside is an undo step, raises the same counts and reaches the engine in the same turn. Nothing has a second path, so a feature that works by hand works over MCP once it has its line here.
+
+### 8. A trap in the audio callback
+
+A trap ends a Blood program, and there is no unwinding to catch it with. In a dynamic library it does not: the call into the library returns with a status, and the process goes on. So the app ships as a dynamic library with a small program that opens it ([daw/audio-io](../daw/audio-io/README.md)).
+
+1. The callback of the device calls the engine through such a door. When it gives a bad status, the device gets silence from then on.
+2. `rig.serve` finds that the stream says `RendererFailed`. It drops the engine and keeps the project, the `Studio` and the decoded audio, which the callback never owned.
+3. It starts a new engine, unless the last three were lost within a minute, and sends the song again.
+4. `s.resume_at(point)` puts the playhead back and plays on when it played. The hint bar says that the sound was restarted.
+5. When engines keep dying the app runs silently and offers "Restart audio".
+
+```blood
+.RendererFailed => {
+    let point = s.detached()
+    rig.restart(mut s, now)   // the engine is new, the project is not
+    s.resume_at(point)
+}
+```
+
+A trap on the UI thread ends the app. The autosave and the crash report are for that.
+
+### Several windows
+
+`Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
+
 ## Port one panel
 
 1. List what the Rust view shows, every gesture, every key and every menu. The tests of the Rust panel are part of this list.
