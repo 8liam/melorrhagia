@@ -778,6 +778,54 @@ struct ImageVOut {
     @location(0) pt: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) iid: u32,
+    @location(3) @interpolate(flat) dark: vec3<f32>,
+    @location(4) @interpolate(flat) base: vec3<f32>,
+    @location(5) @interpolate(flat) light: vec3<f32>,
+}
+
+// Marks (ui.engine.IMAGE_MARK_*, not in Blood's ui). A sheet's channels are the tone of wet blood,
+// its gloss, the tone once dried and the coverage. `tint` is the ink as sRGB with straight alpha.
+const MARK_MASK = 1u;   // The ink at the coverage of the texel.
+const MARK_BENT = 8u;   // `rect` holds two points of a ribbon, `clip` its half width at each.
+const MARK_CALM = 16u;  // Less tone and gloss, for a face under text.
+const MARK_WET = 64u;
+const MARK_DRY = 128u;
+const MARK_ANY = 193u;
+
+const MARK_DRY_LIGHTNESS = vec2<f32>(0.42, 1.30);
+const MARK_THICK_LIGHTNESS = vec2<f32>(0.24, 0.72);
+const MARK_THIN_LIGHTNESS = vec2<f32>(1.14, 0.03);
+const MARK_HUE_THICK = 354.0 / 360.0;
+const MARK_HUE_THIN = 5.0 / 360.0;
+const MARK_GLOSS_HSL = vec3<f32>(8.0 / 360.0, 1.0, 0.92);
+const MARK_GLOSS_COVER = 0.92;
+const MARK_CALM_SHARE = vec2<f32>(0.45, 0.18);
+
+fn mark_rgb(hsl: vec3<f32>) -> vec3<f32> {
+    let k = fract(vec3<f32>(hsl.x, hsl.x - 1.0 / 3.0, hsl.x + 1.0 / 3.0));
+    let ramp = clamp(abs(k * 6.0 - 3.0) - 1.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let chroma = (1.0 - abs(2.0 * hsl.z - 1.0)) * hsl.y;
+    return hsl.z + chroma * (ramp - 0.5);
+}
+
+fn mark_hsl(c: vec3<f32>) -> vec3<f32> {
+    let high = max(c.r, max(c.g, c.b));
+    let low = min(c.r, min(c.g, c.b));
+    let span = high - low;
+    let light = (high + low) * 0.5;
+    if (span < 1e-5) { return vec3<f32>(0.0, 0.0, light); }
+    let sat = span / max(1.0 - abs(2.0 * light - 1.0), 1e-5);
+    var hue = 4.0 + (c.r - c.g) / span;
+    if (high == c.r) { hue = (c.g - c.b) / span; } else if (high == c.g) { hue = 2.0 + (c.b - c.r) / span; }
+    return vec3<f32>(fract(hue / 6.0), sat, light);
+}
+
+fn mark_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+fn mark_srgb(c: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
 }
 
 // One image instance is its rect as two triangles, its texture coordinates spread across it.
@@ -787,9 +835,27 @@ fn image_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let o = unit_quad(vid);
     var out: ImageVOut;
     out.pt = m.rect.xy + o * m.rect.zw;
+    if ((m.flags & MARK_BENT) != 0u) {
+        out.pt = mix(m.rect.xy, m.rect.zw, o.x) + mix(m.clip.xy, m.clip.zw, o.x) * (o.y * 2.0 - 1.0);
+    }
     out.pos = to_ndc(out.pt);
     out.uv = mix(m.uv.xy, m.uv.zw, o);
     out.iid = iid;
+    out.base = f16x4(m.tint).rgb;
+    out.dark = out.base;
+    out.light = out.base;
+    if ((m.flags & (MARK_WET | MARK_DRY)) != 0u) {
+        let hsl = mark_hsl(out.base);
+        if ((m.flags & MARK_DRY) != 0u) {
+            out.dark = mark_rgb(vec3<f32>(hsl.xy, saturate(hsl.z * MARK_DRY_LIGHTNESS.x)));
+            out.light = mark_rgb(vec3<f32>(hsl.xy, saturate(hsl.z * MARK_DRY_LIGHTNESS.y)));
+        } else {
+            let pale = saturate((hsl.z - 0.5) * 2.0);
+            let thin = min(hsl.z * MARK_THIN_LIGHTNESS.x + MARK_THIN_LIGHTNESS.y, hsl.z + (1.0 - hsl.z) * 0.5);
+            out.dark = mark_rgb(vec3<f32>(MARK_HUE_THICK, hsl.y, hsl.z * mix(MARK_THICK_LIGHTNESS.x, MARK_THICK_LIGHTNESS.y, pale)));
+            out.light = mark_rgb(vec3<f32>(MARK_HUE_THIN, hsl.y, saturate(thin)));
+        }
+    }
     return out;
 }
 
@@ -808,6 +874,20 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
         discard;
     }
     let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
+    if ((m.flags & MARK_ANY) != 0u) {
+        let alpha = c.a * f16x4(m.tint).a * clip_cov;
+        if (alpha <= 0.0005) { discard; }
+        var ink = in.base;
+        if ((m.flags & MARK_MASK) == 0u) {
+            let channels = mark_srgb(c.rgb);
+            let wet = (m.flags & MARK_WET) != 0u;
+            let keep = select(vec2<f32>(1.0), MARK_CALM_SHARE, (m.flags & MARK_CALM) != 0u);
+            let tone = mix(0.5, select(channels.b, channels.r, wet), keep.x);
+            if (tone < 0.5) { ink = mix(in.dark, in.base, tone * 2.0); } else { ink = mix(in.base, in.light, tone * 2.0 - 1.0); }
+            if (wet) { ink = mix(ink, mark_rgb(MARK_GLOSS_HSL), channels.g * MARK_GLOSS_COVER * keep.y); }
+        }
+        return vec4<f32>(mark_linear(ink) * alpha, alpha);
+    }
     let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;

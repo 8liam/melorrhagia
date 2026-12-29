@@ -117,6 +117,9 @@ struct ImageVOut {
     float2 pt;
     float2 uv;
     uint   iid      [[flat]];
+    float3 dark     [[flat]];
+    float3 base     [[flat]];
+    float3 light    [[flat]];
 };
 
 // Abramowitz & Stegun 7.1.26 polynomial erf (max error < 1.5e-7) for Wallace analytical box shadows.
@@ -925,6 +928,52 @@ fragment float4 stroke_fs(
     return out_col;
 }
 
+// Marks (ui.engine.IMAGE_MARK_*, not in Blood's ui). A sheet's channels are the tone of wet blood,
+// its gloss, the tone once dried and the coverage. `tint` is the ink as sRGB with straight alpha.
+constant uint MARK_MASK = 1u;   // The ink at the coverage of the texel.
+constant uint MARK_BENT = 8u;   // `rect` holds two points of a ribbon, `clip` its half width at each.
+constant uint MARK_CALM = 16u;  // Less tone and gloss, for a face under text.
+constant uint MARK_WET = 64u;
+constant uint MARK_DRY = 128u;
+constant uint MARK_ANY = 193u;
+
+constant float2 MARK_DRY_LIGHTNESS = float2(0.42f, 1.30f);
+constant float2 MARK_THICK_LIGHTNESS = float2(0.24f, 0.72f);
+constant float2 MARK_THIN_LIGHTNESS = float2(1.14f, 0.03f);
+constant float MARK_HUE_THICK = 354.0f / 360.0f;
+constant float MARK_HUE_THIN = 5.0f / 360.0f;
+constant float3 MARK_GLOSS_HSL = float3(8.0f / 360.0f, 1.0f, 0.92f);
+constant float MARK_GLOSS_COVER = 0.92f;
+constant float2 MARK_CALM_SHARE = float2(0.45f, 0.18f);
+
+static inline float3 mark_rgb(float3 hsl) {
+    float3 k = fract(float3(hsl.x, hsl.x - 1.0f / 3.0f, hsl.x + 1.0f / 3.0f));
+    float3 ramp = clamp(abs(k * 6.0f - 3.0f) - 1.0f, 0.0f, 1.0f);
+    float chroma = (1.0f - abs(2.0f * hsl.z - 1.0f)) * hsl.y;
+    return hsl.z + chroma * (ramp - 0.5f);
+}
+
+static inline float3 mark_hsl(float3 c) {
+    float high = max(c.r, max(c.g, c.b));
+    float low = min(c.r, min(c.g, c.b));
+    float span = high - low;
+    float light = (high + low) * 0.5f;
+    if (span < 1e-5f) return float3(0.0f, 0.0f, light);
+    float sat = span / max(1.0f - abs(2.0f * light - 1.0f), 1e-5f);
+    float hue = high == c.r ? (c.g - c.b) / span
+              : high == c.g ? 2.0f + (c.b - c.r) / span
+                            : 4.0f + (c.r - c.g) / span;
+    return float3(fract(hue / 6.0f), sat, light);
+}
+
+static inline float3 mark_linear(float3 c) {
+    return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
+}
+
+static inline float3 mark_srgb(float3 c) {
+    return select(1.055f * pow(c, 1.0f / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);
+}
+
 // One image instance is its rect as two triangles, its texture coordinates spread across it.
 vertex ImageVOut image_vs(
     uint vid [[vertex_id]],
@@ -939,12 +988,30 @@ vertex ImageVOut image_vs(
     };
     float2 o = offs[vid];
     float2 pt = m.rect.xy + o * m.rect.zw;
+    if ((m.flags & MARK_BENT) != 0u) {
+        pt = mix(m.rect.xy, m.rect.zw, o.x) + mix(m.clip.xy, m.clip.zw, o.x) * (o.y * 2.0f - 1.0f);
+    }
     float2 ndc = to_ndc_pt(pt, u.viewport_pt);
     ImageVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
     out.uv = mix(m.uv.xy, m.uv.zw, o);
     out.iid = iid;
+    out.base = float3(m.tint.rgb);
+    out.dark = out.base;
+    out.light = out.base;
+    if ((m.flags & (MARK_WET | MARK_DRY)) != 0u) {
+        float3 hsl = mark_hsl(out.base);
+        if ((m.flags & MARK_DRY) != 0u) {
+            out.dark = mark_rgb(float3(hsl.xy, saturate(hsl.z * MARK_DRY_LIGHTNESS.x)));
+            out.light = mark_rgb(float3(hsl.xy, saturate(hsl.z * MARK_DRY_LIGHTNESS.y)));
+        } else {
+            float pale = saturate((hsl.z - 0.5f) * 2.0f);
+            float thin = min(hsl.z * MARK_THIN_LIGHTNESS.x + MARK_THIN_LIGHTNESS.y, hsl.z + (1.0f - hsl.z) * 0.5f);
+            out.dark = mark_rgb(float3(MARK_HUE_THICK, hsl.y, hsl.z * mix(MARK_THICK_LIGHTNESS.x, MARK_THICK_LIGHTNESS.y, pale)));
+            out.light = mark_rgb(float3(MARK_HUE_THIN, hsl.y, saturate(thin)));
+        }
+    }
     return out;
 }
 
@@ -972,6 +1039,20 @@ fragment float4 image_fs(
     }
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 c = tex.sample(s, in.uv);
+    if ((m.flags & MARK_ANY) != 0u) {
+        float alpha = c.a * float(m.tint.a) * clip_cov;
+        if (alpha <= 0.0005f) discard_fragment();
+        float3 ink = in.base;
+        if ((m.flags & MARK_MASK) == 0u) {
+            float3 channels = mark_srgb(c.rgb);
+            bool wet = (m.flags & MARK_WET) != 0u;
+            float2 keep = (m.flags & MARK_CALM) != 0u ? MARK_CALM_SHARE : float2(1.0f);
+            float tone = mix(0.5f, wet ? channels.r : channels.b, keep.x);
+            ink = tone < 0.5f ? mix(in.dark, in.base, tone * 2.0f) : mix(in.base, in.light, tone * 2.0f - 1.0f);
+            if (wet) ink = mix(ink, mark_rgb(MARK_GLOSS_HSL), channels.g * MARK_GLOSS_COVER * keep.y);
+        }
+        return float4(mark_linear(ink) * alpha, alpha);
+    }
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
     float4 out_col = pm * float4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();

@@ -824,7 +824,52 @@ struct ImageVOut {
     float2 pt  : TEXCOORD0;
     float2 uv  : TEXCOORD1;
     nointerpolation uint iid : TEXCOORD2;
+    nointerpolation float3 dark  : TEXCOORD3;
+    nointerpolation float3 base  : TEXCOORD4;
+    nointerpolation float3 light : TEXCOORD5;
 };
+
+// Marks (ui.engine.IMAGE_MARK_*, not in Blood's ui). A sheet's channels are the tone of wet blood,
+// its gloss, the tone once dried and the coverage. `tint` is the ink as sRGB with straight alpha.
+static const uint MARK_MASK = 1u;   // The ink at the coverage of the texel.
+static const uint MARK_BENT = 8u;   // `rect` holds two points of a ribbon, `clip` its half width at each.
+static const uint MARK_CALM = 16u;  // Less tone and gloss, for a face under text.
+static const uint MARK_WET = 64u;
+static const uint MARK_DRY = 128u;
+static const uint MARK_ANY = 193u;
+
+static const float2 MARK_DRY_LIGHTNESS = float2(0.42, 1.30);
+static const float2 MARK_THICK_LIGHTNESS = float2(0.24, 0.72);
+static const float2 MARK_THIN_LIGHTNESS = float2(1.14, 0.03);
+static const float MARK_HUE_THICK = 354.0 / 360.0;
+static const float MARK_HUE_THIN = 5.0 / 360.0;
+static const float3 MARK_GLOSS_HSL = float3(8.0 / 360.0, 1.0, 0.92);
+static const float MARK_GLOSS_COVER = 0.92;
+static const float2 MARK_CALM_SHARE = float2(0.45, 0.18);
+
+float3 mark_rgb(float3 hsl) {
+    float3 k = frac(float3(hsl.x, hsl.x - 1.0 / 3.0, hsl.x + 1.0 / 3.0) + 1.0);
+    float3 ramp = clamp(abs(k * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    float chroma = (1.0 - abs(2.0 * hsl.z - 1.0)) * hsl.y;
+    return hsl.z + chroma * (ramp - 0.5);
+}
+
+float3 mark_hsl(float3 c) {
+    float high = max(c.r, max(c.g, c.b));
+    float low = min(c.r, min(c.g, c.b));
+    float span = high - low;
+    float light = (high + low) * 0.5;
+    if (span < 1e-5) { return float3(0.0, 0.0, light); }
+    float sat = span / max(1.0 - abs(2.0 * light - 1.0), 1e-5);
+    float hue = 4.0 + (c.r - c.g) / span;
+    if (high == c.r) { hue = (c.g - c.b) / span; } else if (high == c.g) { hue = 2.0 + (c.b - c.r) / span; }
+    return float3(frac(hue / 6.0 + 1.0), sat, light);
+}
+
+float mark_linear1(float c) { return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4); }
+float mark_srgb1(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055; }
+float3 mark_linear(float3 c) { return float3(mark_linear1(c.r), mark_linear1(c.g), mark_linear1(c.b)); }
+float3 mark_srgb(float3 c) { return float3(mark_srgb1(c.r), mark_srgb1(c.g), mark_srgb1(c.b)); }
 
 ImageVOut image_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
     uint iid = base_instance + inst_id;
@@ -832,9 +877,27 @@ ImageVOut image_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
     float2 o = unit_quad(vid);
     ImageVOut outv;
     outv.pt = m.rect.xy + o * m.rect.zw;
+    if ((m.flags & MARK_BENT) != 0u) {
+        outv.pt = lerp(m.rect.xy, m.rect.zw, o.x) + lerp(m.clip.xy, m.clip.zw, o.x) * (o.y * 2.0 - 1.0);
+    }
     outv.pos = to_ndc(outv.pt);
     outv.uv = lerp(m.uv.xy, m.uv.zw, o);
     outv.iid = iid;
+    outv.base = unpack_f16x4(m.tint).rgb;
+    outv.dark = outv.base;
+    outv.light = outv.base;
+    if ((m.flags & (MARK_WET | MARK_DRY)) != 0u) {
+        float3 hsl = mark_hsl(outv.base);
+        if ((m.flags & MARK_DRY) != 0u) {
+            outv.dark = mark_rgb(float3(hsl.xy, saturate(hsl.z * MARK_DRY_LIGHTNESS.x)));
+            outv.light = mark_rgb(float3(hsl.xy, saturate(hsl.z * MARK_DRY_LIGHTNESS.y)));
+        } else {
+            float pale = saturate((hsl.z - 0.5) * 2.0);
+            float thin = min(hsl.z * MARK_THIN_LIGHTNESS.x + MARK_THIN_LIGHTNESS.y, hsl.z + (1.0 - hsl.z) * 0.5);
+            outv.dark = mark_rgb(float3(MARK_HUE_THICK, hsl.y, hsl.z * lerp(MARK_THICK_LIGHTNESS.x, MARK_THICK_LIGHTNESS.y, pale)));
+            outv.light = mark_rgb(float3(MARK_HUE_THIN, hsl.y, saturate(thin)));
+        }
+    }
     return outv;
 }
 
@@ -850,6 +913,20 @@ float4 image_fs(ImageVOut inp) : SV_Target0 {
         discard;
     }
     float4 c = image_tex.SampleLevel(image_samp, inp.uv, 0.0);
+    if ((m.flags & MARK_ANY) != 0u) {
+        float alpha = c.a * unpack_f16x4(m.tint).a * clip_cov;
+        if (alpha <= 0.0005) { discard; }
+        float3 ink = inp.base;
+        if ((m.flags & MARK_MASK) == 0u) {
+            float3 channels = mark_srgb(c.rgb);
+            bool wet = (m.flags & MARK_WET) != 0u;
+            float2 keep = (m.flags & MARK_CALM) != 0u ? MARK_CALM_SHARE : float2(1.0, 1.0);
+            float tone = lerp(0.5, wet ? channels.r : channels.b, keep.x);
+            ink = tone < 0.5 ? lerp(inp.dark, inp.base, tone * 2.0) : lerp(inp.base, inp.light, tone * 2.0 - 1.0);
+            if (wet) { ink = lerp(ink, mark_rgb(MARK_GLOSS_HSL), channels.g * MARK_GLOSS_COVER * keep.y); }
+        }
+        return float4(mark_linear(ink) * alpha, alpha);
+    }
     float4 premul = ((image_flags & 1u) != 0u) ? c : float4(c.rgb * c.a, c.a);
     float4 out_col = premul * unpack_f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
