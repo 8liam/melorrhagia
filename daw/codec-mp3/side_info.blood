@@ -1,0 +1,161 @@
+/// The side information of a frame: where the main data is and how each granule is coded.
+namespace mp3
+
+/// Window shape of a granule.
+@derive(Copy, Eq, Show)
+priv enum Block { Normal, Start, Short, Stop }
+
+/// How one channel of one granule is coded.
+@derive(Copy, Eq, Show)
+priv struct Granule {
+    /// Length of the scalefactors and Huffman codes together.
+    part2_3_bits: u64 = 0
+    /// Pairs of lines in the big values area.
+    big_pairs: u64 = 0
+    global_gain: u64 = UNITY_GAIN
+    scalefac_compress: u64 = 0
+    block: Block = Block.Normal
+    mixed: bool = false
+    tables: [u64; 3] = [0; 3]
+    subblock_gain: [u64; 3] = [0; 3]
+    /// Bands in the first two Huffman regions, less one each. Only normal blocks store them.
+    region0_count: u64 = 0
+    region1_count: u64 = 0
+    preflag: bool = false
+    /// Scalefactors step by a factor of two in amplitude instead of its square root.
+    coarse_scale: bool = false
+    /// Quads use code table B.
+    quad_b: bool = false
+}
+
+@derive(Copy)
+priv struct SideInfo {
+    /// Bytes before this frame's own main data where its first granule starts.
+    main_data_begin: u64 = 0
+    /// Per channel: the second granule reuses the first one's scalefactors in this group.
+    shared: [[bool; 4]; 2] = [[false; 4]; 2]
+    /// By granule, then channel.
+    granules: [[Granule; 2]; 2] = [[Granule {}; 2]; 2]
+}
+
+priv const MAX_BIG_PAIRS: u64 = LINES / 2
+
+priv fn layout_of(g: Granule) -> Layout {
+    if g.block != Block.Short { return .Long }
+    if g.mixed { Layout.Mixed } else { Layout.Short }
+}
+
+/// Lines where the second and third Huffman regions start.
+priv fn region_starts(h: FrameHeader, g: Granule) -> (u64, u64) {
+    if g.block == Block.Normal {
+        let second = g.region0_count + 1
+        let third = std.num.min(second + g.region1_count + 1, LONG_BANDS)
+        return (band_edge(h.rate_index, .Long, second), band_edge(h.rate_index, .Long, third))
+    }
+    // Implied by the standard: three short bands, or eight long ones.
+    let second = if g.block == Block.Short {
+        band_edge(h.rate_index, .Short, 9)
+    } else {
+        band_edge(h.rate_index, .Long, 8)
+    }
+    (second, LINES)
+}
+
+priv fn block_code(block: Block) -> u64 {
+    match block { .Normal => 0, .Start => 1, .Short => 2, .Stop => 3 }
+}
+
+priv fn read_granule(mut r: BitReader, data: [u8], h: FrameHeader) -> Granule fails { Error } {
+    let mpeg1 = h.version == Version.Mpeg1
+    let g = Granule {
+        part2_3_bits: read_bits(mut r, data, 12),
+        big_pairs: read_bits(mut r, data, 9),
+        global_gain: read_bits(mut r, data, 8),
+        scalefac_compress: read_bits(mut r, data, if mpeg1 { 4 } else { 9 }),
+    }
+    if g.big_pairs > MAX_BIG_PAIRS { fail .Malformed }
+    if read_flag(mut r, data) {
+        g.block = match read_bits(mut r, data, 2) {
+            1 => Block.Start,
+            2 => Block.Short,
+            3 => Block.Stop,
+            _ => fail .Malformed,
+        }
+        g.mixed = read_flag(mut r, data) && g.block == Block.Short
+        for i in 0..2 { g.tables[i] = read_bits(mut r, data, 5) }
+        for i in 0..3 { g.subblock_gain[i] = read_bits(mut r, data, 3) }
+    } else {
+        for i in 0..3 { g.tables[i] = read_bits(mut r, data, 5) }
+        g.region0_count = read_bits(mut r, data, 4)
+        g.region1_count = read_bits(mut r, data, 3)
+    }
+    g.preflag = mpeg1 && read_flag(mut r, data)
+    g.coarse_scale = read_flag(mut r, data)
+    g.quad_b = read_flag(mut r, data)
+    g
+}
+
+/// Reads the side information. `data` starts at it and holds at least `BIT_READER_SLACK` more bytes.
+priv fn read_side_info(data: [u8], h: FrameHeader) -> SideInfo fails { Error } {
+    let r = BitReader {}
+    let side = SideInfo {}
+    let mono = channel_count(h) == 1
+    if h.version == Version.Mpeg1 {
+        side.main_data_begin = read_bits(mut r, data, 9)
+        r.pos += if mono { 5 } else { 3 }
+        for channel in 0..channel_count(h) {
+            for group in 0..4 { side.shared[channel][group] = read_flag(mut r, data) }
+        }
+    } else {
+        side.main_data_begin = read_bits(mut r, data, 8)
+        r.pos += if mono { 1 } else { 2 }
+    }
+    for granule in 0..granule_count(h) {
+        for channel in 0..channel_count(h) {
+            side.granules[granule][channel] = read_granule(mut r, data, h)?
+        }
+    }
+    side
+}
+
+priv fn write_granule(mut w: BitWriter, h: FrameHeader, g: Granule) {
+    let mpeg1 = h.version == Version.Mpeg1
+    write_bits(mut w, g.part2_3_bits, 12)
+    write_bits(mut w, g.big_pairs, 9)
+    write_bits(mut w, g.global_gain, 8)
+    write_bits(mut w, g.scalefac_compress, if mpeg1 { 4 } else { 9 })
+    let switched = g.block != Block.Normal
+    write_flag(mut w, switched)
+    if switched {
+        write_bits(mut w, block_code(g.block), 2)
+        write_flag(mut w, g.mixed)
+        for i in 0..2 { write_bits(mut w, g.tables[i], 5) }
+        for i in 0..3 { write_bits(mut w, g.subblock_gain[i], 3) }
+    } else {
+        for i in 0..3 { write_bits(mut w, g.tables[i], 5) }
+        write_bits(mut w, g.region0_count, 4)
+        write_bits(mut w, g.region1_count, 3)
+    }
+    if mpeg1 { write_flag(mut w, g.preflag) }
+    write_flag(mut w, g.coarse_scale)
+    write_flag(mut w, g.quad_b)
+}
+
+priv fn write_side_info(mut w: BitWriter, h: FrameHeader, side: SideInfo) {
+    let mono = channel_count(h) == 1
+    if h.version == Version.Mpeg1 {
+        write_bits(mut w, side.main_data_begin, 9)
+        write_bits(mut w, 0, if mono { 5 } else { 3 })
+        for channel in 0..channel_count(h) {
+            for group in 0..4 { write_flag(mut w, side.shared[channel][group]) }
+        }
+    } else {
+        write_bits(mut w, side.main_data_begin, 8)
+        write_bits(mut w, 0, if mono { 1 } else { 2 })
+    }
+    for granule in 0..granule_count(h) {
+        for channel in 0..channel_count(h) {
+            write_granule(mut w, h, side.granules[granule][channel])
+        }
+    }
+}

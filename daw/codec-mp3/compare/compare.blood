@@ -1,0 +1,152 @@
+/// Decodes every MP3 file in a folder next to symphonia's result, and encodes the test signals.
+///
+///     mp3_compare FOLDER
+namespace mp3_compare
+
+priv const TIMING_RUNS: u64 = 20
+priv const TIMED_FILE: str = "timing"
+priv const SCORED_SIGNALS: [str; 3] = ["music", "clicks", "noise"]
+priv const SCORED_KBPS: [u32; 3] = [128, 192, 320]
+/// The target from the port plan.
+priv const RMS_LIMIT_DB: f64 = -90.0
+/// Rate, channels and frames, each 32 bits.
+priv const PCM_HEADER_BYTES: u64 = 12
+
+/// How far two decoders are apart.
+@derive(Copy)
+priv struct Difference {
+    squares: f64 = 0.0
+    peak: f64 = 0.0
+    samples: u64 = 0
+}
+
+/// One sample of a `.pcm` or `.src` file.
+priv fn pcm_sample(pcm: [u8], index: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(pcm, PCM_HEADER_BYTES + index * 4))
+}
+
+priv fn pcm_word(pcm: [u8], index: u64) -> u64 { std.bytes.load_u32_le(pcm, index * 4).to_u64() }
+
+priv fn decibels(level: f64) -> f64 {
+    if level <= 0.0 { -999.0 } else { 20.0 * std.f64.log10(level) }
+}
+
+priv fn measure(audio: mp3.Audio, pcm: [u8]) -> Difference {
+    let d = Difference {}
+    let frames = pcm_word(pcm, 2)
+    for channel in 0..audio.channels.len() {
+        for i in 0..std.num.min(frames, audio.frames()) {
+            let gap = audio.channels[channel][i].to_f64() - pcm_sample(pcm, channel * frames + i).to_f64()
+            d.squares += gap * gap
+            d.peak = std.f64.max(d.peak, std.f64.abs(gap))
+            d.samples += 1
+        }
+    }
+    d
+}
+
+/// Prints how one file compares. Answers whether it is within the limit.
+priv fn compare_file(folder: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read("${folder}/${name}.mp3")?
+    let decoded = try mp3.decode(file)
+    if !std.sys.Fs.exists("${folder}/${name}.pcm")? {
+        std.sys.Stdio.write_out("${name}: symphonia refuses this file\n")?
+        return true
+    }
+    let pcm = std.sys.Fs.read("${folder}/${name}.pcm")?
+    match decoded {
+        .Err(e) => {
+            std.sys.Stdio.write_out("${name}: failed with ${e}\n")?
+            false
+        },
+        .Ok(audio) => {
+            let d = measure(audio, pcm)
+            let rms = decibels(std.f64.sqrt(d.squares / std.num.max(d.samples, 1).to_f64()))
+            let same = audio.frames() == pcm_word(pcm, 2)
+            let good = same && rms < RMS_LIMIT_DB
+            let mark = if good { "ok " } else { "BAD" }
+            std.sys.Stdio.write_out(
+                "${mark} ${name}: rms ${tenths(rms)} dB, peak ${tenths(decibels(d.peak))} dB, ${audio.frames()} of ${pcm_word(pcm, 2)} samples\n",
+            )?
+            good
+        },
+    }
+}
+
+/// A number with one decimal.
+priv fn tenths(x: f64) -> str {
+    let scaled = std.f64.round(std.f64.abs(x) * 10.0).to_u64()
+    let sign = if x < 0.0 { "-" } else { "" }
+    "${sign}${scaled / 10}.${scaled % 10}"
+}
+
+priv fn milliseconds(ns: u64) -> str { "${ns / 1000000}.${ns / 100000 % 10}${ns / 10000 % 10} ms" }
+
+priv fn time_decode(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read("${folder}/${TIMED_FILE}.mp3")?
+    let best = std.u64.MAX
+    for _ in 0..TIMING_RUNS {
+        let start = std.perf.now_ns()
+        let audio = try mp3.decode(file)
+        let spent = std.perf.now_ns() - start
+        if audio is .Ok(_) { best = std.num.min(best, spent) }
+    }
+    std.sys.Stdio.write_out("blood music_192 decode ${milliseconds(best)}\n")?
+}
+
+priv fn compare_all(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bad: u64 = 0
+    let count: u64 = 0
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.ends_with(".mp3") || entry.name.starts_with("blood_") { continue }
+        let name = entry.name[..entry.name.len() - 4]
+        count += 1
+        if !compare_file(folder, name)? { bad += 1 }
+    }
+    std.sys.Stdio.write_out("${count} files, ${bad} outside the limit\n")?
+}
+
+/// Reads a `.src` file.
+priv fn read_signal(folder: str, name: str) -> mp3.Audio needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pcm = std.sys.Fs.read("${folder}/${name}.src")?
+    let frames = pcm_word(pcm, 2)
+    let format = mp3.Format { sample_rate: pcm_word(pcm, 0).to_u32(), channels: pcm_word(pcm, 1) }
+    let channels: Vec<Vec<f32>> = []
+    for channel in 0..format.channels {
+        let samples: Vec<f32> = []
+        for i in 0..frames { samples.push(pcm_sample(pcm, channel * frames + i)) }
+        channels.push(move samples)
+    }
+    mp3.Audio { format, channels }
+}
+
+/// Writes `blood_SIGNAL_KBPS.mp3` for every signal that the Rust tool scores.
+priv fn encode_all(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for name in SCORED_SIGNALS {
+        let audio = read_signal(folder, name)?
+        for kbps in SCORED_KBPS {
+            let best = std.u64.MAX
+            let file: Vec<u8> = []
+            for _ in 0..TIMING_RUNS {
+                let start = std.perf.now_ns()
+                let encoded = try mp3.encode(audio, kbps)
+                best = std.num.min(best, std.perf.now_ns() - start)
+                if encoded is .Ok(bytes) { file = move bytes }
+            }
+            std.sys.Fs.write("${folder}/blood_${name}_${kbps}.mp3", file)?
+            std.sys.Stdio.write_out("blood ${name}_${kbps} encode ${milliseconds(best)}\n")?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: mp3_compare FOLDER")
+        return
+    }
+    let folder = args[0]
+    compare_all(folder)?
+    time_decode(folder)?
+    encode_all(folder)?
+}

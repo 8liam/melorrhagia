@@ -1,0 +1,171 @@
+namespace plugin
+
+/// Two compressors in a row between the input and the output.
+priv fn row() -> (Chain, NodeId, NodeId) fails { ChainError } {
+    let chain = Chain.empty()
+    let first = chain.add_plugin(ProcessorConfig.new(COMPRESSOR_ID), [0.0, 0.0])?
+    let second = chain.add_plugin(ProcessorConfig.new(COMPRESSOR_ID), [0.0, 0.0])?
+    for (from, to) in [(INPUT_NODE, first), (first, second), (second, OUTPUT_NODE)] {
+        chain.connect(CableEnds.audio(from, to), 0.0)?
+    }
+    (chain, first, second)
+}
+
+priv fn macro_link(node: NodeId, min: f64, max: f64, curve: MacroCurve) -> MacroLink {
+    MacroLink { knob: 0, node, param: ParamId { raw: 0 }, min, max, curve }
+}
+
+/// The error `connect` answers, if any.
+priv fn refused(mut chain: Chain, ends: CableEnds, gain: f32) -> Option<ChainError> {
+    let done: Result<(), ChainError> = try chain.connect(ends, gain)
+    done.err()
+}
+
+test "loops are refused and leave the chain alone" {
+    let (chain, first, second) = row()?
+    let before = chain.clone()
+    for (from, to) in [(second, first), (first, first)] {
+        assert refused(mut chain, CableEnds.audio(from, to), 0.0) == .Some(.Cycle { from, to })
+    }
+    // A key signal closes a loop as well.
+    let key = CableEnds { from: second, from_port: .Audio, to: first, to_port: .Sidechain }
+    assert refused(mut chain, key, 0.0) is .Some(.Cycle { .. })
+    assert chain == before
+}
+
+test "nodes run after what feeds them" {
+    let (chain, first, second) = row()?
+    // The last node added feeds the first one.
+    let late = chain.add_plugin(ProcessorConfig.new(COMPRESSOR_ID), [0.0, 0.0])?
+    chain.connect(CableEnds.audio(INPUT_NODE, late), 0.0)?
+    chain.connect(CableEnds.audio(late, first), 0.0)?
+    assert chain.order() == [INPUT_NODE, late, first, second, OUTPUT_NODE]
+}
+
+test "cables only join matching ports" {
+    let (chain, first, _) = row()?
+    let keys = chain.free_id()
+    chain.insert(keys, .Keys(KeyRange { low: 0, high: 127, transpose: 0 }), [0.0, 0.0])?
+    for ends in [
+        CableEnds.audio(INPUT_NODE, keys),
+        CableEnds.notes(first, keys),
+        CableEnds { from: INPUT_NODE, from_port: .Notes, to: first, to_port: .Audio },
+        CableEnds.audio(OUTPUT_NODE, first),
+        CableEnds.audio(first, INPUT_NODE),
+    ] {
+        assert refused(mut chain, ends, 0.0) is .Some(.BadPorts(_))
+    }
+    chain.connect(CableEnds.notes(INPUT_NODE, keys), 0.0)?
+    chain.connect(CableEnds.notes(keys, first), 0.0)?
+}
+
+test "removing a node takes its cables and links" {
+    let (chain, first, second) = row()?
+    chain.link_macro(macro_link(first, 0.0, 1.0, .Linear))?
+    chain.remove(first)?
+    assert chain.links.is_empty()
+    assert chain.cables.len() == 1
+    assert chain.cables[0].ends.from == second
+    assert (try chain.remove(INPUT_NODE)) is .Err(.FixedNode)
+    assert (try chain.remove(first)) is .Err(.UnknownNode(_))
+    // The freed id is the next one handed out.
+    assert chain.free_id() == first
+}
+
+test "values outside their range are refused" {
+    let (chain, first, _) = row()?
+    let ends = CableEnds.audio(INPUT_NODE, first)
+    for gain in [CABLE_GAIN_MIN_DB - 1.0, CABLE_GAIN_MAX_DB + 1.0, std.f32.NAN] {
+        assert refused(mut chain, ends, gain) is .Some(.BadGain(_))
+    }
+    assert (try chain.set_plugin(first, .Some(1.5), .None)) is .Err(_)
+    assert (try chain.link_macro(macro_link(first, 0.0, 2.0, .Linear))) is .Err(_)
+    assert (try chain.name_macro(MACRO_COUNT, "Out")) is .Err(_)
+    assert (try chain.add_plugin(ProcessorConfig.new(WEAVE_ID), [0.0, 0.0])) is .Err(.Nested)
+}
+
+test "a chain has room for a fixed number of nodes" {
+    let chain = Chain.empty()
+    for _ in chain.nodes.len()..MAX_CHAIN_NODES {
+        let _ = chain.add_plugin(ProcessorConfig.new(SYNTH_ID), [0.0, 0.0])?
+    }
+    assert (try chain.add_plugin(ProcessorConfig.new(SYNTH_ID), [0.0, 0.0])) is .Err(.Full { .. })
+}
+
+test "a parameter has one macro at most" {
+    let (chain, first, _) = row()?
+    let param = ParamId { raw: 0 }
+    chain.link_macro(macro_link(first, 0.0, 1.0, .Linear))?
+    let other = MacroLink { knob: 3, ..macro_link(first, 0.2, 0.4, .Smooth) }
+    chain.link_macro(other)?
+    assert chain.links == [other]
+    assert (try chain.unlink_macro(0, first, param)) is .Err(_)
+    chain.unlink_macro(3, first, param)?
+    assert chain.links.is_empty()
+}
+
+priv fn close(value: f64, wanted: f64) -> bool { (value - wanted).abs() < 1.0e-9 }
+
+test "macros cover their range along their curve" {
+    let param = ParamDescriptor.continuous(0, "Level", (-10.0, 10.0), 0.0, .Decibels, .Linear)
+    let node = NodeId { raw: 2 }
+    for curve in [MacroCurve.Linear, .SlowStart, .FastStart, .Smooth] {
+        let up = macro_link(node, 0.25, 0.75, curve)
+        assert close(up.value(param, 0.0), -5.0)
+        assert close(up.value(param, 1.0), 5.0)
+        let backwards = macro_link(node, 1.0, 0.0, curve)
+        assert close(backwards.value(param, 0.0), 10.0)
+        assert close(backwards.value(param, 1.0), -10.0)
+    }
+    let cases: [(MacroCurve, f64, f64); 4] = [
+        (.Linear, 0.25, -5.0),
+        (.SlowStart, 0.5, -5.0),
+        (.FastStart, 0.5, 5.0),
+        (.Smooth, 0.5, 0.0),
+    ]
+    for (curve, position, wanted) in cases {
+        assert close(macro_link(node, 0.0, 1.0, curve).value(param, position), wanted)
+    }
+}
+
+test "a broken file loads as a sound chain" {
+    let (good, first, second) = row()?
+    let bad = good.clone()
+    let missing = NodeId { raw: 40 }
+    bad.cables.push(Cable { ends: CableEnds.audio(second, first), gain_db: 0.0 })
+    bad.cables.push(Cable { ends: CableEnds.audio(missing, first), gain_db: 0.0 })
+    bad.links.push(macro_link(missing, 0.0, 1.0, .Linear))
+    bad.nodes.push(good.nodes[2].clone())
+    let nested = PluginNode { config: ProcessorConfig.new(WEAVE_ID), enabled: true, mix: 1.0 }
+    bad.nodes.push(ChainNode { id: NodeId { raw: 9 }, at: [std.f32.NAN, -5.0], kind: .Plugin(nested) })
+    let _ = bad.nodes.remove(0)?
+    assert bad.sanitized().cables == good.cables
+    assert bad.sanitized().nodes == good.nodes
+    assert good.sanitized() == good
+}
+
+test "chains survive JSON and other states do not mention them" {
+    let (chain, first, _) = row()?
+    chain.link_macro(macro_link(first, 0.1, 0.9, .SlowStart))?
+    chain.name_macro(0, "Squash")?
+    let state = ProcessorState { chain: .Some(Box.new(chain)) }
+    let back: ProcessorState = read(text(state))?
+    assert back == state
+    assert !text(ProcessorState {}).contains("chain")
+    let old: ProcessorState = read("{\"params\":[]}")?
+    assert old.chain is .None
+}
+
+test "new nodes keep clear of cables and nodes" {
+    let chain = Chain.empty()
+    let through = CableEnds.audio(INPUT_NODE, OUTPUT_NODE)
+    chain.connect(through, 0.0)?
+    // The middle is free, but the cable from input to output runs there.
+    let below = [MIDDLE_AT[0], MIDDLE_AT[1] + PLACE_STEP[1]]
+    assert chain.open_place() == below
+    let _ = chain.add_plugin(ProcessorConfig.new(COMPRESSOR_ID), below)?
+    let next = chain.open_place()
+    assert next == [below[0], below[1] + PLACE_STEP[1]]
+    chain.disconnect(through)?
+    assert chain.open_place() == MIDDLE_AT
+}

@@ -1,0 +1,139 @@
+/// What surrounds the audio: ID3 and APE tags, and the Xing, Info and VBRI headers.
+namespace mp3
+
+priv const ID3V2_HEADER_BYTES: u64 = 10
+priv const ID3V2_FOOTER_FLAG: u8 = 16
+priv const ID3V1_BYTES: u64 = 128
+priv const APE_FOOTER_BYTES: u64 = 32
+priv const APE_HEADER_FLAG: u32 = 0x8000_0000
+
+/// Xing header flags.
+priv const XING_FRAMES: u32 = 1
+priv const XING_BYTES: u32 = 2
+priv const XING_TOC: u32 = 4
+priv const XING_QUALITY: u32 = 8
+priv const TOC_BYTES: u64 = 100
+/// Bytes from the start of the LAME extension to its delay field, its checksum and its end.
+priv const LAME_DELAY_AT: u64 = 21
+priv const LAME_CRC_AT: u64 = 34
+priv const LAME_BYTES: u64 = 36
+/// Samples every decoder adds before the encoder's own delay.
+priv const DECODER_DELAY: u64 = 529
+/// Where a VBRI header starts, counted from the end of the frame header.
+priv const VBRI_AT: u64 = 32
+priv const VBRI_FRAMES_AT: u64 = 14
+
+/// What an information frame says about the rest of the stream.
+@derive(Copy, Eq, Show)
+priv struct StreamTag {
+    /// Audio frames in the stream.
+    frames: Option<u64>
+    /// Samples to cut from the start, decoder delay included.
+    delay: u64
+    /// Samples to cut from the end.
+    padding: u64
+}
+
+/// Length of the ID3v2 tag at the start of `data`, or zero. `.None` when more bytes are needed.
+priv fn id3v2_bytes(data: [u8]) -> Option<u64> {
+    let shared = std.num.min(data.len(), 3)
+    if !data[..shared].eq(b"ID3"[..shared]) { return .Some(0) }
+    if data.len() < ID3V2_HEADER_BYTES { return .None }
+    let size: u64 = 0
+    for i in 6..10 {
+        // Each byte holds seven bits. A set top bit means this is not a tag.
+        if data[i] > 127 { return .Some(0) }
+        size = (size << 7) | data[i].to_u64()
+    }
+    let footer = if data[5] & ID3V2_FOOTER_FLAG != 0 { ID3V2_HEADER_BYTES } else { 0 }
+    .Some(ID3V2_HEADER_BYTES + size + footer)
+}
+
+/// The file without the ID3v1 and APE tags at its end, whose artwork can look like frames.
+priv fn audio_bytes(file: [u8]) -> [u8] {
+    let end = file.len()
+    if end >= ID3V1_BYTES && file[end - ID3V1_BYTES..end - ID3V1_BYTES + 3].eq(b"TAG") {
+        end -= ID3V1_BYTES
+    }
+    if end >= APE_FOOTER_BYTES {
+        let footer = end - APE_FOOTER_BYTES
+        if file[footer..footer + 8].eq(b"APETAGEX") {
+            let header = if std.bytes.load_u32_le(file, footer + 20) & APE_HEADER_FLAG != 0 {
+                APE_FOOTER_BYTES
+            } else {
+                0
+            }
+            let size = std.bytes.load_u32_le(file, footer + 12).to_u64() + header
+            if size >= APE_FOOTER_BYTES && size <= end { end -= size }
+        }
+    }
+    file[..end]
+}
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0 { return false }
+    }
+    true
+}
+
+/// Reads a Xing, Info or VBRI header from a whole frame. `.None` for a frame of audio.
+priv fn stream_tag(frame: [u8], h: FrameHeader) -> Option<StreamTag> {
+    let xing = HEADER_BYTES + side_info_bytes(h)
+    if frame.len() >= xing + 8 {
+        let id = frame[xing..xing + 4]
+        if (id.eq(b"Xing") || id.eq(b"Info")) && all_zero(frame[side_info_at(h)..xing]) {
+            return .Some(xing_tag(frame, xing))
+        }
+    }
+    let vbri = HEADER_BYTES + VBRI_AT
+    if frame.len() >= vbri + 26 && frame[vbri..vbri + 4].eq(b"VBRI") {
+        if all_zero(frame[side_info_at(h)..vbri]) {
+            let frames = std.bytes.load_u32_be(frame, vbri + VBRI_FRAMES_AT).to_u64()
+            return .Some(StreamTag { frames: .Some(frames), delay: 0, padding: 0 })
+        }
+    }
+    .None
+}
+
+priv fn xing_tag(frame: [u8], start: u64) -> StreamTag {
+    let tag = StreamTag { frames: .None, delay: 0, padding: 0 }
+    let flags = std.bytes.load_u32_be(frame, start + 4)
+    let at = start + 8
+    if flags & XING_FRAMES != 0 {
+        if frame.len() < at + 4 { return tag }
+        tag.frames = .Some(std.bytes.load_u32_be(frame, at).to_u64())
+        at += 4
+    }
+    if flags & XING_BYTES != 0 { at += 4 }
+    if flags & XING_TOC != 0 { at += TOC_BYTES }
+    if flags & XING_QUALITY != 0 { at += 4 }
+    if frame.len() < at + LAME_DELAY_AT + 3 || !has_gapless_fields(frame[at..at + 4]) { return tag }
+    if frame.len() >= at + LAME_BYTES && frame[at..at + 4].eq(b"LAME") {
+        let stored = std.bytes.load_u16_be(frame, at + LAME_CRC_AT)
+        // Zero means the encoder wrote no checksum.
+        if stored != 0 && stored != crc16(0, frame[..at + LAME_CRC_AT]) { return tag }
+    }
+    let field = std.bytes.load_u32_be(frame, at + LAME_DELAY_AT - 1) & 0xff_ffff
+    tag.delay = (field >> 12).to_u64() + DECODER_DELAY
+    let padding = (field & 0xfff).to_u64()
+    tag.padding = if padding > DECODER_DELAY { padding - DECODER_DELAY } else { 0 }
+    tag
+}
+
+/// Encoders known to fill in the delay and padding. Others leave noise there.
+priv fn has_gapless_fields(encoder: [u8]) -> bool {
+    encoder.eq(b"LAME") || encoder.eq(b"Lavf") || encoder.eq(b"Lavc")
+}
+
+/// CRC-16 with the reflected polynomial 0x8005, as the LAME extension uses it.
+priv fn crc16(seed: u16, data: [u8]) -> u16 {
+    let crc = seed
+    for byte in data {
+        crc ^= byte.to_u16()
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xa001 } else { crc >> 1 }
+        }
+    }
+    crc
+}

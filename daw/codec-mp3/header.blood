@@ -1,0 +1,136 @@
+/// The 32-bit frame header (ISO/IEC 11172-3 clause 2.4.1.3 and 13818-3).
+namespace mp3
+
+@derive(Copy, Eq, Show)
+pub enum Version {
+    Mpeg1,
+    Mpeg2,
+    /// The unofficial extension to 8, 11.025 and 12 kHz.
+    Mpeg25,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Mode { Stereo, Joint, Dual, Mono }
+
+@derive(Copy, Eq, Show)
+priv struct FrameHeader {
+    version: Version
+    /// Row in the sample rate and band tables, 0 to 8.
+    rate_index: u64
+    /// Zero means free format.
+    bitrate_index: u64
+    padding: bool
+    has_crc: bool
+    mode: Mode
+    mid_side: bool = false
+    intensity: bool = false
+}
+
+pub const SAMPLE_RATES: [u32; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
+
+priv const RATES_PER_VERSION: u64 = 3
+priv const LAYER_THREE: u32 = 1
+priv const INVALID_BITRATE: u64 = 15
+priv const SYNC_BITS: u32 = 0xffe0_0000
+
+/// Bitrates in kbps by header index.
+priv const KBPS_MPEG1: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+priv const KBPS_LSF: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+
+/// Reads a header. `.None` when the four bytes cannot start a Layer III frame.
+priv fn parse_header(word: u32) -> Option<FrameHeader> {
+    if word & SYNC_BITS != SYNC_BITS { return .None }
+    if (word >> 17) & 3 != LAYER_THREE { return .None }
+    let bitrate_index = ((word >> 12) & 15).to_u64()
+    let rate = ((word >> 10) & 3).to_u64()
+    if bitrate_index == INVALID_BITRATE || rate == RATES_PER_VERSION { return .None }
+    let version = match (word >> 19) & 3 {
+        0 => Version.Mpeg25,
+        2 => Version.Mpeg2,
+        3 => Version.Mpeg1,
+        _ => return .None,
+    }
+    let mode = match (word >> 6) & 3 {
+        0 => Mode.Stereo,
+        1 => Mode.Joint,
+        2 => Mode.Dual,
+        _ => Mode.Mono,
+    }
+    let row = match version { .Mpeg1 => 0u64, .Mpeg2 => 1u64, .Mpeg25 => 2u64 }
+    .Some(FrameHeader {
+        version,
+        rate_index: row * RATES_PER_VERSION + rate,
+        bitrate_index,
+        padding: (word >> 9) & 1 == 1,
+        has_crc: (word >> 16) & 1 == 0,
+        mode,
+        mid_side: mode == Mode.Joint && (word >> 5) & 1 == 1,
+        intensity: mode == Mode.Joint && (word >> 4) & 1 == 1,
+    })
+}
+
+/// The header as its four bytes. The copyright and original bits stay clear.
+priv fn header_word(h: FrameHeader) -> u32 {
+    let version: u32 = match h.version { .Mpeg25 => 0, .Mpeg2 => 2, .Mpeg1 => 3 }
+    let mode: u32 = match h.mode { .Stereo => 0, .Joint => 1, .Dual => 2, .Mono => 3 }
+    let word = SYNC_BITS | (version << 19) | (LAYER_THREE << 17)
+    word |= if h.has_crc { 0 } else { 1u32 << 16 }
+    word |= h.bitrate_index.to_u32() << 12
+    word |= (h.rate_index % RATES_PER_VERSION).to_u32() << 10
+    word |= if h.padding { 1u32 << 9 } else { 0 }
+    word |= mode << 6
+    word |= if h.mid_side { 1u32 << 5 } else { 0 }
+    word | (if h.intensity { 1u32 << 4 } else { 0 })
+}
+
+priv fn header_at(data: [u8], at: u64) -> Option<FrameHeader> {
+    if data.len() < HEADER_BYTES || at > data.len() - HEADER_BYTES { return .None }
+    parse_header(std.bytes.load_u32_be(data, at))
+}
+
+priv fn kbps_table(version: Version) -> [u32; 15] {
+    if version == Version.Mpeg1 { KBPS_MPEG1 } else { KBPS_LSF }
+}
+
+priv fn sample_rate_of(h: FrameHeader) -> u32 { SAMPLE_RATES[h.rate_index] }
+
+priv fn channel_count(h: FrameHeader) -> u64 { if h.mode == Mode.Mono { 1 } else { 2 } }
+
+/// Two in MPEG 1, one in the lower sampling frequency versions.
+priv fn granule_count(h: FrameHeader) -> u64 { if h.version == Version.Mpeg1 { 2 } else { 1 } }
+
+/// Samples per channel in one frame.
+priv fn frame_samples(h: FrameHeader) -> u64 { granule_count(h) * LINES }
+
+priv fn format_of(h: FrameHeader) -> Format {
+    Format { sample_rate: sample_rate_of(h), channels: channel_count(h) }
+}
+
+priv fn side_info_bytes(h: FrameHeader) -> u64 {
+    let mono = h.mode == Mode.Mono
+    if h.version == Version.Mpeg1 {
+        if mono { 17 } else { 32 }
+    } else {
+        if mono { 9 } else { 17 }
+    }
+}
+
+/// Offset of the side information from the start of the frame.
+priv fn side_info_at(h: FrameHeader) -> u64 {
+    if h.has_crc { HEADER_BYTES + CRC_BYTES } else { HEADER_BYTES }
+}
+
+/// Bytes in the whole frame. Zero for free format, whose length only the next header tells.
+priv fn frame_bytes(h: FrameHeader) -> u64 {
+    if h.bitrate_index == 0 { return 0 }
+    let bits_per_second = kbps_table(h.version)[h.bitrate_index].to_u64() * 1000
+    let padding: u64 = if h.padding { 1 } else { 0 }
+    frame_samples(h) / 8 * bits_per_second / sample_rate_of(h).to_u64() + padding
+}
+
+/// Two headers can follow each other in one stream.
+priv fn continues(h: FrameHeader, next: FrameHeader) -> bool {
+    let same_channels = channel_count(h) == channel_count(next)
+    let same_format = h.rate_index == next.rate_index && same_channels
+    same_format && (h.bitrate_index == 0) == (next.bitrate_index == 0)
+}

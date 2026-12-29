@@ -1,0 +1,217 @@
+/// The threads that talk to WASAPI, and the layer that offers them as `AudioHost`.
+///
+/// COM belongs to threads. Every question, stream and watch gets a thread of its own, so the app's
+/// threads never start COM and never wait on a device.
+namespace audio_io
+
+@derive(Copy, Eq)
+priv enum WinTask { List, Watch, Play { direction: Direction, callback: u64, state: u64 } }
+
+/// What a thread is told. It takes this out of a box when it starts.
+priv linear struct WinJob {
+    priv task: WinTask
+    priv config: StreamConfig
+    /// Handle of the box with the `WinReply`.
+    priv reply: u64
+    /// Set when the reply is there, and set by the app to end the thread.
+    priv ready: u64
+    priv stop: u64
+    /// Handle of the box that notices go through.
+    priv listener: u64
+    priv status: std.sync.Shared<StreamStatus>
+}
+
+priv struct WinReply { devices: Vec<Device>, info: Option<StreamInfo>, error: Option<AudioError> }
+
+priv fn new_reply() -> WinReply { WinReply { devices: [], info: .None, error: .None } }
+
+/// Puts the reply in the box `handle`. Whether it is there now. A box takes a value back only after
+/// it gave one out, so the empty reply in it comes out first.
+priv fn put_reply(handle: u64, move reply: WinReply) -> bool {
+    if std.hot.try_box_take<WinReply>(handle) is .None { return false }
+    std.hot.try_box_put(handle, move reply) is .None
+}
+
+priv fn WinJob.answer(j: WinJob, move reply: WinReply) needs { WinThread } {
+    let _ = put_reply(j.reply, move reply)
+    let _ = WinThread.signal(j.ready)
+}
+
+priv fn drop_job(move job: WinJob) {
+    let WinJob { status, .. } = move job
+    status.release()
+}
+
+/// Registers for notices. Without them the stream still plays, so a refusal is not an error here.
+priv fn start_notices(enumerator: u64, listener: u64, mask: u64, flow: u64) -> u64 needs { WinThread, WinCallbacks, Com, std.Unsafe } {
+    let notice = new_notice(listener, mask, flow)
+    if notice != 0 && listen(enumerator, notice) < 0 { WinThread.free(notice); return 0 }
+    notice
+}
+
+priv fn run_watch(job: WinJob, enumerator: u64) needs { WinThread, WinCallbacks, Com, std.Unsafe } fails { AudioError } {
+    let notice = start_notices(enumerator, job.listener, DEVICES_CHANGED | DEFAULT_CHANGED, ANY_FLOW)
+    if notice == 0 { fail system_error("RegisterEndpointNotificationCallback", 0) }
+    job.answer(new_reply())
+    let _ = WinThread.wait_one(job.stop, WAIT_FOREVER)
+    unlisten(enumerator, notice)
+}
+
+priv fn run_stream(job: WinJob, enumerator: u64, direction: Direction, callback: u64, state: u64) needs { WinThread, WinCallbacks, Com, AppCallback, std.Unsafe } fails { AudioError } {
+    let device = find_win_device(enumerator, job.config, direction)?
+    defer com_release(device)
+    let client = open_client(device, job.config, direction)?
+    let caller = Caller.new(callback, state, client.rate.to_f64(), client.channels, job.status)
+    let notice = start_notices(enumerator, job.listener, DEFAULT_CHANGED, flow_of(direction).to_u64())
+    let index: u32 = 0
+    let class = WinThread.realtime(PRO_AUDIO, mut index)
+    if class == 0 { caller.raise(REALTIME_DENIED) }
+    let reply = new_reply()
+    reply.info = .Some(client.info(device))
+    job.answer(move reply)
+    let status = client.play(direction is .Input, job.stop, mut caller)
+    if status < 0 { caller.raise(ending(device, status)) }
+    if class != 0 { let _ = WinThread.ordinary(class) }
+    unlisten(enumerator, notice)
+    release_client(client)
+    Caller.drop(move caller)
+}
+
+priv fn run_job(job: WinJob) needs { WinThread, WinCallbacks, Com, AppCallback, std.Unsafe } fails { AudioError } {
+    com_check("CoInitializeEx", WinThread.com_start(.None, 0))?
+    defer WinThread.com_end()
+    let enumerator = new_enumerator()?
+    defer com_release(enumerator)
+    match job.task {
+        .List => {
+            let reply = new_reply()
+            reply.devices = win_devices(enumerator)?
+            job.answer(move reply)
+        }
+        .Watch => run_watch(job, enumerator)?
+        .Play { direction, callback, state } => run_stream(job, enumerator, direction, callback, state)?
+    }
+}
+
+/// The body of `CreateThread`. `context` is the handle of the `WinJob` box.
+@target(os: "windows")
+@c_fn("audio_io_win_thread")
+pub fn win_thread(context: u64) -> u32 {
+    let .Some(job) = std.hot.try_box_into_inner<WinJob>(context) else { return 0 }
+    provide { std.Unsafe } {
+        provide { WinThread, WinCallbacks, Com, AppCallback } {
+            if (try run_job(job)) is .Err(e) {
+                let reply = new_reply()
+                reply.error = .Some(e)
+                job.answer(move reply)
+            }
+        }
+    }
+    drop_job(move job)
+    0
+}
+
+/// A thread that answered, with what the app needs to end it.
+priv linear struct WinWorker {
+    priv thread: u64
+    priv stop: u64
+    priv listener: u64
+    priv status: std.sync.Shared<StreamStatus>
+}
+
+/// Ends the thread and waits for it. No callback runs after this.
+priv fn end_worker(move worker: WinWorker) needs { WinSystem } {
+    let WinWorker { thread, stop, listener, status } = move worker
+    let _ = WinSystem.set_event(stop)
+    if thread != 0 {
+        let _ = WinSystem.wait_one(thread, WAIT_FOREVER)
+        let _ = WinSystem.close_handle(thread)
+    }
+    let _ = WinSystem.close_handle(stop)
+    free_status(listener)
+    status.release()
+}
+
+priv fn nullable(raw: u64) -> Option<Address> { if raw == 0 { .None } else { .Some(Address { raw }) } }
+
+/// How long to wait for an answer before looking whether the thread still lives.
+priv const ANSWER_MS: u32 = 100
+
+/// Starts a thread and waits for its answer.
+priv fn start_worker(task: WinTask, config: StreamConfig) -> (WinWorker, WinReply) needs { WinSystem, WinCallbacks } fails { AudioError } {
+    let status = std.sync.Shared.new(new_status())
+    let listener = box_status(status)
+    let ready = WinSystem.create_event(.None, 1, 0, .None)
+    let stop = WinSystem.create_event(.None, 1, 0, .None)
+    let reply = std.hot.box_new_shared(new_reply())
+    let job = WinJob {
+        task, reply, ready, stop, listener, status: status.share()
+        config: StreamConfig { device: config.device.clone(), rate: config.rate, channels: config.channels, buffer_frames: config.buffer_frames }
+    }
+    let context = match std.hot.try_box_new_shared(move job) { .Ok(handle) => handle, .Err(back) => { drop_job(move back); 0 } }
+    let thread = if context == 0 { 0 } else { WinSystem.create_thread(.None, 0, WinCallbacks.thread(), nullable(context), 0, .None) }
+    let refused = if thread == 0 { WinSystem.last_error() } else { 0 }
+    if thread == 0 {
+        if std.hot.try_box_into_inner<WinJob>(context) is .Some(back) { drop_job(move back) }
+    } else {
+        // In a dynamic library a trap ends the thread without an answer.
+        while WinSystem.wait_one(ready, ANSWER_MS) != 0 && WinSystem.wait_one(thread, 0) != 0 {}
+    }
+    let _ = WinSystem.close_handle(ready)
+    let answered = std.hot.try_box_into_inner<WinReply>(reply) ?? new_reply()
+    let worker = WinWorker { thread, stop, listener, status }
+    if thread == 0 { answered.error = .Some(system_error("CreateThread", refused.to_i64())) }
+    if answered.error is .Some(e) {
+        let e = e.clone()
+        end_worker(move worker)
+        fail e
+    }
+    (worker, answered)
+}
+
+priv fn win_list() -> Vec<Device> needs { WinSystem, WinCallbacks } fails { AudioError } {
+    let (worker, reply) = start_worker(.List, StreamConfig {})?
+    end_worker(move worker)
+    reply.devices.clone()
+}
+
+priv fn win_open(config: StreamConfig, direction: Direction, callback: u64, state: u64) -> Stream needs { WinSystem, WinCallbacks } fails { AudioError } {
+    let (worker, reply) = start_worker(.Play { direction, callback, state }, config)?
+    let .Some(info) = reply.info.clone() else {
+        end_worker(move worker)
+        fail system_error("stream thread", 0)
+    }
+    let WinWorker { thread, stop, listener, status } = move worker
+    Stream { native: thread, device: stop, context: 0, listeners: [listener, 0], direction, status, info }
+}
+
+priv fn win_close(move stream: Stream) needs { WinSystem } {
+    let Stream { native, device, listeners, status, .. } = move stream
+    end_worker(WinWorker { thread: native, stop: device, listener: listeners[0], status })
+}
+
+priv fn win_watch() -> DeviceWatch needs { WinSystem, WinCallbacks } fails { AudioError } {
+    let (worker, _) = start_worker(.Watch, StreamConfig {})?
+    let WinWorker { thread, stop, listener, status } = move worker
+    DeviceWatch { native: thread, stop, listener, status }
+}
+
+priv fn win_unwatch(move watch: DeviceWatch) needs { WinSystem } {
+    let DeviceWatch { native, stop, listener, status } = move watch
+    end_worker(WinWorker { thread: native, stop, listener, status })
+}
+
+/// Windows audio through WASAPI in shared mode.
+pub layer WasapiHost: AudioHost needs { WinSystem, WinCallbacks } {
+    fn devices() -> Vec<Device> fails { AudioError } { win_list()? }
+    fn open_output(config: StreamConfig, callback: std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        win_open(config, .Output, callback.raw(), state)?
+    }
+    fn open_input(config: StreamConfig, callback: std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        win_open(config, .Input, callback.raw(), state)?
+    }
+    fn close(move stream: Stream) { win_close(move stream) }
+    fn watch() -> DeviceWatch fails { AudioError } { win_watch()? }
+    fn changed(watch: DeviceWatch) -> bool { watch.take_change() }
+    fn unwatch(move watch: DeviceWatch) { win_unwatch(move watch) }
+}

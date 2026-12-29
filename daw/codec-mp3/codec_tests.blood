@@ -1,0 +1,329 @@
+/// Whole files: encoded, decoded, cut up and joined.
+namespace mp3
+
+priv const TONE_STEP: f32 = 0.05
+
+/// Chirps with an onset every 2000 samples, different on each side.
+priv fn test_audio(format: Format, frames: u64) -> Audio {
+    let hiss = noise(17, frames)
+    let channels: Vec<Vec<f32>> = []
+    for channel in 0..format.channels {
+        let samples: Vec<f32> = []
+        for i in 0..frames {
+            let since = (i % 2000).to_f32()
+            let swell = std.f32.exp(-since / 600.0)
+            let tone = std.f32.sin(TONE_STEP * since * (1.0 + channel.to_f32() * 0.5))
+            samples.push(0.5 * swell * tone + 0.1 * swell * swell * hiss[i])
+        }
+        channels.push(move samples)
+    }
+    Audio { format, channels }
+}
+
+/// Signal over error in dB between two signals of one length.
+priv fn signal_to_noise(clean: [f32], coded: [f32]) -> f64 {
+    let signal: f64 = 0.0
+    let error: f64 = 1e-12
+    for i in 0..clean.len() {
+        let miss = coded[i].to_f64() - clean[i].to_f64()
+        signal += clean[i].to_f64() * clean[i].to_f64()
+        error += miss * miss
+    }
+    10.0 * std.f64.log10(signal / error)
+}
+
+/// The start of every frame after the information frame.
+priv fn frame_starts(file: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while header_at(file, at) is .Some(h) {
+        if at > 0 { starts.push(at) }
+        at += frame_bytes(h)
+    }
+    starts
+}
+
+test "every sample rate and channel count keeps its length and its sound" {
+    for sample_rate in SAMPLE_RATES {
+        for channels in 1u64..3 {
+            let audio = test_audio(Format { sample_rate, channels }, 7001)
+            let kbps = bitrates(sample_rate)
+            let file = encode(audio, kbps[kbps.len() - 1])?
+            let back = decode(file)?
+            assert back.format == audio.format
+            assert back.frames() == 7001
+            for channel in 0..channels {
+                assert signal_to_noise(audio.channels[channel], back.channels[channel]) > 20.0
+            }
+        }
+    }
+}
+
+test "files have the bitrate they were asked for" {
+    let audio = test_audio(Format { sample_rate: 44100, channels: 2 }, 44100)
+    for kbps in bitrates(44100) {
+        let file = encode(audio, kbps)?
+        let starts = frame_starts(file)
+        let bytes = file.len() - starts[0]
+        let exact = kbps.to_f64() * 125.0 * (starts.len() * 1152).to_f64() / 44100.0
+        assert std.f64.abs(bytes.to_f64() - exact) <= 1.0
+        assert decode(file)?.frames() == 44100
+    }
+}
+
+test "the nearest legal bitrate is taken" {
+    assert nearest_bitrate(.Mpeg1, 320) == 14
+    assert nearest_bitrate(.Mpeg1, 100_000) == 14
+    assert nearest_bitrate(.Mpeg1, 0) == 1
+    assert nearest_bitrate(.Mpeg1, 130) == 9
+    assert nearest_bitrate(.Mpeg1, 144) == 10
+    assert nearest_bitrate(.Mpeg2, 320) == 14
+    assert bitrates(44000).is_empty()
+}
+
+test "short, silent and very loud signals encode" {
+    let format = Format { sample_rate: 48000, channels: 2 }
+    for frames in [0u64, 1, 47, 576, 1151, 1152, 1153, 2305] {
+        let audio = test_audio(format, frames)
+        let file = encode(audio, 128)?
+        assert probe(file)?.samples == .Some(frames)
+        if frames > 0 { assert decode(file)?.frames() == frames }
+    }
+    for level in [0.0f32, 1e-30, 1e-9, 100.0, 1e30] {
+        let channels: Vec<Vec<f32>> = [Vec.filled<f32>(5000, level), Vec.filled<f32>(5000, -level)]
+        let back = decode(encode(Audio { format, channels }, 320)?)?
+        for x in back.channels[0] { assert std.f32.abs(x) < 20.0 }
+    }
+}
+
+test "input that no file can hold is refused" {
+    let stereo = Format { sample_rate: 44100, channels: 2 }
+    assert (try Encoder.new(Format { sample_rate: 44000, channels: 2 }, 128)) is .Err(.InvalidInput)
+    assert (try Encoder.new(Format { sample_rate: 44100, channels: 3 }, 128)) is .Err(.InvalidInput)
+    assert (try Encoder.new(Format { sample_rate: 44100, channels: 0 }, 128)) is .Err(.InvalidInput)
+    let one: Vec<Vec<f32>> = [Vec.filled<f32>(10, 0.0)]
+    assert (try encode(Audio { format: stereo, channels: move one }, 128)) is .Err(.InvalidInput)
+    let uneven: Vec<Vec<f32>> = [Vec.filled<f32>(10, 0.0), Vec.filled<f32>(9, 0.0)]
+    assert (try encode(Audio { format: stereo, channels: move uneven }, 128)) is .Err(.InvalidInput)
+    let broken: Vec<Vec<f32>> = [Vec.filled<f32>(10, std.f32.NAN), Vec.filled<f32>(10, 0.0)]
+    assert (try encode(Audio { format: stereo, channels: move broken }, 128)) is .Err(.InvalidInput)
+}
+
+test "feeding an encoder in pieces gives the same file" {
+    let audio = test_audio(Format { sample_rate: 32000, channels: 2 }, 9000)
+    let whole = encode(audio, 96)?
+    let e = Encoder.new(audio.format, 96)?
+    let file: Vec<u8> = []
+    let from: u64 = 0
+    let size: u64 = 1
+    while from < 9000 {
+        let to = std.num.min(from + size, 9000)
+        let piece: Vec<Vec<f32>> = []
+        for channel in audio.channels {
+            let part: Vec<f32> = []
+            append_samples(mut part, channel[from..to])
+            piece.push(move part)
+        }
+        e.feed(piece)?
+        file.push_bytes(e.take())
+        from = to
+        size = size * 3 % 1999 + 1
+    }
+    e.finish()
+    file.push_bytes(e.take())
+    let first = e.first_frame()
+    std.slice.copy_from(mut file[..first.len()], first)
+    assert file.eq(whole)
+}
+
+test "feeding a decoder byte by byte gives the same samples" {
+    let audio = test_audio(Format { sample_rate: 24000, channels: 2 }, 5000)
+    let file = encode(audio, 64)?
+    let whole = decode(file)?
+    let d = Decoder.new()
+    let right: Vec<f32> = []
+    for i in 0..file.len() {
+        d.feed(file[i..i + 1])
+        while d.next_frame()? is .Some(frame) {
+            assert d.samples(1).len() == frame.samples
+            append_samples(mut right, d.samples(1))
+        }
+    }
+    d.finish()
+    while d.next_frame()? is .Some(_) { append_samples(mut right, d.samples(1)) }
+    assert right.eq(whole.channels[1])
+}
+
+test "a reset decoder starts over" {
+    let file = encode(test_audio(Format { sample_rate: 44100, channels: 1 }, 3000), 64)?
+    let d = Decoder.new()
+    let runs: Vec<Vec<f32>> = []
+    for _ in 0..2 {
+        d.feed(file)
+        d.finish()
+        let out: Vec<f32> = []
+        while d.next_frame()? is .Some(_) { append_samples(mut out, d.samples(0)) }
+        runs.push(move out)
+        d.reset()
+    }
+    assert runs[0].eq(runs[1])
+    assert runs[0].len() == 3000
+}
+
+test "tags around the audio change nothing" {
+    let audio = test_audio(Format { sample_rate: 44100, channels: 2 }, 4000)
+    let file = encode(audio, 128)?
+    let plain = decode(file)?
+    let tagged: Vec<u8> = []
+    // Two ID3v2 tags, the first with bytes inside that look like a frame header.
+    tagged.push_bytes(b"ID3\x04\x00\x00\x00\x00\x01\x00")
+    for _ in 0..32 { tagged.push_bytes(file[..4]) }
+    tagged.push_bytes(b"ID3\x04\x00\x10\x00\x00\x00\x05")
+    for _ in 0..15 { tagged.push(0xff) }
+    tagged.push_bytes(file)
+    tagged.push_bytes(b"APETAGEX\xd0\x07\x00\x00\x28\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    for _ in 0..12 { tagged.push(0) }
+    tagged.push_bytes(b"TAG")
+    for _ in 0..125 { tagged.push(0xff) }
+    let back = decode(tagged)?
+    assert back.frames() == 4000
+    assert back.channels[0].eq(plain.channels[0])
+}
+
+/// The file without its information frame.
+priv fn bare(file: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(file[frame_starts(file)[0]..])
+    out
+}
+
+test "without an information frame nothing is trimmed" {
+    let file = bare(encode(test_audio(Format { sample_rate: 44100, channels: 2 }, 6000), 128)?)
+    let info = probe(file)?
+    assert info.samples == .None
+    assert info.delay == 0
+    // 6000 samples and the delays take seven frames.
+    assert decode(file)?.frames() == 7 * 1152
+}
+
+test "free format decodes like the bitrate it stands for" {
+    let file = bare(encode(test_audio(Format { sample_rate: 44100, channels: 2 }, 20000), 160)?)
+    let plain = decode(file)?
+    let free: Vec<u8> = []
+    free.push_bytes(file)
+    let at: u64 = 0
+    while header_at(file, at) is .Some(h) {
+        free[at + 2] = free[at + 2] & 15
+        at += frame_bytes(h)
+    }
+    let back = decode(free)?
+    assert back.frames() == plain.frames()
+    assert back.channels[1].eq(plain.channels[1])
+}
+
+test "frames with a checksum decode the same" {
+    let file = bare(encode(test_audio(Format { sample_rate: 44100, channels: 1 }, 9000), 128)?)
+    let plain = decode(file)?
+    // Two bytes of checksum push each frame's data back. At this bitrate every frame ends in spare
+    // room as long as the reservoir is not needed, so rebuild the frames with data moved over.
+    let h = header_at(file, 0) ?? test_header(0, Mode.Mono)
+    h.has_crc = true
+    assert side_info_at(h) == 6
+    let d = new_frame_decoder()
+    let first = frame_starts(file)[0]
+    let protected: Vec<u8> = []
+    protected.push_bytes(file[..4])
+    protected[1] = protected[1] & 0xfe
+    protected.push_bytes([0u8, 0])
+    protected.push_bytes(file[4..first])
+    decode_frame(mut d, protected, h)?
+    for i in 0..1152 { assert d.pcm[i] == plain.channels[0][i] }
+}
+
+test "decoding goes on after broken frames" {
+    let audio = test_audio(Format { sample_rate: 44100, channels: 2 }, 40000)
+    let file = encode(audio, 128)?
+    let whole = decode(file)?
+    let starts = frame_starts(file)
+    let broken: Vec<u8> = []
+    broken.push_bytes(file[..starts[10]])
+    // Junk with a false sync word in it, in place of two frames.
+    for i in 0..500 { broken.push(if i % 50 == 0 { 0xff } else { (i * 7 % 251).to_u8() }) }
+    broken.push_bytes(file[starts[12]..])
+    let back = decode(broken)?
+    // Two frames are gone, and at most two more that leaned on them. The end trim counts samples
+    // from the start, so with those missing the padding at the end stays in.
+    let padding = probe(file)?.padding
+    let end = back.frames() - padding
+    assert end + 2 * 1152 >= whole.frames() - 2 * 1152
+    assert end + 2 * 1152 <= whole.frames()
+    let count = 10 * 1152
+    let clean = whole.channels[0][whole.frames() - count..]
+    assert signal_to_noise(clean, back.channels[0][end - count..end]) > 60.0
+}
+
+test "granules whose data was lost come out silent" {
+    let file = encode(test_audio(Format { sample_rate: 44100, channels: 2 }, 40000), 128)?
+    let starts = frame_starts(file)
+    // Start in the middle, at a frame that points back into the ones cut off.
+    let at = file.len()
+    for i in 5..starts.len() {
+        let side = read_side_info(file[starts[i] + 4..], test_header(0, Mode.Joint))?
+        if side.main_data_begin > 200 {
+            at = starts[i]
+            break
+        }
+    }
+    let back = decode(file[at..])?
+    assert back.channels[0][0] == 0.0
+    assert back.channels[0][100] == 0.0
+    let loudest: f32 = 0.0
+    for x in back.channels[0] { loudest = std.f32.max(loudest, std.f32.abs(x)) }
+    assert loudest > 0.1 && loudest < 2.0
+}
+
+test "the reservoir keeps the last 511 bytes" {
+    let d = new_frame_decoder()
+    let data: Vec<u8> = []
+    for i in 0..700 { data.push((i % 256).to_u8()) }
+    assert fill_reservoir(mut d, data[..300], 0) == (0, 0)
+    assert fill_reservoir(mut d, data[300..400], 40) == (260, 0)
+    // 511 bytes are asked for and 400 are there.
+    assert fill_reservoir(mut d, data[400..500], 511) == (0, 111)
+    assert fill_reservoir(mut d, data[500..700], 500) == (0, 0)
+    assert fill_reservoir(mut d, data[..10], 511) == (0, 0)
+    assert d.reservoir[0] == data[700 - 511]
+    assert d.filled == 521
+    assert d.reservoir.len() == 521 + BIT_READER_SLACK
+}
+
+test "encoders never reach back further than the format allows" {
+    for sample_rate in [44100u32, 24000] {
+        let audio = test_audio(Format { sample_rate, channels: 2 }, 60000)
+        let file = encode(audio, 96)?
+        let most: u64 = 0
+        for at in frame_starts(file) {
+            let h = header_at(file, at) ?? test_header(0, Mode.Joint)
+            let head: [u8; 102] = [0; 102]
+            std.slice.copy_from(mut head, file[at + 4..at + 4 + side_info_bytes(h)])
+            most = std.num.max(most, read_side_info(head, h)?.main_data_begin)
+        }
+        assert most > 100
+        assert most <= (if sample_rate == 44100 { 511 } else { 255 })
+    }
+}
+
+test "an onset gets short windows, and nothing before it" {
+    let quiet = Vec.filled<f32>(1200, 0.0)
+    let level: f32 = 0.0
+    assert !has_attack(quiet, 100, mut level)
+    for i in 500..1200 { quiet[i] = if i % 2 == 0 { 0.5 } else { -0.5 } }
+    assert has_attack(quiet, 100, mut level)
+    // The sound goes on, so it is no onset any more.
+    assert !has_attack(quiet, 600, mut level)
+    assert next_block(.Normal, false, true) == Block.Start
+    assert next_block(.Start, true, false) == Block.Short
+    assert next_block(.Short, false, false) == Block.Stop
+    assert next_block(.Short, false, true) == Block.Short
+    assert next_block(.Stop, false, false) == Block.Normal
+}

@@ -1,0 +1,215 @@
+/// A cursor over JSON text, with the checks serde makes on objects and enums.
+namespace serde
+
+/// Deepest nesting a text may have, serde_json's limit.
+pub const MAX_DEPTH: u64 = 128
+
+/// Why a text could not be read.
+@derive(Eq)
+pub struct Error {
+    pub line: u64
+    pub column: u64
+    pub message: str
+}
+
+impl Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.message} at line ${x.line} column ${x.column}")
+    }
+}
+
+/// Reads values one after the other from a text. It owns a copy of the text, because the compiler
+/// refuses to pass a cursor over a borrowed slice as `mut` to a trait function of an unknown type.
+pub struct Reader {
+    priv src: Vec<u8>
+    priv at: u64 = 0
+    priv depth: u64 = 0
+    /// Whether a comma must come before the next item.
+    priv started: bool = false
+    /// Where the key or variant name read last starts and ends, without its quotes.
+    priv name_from: u64 = 0
+    priv name_to: u64 = 0
+}
+
+pub fn Reader.new(src: [u8]) -> Reader { Reader { src: src.to_vec() } }
+
+/// Where the next token starts.
+pub fn Reader.position(r: Reader) -> u64 { std.json.skip_ws(r.src, r.at) }
+
+/// The first byte of the next token, 0 at the end.
+pub fn Reader.peek(r: Reader) -> u8 {
+    let at = r.position()
+    if at < r.src.len() { r.src[at] } else { 0 }
+}
+
+/// An error at the next token.
+pub fn Reader.error(r: Reader, message: str) -> Error {
+    let bad = std.json.Bad { at: r.position(), expected: "", found: .Other }
+    let place = bad.location(r.src)
+    Error { line: place.line, column: place.column, message: message.clone() }
+}
+
+priv fn Reader.expect(mut r: Reader, token: u8, message: str) fails { Error } {
+    if r.peek() != token { fail r.error(message) }
+    r.at = r.position() + 1
+}
+
+/// Reads a number, a string or a literal with the standard library's codec.
+pub fn Reader.scalar<T: std.Json>(mut r: Reader, expected: str) -> T fails { Error } {
+    let at = r.position()
+    let value: T = std.Json.from_json(r.src, mut at) catch {
+        std.json.Bad { .. } => fail r.error("invalid type, expected $expected")
+    }
+    r.at = at
+    value
+}
+
+/// Skips one value.
+pub fn Reader.skip(mut r: Reader) fails { Error } {
+    let at = r.position()
+    std.json.skip_value_at(r.src, mut at, r.depth) catch {
+        std.json.Bad { .. } => fail r.error("expected value")
+    }
+    r.at = at
+}
+
+/// The source text of the next value, which is not consumed.
+pub fn Reader.raw(r: Reader) -> [u8] fails { Error } {
+    let from = r.position()
+    let end = from
+    std.json.skip_value_at(r.src, mut end, r.depth) catch {
+        std.json.Bad { .. } => fail r.error("expected value")
+    }
+    r.src[from..end]
+}
+
+/// Fails unless only white space is left.
+pub fn Reader.finish(r: Reader) fails { Error } {
+    if r.position() != r.src.len() { fail r.error("trailing characters") }
+}
+
+priv fn Reader.open(mut r: Reader, token: u8, message: str) fails { Error } {
+    r.expect(token, message)?
+    r.depth += 1
+    if r.depth > MAX_DEPTH { fail r.error("recursion limit exceeded") }
+    r.started = false
+}
+
+/// Whether another item follows; consumes the comma before it, or the closing bracket.
+priv fn Reader.more(mut r: Reader, close: u8) -> bool fails { Error } {
+    if r.peek() == close {
+        r.at = r.position() + 1
+        r.depth -= 1
+        r.started = true
+        return false
+    }
+    if r.started { r.expect(',', "expected `,` or a closing bracket")? }
+    r.started = true
+    true
+}
+
+pub fn Reader.open_list(mut r: Reader) fails { Error } { r.open('[', "invalid type, expected a sequence")? }
+pub fn Reader.next_item(mut r: Reader) -> bool fails { Error } { r.more(']')? }
+pub fn Reader.open_object(mut r: Reader) fails { Error } { r.open('{', "invalid type, expected a map")? }
+
+/// Moves to the next field's value, or past the end of the object.
+pub fn Reader.next_key(mut r: Reader) -> bool fails { Error } {
+    if !r.more('}')? { return false }
+    r.read_name()?
+    r.expect(':', "expected `:`")?
+    true
+}
+
+priv fn Reader.read_name(mut r: Reader) fails { Error } {
+    if r.peek() != '"' { fail r.error("expected a string") }
+    let from = r.position() + 1
+    r.skip()?
+    r.name_from = from
+    r.name_to = r.at - 1
+}
+
+/// The key or variant name read last.
+pub fn Reader.name_text(r: Reader) -> str fails { Error } {
+    let at = r.name_from - 1
+    std.json.get_str(r.src, mut at) catch {
+        std.json.Bad { .. } => fail r.error("expected a string")
+    }
+}
+
+/// Whether the key or variant name read last is `name`.
+pub fn Reader.is_name(r: Reader, name: str) -> bool {
+    let raw = r.src[r.name_from..r.name_to]
+    if raw.find_byte(0, raw.len(), '\\') == raw.len() { return raw.eq(name) }
+    (r.name_text() ?? "") == name
+}
+
+pub fn Reader.unknown_field(r: Reader) -> Error {
+    let name = r.name_text() ?? ""
+    r.error("unknown field `$name`")
+}
+
+pub fn Reader.unknown_variant(r: Reader) -> Error {
+    let name = r.name_text() ?? ""
+    r.error("unknown variant `$name`")
+}
+
+/// How an externally tagged enum value is written.
+@derive(Copy, Eq)
+pub enum Form {
+    /// `"Name"`.
+    Bare,
+    /// `{"Name": value}`.
+    Wrapped,
+}
+
+/// Reads the name of an externally tagged variant, up to its value if it has one.
+pub fn Reader.open_variant(mut r: Reader) -> Form fails { Error } {
+    if r.peek() == '"' {
+        r.read_name()?
+        return .Bare
+    }
+    r.open('{', "invalid type, expected an enum")?
+    if !r.next_key()? { fail r.error("expected an enum variant") }
+    .Wrapped
+}
+
+/// Ends a variant that has no value.
+pub fn Reader.close_unit(mut r: Reader, form: Form) fails { Error } {
+    if form is .Bare { return }
+    let _: () = r.unit()?
+    r.close_variant()?
+}
+
+priv fn Reader.unit(mut r: Reader) fails { Error } {
+    if r.peek() != 'n' { fail r.error("invalid type, expected a unit variant") }
+    r.skip()?
+}
+
+/// Fails for a bare name whose variant needs a value.
+pub fn Reader.need_value(r: Reader, form: Form) fails { Error } {
+    if form is .Bare { fail r.error("invalid type, the variant needs a value") }
+}
+
+/// Ends an externally tagged variant after its value.
+pub fn Reader.close_variant(mut r: Reader) fails { Error } {
+    r.started = true
+    if r.next_key()? { fail r.error("expected a single enum variant") }
+}
+
+/// Reads the variant name in the field `tag` of the next object, wherever the field is, and stays
+/// in front of the object.
+pub fn Reader.find_tag(mut r: Reader, tag: str) fails { Error } {
+    let (at, depth, started) = (r.at, r.depth, r.started)
+    r.open_object()?
+    while r.next_key()? {
+        if r.is_name(tag) {
+            r.read_name()?
+            r.at = at
+            r.depth = depth
+            r.started = started
+            return
+        }
+        r.skip()?
+    }
+    fail r.error("missing field `$tag`")
+}

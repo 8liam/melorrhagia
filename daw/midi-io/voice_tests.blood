@@ -1,0 +1,101 @@
+/// Channel messages and MPE. The cases are those of the Rust app.
+namespace midi_io
+
+priv fn from_bytes(bytes: [u8]) -> MidiEvent {
+    let packed: u64 = 0
+    for i in 0..bytes.len() { packed = packed | (bytes[i].to_u64() << (i * 8)) }
+    MidiEvent { bytes: packed, length: bytes.len(), kind: .Short, source: 1, time_ns: 0 }
+}
+
+priv fn says(bytes: [u8], channel: u8, voice: Voice) -> bool { from_bytes(bytes).voice() == .Some(ChannelVoice { channel, voice }) }
+
+test "channel messages keep velocity, and velocity zero is a release" {
+    assert says([0x93, 60, 64], 3, .NoteOn { key: 60, velocity: 64.0 / 127.0 })
+    assert says([0x93, 60, 0], 3, .NoteOff { key: 60 })
+    assert says([0x83, 60, 100], 3, .NoteOff { key: 60 })
+    assert says([0xB1, 64, 127], 1, .Sustain { down: true })
+    assert says([0xB1, 64, 63], 1, .Sustain { down: false })
+    assert says([0xB2, 7, 100], 2, .Controller { cc: 7, value: 100 })
+    assert says([0xB2, 123, 0], 2, .AllNotesOff)
+    assert says([0xD4, 127], 4, .Pressure { value: 1.0 })
+    for bad in [[0xD4u8, 200, 0], [0x91, 60, 255], [0xF0, 0, 0], [0xA0, 1, 1], [0xE0, 0x80, 0x40]] { assert from_bytes(bad).voice() is .None }
+    assert from_bytes([0x91, 60]).voice() is .None
+}
+
+test "a pitch bend has fourteen bits, least significant first" {
+    assert says([0xE5, 0, 0x40], 5, .PitchBend { value: 0.0, raw: 8192 })
+    assert says([0xE0, 0, 0], 0, .PitchBend { value: -1.0, raw: 0 })
+    assert says([0xE0, 0x7F, 0x7F], 0, .PitchBend { value: 1.0, raw: 16_383 })
+    assert bend_value(127) < -0.98 && bend_value(127 << 7) > 0.98
+    assert bend_value(8193) > 0.0 && bend_value(8193) < 0.001
+}
+
+priv fn feed(mut m: Mpe, bytes: [u8], settings: MpeSettings) -> MpeReading {
+    match from_bytes(bytes).voice() { .Some(v) => m.read(3, v, settings), .None => .Plain }
+}
+
+/// Sends registered parameter `rpn` with `data`.
+priv fn feed_rpn(mut m: Mpe, channel: u8, rpn: u8, data: u8, settings: MpeSettings) -> MpeReading {
+    let _ = feed(mut m, [0xB0 | channel, 101, 0], settings)
+    let _ = feed(mut m, [0xB0 | channel, 100, rpn], settings)
+    feed(mut m, [0xB0 | channel, 6, data], settings)
+}
+
+test "MPE reads plain MIDI until a zone is announced, and the zone's range counts" {
+    let m = Mpe.new()
+    let auto = MpeSettings {}
+    let full: [u8; 3] = [0xE1, 0x7F, 0x7F]
+    assert feed(mut m, full, auto) is .Plain
+    assert feed_rpn(mut m, 0, 6, 15, auto) is .Setup
+    assert feed(mut m, full, auto) == .Note { kind: .Bend, value: 48.0 }
+    // The master bends the whole zone, so it stays an ordinary wheel.
+    assert feed(mut m, [0xE0, 0x7F, 0x7F], auto) is .Plain
+    assert feed_rpn(mut m, 1, 0, 24, auto) is .Setup
+    assert feed(mut m, [0xE5, 0, 0], auto) == .Note { kind: .Bend, value: -24.0 }
+    // No members takes the zone away.
+    assert feed_rpn(mut m, 0, 6, 0, auto) is .Setup
+    assert feed(mut m, full, auto) is .Plain
+}
+
+test "two MPE zones share the channels, and the newer wins" {
+    let m = Mpe.new()
+    let auto = MpeSettings {}
+    let _ = feed_rpn(mut m, 0, 6, 10, auto)
+    let _ = feed_rpn(mut m, 15, 6, 7, auto)
+    for channel in 0..16u8 { assert m.master(3, channel, auto) == (if channel < 8 { 0 } else { 15 }) }
+    // A member cannot announce a zone.
+    assert feed_rpn(mut m, 3, 6, 2, auto) is .Plain
+    assert feed(mut m, [0xD1, 127], MpeSettings { mode: .Off }) is .Plain
+}
+
+test "a manual MPE zone needs no announcement, and a new note starts from its channel" {
+    let m = Mpe.new()
+    let upper = MpeSettings { mode: .Upper, members: 4, bend_range: 12 }
+    assert feed(mut m, [0xDA, 127], upper) is .Plain
+    assert feed(mut m, [0xDB, 127], upper) == .Note { kind: .Pressure, value: 1.0 }
+    let lower = MpeSettings { mode: .Lower }
+    let _ = feed(mut m, [0xE1, 0, 0x60], lower)
+    let _ = feed(mut m, [0xB1, 74, 127], lower)
+    let _ = feed(mut m, [0xB1, 74, 64], lower)
+    let start = m.current(3, 1, lower)
+    assert start.len() == 1 && start[0] == ExpressionValue { kind: .Bend, value: 4096.0 / 8191.0 * 48.0 }
+    assert m.current(3, 3, lower).len() == 0
+    m.forget(3)
+    assert m.current(3, 1, lower).len() == 0
+    assert timbre_value(0) == 0.0 && timbre_value(64) == 0.5 && timbre_value(127) == 1.0
+}
+
+priv fn port(id: str) -> MidiPort { MidiPort { id: id.clone(), name: "Keys" } }
+
+test "a selected port is found by its old name only while its id is gone" {
+    let old = [port("1")]
+    let picked: Option<Vec<str>> = .Some(["1"])
+    let back = port("9")
+    let first = port("1")
+    assert wants(picked, old, back, [port("9")])
+    assert !wants(picked, old, back, [port("1"), port("9")])
+    assert wants(picked, old, first, [port("1"), port("9")])
+    assert !wants(picked, [], back, [port("9")])
+    assert !wants(.Some([]), old, back, [port("9")])
+    assert wants(.None, [], back, [port("9")])
+}

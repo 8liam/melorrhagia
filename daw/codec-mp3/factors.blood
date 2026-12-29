@@ -1,0 +1,203 @@
+/// The encoder's scalefactors: which gain each band gets, and how the gains are written.
+namespace mp3
+
+/// Quantizer steps finer than wanted that a layout may cost before a wider scale is tried.
+priv const GAIN_SLACK: f32 = 1.0
+/// `global_gain` and `gain_index` count from here.
+priv const MAX_GLOBAL_GAIN: f32 = 255.0
+
+/// The gain each band should have, in quarter octaves on the `global_gain` scale. A band that is
+/// to stay silent has `IDLE`.
+priv const IDLE: f32 = -1.0
+
+/// The largest scalefactor that band `band` can carry, `preflag` left out. Zero for the last band.
+priv fn factor_limit(mpeg1: bool, short: bool, band: u64) -> u64 {
+    if short {
+        if band >= 36 { return 0 }
+        return if band < 18 { 15 } else { 7 }
+    }
+    if band >= LONG_BANDS - 1 { return 0 }
+    return if band < 11 { 15 } else { 7 }
+}
+
+/// One way to express a set of gains.
+@derive(Copy)
+priv struct Scale {
+    global: f32
+    /// Quarter octaves per scalefactor step.
+    unit: u64
+    preflag: bool
+}
+
+/// The largest `global_gain` from which every band can still reach its gain.
+priv fn reachable(wanted: [f32], g: Granule, unit: u64, preflag: bool, mpeg1: bool) -> f32 {
+    let short = g.block == Block.Short
+    let highest = MAX_GLOBAL_GAIN
+    for band in 0..wanted.len() {
+        if wanted[band] == IDLE { continue }
+        let steps = factor_limit(mpeg1, short, band) + (if preflag { PRETAB[band].to_u64() } else { 0 })
+        let window = if short { 8 * g.subblock_gain[band % 3] } else { 0 }
+        highest = std.f32.min(highest, wanted[band] + (unit * steps + window).to_f32())
+    }
+    highest
+}
+
+priv fn pick_scale(wanted: [f32], g: Granule, top: f32, mpeg1: bool) -> Scale {
+    let best = Scale { global: -1.0, unit: 2, preflag: false }
+    let boosts = if mpeg1 && g.block != Block.Short { 2u64 } else { 1u64 }
+    for unit in [2u64, 4u64] {
+        for boost in 0..boosts {
+            let preflag = boost == 1
+            let global = std.f32.min(top, reachable(wanted, g, unit, preflag, mpeg1))
+            if global > best.global + GAIN_SLACK { best = Scale { global, unit, preflag } }
+        }
+    }
+    best
+}
+
+/// Sets `global_gain`, `subblock_gain` and the scalefactors so that each band comes as near its
+/// wanted gain as the format allows, and never much above it.
+priv fn choose_factors(h: FrameHeader, wanted: [f32], mut g: Granule, mut factors: ScaleFactors) {
+    let mpeg1 = h.version == Version.Mpeg1
+    let short = g.block == Block.Short
+    let tops: [f32; 3] = [0.0; 3]
+    for band in 0..wanted.len() {
+        let window = if short { band % 3 } else { 0 }
+        tops[window] = std.f32.max(tops[window], wanted[band])
+    }
+    let top = std.f32.max(tops[0], std.f32.max(tops[1], tops[2]))
+    g.subblock_gain = [0; 3]
+    if short {
+        for w in 0..3 {
+            // A silent window stays with the others.
+            if tops[w] > 0.0 {
+                g.subblock_gain[w] = std.num.min(((top - tops[w]) / 8.0).to_u64(), 7)
+            }
+        }
+    }
+    let scale = pick_scale(wanted, g, top, mpeg1)
+    let global = std.f32.clamp(std.f32.round(scale.global), 0.0, MAX_GLOBAL_GAIN)
+    g.global_gain = global.to_u64()
+    g.coarse_scale = scale.unit == 4
+    g.preflag = scale.preflag
+    let unit = scale.unit.to_f32()
+    let boosted = mpeg1 && !short && !scale.preflag
+    for band in 0..wanted.len() {
+        factors.values[band] = 0
+        if wanted[band] == IDLE { continue }
+        let window = if short { 8 * g.subblock_gain[band % 3] } else { 0 }
+        let boost = if scale.preflag { PRETAB[band].to_u64() } else { 0 }
+        let below = global - window.to_f32() - wanted[band]
+        let steps = std.f32.max(below / unit + 0.5, 0.0).to_u64()
+        let limit = factor_limit(mpeg1, short, band)
+        let value = if steps > boost { std.num.min(steps - boost, limit) } else { 0 }
+        factors.values[band] = value.to_u8()
+        if value < PRETAB[std.num.min(band, 21)].to_u64() { boosted = false }
+    }
+    if boosted {
+        // Every band can spare the preset boost, which costs nothing to send.
+        g.preflag = true
+        for band in 11..21 {
+            // Silent bands are at zero already.
+            if wanted[band] != IDLE { factors.values[band] -= PRETAB[band] }
+        }
+    }
+}
+
+priv fn bit_width(value: u8) -> u64 {
+    if value == 0 { return 0 }
+    if value == 1 { return 1 }
+    if value < 4 { return 2 }
+    if value < 8 { 3 } else { 4 }
+}
+
+priv fn widest(factors: ScaleFactors, from: u64, to: u64) -> u64 {
+    let all: u8 = 0
+    for band in from..to { all |= factors.values[band] }
+    bit_width(all)
+}
+
+/// Chooses `scalefac_compress` for the scalefactors and returns the bits they take. Groups marked
+/// in `shared` come from the granule before.
+priv fn plan_factors(h: FrameHeader, mut g: Granule, factors: ScaleFactors, shared: [bool; 4]) -> u64 {
+    let short = g.block == Block.Short
+    if h.version != Version.Mpeg1 {
+        let runs = LSF_RUNS[0][if short { 1 } else { 0 }]
+        let widths: [u64; 4] = [0; 4]
+        let bits: u64 = 0
+        let band: u64 = 0
+        for run in 0..4 {
+            widths[run] = widest(factors, band, band + runs[run])
+            band += runs[run]
+            bits += widths[run] * runs[run]
+        }
+        g.scalefac_compress = ((widths[0] * 5 + widths[1]) << 4) | (widths[2] << 2) | widths[3]
+        return bits
+    }
+    let low: u64 = 0
+    let high: u64 = 0
+    let low_count: u64 = 18
+    let high_count: u64 = 18
+    if short {
+        low = widest(factors, 0, 18)
+        high = widest(factors, 18, 36)
+    } else {
+        low_count = 0
+        high_count = 0
+        for group in 0..4 {
+            if shared[group] { continue }
+            let from = SHARED_GROUPS[group]
+            let to = SHARED_GROUPS[group + 1]
+            let width = widest(factors, from, to)
+            if group < 2 {
+                low = std.num.max(low, width)
+                low_count += to - from
+            } else {
+                high = std.num.max(high, width)
+                high_count += to - from
+            }
+        }
+    }
+    let best = std.u64.MAX
+    for compress in 0..16 {
+        let widths = MPEG1_WIDTHS[compress]
+        let bits = widths[0] * low_count + widths[1] * high_count
+        if widths[0] >= low && widths[1] >= high && bits < best {
+            best = bits
+            g.scalefac_compress = compress
+        }
+    }
+    best
+}
+
+/// Writes the scalefactors as `plan_factors` chose.
+priv fn write_factors(
+    mut w: BitWriter, h: FrameHeader, g: Granule, factors: ScaleFactors, shared: [bool; 4],
+) {
+    let short = g.block == Block.Short
+    if h.version != Version.Mpeg1 {
+        let split = lsf_split(g.scalefac_compress, false)
+        let runs = LSF_RUNS[0][if short { 1 } else { 0 }]
+        let band: u64 = 0
+        for run in 0..4 {
+            for _ in 0..runs[run] {
+                write_bits(mut w, factors.values[band].to_u64(), split.widths[run])
+                band += 1
+            }
+        }
+        return
+    }
+    let widths = MPEG1_WIDTHS[g.scalefac_compress]
+    if short {
+        for band in 0..36 {
+            write_bits(mut w, factors.values[band].to_u64(), widths[band / 18])
+        }
+        return
+    }
+    for group in 0..4 {
+        if shared[group] { continue }
+        for band in SHARED_GROUPS[group]..SHARED_GROUPS[group + 1] {
+            write_bits(mut w, factors.values[band].to_u64(), widths[group / 2])
+        }
+    }
+}

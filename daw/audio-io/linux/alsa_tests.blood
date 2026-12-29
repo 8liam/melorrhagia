@@ -1,0 +1,217 @@
+/// The Linux host against the real ALSA library. `file:` and `null` are plugins of its standard
+/// configuration, so these need no sound card and no configuration of the machine.
+namespace audio_io
+
+@target(os: "linux")
+extern service AlsaTestCallbacks {
+    @c_symbol("audio_io_test_count")
+    fn count() -> std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>
+    @c_symbol("audio_io_test_stop")
+    fn stop() -> std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>
+    @c_symbol("audio_io_test_hear")
+    fn hear() -> std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>
+    @c_symbol("audio_io_test_late")
+    fn late() -> std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>
+}
+
+/// Writes 1, 2, 3 .. so that a missing or repeated sample shows, and sleeps a little: these
+/// plugins never wait, unlike a card.
+@target(os: "linux")
+@c_fn("audio_io_test_count")
+pub fn test_count(_state: u64, mut out: [f32], info: BlockInfo) -> u32 {
+    let first = info.sample_time.to_u64() * info.channels.to_u64() + 1
+    for i in 0..out.len() { out[i] = ((first + i) % 4_000_000).to_f32() }
+    provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(1)) }
+    1
+}
+
+/// Leaves noise and gives up on the fourth block.
+@target(os: "linux")
+@c_fn("audio_io_test_stop")
+pub fn test_stop(_state: u64, mut out: [f32], info: BlockInfo) -> u32 {
+    for x in mut out { x = 0.5 }
+    if info.sample_time.to_u64() < 3 * out.len() / 2 { 1 } else { 0 }
+}
+
+/// Sums what it hears into the box `state`, with the number of samples.
+@target(os: "linux")
+@c_fn("audio_io_test_hear")
+pub fn test_hear(state: u64, samples: [f32], info: BlockInfo) -> u32 {
+    let sum: f32 = 0.0
+    for x in samples { sum += x.abs() }
+    let kept = std.hot.try_with_box_mut<[f64; 3], ()>(state) { mut total =>
+        total[0] += sum.to_f64()
+        total[1] += samples.len().to_f64()
+        total[2] = info.time_ns.to_f64()
+    }
+    provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(1)) }
+    if kept is .Some(_) { 1 } else { 0 }
+}
+
+/// Sleeps through several buffers on every tenth block, and counts the gaps it is told of.
+@target(os: "linux")
+@c_fn("audio_io_test_late")
+pub fn test_late(state: u64, mut _out: [f32], info: BlockInfo) -> u32 {
+    let calls = std.hot.try_with_box_mut<[u64; 2], u64>(state) { mut seen =>
+        seen[0] += 1
+        seen[1] += info.gap.to_u64()
+        seen[0]
+    }
+    if (calls ?? 0) % 10 == 5 { provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(100)) } }
+    1
+}
+
+priv fn samples_of(bytes: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 {
+        let word: u32 = 0
+        for b in 0..4 { word = word | (bytes[i * 4 + b].to_u32() << (b.to_u32() * 8)) }
+        out.push(std.f32.from_bits(word))
+    }
+    out
+}
+
+/// Whether the stream says within a second that its callback gave up. It plays on for some blocks.
+priv fn wait_failed(stream: Stream) -> bool needs { std.sys.Clock } {
+    for _ in 0..200 {
+        std.time.sleep(std.time.millis(5))
+        if stream.events().callback_failed { return true }
+    }
+    false
+}
+
+priv fn wait_blocks(stream: Stream, blocks: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..400 {
+        if stream.callbacks() >= blocks { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+@target(os: "linux")
+test "every sample the app writes reaches the file, in order" {
+    provide { Alsa, LinuxSystem, LinuxCallbacks, AlsaTestCallbacks, std.sys.Host } {
+        provide { AlsaHost } {
+            let dir = std.r#test.TempDir.with_prefix("alsa")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("out.raw")?
+            let config = StreamConfig { device: .Some("file:FILE=$path,FORMAT=raw"), rate: .Some(44_100.0), buffer_frames: 128 }
+            let stream = AudioHost.open_output(config, AlsaTestCallbacks.count(), 0)?
+            assert stream.info.rate == 44_100.0 && stream.info.channels == 2 && stream.info.buffer_frames == 128
+            assert wait_blocks(stream, 50)
+            let events = stream.events()
+            assert !events.device_lost && !events.callback_failed
+            AudioHost.close(move stream)
+            let got = samples_of(std.sys.Fs.read(path)?)
+            assert got.len() >= 50 * 256
+            for i in 0..got.len() { assert got[i] == (i + 1).to_f32() }
+        }
+    }
+}
+
+@target(os: "linux")
+test "an ALSA callback that gives up is silenced and never called again" {
+    provide { Alsa, LinuxSystem, LinuxCallbacks, AlsaTestCallbacks, std.sys.Host } {
+        provide { AlsaHost } {
+            let dir = std.r#test.TempDir.with_prefix("alsa")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("out.raw")?
+            let stream = AudioHost.open_output(StreamConfig { device: .Some("file:FILE=$path,FORMAT=raw"), buffer_frames: 64 }, AlsaTestCallbacks.stop(), 0)?
+            assert wait_blocks(stream, 4)
+            assert wait_failed(stream)
+            assert stream.callbacks() == 4
+            AudioHost.close(move stream)
+            let got = samples_of(std.sys.Fs.read(path)?)
+            assert got.len() > 4 * 128
+            for i in 0..got.len() { assert got[i] == (if i < 3 * 128 { 0.5 } else { 0.0 }) }
+        }
+    }
+}
+
+@target(os: "linux")
+test "an input stream hands over what a file holds, with times" {
+    provide { Alsa, LinuxSystem, LinuxCallbacks, AlsaTestCallbacks, std.sys.Host } {
+        provide { AlsaHost } {
+            let dir = std.r#test.TempDir.with_prefix("alsa")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("in.raw")?
+            // One second of 0.25 on two channels, as 32-bit floats.
+            let bytes = std.bytes.Bytes.new()
+            for _ in 0..96_000 { bytes.push_u32_le(std.f32.to_bits(0.25)) }
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+            let heard = std.hot.box_new_shared<[f64; 3]>([0.0, 0.0, 0.0])
+            let device = "plug:{SLAVE={type file slave.pcm null file /dev/null infile \"$path\" format raw}}"
+            let before = std.perf.now_ns()
+            let stream = AudioHost.open_input(StreamConfig { device: .Some(device), rate: .Some(48_000.0), buffer_frames: 64 }, AlsaTestCallbacks.hear(), heard)?
+            assert wait_blocks(stream, 20)
+            AudioHost.close(move stream)
+            let total = std.hot.box_into_inner<[f64; 3]>(heard)
+            assert total[1] >= 20.0 * 128.0
+            assert total[0] == total[1] * 0.25
+            assert total[2] >= before.to_f64() - 1.0e7 && total[2] <= std.perf.now_ns().to_f64()
+        }
+    }
+}
+
+@target(os: "linux")
+test "an ALSA device that is not there is refused" {
+    provide { Alsa, LinuxSystem, LinuxCallbacks, AlsaTestCallbacks } {
+        provide { AlsaHost } {
+            let refused = match try AudioHost.open_output(StreamConfig { device: .Some("hw:CARD=nothing") }, AlsaTestCallbacks.count(), 0) {
+                .Ok(stream) => { AudioHost.close(move stream); false }
+                .Err(_) => true
+            }
+            assert refused
+        }
+    }
+}
+
+@target(os: "linux")
+test "the device list can be read and watched" {
+    provide { Alsa, LinuxSystem } {
+        for d in alsa_devices()? {
+            assert d.id != "" && d.name != "" && d.output_channels + d.input_channels > 0
+        }
+        let watch = alsa_watch()?
+        let _ = alsa_changed(watch)
+        assert !alsa_changed(watch)
+        alsa_unwatch(move watch)
+    }
+}
+
+/// Needs the kernel's `snd-dummy`, which plays to nowhere at the speed of a real card.
+@target(os: "linux")
+test "a real card plays on time, and an underrun is counted and recovered" {
+    provide { Alsa, LinuxSystem, LinuxCallbacks, AlsaTestCallbacks, std.sys.Clock.Live } {
+        provide { AlsaHost } {
+            let card: Option<str> = .None
+            for d in AudioHost.devices()? { if d.id.contains("CARD=Dummy") && d.output_channels > 0 && card is .None { card = .Some(d.id.clone()) } }
+            let .Some(card) = card else { return }
+            let config = StreamConfig { device: .Some(card), rate: .Some(48_000.0), buffer_frames: 480 }
+            let seen = std.hot.box_new_shared<[u64; 2]>([0, 0])
+            let stream = AudioHost.open_output(config, AlsaTestCallbacks.late(), seen)?
+            let started = std.perf.now_ns()
+            assert wait_blocks(stream, 40)
+            let took_ms = (std.perf.now_ns() - started) / 1_000_000
+            assert stream.overloads() >= 3
+            assert !stream.events().device_lost
+            AudioHost.close(move stream)
+            let counted = std.hot.box_into_inner<[u64; 2]>(seen)
+            assert counted[1] >= 3
+            // 40 blocks of 10 ms, less the two that are queued ahead.
+            assert took_ms >= 300
+        }
+    }
+}
+
+test "ALSA hints become devices, and plugins that are not places are left out" {
+    let card = alsa_name("hw:CARD=PCH,DEV=3", "HDA Intel PCH, HDMI 0\nDirect hardware device", "Output")
+    let .Some(card) = card else { assert false; return }
+    assert card.id == "plughw:CARD=PCH,DEV=3" && card.name == "HDA Intel PCH, HDMI 0, Direct hardware device"
+    assert card.output && !card.input
+    let .Some(pipe) = alsa_name("pipewire", "", "") else { assert false; return }
+    assert pipe.id == "pipewire" && pipe.name == "pipewire" && pipe.output && pipe.input
+    for name in ["null", "lavrate", "sysdefault:CARD=PCH", "plughw:CARD=PCH,DEV=3", ""] { assert alsa_name(name, "", "") is .None }
+    assert hardware_id("plughw:CARD=PCH,DEV=3") == "hw:CARD=PCH,DEV=3"
+    assert hardware_id("default") == "default"
+}

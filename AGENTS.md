@@ -9,6 +9,8 @@ Several agents often build this workspace on one computer at once. Keep each one
 - Run cargo through the queue: `scripts/cargo-slot.sh clippy -p studio-engine`. It lets two commands run at a time on the whole machine and gives each an equal share of the cores. Do not set your own job count or write your own load check. It does not run on Windows, where you call cargo directly.
 - While you work, check and test only the crates you changed: `test -p <crate> <filter>`. Do not run `check` before `clippy`, which does the same work and more.
 - Leave `--workspace` tests to CI, which runs them on three platforms for each push to a pull request. Run them here only for a change that CI cannot cover, and once. Report local results as partial.
+- Never start a virtual machine or a container runtime (Colima, Docker, Lima). One took 24 GB, the Mac ran out of memory and restarted. Test Linux and Windows in CI.
+- Blood's build cache grows by gigabytes. Before the first `blood` command, set `BLOOD_CACHE_DIR` to a folder on a disk with room, and `BLOOD_CACHE_MAX_GB` to limit it.
 - Do not poll with `sleep`. Start a long command in the background and wait for its completion notice.
 
 ## Keep issues in step with the code

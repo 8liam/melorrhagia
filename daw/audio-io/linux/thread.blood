@@ -1,0 +1,122 @@
+/// The code that runs on an ALSA stream's own thread.
+namespace audio_io
+
+/// Everything the thread owns. The thread takes it out of a `std.hot` box when it starts and frees
+/// it when it ends, so nothing is shared but the `StreamStatus`.
+priv linear struct AlsaStream {
+    priv pcm: u64
+    priv input: bool
+    /// One period. Never resized.
+    priv samples: Vec<f32>
+    /// Frames since the start, without the lost ones.
+    priv clock: u64
+    priv caller: Caller
+}
+
+/// How long a wait lasts before the thread looks at the stop flag.
+priv const WAIT_MS: i32 = 50
+
+priv fn drop_alsa_stream(move stream: AlsaStream) needs { AlsaThread } {
+    let AlsaStream { pcm, caller, .. } = move stream
+    let _ = AlsaThread.drop(pcm)
+    let _ = AlsaThread.close(pcm)
+    Caller.drop(move caller)
+}
+
+/// Asks for real-time priority. Whether it was granted.
+priv fn go_realtime() -> bool needs { AlsaThread } {
+    let thread = AlsaThread.current()
+    for priority in REALTIME_PRIORITIES {
+        if AlsaThread.schedule(thread, REALTIME_POLICY, SchedParam { priority }) == 0 { return true }
+    }
+    false
+}
+
+/// After an underrun, an overrun or a suspend: gets the stream going again. `false` when it cannot,
+/// and then the device is gone.
+priv fn AlsaStream.recover(mut s: AlsaStream, error: i32) -> bool needs { AlsaThread } {
+    s.caller.overload()
+    if AlsaThread.recover(s.pcm, error, 1) < 0 || (s.input && AlsaThread.start(s.pcm) < 0) {
+        s.caller.raise(DEVICE_LOST)
+        return false
+    }
+    true
+}
+
+/// Waits until a whole period fits or is there. `.Some(false)` is a wait that ran out.
+priv fn AlsaStream.ready(mut s: AlsaStream, frames: u64) -> Option<bool> needs { AlsaThread } {
+    let woke = AlsaThread.wait(s.pcm, WAIT_MS)
+    if woke < 0 { return if s.recover(woke) { .Some(false) } else { .None } }
+    let available = AlsaThread.available(s.pcm)
+    if available < 0 { return if s.recover(available.to_i32()) { .Some(false) } else { .None } }
+    .Some(available.to_u64() >= frames)
+}
+
+/// Frames between the device's converter and the next frame to write or read, as nanoseconds.
+priv fn AlsaStream.delay_ns(s: AlsaStream) -> u64 needs { AlsaThread } {
+    let frames: i64 = 0
+    if AlsaThread.delay(s.pcm, mut frames) < 0 || frames < 0 { return 0 }
+    (frames.to_f64() * 1.0e9 / s.caller.rate).to_u64()
+}
+
+/// Moves one period. `false` when the device is gone. A failed transfer is recovered and the rest
+/// of the period dropped.
+priv fn AlsaStream.transfer(mut s: AlsaStream, frames: u64) -> bool needs { AlsaThread } {
+    let done: u64 = 0
+    let wide = s.caller.channels.to_u64()
+    while done < frames {
+        let at = done * wide
+        let moved = if s.input {
+            AlsaThread.read(s.pcm, mut s.samples.items.slice_mut(at, s.samples.len()), frames - done)
+        } else {
+            AlsaThread.write(s.pcm, s.samples.view_of()[at..s.samples.len()], frames - done)
+        }
+        if moved < 0 { return s.recover(moved.to_i32()) }
+        // The period was there a moment ago, so this is a device that stopped halfway.
+        if moved == 0 { return true }
+        done += moved.to_u64()
+    }
+    true
+}
+
+priv fn AlsaStream.block(mut s: AlsaStream, frames: u64) -> bool needs { AlsaThread, AppCallback, std.Unsafe } {
+    let now = std.perf.now_ns()
+    let delay = s.delay_ns()
+    if s.input {
+        if !s.transfer(frames) { return false }
+        // What was lost is not a block. The caller hears of it with the next one.
+        if s.caller.lost { return true }
+        s.caller.run_slice(mut s.samples, s.clock.to_f64(), if delay < now { now - delay } else { 0 })
+        s.clock += frames
+        return true
+    }
+    for x in mut s.samples { x = 0.0 }
+    s.caller.run_slice(mut s.samples, s.clock.to_f64(), now + delay)
+    if s.caller.failed { for x in mut s.samples { x = 0.0 } }
+    s.clock += frames
+    s.transfer(frames)
+}
+
+priv fn AlsaStream.play(mut s: AlsaStream) needs { AlsaThread, AppCallback, std.Unsafe } {
+    if !go_realtime() { s.caller.raise(REALTIME_DENIED) }
+    let frames = s.samples.len() / s.caller.channels.to_u64()
+    if s.input && AlsaThread.start(s.pcm) < 0 { s.caller.raise(DEVICE_LOST); return }
+    while !s.caller.stopping() {
+        let .Some(ready) = s.ready(frames) else { return }
+        if ready && !s.block(frames) { return }
+    }
+}
+
+/// The body of `pthread_create`. `context` is the handle of the `AlsaStream` box.
+@target(os: "linux")
+@c_fn("audio_io_alsa_thread")
+pub fn alsa_thread(context: u64) -> u64 {
+    let .Some(stream) = std.hot.try_box_into_inner<AlsaStream>(context) else { return 0 }
+    provide { std.Unsafe } {
+        provide { AlsaThread, AppCallback } {
+            stream.play()
+            drop_alsa_stream(move stream)
+        }
+    }
+    0
+}

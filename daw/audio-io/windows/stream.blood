@@ -1,0 +1,178 @@
+/// One WASAPI stream in shared mode, on its own thread from opening to closing.
+namespace audio_io
+
+/// The COM objects of a stream, and its numbers.
+@derive(Copy)
+pub struct WinClient {
+    client: u64 = 0
+    /// `IAudioRenderClient` or `IAudioCaptureClient`.
+    port: u64 = 0
+    clock: u64 = 0
+    /// The clock's units in a second.
+    frequency: u64 = 1
+    event: u64 = 0
+    rate: u32 = 0
+    channels: u32 = 0
+    /// Frames between two wake-ups, and in the whole buffer.
+    period: u32 = 0
+    buffer: u32 = 0
+}
+
+priv fn release_client(c: WinClient) needs { WinThread, Com, std.Unsafe } {
+    com_release(c.clock)
+    com_release(c.port)
+    com_release(c.client)
+    if c.event != 0 { let _ = WinThread.close_handle(c.event) }
+}
+
+/// The usual speakers for mono and stereo. Windows places others itself.
+priv fn speakers_for(channels: u32, mix: MixFormat) -> u32 {
+    if channels == mix.channels { return mix.speakers }
+    match channels { 1 => 4, 2 => 3, _ => 0 }
+}
+
+/// Starts a client with the short periods of `IAudioClient3`, or else with the engine's own period
+/// and its converter. A client that refused once is not used again.
+priv fn start_client(device: u64, config: StreamConfig) -> WinClient needs { Com, WinThread, std.Unsafe } fails { AudioError } {
+    let (client, is_new) = new_client(device)?
+    let c = WinClient { client }
+    errdefer release_client(c)
+    let mix = mix_format(c.client)?
+    c.rate = if config.rate is .Some(rate) { rate.to_u32() } else { mix.rate }
+    c.channels = config.channels ?? mix.channels
+    let format = float_format(c.rate, c.channels, speakers_for(c.channels, mix))
+    if is_new && c.rate == mix.rate && c.channels == mix.channels {
+        c.period = fit_period(config.buffer_frames, periods(c.client, true, mix)?)
+        if Com.start_low_latency(method(c.client, CLIENT3_INITIALIZE), c.client, FLAG_EVENTS, c.period, format, 0) >= 0 { return c }
+        com_release(c.client)
+        c.client = 0
+        let (second, _) = new_client(device)?
+        c.client = second
+    }
+    c.period = ticks_to_frames(engine_ticks(c.client)?, c.rate)
+    // With events, both durations must be 0: Windows picks the smallest buffer.
+    com_check("IAudioClient.Initialize", Com.start_shared(method(c.client, CLIENT_INITIALIZE), c.client, SHARED_MODE, FLAG_EVENTS | FLAG_CONVERT, 0, 0, format, 0))?
+    c
+}
+
+priv fn engine_ticks(client: u64) -> i64 needs { Com, std.Unsafe } fails { AudioError } {
+    let normal: i64 = 0
+    let smallest: i64 = 0
+    com_check("GetDevicePeriod", Com.get_periods(method(client, CLIENT_PERIODS), client, mut normal, mut smallest))?
+    normal
+}
+
+priv fn open_client(device: u64, config: StreamConfig, direction: Direction) -> WinClient needs { Com, WinThread, std.Unsafe } fails { AudioError } {
+    let c = start_client(device, config)?
+    errdefer release_client(c)
+    com_check("GetBufferSize", Com.get_u32(method(c.client, CLIENT_BUFFER_SIZE), c.client, mut c.buffer))?
+    c.event = WinThread.create_event(.None, 0, 0, .None)
+    com_check("SetEventHandle", Com.word(method(c.client, CLIENT_EVENT), c.client, c.event))?
+    let port_id = if direction is .Input { ID_CAPTURE } else { ID_RENDER }
+    com_check("stream service", Com.service(method(c.client, CLIENT_SERVICE), c.client, port_id, mut c.port))?
+    com_check("clock service", Com.service(method(c.client, CLIENT_SERVICE), c.client, ID_CLOCK, mut c.clock))?
+    com_check("clock frequency", Com.get_u64(method(c.clock, CLOCK_FREQUENCY), c.clock, mut c.frequency))?
+    c
+}
+
+pub fn WinClient.info(c: WinClient, device: u64) -> StreamInfo needs { WinThread, Com, std.Unsafe } {
+    let ticks: i64 = 0
+    if Com.get_i64(method(c.client, CLIENT_LATENCY), c.client, mut ticks) < 0 { ticks = 0 }
+    StreamInfo { device: device_id(device), rate: c.rate.to_f64(), channels: c.channels, buffer_frames: c.period, latency_frames: ticks_to_frames(ticks, c.rate) }
+}
+
+/// When frame `frame` of the stream plays, from the device's position and the time it was read.
+priv fn play_time(position: u64, frequency: u64, read_ticks: u64, frame: u64, rate: f64) -> u64 {
+    let ahead = frame.to_f64() / rate - position.to_f64() / std.num.max(frequency, 1).to_f64()
+    (read_ticks * TICK_NS) + (std.num.max(ahead, 0.0) * 1.0e9).to_u64()
+}
+
+priv fn WinClient.frame_time(c: WinClient, frame: u64) -> u64 needs { Com, std.Unsafe } {
+    let position: u64 = 0
+    let ticks: u64 = 0
+    if Com.get_two(method(c.clock, CLOCK_POSITION), c.clock, mut position, mut ticks) < 0 { return 0 }
+    play_time(position, c.frequency, ticks, frame, c.rate.to_f64())
+}
+
+/// Fills what is free in the buffer. The answer is a COM status.
+priv fn WinClient.render(c: WinClient, mut caller: Caller, mut written: u64) -> i32 needs { Com, AppCallback, std.Unsafe } {
+    let queued: u32 = 0
+    let status = Com.get_u32(method(c.client, CLIENT_PADDING), c.client, mut queued)
+    if status < 0 { return status }
+    // Windows does not announce an underrun. An empty buffer after the start is one, unless the
+    // buffer is so short that it is empty at every wake-up.
+    if queued == 0 && written > 0 && c.buffer >= 2 * c.period { caller.overload() }
+    let frames = c.buffer - std.num.min(queued, c.buffer)
+    if frames == 0 { return 0 }
+    let data: u64 = 0
+    let taken = Com.take_buffer(method(c.port, RENDER_TAKE), c.port, frames, mut data)
+    if taken < 0 { return taken }
+    let samples = (frames * c.channels).to_u64()
+    write_silence(data, samples)
+    caller.run(data, samples, written.to_f64(), c.frame_time(written))
+    if caller.failed { write_silence(data, samples) }
+    written += frames.to_u64()
+    Com.give_buffer(method(c.port, RENDER_GIVE), c.port, frames, 0)
+}
+
+/// Hands over every packet that is ready.
+priv fn WinClient.capture(c: WinClient, mut caller: Caller, mut read: u64) -> i32 needs { Com, AppCallback, std.Unsafe } {
+    while true {
+        let data: u64 = 0
+        let frames: u32 = 0
+        let flags: u32 = 0
+        let position: u64 = 0
+        let ticks: u64 = 0
+        let status = Com.take_packet(method(c.port, CAPTURE_TAKE), c.port, mut data, mut frames, mut flags, mut position, mut ticks)
+        if status < 0 { return status }
+        // A success with no frames: `AUDCLNT_S_BUFFER_EMPTY`.
+        if frames == 0 { return 0 }
+        let samples = (frames * c.channels).to_u64()
+        // The first packet always claims to follow a loss.
+        if (flags & PACKET_LOST) != 0 && read > 0 { caller.overload() }
+        // Silent packets hold whatever was in memory.
+        if (flags & PACKET_SILENT) != 0 { write_silence(data, samples) }
+        caller.run(data, samples, read.to_f64(), ticks * TICK_NS)
+        read += frames.to_u64()
+        let given = Com.give_packet(method(c.port, CAPTURE_GIVE), c.port, frames)
+        if given < 0 { return given }
+    }
+    0
+}
+
+/// How long the thread waits for the device before it asks whether it is still there.
+priv const WIN_WAIT_MS: u32 = 200
+priv const WOKE_TO_STOP: u32 = 0
+priv const WOKE_FOR_DEVICE: u32 = 1
+
+priv fn WinClient.turn(c: WinClient, input: bool, mut caller: Caller, mut frames: u64) -> i32 needs { Com, AppCallback, std.Unsafe } {
+    if input { c.capture(mut caller, mut frames) } else { c.render(mut caller, mut frames) }
+}
+
+/// Runs until `stop` is set or the device fails, and returns the status that ended it.
+pub fn WinClient.play(c: WinClient, input: bool, stop: u64, mut caller: Caller) -> i32 needs { WinThread, Com, AppCallback, std.Unsafe } {
+    let frames: u64 = 0
+    // The first buffer is filled before the start, so that nothing begins with an underrun.
+    let status = if input { 0 } else { c.render(mut caller, mut frames) }
+    if status >= 0 { status = Com.plain(method(c.client, CLIENT_START), c.client) }
+    while status >= 0 {
+        match WinThread.wait_any(2, WinEvents { items: [stop, c.event] }, 0, WIN_WAIT_MS) {
+            WOKE_TO_STOP => break
+            WOKE_FOR_DEVICE => status = c.turn(input, mut caller, mut frames)
+            _ => {
+                let queued: u32 = 0
+                status = Com.get_u32(method(c.client, CLIENT_PADDING), c.client, mut queued)
+            }
+        }
+    }
+    let _ = Com.plain(method(c.client, CLIENT_STOP), c.client)
+    status
+}
+
+/// What to tell the app when a stream ended by itself. A device that is still active only changed
+/// its format.
+priv fn ending(device: u64, status: i32) -> u64 needs { Com, std.Unsafe } {
+    let state: u32 = 0
+    let there = Com.get_u32(method(device, DEVICE_STATE), device, mut state) >= 0 && state == DEVICE_ACTIVE
+    if there && status == DEVICE_INVALIDATED { FORMAT_CHANGED } else { DEVICE_LOST }
+}
