@@ -1,0 +1,113 @@
+/// Band-limited copies of single cycles, and how one is read.
+namespace plugin.wavetable
+
+/// Highest harmonic any table keeps: just below the frame's Nyquist bin.
+priv const TOP_HARMONIC: u64 = FRAME_SIZE / 2 - 1
+
+/// Highest harmonic kept at `level`.
+priv fn harmonics(level: u64) -> u64 { std.num.min((FRAME_SIZE / 2) >> level, TOP_HARMONIC) }
+
+/// Where each band-limited copy sits in one frame's chain.
+@derive(Copy)
+struct Mips {
+    lens: [u64; 11] = [0; 11]
+    offsets: [u64; 11] = [0; 11]
+    /// Samples in one frame's chain.
+    stride: u64 = 0
+}
+
+/// `below` samples per period of the top harmonic in the copies under `DENSE_LEVEL`, and `above` in the
+/// rest, none under `shortest` samples. 0 leaves those copies out.
+priv fn Mips.new(below: u64, above: u64, shortest: u64) -> Mips {
+    let mips = Mips {}
+    for level in 0..MIP_LEVELS {
+        let dense = level >= DENSE_LEVEL
+        let len = harmonics(level) * (if dense { above } else { below })
+        mips.lens[level] = if len == 0 {
+            0
+        } else if len > FRAME_SIZE {
+            FRAME_SIZE
+        } else {
+            std.num.max(power_of_two_from(len), if dense { shortest } else { MIN_MIP_LEN })
+        }
+        mips.offsets[level] = mips.stride
+        mips.stride += mips.lens[level]
+    }
+    mips
+}
+
+/// The first power of two that is no less than `len`.
+priv fn power_of_two_from(len: u64) -> u64 {
+    let power = 1u64
+    while power < len { power *= 2 }
+    power
+}
+
+/// The copies unwarped oscillators read.
+priv const PLAIN: Mips = Mips.new(MIP_OVERSAMPLE, MIP_OVERSAMPLE, MIN_MIP_LEN)
+/// Denser versions of the high copies, for warped oscillators.
+priv const DENSE: Mips = Mips.new(0, WARP_OVERSAMPLE, MIN_WARP_LEN)
+/// The copies of a mirrored frame.
+priv const FOLDED: Mips = Mips.new(MIP_OVERSAMPLE, WARP_OVERSAMPLE, MIN_WARP_LEN)
+
+/// The layout of an `f64`: bits below its exponent, and the exponent of 1.
+priv const MANTISSA_BITS: u32 = 52
+priv const EXPONENT_OF_ONE: u64 = 1023
+
+/// The copy whose top harmonic stays below `MAX_HARMONIC_STEP` for a phase step in cycles per sample.
+fn mip_level(step: f64) -> u64 {
+    let top = step.abs() * (FRAME_SIZE / 2).to_f64() / MAX_HARMONIC_STEP
+    if top <= 1.0 { return 0 }
+    // The next whole number from the binary logarithm up: the exponent, and one more unless `top` is a power
+    // of two.
+    let bits = top.to_bits()
+    let whole = (bits >> MANTISSA_BITS) - EXPONENT_OF_ONE
+    let level = if bits & ((1u64 << MANTISSA_BITS) - 1) == 0 { whole } else { whole + 1 }
+    std.num.min(level, MIP_LEVELS - 1)
+}
+
+/// One set of band-limited copies of every frame.
+struct Chains {
+    mips: Mips
+    data: Vec<f32>
+}
+
+/// Silent copies of `frames` frames. Allocates.
+fn Chains.new(mips: Mips, frames: u64) -> Chains {
+    Chains { mips, data: Vec.filled(frames * mips.stride, 0.0) }
+}
+
+/// Copy `level` between frame `first` and the next.
+fn Chains.cycle(chains: Chains, first: u64, mix: f32, level: u64) -> Cycle from { chains } {
+    let len = chains.mips.lens[level]
+    let start = first * chains.mips.stride + chains.mips.offsets[level]
+    let next = start + chains.mips.stride
+    let data = chains.data.view_of()
+    // The last frame has none after it and is never mixed.
+    let second = if next + len <= data.len() { next } else { start }
+    Cycle { a: data[start..start + len], b: data[second..second + len], mix }
+}
+
+/// One band-limited cycle: two neighbouring frames and their crossfade.
+@derive(Copy)
+struct Cycle {
+    a: [f32]
+    b: [f32]
+    mix: f32
+}
+
+/// The sample at `phase` (0 to 1).
+@inline(always)
+fn Cycle.read(cycle: Cycle, phase: f64) -> f64 {
+    let len = cycle.a.len()
+    let mask = len - 1
+    let position = phase * len.to_f64()
+    let whole = position.floor()
+    let index = whole.to_u64() & mask
+    let fraction = (position - whole).to_f32()
+    let next = (index + 1) & mask
+    let a = cycle.a[index] + (cycle.a[next] - cycle.a[index]) * fraction
+    if cycle.mix <= 0.0 { return a.to_f64() }
+    let b = cycle.b[index] + (cycle.b[next] - cycle.b[index]) * fraction
+    (a + (b - a) * cycle.mix).to_f64()
+}

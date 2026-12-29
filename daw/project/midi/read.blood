@@ -1,0 +1,132 @@
+/// Standard MIDI File reader. `at` is the position of the next byte.
+namespace project.midi
+
+/// Where `count` bytes start; `at` moves past them.
+priv fn take(bytes: [u8], mut at: u64, count: u64) -> u64 fails { MidiError } {
+    if count > bytes.len() - at { fail .Truncated }
+    let start = at
+    at += count
+    start
+}
+
+priv fn take_byte(bytes: [u8], mut at: u64) -> u8 fails { MidiError } { bytes[take(bytes, mut at, 1)?] }
+
+priv fn take_u16(bytes: [u8], mut at: u64) -> u16 fails { MidiError } {
+    std.bytes.load_u16_be(bytes, take(bytes, mut at, 2)?)
+}
+
+priv fn take_u32(bytes: [u8], mut at: u64) -> u32 fails { MidiError } {
+    std.bytes.load_u32_be(bytes, take(bytes, mut at, 4)?)
+}
+
+/// A variable-length quantity.
+priv fn take_vlq(bytes: [u8], mut at: u64) -> u32 fails { MidiError } {
+    let value: u32 = 0
+    for _ in 0..VLQ_MAX_BYTES {
+        let byte = take_byte(bytes, mut at)?
+        value = value << VLQ_BITS | (byte & VLQ_MASK).to_u32()
+        if byte & VLQ_MORE == 0 { return value }
+    }
+    fail .BadLength
+}
+
+/// Where the bytes after a length start and end.
+priv fn take_sized(bytes: [u8], mut at: u64) -> (u64, u64) fails { MidiError } {
+    let length = take_vlq(bytes, mut at)?.to_u64()
+    let start = take(bytes, mut at, length)?
+    (start, start + length)
+}
+
+/// Whether `text` is at `at`.
+priv fn is_text_at(bytes: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > bytes.len() { return false }
+    for i in 0..text.len() { if bytes[at + i] != text.byte(i) { return false } }
+    true
+}
+
+/// Parses a format 0 or 1 Standard MIDI File.
+pub fn parse_midi(bytes: [u8]) -> MidiFile fails { MidiError } {
+    if !is_text_at(bytes, 0, HEADER_ID) { fail .NotMidi }
+    let at = CHUNK_ID_BYTES
+    let header_length = take_u32(bytes, mut at)?
+    if header_length < HEADER_LENGTH { fail .NotMidi }
+    let format: MidiFormat = match take_u16(bytes, mut at)? {
+        0 => .Single,
+        1 => .Multi,
+        other => fail .UnsupportedFormat(other),
+    }
+    let track_count = take_u16(bytes, mut at)?.to_u64()
+    let division = take_u16(bytes, mut at)?
+    if division & SMPTE_FLAG != 0 { fail .Smpte }
+    let _ = take(bytes, mut at, (header_length - HEADER_LENGTH).to_u64())?
+    let tracks: Vec<Vec<TimedEvent>> = []
+    while tracks.len() < track_count && at < bytes.len() {
+        let id = take(bytes, mut at, CHUNK_ID_BYTES)?
+        let length = take_u32(bytes, mut at)?.to_u64()
+        let body = take(bytes, mut at, length)?
+        if is_text_at(bytes, id, TRACK_ID) {
+            tracks.push(parse_track(bytes[body..body + length])?)
+        }
+    }
+    MidiFile { format, ppq: std.num.max(division, 1), tracks }
+}
+
+priv fn parse_track(body: [u8]) -> Vec<TimedEvent> fails { MidiError } {
+    let at: u64 = 0
+    let events: Vec<TimedEvent> = []
+    let tick: u64 = 0
+    // The status that a data byte without one repeats.
+    let running: Option<u8> = .None
+    while at < body.len() {
+        tick += take_vlq(body, mut at)?.to_u64()
+        if at >= body.len() { fail .Truncated }
+        let status = if body[at] >= STATUS_BIT {
+            take_byte(body, mut at)?
+        } else {
+            running ?? fail .NoStatus
+        }
+        if status == META {
+            let kind = take_byte(body, mut at)?
+            let (start, end) = take_sized(body, mut at)?
+            running = .None
+            events.push(TimedEvent { tick, event: meta_event(kind, body[start..end]) })
+            if kind == META_END_OF_TRACK { break }
+            continue
+        }
+        let event: MidiEvent = if status == SYSEX || status == SYSEX_ESCAPE {
+            let _ = take_sized(body, mut at)?
+            running = .None
+            .Other
+        } else if status >= SYSEX {
+            .Other
+        } else {
+            running = .Some(status)
+            channel_event(status, body, mut at)?
+        }
+        events.push(TimedEvent { tick, event })
+    }
+    events
+}
+
+priv fn meta_event(kind: u8, data: [u8]) -> MidiEvent {
+    if kind == META_TEMPO && data.len() >= TEMPO_LENGTH {
+        return .Tempo(data[0].to_u32() << 16 | data[1].to_u32() << 8 | data[2].to_u32())
+    }
+    if kind == META_TIME_SIGNATURE && data.len() >= TIME_SIGNATURE_LENGTH {
+        return .TimeSignature { numerator: data[0], denominator_power: data[1] }
+    }
+    if kind == META_TRACK_NAME { return .TrackName(std.text.from_utf8_lossy(data).trim()) }
+    .Other
+}
+
+priv fn channel_event(status: u8, body: [u8], mut at: u64) -> MidiEvent fails { MidiError } {
+    let channel = status & CHANNEL_MASK
+    let kind = status & STATUS_MASK
+    let key = take_byte(body, mut at)? & DATA_MAX
+    if kind == PROGRAM_CHANGE || kind == CHANNEL_PRESSURE { return .Other }
+    let velocity = take_byte(body, mut at)? & DATA_MAX
+    if kind == NOTE_ON && velocity > 0 { return .NoteOn { channel, key, velocity } }
+    if kind == NOTE_ON || kind == NOTE_OFF { return .NoteOff { channel, key } }
+    // Aftertouch, controllers and pitch bend carry no notes.
+    .Other
+}

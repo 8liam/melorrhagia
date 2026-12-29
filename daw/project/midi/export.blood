@@ -1,0 +1,138 @@
+/// Project to MIDI: one pattern, or the whole arrangement.
+namespace project.midi
+
+/// What to export.
+@derive(Copy, Eq, Show)
+pub enum MidiScope {
+    /// One pattern from its start.
+    Pattern(core.PatternId),
+    /// The playlist: every audible pattern clip, looped over its length.
+    Song,
+}
+
+/// A note that playback starts at `start`.
+@derive(Copy)
+struct Played { start: u64, length: u64, key: u8, velocity: f32 }
+
+priv fn midi_note(start: u64, length: u64, note: Played) -> MidiNote {
+    MidiNote {
+        start: core.Tick { raw: start },
+        length: core.Tick { raw: std.num.max(length, 1) },
+        key: note.key,
+        velocity: note.velocity,
+    }
+}
+
+/// The voice rules that time a channel's notes. A layer's children play its notes, each with its own
+/// swing mix and time shift; the layer is one part, so it takes the timing of its first child.
+priv fn timing_voice(model: core.Project, channel: core.Channel) -> core.ChannelVoice {
+    for id in channel.layer_children() {
+        let .Some(child) = model.channel(id) else { continue }
+        if !(child.kind is .Layer { .. }) { return child.voice }
+    }
+    channel.voice
+}
+
+/// The notes `lane` plays in one pass of a pattern `length` long, as playback schedules it: a looped
+/// channel repeats its first steps, swing and time shift move notes later, and notes past the
+/// pattern's end stay out.
+priv fn played_notes(
+    model: core.Project,
+    channel: core.Channel,
+    lane: core.PatternLane,
+    length: core.Tick,
+) -> Vec<Played> {
+    let every = core.channel_loop(channel, length)
+    let voice = timing_voice(model, channel)
+    let played: Vec<Played> = []
+    for note in lane.notes {
+        if note.muted || note.start >= length { continue }
+        for start in core.loop_starts(note.start, every, length) {
+            played.push(Played {
+                start: core.played_start(start, model.swing, voice, length).raw,
+                length: note.length.raw,
+                key: note.key,
+                velocity: note.velocity,
+            })
+        }
+    }
+    played
+}
+
+/// Adds the notes of one pass of `pattern` to the lists of their channels.
+priv fn pattern_notes(model: core.Project, pattern: core.Pattern, mut notes: Vec<Vec<MidiNote>>) {
+    let length = pattern.length_ticks(model.time_signature)
+    for lane in pattern.lanes {
+        let index = model.channel_index(lane.channel) ?? continue
+        for note in played_notes(model, model.channels[index], lane, length) {
+            notes[index].push(midi_note(note.start, note.length, note))
+        }
+    }
+}
+
+priv fn is_track_audible(model: core.Project, id: core.PlaylistTrackId) -> bool {
+    model.playlist.tracks.any({ track => track.id == id && !track.muted })
+}
+
+/// The part of a pattern that a clip plays.
+@derive(Copy)
+struct ClipWindow { start: u64, length: u64, offset: u64 }
+
+priv fn song_notes(model: core.Project, mut notes: Vec<Vec<MidiNote>>) {
+    for clip in model.playlist.clips {
+        let .Pattern { pattern: id, offset } = clip.source else { continue }
+        if clip.muted || !is_track_audible(model, clip.track) { continue }
+        let .Some(pattern) = model.pattern(id) else { continue }
+        let window = ClipWindow { start: clip.start.raw, length: clip.length.raw, offset: offset.raw }
+        let length = pattern.length_ticks(model.time_signature)
+        for lane in pattern.lanes {
+            let index = model.channel_index(lane.channel) ?? continue
+            clip_notes(played_notes(model, model.channels[index], lane, length), length.raw, window, mut notes[index])
+        }
+    }
+}
+
+/// Adds what `window` plays of `played`, looped every `length` ticks as the scheduler loops it.
+priv fn clip_notes(played: [Played], length: u64, window: ClipWindow, mut notes: Vec<MidiNote>) {
+    let every = std.num.max(length, 1)
+    let clip_end = window.start.saturating_add(window.length)
+    let first_pass = window.offset / every
+    let last_pass = window.offset.saturating_add(window.length) / every
+    for pass in first_pass..last_pass + 1 {
+        for note in played {
+            let inner = (pass * every).saturating_add(note.start)
+            if inner < window.offset { continue }
+            let start = window.start.saturating_add(inner - window.offset)
+            if start >= clip_end { continue }
+            let end = std.num.min(start.saturating_add(note.length), clip_end)
+            notes.push(midi_note(start, end - start, note))
+        }
+    }
+}
+
+/// The notes of `scope` with the project tempo and time signature. `None` when the pattern does not
+/// exist.
+pub fn midi_song(model: core.Project, scope: MidiScope) -> Option<MidiSong> {
+    let notes = [Vec.new<MidiNote>() for _ in model.channels]
+    match scope {
+        .Pattern(id) => {
+            let .Some(pattern) = model.pattern(id) else { return .None }
+            pattern_notes(model, pattern, mut notes)
+        }
+        .Song => song_notes(model, mut notes),
+    }
+    // One part per channel with notes, in channel rack order.
+    let parts: Vec<MidiPart> = []
+    for index in 0..model.channels.len() {
+        if notes[index].is_empty() { continue }
+        let list = std.mem.replace(mut notes[index], [])
+        list.sort_by_key { note => (note.start, note.key) }
+        let name = model.channels[index].name.clone()
+        parts.push(MidiPart { name, channel: (index % CHANNELS).to_u8(), notes: list })
+    }
+    .Some(MidiSong {
+        tempos: [MidiTempo { at: core.Tick.ZERO, bpm: model.tempo }],
+        time_signature: .Some(model.time_signature),
+        parts,
+    })
+}

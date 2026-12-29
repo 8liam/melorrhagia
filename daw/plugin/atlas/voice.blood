@@ -1,0 +1,214 @@
+/// One playing region: sample position, amplitude envelope and filter state.
+namespace plugin.atlas
+
+@derive(Copy, Eq)
+enum Stage { Idle, Delay, Attack, Hold, Decay, Sustain, Release }
+
+/// Delay, attack, hold, decay, sustain, release. Attack is linear; decay and release fall exponentially.
+@derive(Copy)
+struct Envelope {
+    priv stage: Stage = .Idle
+    priv level: f64 = 0.0
+    priv frames_left: f64 = 0.0
+    priv hold: f64 = 0.0
+    priv attack_step: f64 = 0.0
+    priv decay_coef: f64 = 0.0
+    priv sustain: f64 = 0.0
+    priv release_coef: f64 = 0.0
+}
+
+priv fn stage_frames(seconds: f64, rate: f64) -> f64 { (seconds.max(MIN_STAGE_SECONDS) * rate).max(1.0) }
+
+fn Envelope.start(spec: EnvSpec, rate: f64) -> Envelope {
+    Envelope {
+        stage: .Delay,
+        frames_left: spec.delay.max(0.0) * rate,
+        hold: spec.hold.max(0.0) * rate,
+        attack_step: 1.0 / stage_frames(spec.attack, rate),
+        decay_coef: std.f64.pow(RELEASE_FLOOR, 1.0 / stage_frames(spec.decay, rate)),
+        sustain: spec.sustain.clamp(0.0, 1.0),
+        release_coef: std.f64.pow(RELEASE_FLOOR, 1.0 / stage_frames(spec.release, rate)),
+    }
+}
+
+@inline(always)
+fn Envelope.active(env: Envelope) -> bool { env.stage != .Idle }
+
+@inline(always)
+fn Envelope.released(env: Envelope) -> bool { env.stage == .Release }
+
+fn Envelope.release(mut env: Envelope) { if env.active() { env.stage = .Release } }
+
+/// The level of the next frame.
+@inline(always)
+fn Envelope.next(mut env: Envelope) -> f64 {
+    match env.stage {
+        .Idle => {}
+        .Delay => {
+            env.frames_left -= 1.0
+            if env.frames_left <= 0.0 { env.stage = .Attack }
+        }
+        .Attack => {
+            env.level += env.attack_step
+            if env.level >= 1.0 {
+                env.level = 1.0
+                env.frames_left = env.hold
+                env.stage = .Hold
+            }
+        }
+        .Hold => {
+            env.frames_left -= 1.0
+            if env.frames_left <= 0.0 { env.stage = .Decay }
+        }
+        .Decay => {
+            env.level = env.sustain + (env.level - env.sustain) * env.decay_coef
+            if env.level - env.sustain <= DECAY_DONE {
+                env.level = env.sustain
+                env.stage = .Sustain
+            }
+        }
+        .Sustain => if env.sustain <= SILENT_LEVEL { env = Envelope {} },
+        .Release => {
+            env.level *= env.release_coef
+            if env.level <= SILENT_LEVEL { env = Envelope {} }
+        }
+    }
+    env.level
+}
+
+struct Voice {
+    note: Option<plugin.NoteEvent> = .None
+    layer: u64 = 0
+    zone: u64 = 0
+    off_by: u32 = 0
+    loop_mode: LoopMode = .NoLoop
+    position: f64 = 0.0
+    /// Current and target pitch in keys, gliding from one to the other.
+    pitch: f64 = 0.0
+    target: f64 = 0.0
+    /// Only the bend is followed.
+    expression: kit.VoiceExpression = kit.VoiceExpression.new()
+    env: Envelope = Envelope {}
+    left: kit.FilterState = kit.FilterState.new()
+    right: kit.FilterState = kit.FilterState.new()
+    /// Velocity and region gain, before layer volume and pan.
+    gain: f64 = 0.0
+    age: u64 = 0
+}
+
+fn Voice.active(voice: Voice) -> bool { voice.env.active() }
+
+/// Whether the voice sounds and its key is still held.
+fn Voice.held(voice: Voice) -> bool { voice.env.active() && !voice.env.released() }
+
+/// Releases the voice, unless it is a one-shot that ignores note-off and nothing forces it.
+fn Voice.note_off(mut voice: Voice, force: bool) { if voice.loop_mode != .OneShot || force { voice.env.release() } }
+
+/// What the voices of one layer share for one render.
+@derive(Copy)
+struct Sound {
+    volume: f64
+    pan: f64
+    /// Tuning in cents.
+    tune: f64
+    /// Pitch bend in semitones.
+    bend: f64
+    filter: kit.Filter
+    /// A position in `FILTERS`.
+    kind: u64
+    /// Share of the way to the target pitch that a glide covers each frame.
+    glide: f64
+    rate: f64
+}
+
+/// Source frames per output frame at `pitch`.
+priv fn step_for(zone: Region, sound: Sound, sample: kit.Sample, pitch: f64, bend: f64) -> f64 {
+    let cents = zone.tune + sound.tune
+    sample.rate / sound.rate * kit.ratio(((pitch + bend - zone.keycenter.to_f64()) * zone.keytrack + cents) / CENTS)
+}
+
+/// Adds `voice`, which plays `region` of `patch`, to `left` and `right`.
+fn Voice.render(mut voice: Voice, patch: Patch, sound: Sound, mut left: [f32], mut right: [f32]) {
+    let zone = patch.regions[voice.zone]
+    let sample = patch.samples[zone.sample]
+    let sides = sample.view_of()
+    let volume = sound.volume * voice.gain
+    let pan = (zone.pan + sound.pan).clamp(-1.0, 1.0)
+    let (gain_left, gain_right) = (volume * (1.0 - pan).min(1.0), volume * (1.0 + pan).min(1.0))
+    let mode = kit.FilterMode.of(sound.kind.saturating_sub(1))
+    let bend = sound.bend + voice.expression.bend()
+    let step = step_for(zone, sound, sample, voice.pitch, bend)
+    let cursor = Cursor.new(zone, sample.len())
+    let (env, position, low, high) = (voice.env, voice.position, voice.left, voice.right)
+    for n in 0..left.len() {
+        if (voice.target - voice.pitch).abs() > GLIDE_DONE {
+            voice.pitch += (voice.target - voice.pitch) * sound.glide
+            step = step_for(zone, sound, sample, voice.pitch, bend)
+        } else {
+            voice.pitch = voice.target
+        }
+        let level = env.next()
+        let looping = voice.loop_mode == .Continuous || (voice.loop_mode == .Sustain && !env.released())
+        if looping && position >= cursor.loop_end { position = cursor.wrapped(position) }
+        if !env.active() || position < 0.0 || position >= cursor.last {
+            voice = Voice {}
+            return
+        }
+        let index = position.to_u64()
+        let fraction = position - index.to_f64()
+        let next = cursor.after(index, looping)
+        position += step
+        let one = between(sides.left[index], sides.left[next], fraction)
+        let two = between(sides.right[index], sides.right[next], fraction)
+        if sound.kind > 0 {
+            one = low.next(one, sound.filter, mode)
+            two = high.next(two, sound.filter, mode)
+        }
+        left[n] += (one * level * gain_left).to_f32()
+        right[n] += (two * level * gain_right).to_f32()
+    }
+    voice.env = env
+    voice.position = position
+    voice.left = low
+    voice.right = high
+}
+
+@inline(always)
+priv fn between(a: f32, b: f32, fraction: f64) -> f64 { a.to_f64() + (b.to_f64() - a.to_f64()) * fraction }
+
+/// The frames of a region.
+@derive(Copy)
+struct Cursor {
+    loop_start: f64
+    loop_end: f64
+    /// One past the last frame that may be read.
+    last: f64
+    first_of_loop: u64
+    end_of_loop: u64
+    end: u64
+}
+
+fn Cursor.new(zone: Region, length: u64) -> Cursor {
+    let end = std.num.min(zone.end, length)
+    Cursor {
+        loop_start: zone.loop_start.to_f64(),
+        loop_end: zone.loop_end.to_f64(),
+        last: end.to_f64(),
+        first_of_loop: zone.loop_start,
+        end_of_loop: zone.loop_end,
+        end,
+    }
+}
+
+/// `position`, which is past the loop, inside it.
+priv fn Cursor.wrapped(cursor: Cursor, position: f64) -> f64 {
+    let inside = cursor.loop_start + (position - cursor.loop_start).rem_euclid(cursor.loop_end - cursor.loop_start)
+    if inside >= cursor.loop_end { cursor.loop_start } else { inside }
+}
+
+/// The frame to interpolate toward from frame `index`.
+@inline(always)
+priv fn Cursor.after(cursor: Cursor, index: u64, looping: bool) -> u64 {
+    if looping && index + 1 >= cursor.end_of_loop { return cursor.first_of_loop }
+    if index + 1 < cursor.end { index + 1 } else { index }
+}
