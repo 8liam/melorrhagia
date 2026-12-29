@@ -390,6 +390,22 @@ The Fourier transform is bit equal to `realfft`. The fractions differ because Ap
 
 Rust picks any of several chord loops that cover a song equally well, so its answer changes from run to run. The goldens mark those songs (4 of 24), and the report does not compare their loop.
 
+`daw/parity.sh analysis-speed` compares release builds. Milliseconds for the fastest of at least five passes, the lower of two runs:
+
+| Work | Rust | Blood | Change |
+|---|---:|---:|---:|
+| Decode a song of 36 bars | 16.5 | 22.2 | +34 % |
+| Analyze it, from the file | 407 | 402 | -1 % |
+| Analyze it as a sample | 288 | 210 | -27 % |
+| Notes / chords / drum hits | 81 / 44.3 / 35.1 | 51 / 41.8 / 24.9 | -37 / -6 / -29 % |
+| Loudness map | 201 | 122 | -39 % |
+| Draw a picture | 73.3 | 76.3 | +4 % |
+| Encode it as PNG | 12.4 | 1.9 | -84 % |
+| Scan a folder | 246 | 144 | -42 % |
+| Scan it again, from the cache | 1.8 | 1.4 | -20 % |
+
+Decoding belongs to `media` and is 5 % of the time a song takes, so it is left as it is.
+
 The next section says how to add a processor.
 
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
