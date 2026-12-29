@@ -1,0 +1,152 @@
+/// The Rust tests of `host-au`. Those that need a unit use the ones Apple ships, on macOS.
+namespace host.au
+
+const FRAMES: u64 = 512
+const TEST_SETUP: plugin.ProcessSetup = plugin.ProcessSetup { sample_rate: 48_000, max_block_frames: 512 }
+const DELAY_ID: str = "aufx:dely:appl"
+
+/// Calls a unit makes to the host.
+priv shareable extern service Guest {
+    @indirect fn beat(fp: u64, context: u64, mut beat: f64, mut tempo: f64) -> i32
+    @indirect fn musical_time(fp: u64, context: u64, mut next: u32, mut top: f32, mut bottom: u32, mut bar: f64) -> i32
+    @indirect fn transport(
+        fp: u64, context: u64, mut playing: u8, recording: u64, changed: u64, sample: u64, cycling: u64, start: u64
+        end: u64
+    ) -> i32
+}
+
+test "ids round trip" {
+    let about = Description { kind: TYPE_EFFECT, sub_type: 0x64656C79, maker: 0x00010203 }
+    let id = format_id(about)
+    assert id == "aufx:dely:0x00010203"
+    assert parse_format_id(id) == .Some(about)
+    assert parse_format_id("aufx:dely") is .None
+    assert parse_format_id("aufx:dely:appl:more") is .None
+    assert parse_format_id("aufx:dely:0xzz") is .None
+}
+
+test "readings follow the transport" {
+    let start = Clock.new(48_000)
+    let playing = plugin.TransportInfo { playing: true, tempo: 120.0, position_beats: 5.5, beats_per_bar: 4 }
+    let now = start.after(playing)
+    assert now.tempo == 120.0 && now.playing == 1
+    // Half a beat at 120 bpm and 48 kHz is 12 000 frames.
+    assert now.frames_to_next_beat() == 12_000
+    assert now.bar_start() == 4.0
+    assert now.samples() == 5.5 * 0.5 * 48_000.0
+    assert now.beats_per_bar == 4
+    assert now.changed == 1
+    let told = Clock { changed: 0, ..now }
+    assert told.after(playing).changed == 0
+    let stopped = told.after(
+        plugin.TransportInfo { playing: false, tempo: 0.0, position_beats: 0.0, beats_per_bar: 4 }
+    )
+    assert stopped.changed == 1
+    assert stopped.tempo == DEFAULT_TEMPO
+    assert stopped.frames_to_next_beat() == 0
+}
+
+test "units read tempo through the host callbacks" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native, Guest } {
+            let wanted = parse_format_id(DELAY_ID) ?? Description { kind: 0, sub_type: 0, maker: 0 }
+            let component = find_component(wanted)
+            if component == 0 { return }
+            let pool = native.Pool.new()
+            let it = Unit.open(pool, component, 48_000) catch {
+                native.HostError { reason } => {
+                    dbg(reason)
+                    let _ = pool.free()
+                    assert false
+                }
+            }
+            assert it.set_format(48_000, true) == 0
+            let at = plugin.TransportInfo { playing: true, tempo: 97.0, position_beats: 6.0, beats_per_bar: 3 }
+            native.write(it.clock, native.read<Clock>(it.clock).after(at))
+            // The unit keeps what it was given.
+            let .Some(kept) = it.get<HostCallbacks>(HOST_CALLBACKS, SCOPE_GLOBAL, 0) else { assert false }
+            let beat: f64 = 0.0
+            let tempo: f64 = 0.0
+            let _ = Guest.beat(kept.beat, kept.context, mut beat, mut tempo)
+            assert beat == 6.0 && tempo == 97.0
+            let next: u32 = 1
+            let top: f32 = 0.0
+            let bottom: u32 = 0
+            let bar: f64 = -1.0
+            let _ = Guest.musical_time(kept.musical_time, kept.context, mut next, mut top, mut bottom, mut bar)
+            assert next == 0 && top == 3.0 && bottom == 4 && bar == 6.0
+            let playing: u8 = 0
+            let _ = Guest.transport(kept.transport2, kept.context, mut playing, 0, 0, 0, 0, 0, 0)
+            assert playing == 1
+            it.leave(move pool, false)
+        }
+    }
+}
+
+/// Renders 40 blocks of a short pulse and answers the energy of the left channel.
+priv fn pulse_energy(mut p: Processor, first: [plugin.Event]) -> f64 needs { Native, std.Unsafe } {
+    let input = [if i < 64 { 0.5f32 } else { 0.0 } for i in 0..FRAMES]
+    let left: Vec<f32> = Vec.filled(FRAMES, 0.0)
+    let right: Vec<f32> = Vec.filled(FRAMES, 0.0)
+    let energy: f64 = 0.0
+    for block in 0..40 {
+        let before = std.perf.heap_allocs()
+        p.process(
+            plugin.Block {
+                frames: FRAMES, input: plugin.Stereo { left: input, right: input }
+                events: if block == 0 { first } else { [] }, transport: plugin.TransportInfo {}
+            }, mut left, mut right
+        )
+        assert std.perf.heap_allocs() == before
+        for sample in left { energy += sample.to_f64() * sample.to_f64() }
+    }
+    energy
+}
+
+test "Apple units render" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native } {
+            let known = list_plugins()
+            for name in ["AUDelay", "DLSMusicDevice"] {
+                let .Some(at) = known.find_index({ about => about.name == name }) else { assert false }
+                assert known[at].vendor == "Apple" && !known[at].version.is_empty()
+                let (p, c) = create(known[at], plugin.ProcessorState {}, TEST_SETUP)?
+                let note = plugin.Event { offset: 0, kind: .NoteOn(plugin.NoteEvent { key: 60, velocity: 0.8 }) }
+                assert pulse_energy(mut p, [note]) > 0.0
+                assert c.save_blob() is .Some(_)
+                p.reset()
+                p.close()
+                c.close()
+            }
+        }
+    }
+}
+
+test "Audio Unit state survives save and restore" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native } {
+            let known = list_plugins()
+            let .Some(at) = known.find_index({ about => about.format_id == DELAY_ID }) else { assert false }
+            let (plain, plain_control) = create(known[at], plugin.ProcessorState {}, TEST_SETUP)?
+            let default_energy = pulse_energy(mut plain, [])
+            plain.close()
+            plain_control.close()
+            let (edited, control) = create(known[at], plugin.ProcessorState {}, TEST_SETUP)?
+            // Parameter 0 is the wet/dry mix in percent, 50 by default.
+            edited.set_param(plugin.ParamId { raw: 0 }, 10.0)
+            let blob = control.save_blob() ?? plugin.StateBlob {}
+            let edited_energy = pulse_energy(mut edited, [])
+            edited.close()
+            control.close()
+            let (restored, last) = create(known[at], plugin.ProcessorState { blob }, TEST_SETUP)?
+            let restored_energy = pulse_energy(mut restored, [])
+            restored.close()
+            last.close()
+            assert (restored_energy - edited_energy).abs() < 1.0e-6
+            assert (restored_energy - default_energy).abs() > 1.0e-3
+        }
+    }
+}

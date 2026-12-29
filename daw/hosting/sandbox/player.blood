@@ -1,0 +1,102 @@
+/// The audio thread of a helper: renders the blocks the app asks for.
+namespace hosting
+
+/// What the thread works with, in memory the main thread frees after it ended.
+@derive(Copy)
+priv struct PlayPlace {
+    blocks: Blocks
+    setup: plugin.ProcessSetup
+    /// The `std.hot` handle of the processor.
+    processor: u64
+    /// Address of a flag: the app is done.
+    stop: u64
+    /// Address of a flag: the processor is back at its handle.
+    done: u64
+}
+
+/// The running thread.
+linear struct Player { priv pool: native.Pool, priv thread: native.Thread, priv place: PlayPlace }
+
+fn Player.start(move processor: Processor, blocks: Blocks, setup: plugin.ProcessSetup) -> Player
+needs { Native, std.Unsafe } fails { native.HostError } {
+    let handle = match move std.hot.try_box_new_shared(move processor) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            back.close()
+            fail native.HostError { reason: "no room for the plugin" }
+        }
+    }
+    let pool = native.Pool.new()
+    let place = PlayPlace { blocks, setup, processor: handle, stop: pool.zeroed(4), done: pool.zeroed(4) }
+    match (try native.Thread.start(Entries.play(), pool.place(place))) {
+        .Ok(thread) => Player { pool: move pool, thread: move thread, place }
+        .Err(error) => {
+            let _ = pool.free()
+            if std.hot.try_box_into_inner<Processor>(handle) is .Some(back) { back.close() }
+            fail error
+        }
+    }
+}
+
+@c_fn("hosting_play")
+priv fn on_play(context: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Native } {
+            let place = native.read<PlayPlace>(context)
+            if move std.hot.try_box_take<Processor>(place.processor) is .Some(processor) {
+                play(mut processor, place)
+                let refused = std.hot.try_box_put(place.processor, move processor)
+                if move refused is .Some(back) { back.close() }
+            }
+            native.store(place.done, 1)
+        }
+    }
+    0
+}
+
+/// Renders blocks until the app is done. Allocates nothing after the first one is asked for.
+priv fn play(mut processor: Processor, place: PlayPlace) needs { Native, std.Unsafe } {
+    let blocks = place.blocks
+    let rendering = Rendering.new(place.setup.max_block_frames)
+    // The shortest block so far: a longer period would let the system delay this thread past the
+    // deadline of a short one.
+    let period = period_of(place.setup.max_block_frames, place.setup)
+    let _ = native.request_realtime(period)
+    let number: u32 = 1
+    while blocks.wait_for_request(number, { => native.load(place.stop) != 0 }) {
+        // `finish` raises the signal without a block.
+        if native.load(place.stop) != 0 { return }
+        blocks.render(number, mut rendering, { reset, block, mut left, mut right =>
+            let wanted = period_of(block.frames, place.setup)
+            if wanted < period {
+                period = wanted
+                let _ = native.request_realtime(period)
+            }
+            if reset { processor.reset() }
+            processor.process(block, mut left, mut right)
+            blocks.set_latency(processor.latency())
+        })
+        number = number.wrapping_add(1)
+    }
+}
+
+priv fn period_of(frames: u64, setup: plugin.ProcessSetup) -> u64 {
+    std.num.max(play_time(frames, setup.sample_rate), MIN_PERIOD_NS)
+}
+
+/// Ends the thread and closes the processor. A block that takes longer than `EXIT_NS` to end takes the
+/// process with it.
+fn Player.finish(move p: Player) needs { Native, std.Unsafe } {
+    let Player { pool, thread, place } = move p
+    native.store(place.stop, 1)
+    // Wakes the thread.
+    place.blocks.request.raise()
+    let started = std.perf.now_ns()
+    while native.load(place.done) == 0 {
+        if std.perf.now_ns() - started > EXIT_NS { native.exit_now(0) }
+        native.sleep_ns(EXIT_POLL_NS)
+    }
+    thread.join()
+    if move std.hot.try_box_into_inner<Processor>(place.processor) is .Some(back) { back.close() }
+    let _ = pool.free()
+}

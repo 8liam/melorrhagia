@@ -1,0 +1,69 @@
+/// Starting a helper for one plugin.
+namespace hosting
+
+/// Names shared memory that no other plugin of this process uses. macOS allows 31 bytes.
+priv fn memory_name() -> str needs { native.System } {
+    "/fdaw-${native.process_id()}-${std.sync.next_unique_id()}"
+}
+
+/// Starts the helper and loads the plugin in it.
+fn launch(helper: Helper, about: host.PluginDescriptor, state: plugin.ProcessorState, setup: plugin.ProcessSetup)
+    -> (SandboxProcessor, SandboxController)
+needs { native.System, std.sys.Process, std.Unsafe }
+fails { plugin.PluginError } {
+    let name = memory_name()
+    let memory = BlockMemory.create(name, setup.max_block_frames) catch {
+        native.HostError { reason } => fail not_started(about, reason)
+    }
+    // Both sides have mapped it by the time this ends, or never will.
+    defer native.unlink(name)
+    let link = Link.start(helper) catch {
+        error => {
+            memory.close()
+            fail not_started(about, "$error")
+        }
+    }
+    let create = Create {
+        about: about.clone(), params: state.params.clone(), sample_rate: setup.sample_rate
+        max_block_frames: setup.max_block_frames, memory: name.clone()
+    }
+    let _ = link.send(.Create(create), state.blob.bytes)
+    match (try wait_for_plugin(mut link, about)) {
+        .Ok(facts) => {
+            let pool = native.Pool.new()
+            let BlockMemory { memory: shared, blocks } = move memory
+            let line = Line { dead: pool.zeroed(4), pid: link.pid(), blocks, memory: shared.into_map() }
+            let processor = SandboxProcessor.new(pool.share(), line, setup, facts.sidechain_input, facts.tail)
+            (processor, SandboxController.new(move pool, line, move link, facts.params, facts.has_editor))
+        }
+        .Err(error) => {
+            link.close()
+            memory.close()
+            fail error
+        }
+    }
+}
+
+/// What the helper says about the plugin it loaded.
+priv struct Facts { params: Vec<plugin.ParamDescriptor>, sidechain_input: bool, has_editor: bool, tail: u32 }
+
+priv fn wait_for_plugin(mut link: Link, about: host.PluginDescriptor) -> Facts
+needs { native.System, std.sys.Process } fails { plugin.PluginError } {
+    let id = about.processor_id()
+    match link.next(CREATE_NS) {
+        .Some(Incoming { message: .Created { params, sidechain_input, has_editor, tail }, .. }) => Facts {
+            params: params.clone(), sidechain_input, has_editor, tail
+        }
+        .Some(Incoming { message: .BadState { reason }, .. }) => fail .InvalidState { id, reason: reason.clone() }
+        .Some(Incoming { message: .Failed { reason }, .. }) => fail .CreateFailed { id, reason: reason.clone() }
+        _ => {
+            if !link.ended() { link.stop(HUNG) }
+            link.wait_for_end()
+            fail .CreateFailed { id, reason: link.reason() }
+        }
+    }
+}
+
+priv fn not_started(about: host.PluginDescriptor, reason: str) -> plugin.PluginError {
+    .CreateFailed { id: about.processor_id(), reason: "the sandbox did not start: $reason" }
+}

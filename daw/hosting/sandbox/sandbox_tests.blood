@@ -1,0 +1,290 @@
+/// A sandboxed plugin plays, saves, crashes and comes back, in a real helper process.
+///
+/// The test program is its own helper: it starts itself with the arguments it got, and the copy finds
+/// `HELPER_VARIABLE` and serves instead of testing. The plugin is the one of `fixtures/clap-tone`.
+///
+/// `reload restores a crashed plugin and the project survives` of the Rust tests needs the project host
+/// of `crates/project`, which is not ported. `a new helper goes on with the last state` stands for it.
+namespace hosting
+
+const TEST_BLOCK: u64 = 64
+const TEST_SETUP: plugin.ProcessSetup = plugin.ProcessSetup { sample_rate: 48_000, max_block_frames: 256 }
+/// Longer than any wait in the sandbox except a hang.
+const SOON_NS: u64 = 20_000_000_000
+const BUILT_IN: str = "/built/in.clap"
+/// Set in the copy of the test program that is the helper.
+const HELPER_VARIABLE: std.ffi.CStr = c"HOSTING_TEST_HELPER"
+const GAIN: plugin.ParamId = plugin.ParamId { raw: 0 }
+
+layer Testing = { Native, clap_tone.Lib }
+
+priv fn about() -> host.PluginDescriptor {
+    host.PluginDescriptor {
+        format: .Clap, format_id: "net.melorrhagia.clap-tone", name: "Blood Tone", vendor: "Melorrhagia"
+        version: "0.1.0", kind: .Instrument, category: "Synthesizer", path: BUILT_IN
+    }
+}
+
+/// The helper for a test. In the copy that is the helper this serves the app and ends the process.
+priv fn helper_or_serve() -> Helper needs { Testing, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
+    if clap_tone.has_variable(HELPER_VARIABLE) {
+        let modules = host.Modules.new()
+        let fixture = host.ModuleEntry { factory: clap_tone.factory() }
+        let _ = modules.keep(BUILT_IN, native.Library.from_raw(0), fixture)
+        let served = try host_one(mut modules)
+        modules.close()
+        native.exit_now(if served is .Ok(_) { 0 } else { HELPER_FAILED.to_i32() })
+    }
+    clap_tone.set_variable(HELPER_VARIABLE)
+    Helper { program: native.executable_path(), args: std.os.args() }
+}
+
+/// One block of 0.25 through the processor. Answers the last left sample.
+priv fn one_block(mut p: Processor, events: [plugin.Event]) -> f32 needs { Native, std.Unsafe } {
+    let input: [f32; 64] = [0.25; 64]
+    let left: [f32; 64] = [9.0; 64]
+    let right: [f32; 64] = [9.0; 64]
+    let before = std.perf.heap_allocs()
+    p.process(
+        plugin.Block {
+            frames: TEST_BLOCK, input: plugin.Stereo { left: input, right: input }, events
+            transport: plugin.TransportInfo {}
+        }, mut left, mut right
+    )
+    assert std.perf.heap_allocs() == before
+    assert left == right
+    left[TEST_BLOCK - 1]
+}
+
+priv fn set(id: u32, value: f64) -> plugin.Event {
+    plugin.Event { offset: 0, kind: .Param { id: plugin.ParamId { raw: id }, value } }
+}
+
+priv fn command(value: f64) -> plugin.Event { set(tone.PARAM_COMMAND, value) }
+
+priv fn is_crashed(c: Controller) -> bool needs { Native, std.Unsafe } { c.sandbox() is .Crashed { .. } }
+
+/// Waits until the controller knows that the helper is gone and how it ended.
+priv fn crash_reason(mut c: Controller) -> str needs { Native, std.sys.Process, std.Unsafe } {
+    let started = std.perf.now_ns()
+    loop {
+        c.idle()
+        if c.sandbox() is .Crashed { reason } && reason != ENDED { return reason.clone() }
+        assert std.perf.now_ns() - started < SOON_NS
+        native.sleep_ns(5_000_000)
+    }
+}
+
+/// The state chunk of the fixture for a gain.
+priv fn chunk_of(gain: f64) -> plugin.StateBlob {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(gain.to_bits())
+    bytes.push_u64_le(0)
+    plugin.StateBlob { bytes: bytes.into_vec() }
+}
+
+/// Shared runners stall for longer than a block, so only the tests of deadlines render in real time.
+priv fn create_offline(helper: Helper, state: plugin.ProcessorState) -> (Processor, Controller)
+needs { Native, std.sys.Process, std.Unsafe } fails { plugin.PluginError } {
+    let (p, c) = create_sandboxed(helper, about(), state, TEST_SETUP)?
+    p.set_offline()
+    (p, c)
+}
+
+test "plays notes and parameters without latency" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let state = plugin.ProcessorState {}
+            let _ = state.set_param(GAIN, .Some(2.0))
+            let (p, c) = create_offline(helper, state)?
+            assert c.sandbox() == .Running && p.realtime_safe() && p.sidechain_input()
+            // Only the plugin's own.
+            assert p.latency() == tone.LATENCY && p.tail() == tone.TAIL
+            assert one_block(mut p, []) == 0.5
+            let note = plugin.NoteEvent { key: 69, velocity: 0.5 }
+            let on = plugin.Event { offset: 63, kind: .NoteOn(note) }
+            assert one_block(mut p, [on, set(tone.PARAM_GAIN, 0.0)]) == 0.0
+            p.set_param(GAIN, 1.0)
+            assert one_block(mut p, []) != 0.25
+            assert one_block(mut p, [plugin.Event { offset: 0, kind: .NoteOff(note) }]) == 0.25
+            for _ in 0..1000 { assert one_block(mut p, []) == 0.25 }
+            // Printing does not break the channels.
+            assert one_block(mut p, [command(tone.COMMAND_PRINT)]) == 0.25
+            assert c.format_value(GAIN, 0.5) == "50 %"
+            c.close()
+            assert one_block(mut p, []) == 0.0
+            p.close()
+        }
+    }
+}
+
+test "state, texts and own changes cross the channel" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let (p, c) = create_offline(helper, plugin.ProcessorState { blob: chunk_of(1.5) })?
+            assert c.params().len() == 3
+            assert c.save_blob() == .Some(chunk_of(1.5))
+            assert c.format_value(GAIN, 1.5) == "150 %"
+            // A value the interface asks for twice.
+            assert c.format_value(GAIN, 1.5) == "150 %"
+            let _ = one_block(mut p, [command(tone.COMMAND_TURN)])
+            let changes: Vec<host.ParamChange> = []
+            let started = std.perf.now_ns()
+            while changes.len() < 3 {
+                c.idle()
+                c.drain_param_changes(mut changes)
+                assert std.perf.now_ns() - started < SOON_NS
+            }
+            assert changes == [.Begin { id: GAIN }, .Value { id: GAIN, value: tone.TURNED_GAIN }, .End { id: GAIN }]
+            c.close()
+            p.close()
+        }
+    }
+}
+
+test "a crash plays silence and keeps the last state" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            for how in [tone.COMMAND_CRASH, tone.COMMAND_TRAP] {
+                let (p, c) = create_offline(helper, plugin.ProcessorState {})?
+                assert one_block(mut p, [set(tone.PARAM_GAIN, 2.0)]) == 0.5
+                assert c.save_blob() == .Some(chunk_of(2.0))
+                assert one_block(mut p, [command(how)]) == 0.0
+                let reason = crash_reason(mut c)
+                assert reason.contains("signal") || reason.contains("exit")
+                assert one_block(mut p, []) == 0.0
+                assert c.save_blob() == .Some(chunk_of(2.0))
+                // The descriptor's own text.
+                assert c.format_value(GAIN, 1.0) == "1.00"
+                assert !c.has_editor()
+                c.close()
+                p.close()
+            }
+        }
+    }
+}
+
+test "a changed state arrives without a save" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let (p, c) = create_offline(helper, plugin.ProcessorState {})?
+            assert one_block(mut p, [set(tone.PARAM_GAIN, 2.0)]) == 0.5
+            c.host_param_changed(GAIN, 2.0)
+            // Long enough for the helper to send it on its own.
+            native.sleep_ns(STATE_NS + native.NANOS)
+            assert one_block(mut p, [command(tone.COMMAND_CRASH)]) == 0.0
+            let _ = crash_reason(mut c)
+            assert c.save_blob() == .Some(chunk_of(2.0))
+            c.close()
+            p.close()
+        }
+    }
+}
+
+test "a hang never holds the audio thread and ends as a crash" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let (p, c) = create_sandboxed(helper, about(), plugin.ProcessorState {}, TEST_SETUP)?
+            assert one_block(mut p, [command(tone.COMMAND_HANG)]) == 0.0
+            let started = std.perf.now_ns()
+            for _ in 0..1000 { assert one_block(mut p, []) == 0.0 }
+            // Only the first late block waits.
+            assert std.perf.now_ns() - started < native.NANOS / 2
+            assert crash_reason(mut c) == HUNG
+            c.close()
+            p.close()
+        }
+    }
+}
+
+test "a late block is silent at the deadline and the plugin comes back" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let (p, c) = create_sandboxed(helper, about(), plugin.ProcessorState {}, TEST_SETUP)?
+            let started = std.perf.now_ns()
+            p.set_deadline(started + 5_000_000)
+            assert one_block(mut p, [command(tone.COMMAND_SLOW)]) == 0.0
+            assert p.missed_deadline()
+            assert std.perf.now_ns() - started < tone.SLOW_NS / 2
+            p.set_param(plugin.ParamId { raw: tone.PARAM_COMMAND }, 0.0)
+            loop {
+                p.set_deadline(std.perf.now_ns() + tone.SLOW_NS)
+                if one_block(mut p, []) == 0.25 { break }
+                assert std.perf.now_ns() - started < SOON_NS
+                native.sleep_ns(5_000_000)
+            }
+            assert !p.missed_deadline() && c.sandbox() == .Running
+            c.close()
+            p.close()
+        }
+    }
+}
+
+/// What making a plugin that must fail says.
+priv fn error_of(helper: Helper, state: plugin.ProcessorState) -> str needs { Native, std.sys.Process, std.Unsafe } {
+    match move (try create_sandboxed(helper, about(), state, TEST_SETUP)) {
+        .Ok(pair) => {
+            let (p, c) = move pair
+            c.close()
+            p.close()
+            ""
+        }
+        .Err(error) => "$error"
+    }
+}
+
+test "a plugin that crashes while loading is an error" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let error = error_of(helper, plugin.ProcessorState { blob: chunk_of(tone.CRASHING_GAIN) })
+            assert error.contains("could not be created: the plugin process ended (")
+        }
+    }
+}
+
+test "a plugin that rejects its state says so" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let error = error_of(helper, plugin.ProcessorState { blob: plugin.StateBlob { bytes: [1, 2] } })
+            assert error.contains("rejected its saved state")
+        }
+    }
+}
+
+test "a missing helper is an error" {
+    provide { std.Unsafe } {
+        provide { Native, std.sys.SystemProcess } {
+            let error = error_of(Helper { program: "/nonexistent/helper" }, plugin.ProcessorState {})
+            assert error.contains("the sandbox did not start")
+        }
+    }
+}
+
+test "a new helper goes on with the last state" {
+    provide { std.Unsafe } {
+        provide { Testing, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let (p, c) = create_offline(helper, plugin.ProcessorState {})?
+            assert one_block(mut p, [set(tone.PARAM_GAIN, 2.0)]) == 0.5
+            let saved = c.save_blob()
+            assert one_block(mut p, [command(tone.COMMAND_CRASH)]) == 0.0
+            let _ = crash_reason(mut c)
+            assert c.save_blob() == saved
+            c.close()
+            p.close()
+            let (again, control) = create_offline(helper, plugin.ProcessorState { blob: saved ?? chunk_of(0.0) })?
+            assert control.sandbox() == .Running
+            assert one_block(mut again, []) == 0.5
+            control.close()
+            again.close()
+        }
+    }
+}

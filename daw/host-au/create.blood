@@ -1,0 +1,64 @@
+/// Making a running Audio Unit from its id and saved state.
+namespace host.au
+
+/// Opens the unit, restores `state`, starts it for `setup` and splits it into a processor and a
+/// controller. Call it on the main thread.
+pub fn create(about: host.PluginDescriptor, state: plugin.ProcessorState, setup: plugin.ProcessSetup)
+    -> (Processor, Controller) needs { Native, std.Unsafe } fails { plugin.PluginError } {
+    let id = about.processor_id()
+    if !(std.os.target() is .MacOs) { fail .CreateFailed { id, reason: "Audio Units run on macOS only" } }
+    let .Some(wanted) = parse_format_id(about.format_id) else {
+        fail .CreateFailed { id, reason: "the Audio Unit id is not valid" }
+    }
+    let component = find_component(wanted)
+    if component == 0 { fail .CreateFailed { id, reason: "the Audio Unit is not installed" } }
+    let pool = native.Pool.new()
+    let it = Unit.open(pool, component, setup.sample_rate) catch {
+        native.HostError { reason } => {
+            let _ = pool.free()
+            fail .CreateFailed { id, reason }
+        }
+    }
+    let effect = wanted.kind != TYPE_INSTRUMENT
+    let input = it.start(pool, setup, effect) catch {
+        native.HostError { reason } => {
+            it.leave(move pool, false)
+            fail .CreateFailed { id, reason }
+        }
+    }
+    if !state.blob.is_empty() {
+        let status = it.load(state.blob.bytes)
+        if status != 0 {
+            it.leave(move pool, true)
+            fail .InvalidState { id, reason: "the Audio Unit rejected its state ($status)" }
+        }
+    }
+    let params = it.descriptors()
+    for saved in state.params {
+        if shows(params, saved.id) { it.set_parameter(saved.id.raw, saved.value, 0) }
+    }
+    let processor = Processor.new(pool.share(), it, input, wanted.kind != TYPE_EFFECT, setup)
+    (processor, Controller.new(move pool, it, move params))
+}
+
+priv fn shows(params: [plugin.ParamDescriptor], id: plugin.ParamId) -> bool { params.any { param => param.id == id } }
+
+/// Sets the formats and starts the unit. Answers the address of its `RenderInput`, 0 for an instrument.
+priv fn Unit.start(it: Unit, pool: native.Pool, setup: plugin.ProcessSetup, effect: bool) -> u64
+needs { Native, std.Unsafe } fails { native.HostError } {
+    check(it.set_format(setup.sample_rate, effect), "stereo float is not supported")?
+    let max_frames = std.num.min(setup.max_block_frames, std.i32.MAX.to_u64())
+    check(it.set(MAX_FRAMES, SCOPE_GLOBAL, 0, max_frames.to_u32()), "block size rejected")?
+    let input: u64 = 0
+    if effect {
+        let bytes = std.num.max(max_frames, 1) * 4
+        input = pool.place(RenderInput { channels: [pool.zeroed(bytes), pool.zeroed(bytes)], frames: 0 })
+        check(it.set_input(input), "no audio input")?
+    }
+    check(Toolbox.initialize(it.raw), "initialize failed")?
+    input
+}
+
+priv fn check(status: i32, what: str) fails { native.HostError } {
+    if status != 0 { fail native.HostError { reason: "$what ($status)" } }
+}

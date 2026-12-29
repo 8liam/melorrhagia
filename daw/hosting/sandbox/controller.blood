@@ -1,0 +1,158 @@
+/// The interface half in the app: parameters, value texts, state and the editor of a sandboxed plugin.
+namespace hosting
+
+/// Whether a plugin runs in a helper, and how that ended.
+@derive(Eq, Show)
+pub enum SandboxStatus {
+    /// It runs in this process.
+    None,
+    Running,
+    Crashed { reason: str },
+}
+
+/// A value whose text is known, by its bits.
+@derive(Copy, Eq, Hash)
+priv struct TextKey { id: plugin.ParamId, bits: u64 }
+
+linear struct SandboxController {
+    priv pool: native.Pool
+    priv line: Line
+    priv link: Link
+    priv params: Vec<plugin.ParamDescriptor>
+    priv has_editor: bool
+    priv texts: Map<TextKey, str>
+    /// No asking for a text before this.
+    priv retry_at: u64
+    /// Blocks rendered when last seen to move, and when that was.
+    priv rendered: u32
+    priv moved_at: u64
+}
+
+fn SandboxController.new(
+    move pool: native.Pool, line: Line, move link: Link, move params: Vec<plugin.ParamDescriptor>, has_editor: bool
+) -> SandboxController {
+    SandboxController {
+        pool: move pool, line, link: move link, params: move params, has_editor, texts: Map.new(), retry_at: 0
+        rendered: 0, moved_at: std.perf.now_ns()
+    }
+}
+
+fn SandboxController.params(c: SandboxController) -> [plugin.ParamDescriptor] from { c } { c.params.view_of() }
+
+/// Text for a value. The plugin writes it when it answers in time, and its descriptor otherwise.
+fn SandboxController.format_value(mut c: SandboxController, id: plugin.ParamId, value: f64) -> str
+needs { native.System, std.sys.Process, std.Unsafe } {
+    if value.is_finite() && c.ask_text(id, value) is .Some(text) { return text }
+    match c.params.find_index({ param => param.id == id }) {
+        .Some(at) => c.params[at].format(value)
+        .None => "$value"
+    }
+}
+
+priv fn SandboxController.ask_text(mut c: SandboxController, id: plugin.ParamId, value: f64) -> Option<str>
+needs { native.System, std.sys.Process, std.Unsafe } {
+    let key = TextKey { id, bits: value.to_bits() }
+    if c.texts.get_cloned(key) is .Some(text) { return .Some(text) }
+    let now = std.perf.now_ns()
+    if c.is_dead() || now < c.retry_at { return .None }
+    let call = c.link.next_call()
+    let _ = c.link.send(.FormatValue { call, id, value }, [])
+    let answer: Option<str> = match c.link.answer(call, TEXT_NS) {
+        .Some(Incoming { message: .Text { text, .. }, .. }) => .Some(text.clone())
+        _ => .None
+    }
+    if answer is .Some(text) {
+        if c.texts.len() >= TEXT_CACHE { c.texts.clear() }
+        c.texts.insert(key, text.clone())
+    } else {
+        c.retry_at = now + TEXT_RETRY_NS
+    }
+    answer
+}
+
+/// The plugin's state, or the last one it sent when it does not answer.
+fn SandboxController.save_blob(mut c: SandboxController) -> Option<plugin.StateBlob>
+needs { native.System, std.sys.Process, std.Unsafe } {
+    c.link.pump()
+    if !c.is_dead() {
+        let call = c.link.next_call()
+        let _ = c.link.send(.SaveState { call }, [])
+        if c.link.answer(call, CALL_NS) is .Some(Incoming { message: .State { saved: true, .. }, chunk }) {
+            c.link.state = .Some(chunk.clone())
+        }
+    }
+    if c.link.state is .Some(bytes) { .Some(plugin.StateBlob { bytes: bytes.clone() }) } else { .None }
+}
+
+/// Reads what the helper sent and looks whether it still lives.
+fn SandboxController.idle(mut c: SandboxController) needs { native.System, std.sys.Process, std.Unsafe } {
+    c.link.pump()
+    if c.is_dead() {
+        c.link.editor_open = false
+        return
+    }
+    c.check_progress()
+}
+
+/// Ends a helper that holds a block for too long.
+priv fn SandboxController.check_progress(mut c: SandboxController)
+needs { native.System, std.sys.Process, std.Unsafe } {
+    let (rendered, now) = (c.line.blocks.reply.count(), std.perf.now_ns())
+    if c.line.blocks.behind() == 0 || rendered != c.rendered {
+        c.rendered = rendered
+        c.moved_at = now
+    } else if now - c.moved_at > HANG_NS {
+        c.link.stop(HUNG)
+        c.line.kill()
+    }
+}
+
+/// Whether the helper is gone. Tells the audio thread too.
+priv fn SandboxController.is_dead(c: SandboxController) -> bool needs { native.System, std.Unsafe } {
+    if c.link.ended() { c.line.kill() }
+    c.line.is_dead()
+}
+
+/// Moves parameter changes the plugin made itself into `out`, oldest first.
+fn SandboxController.drain_param_changes(mut c: SandboxController, mut out: Vec<host.ParamChange>) {
+    out.append_copy(c.link.changes)
+    c.link.changes.clear()
+}
+
+fn SandboxController.host_param_changed(mut c: SandboxController, id: plugin.ParamId, value: f64)
+needs { native.System, std.sys.Process } {
+    if value.is_finite() { let _ = c.link.send(.ParamChanged { id, value }, []) }
+}
+
+fn SandboxController.has_editor(c: SandboxController) -> bool { c.has_editor && !c.link.ended() }
+fn SandboxController.editor_open(c: SandboxController) -> bool { c.link.editor_open }
+
+fn SandboxController.open_editor(mut c: SandboxController, title: str)
+needs { native.System, std.sys.Process, std.Unsafe } fails { plugin.PluginError } {
+    if !c.has_editor { fail .NoEditor }
+    if c.is_dead() { fail .Editor(c.link.reason()) }
+    let call = c.link.next_call()
+    let _ = c.link.send(.OpenEditor { call, title: title.clone() }, [])
+    match c.link.answer(call, CALL_NS) {
+        .Some(Incoming { message: .Editor { error: .Some(reason), .. }, .. }) => fail .Editor(reason.clone())
+        .Some(Incoming { message: .Editor { .. }, .. }) => { c.link.editor_open = true }
+        _ => fail .Editor(HUNG)
+    }
+}
+
+fn SandboxController.close_editor(mut c: SandboxController) needs { native.System, std.sys.Process } {
+    let _ = c.link.send(.CloseEditor, [])
+    c.link.editor_open = false
+}
+
+fn SandboxController.status(c: SandboxController) -> SandboxStatus needs { native.System, std.Unsafe } {
+    if c.is_dead() { .Crashed { reason: c.link.reason() } } else { .Running }
+}
+
+/// Ends the helper. The processor may outlive this and plays silence.
+fn SandboxController.close(move c: SandboxController) needs { native.System, std.sys.Process, std.Unsafe } {
+    let SandboxController { pool, line, link, .. } = move c
+    line.kill()
+    link.close()
+    line.leave(move pool)
+}

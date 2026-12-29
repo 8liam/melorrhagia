@@ -1,0 +1,123 @@
+/// Memory two processes share.
+namespace native
+
+pub shareable extern service SharedMemory {
+    /// Variadic in C. Apple silicon passes variadic arguments on the stack, so `...` matters.
+    priv fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "shm_open"
+    priv fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+    priv fn ftruncate(fd: i32, bytes: i64) -> i32 = "ftruncate"
+    priv fn mmap(at: u64, bytes: std.ffi.CSize, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    priv fn munmap(at: u64, bytes: std.ffi.CSize) -> i32 = "munmap"
+    priv fn mlock(at: u64, bytes: std.ffi.CSize) -> i32 = "mlock"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn create_mapping(
+        file: u64, security: u64, access: u32, high: u32, low: u32, name: u64
+    ) -> u64 = "CreateFileMappingW"
+    priv fn open_mapping(access: u32, inherit: i32, name: u64) -> u64 = "OpenFileMappingW"
+    priv fn map_view(mapping: u64, access: u32, high: u32, low: u32, bytes: u64) -> u64 = "MapViewOfFile"
+    priv fn unmap_view(at: u64) -> i32 = "UnmapViewOfFile"
+    priv fn virtual_lock(at: u64, bytes: u64) -> i32 = "VirtualLock"
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle"
+}
+
+const O_RDWR: i32 = 2
+const MAC_CREATE_EXCL: i32 = 0xA00
+const LINUX_CREATE_EXCL: i32 = 0xC0
+const OWNER_ONLY: u32 = 0o600
+const READ_WRITE: i32 = 3
+const MAP_SHARED: i32 = 1
+const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const NO_FILE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const PAGE_READWRITE: u32 = 4
+const FILE_MAP_WRITE: u32 = 2
+const LOW_WORD: u64 = 0xFFFF_FFFF
+
+/// A mapping both processes write. The name goes away with `unlink`, the memory with `close`.
+pub linear struct Shared { priv at: u64, priv bytes: u64, priv mapping: u64 }
+
+/// Creates zeroed memory only this user can open. `name` starts with `/` and has at most 31 bytes,
+/// which is what macOS allows.
+pub fn Shared.create(name: str, bytes: u64) -> Shared needs { Memory, SharedMemory, std.Unsafe } fails { HostError } {
+    if std.os.target() is .Windows {
+        let pool = Pool.new()
+        defer { let _ = pool.free() }
+        let mapping = SharedMemory.create_mapping(
+            NO_FILE, 0, PAGE_READWRITE, (bytes >> 32).to_u32(), (bytes & LOW_WORD).to_u32(), wide(
+                pool, windows_name(name)
+            )
+        )
+        return map_windows(mapping, bytes)?
+    }
+    let create = if std.os.target() is .MacOs { MAC_CREATE_EXCL } else { LINUX_CREATE_EXCL }
+    let fd = open_memory(name, O_RDWR | create)
+    if fd < 0 { fail HostError { reason: "could not create shared memory" } }
+    let sized = SharedMemory.ftruncate(fd, bytes.to_i64()) == 0
+    map(fd, bytes, sized)?
+}
+
+pub fn Shared.open(name: str, bytes: u64) -> Shared needs { Memory, SharedMemory, std.Unsafe } fails { HostError } {
+    if std.os.target() is .Windows {
+        let pool = Pool.new()
+        defer { let _ = pool.free() }
+        return map_windows(SharedMemory.open_mapping(FILE_MAP_WRITE, 0, wide(pool, windows_name(name))), bytes)?
+    }
+    let fd = open_memory(name, O_RDWR)
+    map(fd, bytes, fd >= 0)?
+}
+
+/// Names of this login session. Windows has no leading `/`.
+priv fn windows_name(name: str) -> str { "Local\\${name.replace("/", "")}" }
+
+/// Takes the name away. Both sides keep the memory. On Windows the name ends with the last mapping.
+pub fn unlink(name: str) needs { SharedMemory } {
+    if std.os.target() is .Windows { return }
+    provide { std.mem.Arena } { let _ = SharedMemory.shm_unlink(std.ffi.CStr.from_str(name) ?? c"") }
+}
+
+priv fn open_memory(name: str, flags: i32) -> i32 needs { SharedMemory } {
+    provide { std.mem.Arena } { SharedMemory.shm_open(std.ffi.CStr.from_str(name) ?? c"", flags, OWNER_ONLY) }
+}
+
+priv fn map(fd: i32, bytes: u64, usable: bool) -> Shared needs { SharedMemory } fails { HostError } {
+    let size = size_of(bytes)
+    let at = if usable { SharedMemory.mmap(0, size, READ_WRITE, MAP_SHARED, fd, 0) } else { MAP_FAILED }
+    if fd >= 0 { let _ = SharedMemory.close(fd) }
+    if at == MAP_FAILED { fail HostError { reason: "could not map shared memory" } }
+    // Best effort: a page fault on an audio thread is a late block.
+    let _ = SharedMemory.mlock(at, size)
+    Shared { at, bytes, mapping: 0 }
+}
+
+priv fn map_windows(mapping: u64, bytes: u64) -> Shared needs { SharedMemory } fails { HostError } {
+    if mapping == 0 { fail HostError { reason: "could not create shared memory" } }
+    let at = SharedMemory.map_view(mapping, FILE_MAP_WRITE, 0, 0, bytes)
+    if at == 0 {
+        let _ = SharedMemory.close_handle(mapping)
+        fail HostError { reason: "could not map shared memory" }
+    }
+    let _ = SharedMemory.virtual_lock(at, bytes)
+    Shared { at, bytes, mapping }
+}
+
+pub fn Shared.at(s: Shared) -> u64 { s.at }
+
+/// The mapping as plain numbers, for memory two owners share. The last one closes `into_owner`.
+@derive(Copy)
+pub struct SharedMap { priv at: u64, priv bytes: u64, priv mapping: u64 }
+
+pub fn Shared.into_map(move s: Shared) -> SharedMap {
+    let Shared { at, bytes, mapping } = move s
+    SharedMap { at, bytes, mapping }
+}
+
+pub fn SharedMap.into_owner(m: SharedMap) -> Shared { Shared { at: m.at, bytes: m.bytes, mapping: m.mapping } }
+
+pub fn Shared.close(move s: Shared) needs { SharedMemory } {
+    let Shared { at, bytes, mapping } = move s
+    if std.os.target() is .Windows {
+        let _ = SharedMemory.unmap_view(at)
+        let _ = SharedMemory.close_handle(mapping)
+    } else {
+        let _ = SharedMemory.munmap(at, size_of(bytes))
+    }
+}
