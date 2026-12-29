@@ -1,0 +1,134 @@
+/// From the spectrum back to sound (ISO/IEC 14496-3 section 4.6.11).
+namespace aac
+
+priv const LONG_BITS: u64 = 11
+priv const SHORT_BITS: u64 = 8
+/// Slope parameters of the Kaiser-Bessel derived windows.
+priv const LONG_ALPHA: f64 = 4.0
+priv const SHORT_ALPHA: f64 = 6.0
+/// Full scale of the format.
+priv const FULL_SCALE: f64 = 32768.0
+/// Where the first short window starts inside the space of a long one.
+priv const SHORT_FROM: u64 = 448
+priv const SHORT_TO: u64 = SHORT_FROM + SHORT_LINES
+
+priv struct FilterBank {
+    long: mdct.Mdct
+    short: mdct.Mdct
+    /// Rising slopes: sine, then Kaiser-Bessel derived.
+    long_slopes: [Vec<f32>; 2]
+    short_slopes: [Vec<f32>; 2]
+    powers: Vec<f32>
+    block: Vec<f32>
+    scaled: Vec<f32>
+    /// Eight short windows laid over each other.
+    joined: Vec<f32>
+}
+
+priv fn build_filters() -> FilterBank {
+    FilterBank {
+        long: mdct.build(LONG_BITS)
+        short: mdct.build(SHORT_BITS)
+        long_slopes: [sine_slope(FRAME), bessel_slope(FRAME, LONG_ALPHA)]
+        short_slopes: [sine_slope(SHORT_LINES), bessel_slope(SHORT_LINES, SHORT_ALPHA)]
+        powers: build_powers()
+        block: Vec.filled(2 * FRAME, 0.0)
+        scaled: Vec.filled(FRAME, 0.0)
+        joined: Vec.filled(2 * FRAME, 0.0)
+    }
+}
+
+priv fn sine_slope(n: u64) -> Vec<f32> {
+    Vec.from_fn(n) { i => ((i.to_f64() + 0.5) * std.f64.PI / (2 * n).to_f64()).sin().to_f32() }
+}
+
+/// Running sum over a Kaiser window, square rooted.
+priv fn bessel_slope(n: u64, alpha: f64) -> Vec<f32> {
+    let sums: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..n + 1 {
+        let x = 2.0 * i.to_f64() / n.to_f64() - 1.0
+        sum += bessel(std.f64.PI * alpha * (1.0 - x * x).max(0.0).sqrt())
+        sums.push(sum)
+    }
+    Vec.from_fn(n) { i => (sums[i] / sum).sqrt().to_f32() }
+}
+
+/// The modified Bessel function of the first kind and order 0.
+priv fn bessel(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let k: f64 = 1.0
+    while term > sum * 1e-18 {
+        term *= x * x / (4.0 * k * k)
+        sum += term
+        k += 1.0
+    }
+    sum
+}
+
+/// Plays the spectrum of a channel into every `stride`th place of `out`.
+priv fn run_filters(mut f: FilterBank, mut c: Channel, first: u64, stride: u64, mut out: [f32]) {
+    let sequence = c.window.sequence
+    let old: u64 = if c.tail_bessel { 1 } else { 0 }
+    let new: u64 = if c.window.bessel { 1 } else { 0 }
+    c.tail_bessel = c.window.bessel
+    if sequence == .Short {
+        join_short(mut f, c.lines, old, new)
+        for i in 0..FRAME { out[i * stride + first] = c.tail[i] + f.joined[i] }
+        std.slice.copy_from(mut c.tail[..], f.joined[FRAME..])
+        return
+    }
+    let scale = (1.0 / (FRAME.to_f64() * FULL_SCALE)).to_f32()
+    for i in 0..FRAME { f.scaled[i] = c.lines[i] * scale }
+    mdct.inverse(f.long, f.scaled, mut f.block)
+    if sequence == .Stop { narrow_rise(f.short_slopes[old], mut f.block[..FRAME]) } else { rise(f.long_slopes[old], mut f.block[..FRAME]) }
+    if sequence == .Start { narrow_fall(f.short_slopes[new], mut f.block[FRAME..]) } else { fall(f.long_slopes[new], mut f.block[FRAME..]) }
+    play(f.block[..FRAME], c.tail, first, stride, mut out)
+    let _ = std.slice.copy_from(mut c.tail[..], f.block[FRAME..])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn play(block: [f32], tail: [f32], first: u64, stride: u64, mut out: [f32]) {
+    assert out.len() == block.len() * stride && tail.len() == block.len() && first < stride
+    for i in 0..block.len() { out[i * stride + first] = tail[i] + block[i] }
+}
+
+priv fn join_short(mut f: FilterBank, lines: [f32], old: u64, new: u64) {
+    let scale = (1.0 / (SHORT_LINES.to_f64() * FULL_SCALE)).to_f32()
+    std.slice.fill(mut f.joined[..], 0.0)
+    for w in 0..SHORT_WINDOWS {
+        for i in 0..SHORT_LINES { f.scaled[i] = lines[w * SHORT_LINES + i] * scale }
+        mdct.inverse(f.short, f.scaled[..SHORT_LINES], mut f.block[..2 * SHORT_LINES])
+        rise(f.short_slopes[(if w == 0 { old } else { new })], mut f.block[..SHORT_LINES])
+        fall(f.short_slopes[new], mut f.block[SHORT_LINES..2 * SHORT_LINES])
+        let at = SHORT_FROM + w * SHORT_LINES
+        for i in 0..2 * SHORT_LINES { f.joined[at + i] += f.block[i] }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rise(slope: [f32], mut x: [f32]) {
+    assert slope.len() == x.len()
+    for i in 0..x.len() { x[i] *= slope[i] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fall(slope: [f32], mut x: [f32]) {
+    assert slope.len() == x.len()
+    for i in 0..x.len() { x[i] *= slope[slope.len() - 1 - i] }
+}
+
+/// A short slope in the middle of a long half, silence before and all after.
+priv fn narrow_rise(slope: [f32], mut x: [f32]) {
+    std.slice.fill(mut x[..SHORT_FROM], 0.0)
+    rise(slope, mut x[SHORT_FROM..SHORT_TO])
+}
+
+priv fn narrow_fall(slope: [f32], mut x: [f32]) {
+    fall(slope, mut x[SHORT_FROM..SHORT_TO])
+    std.slice.fill(mut x[SHORT_TO..], 0.0)
+}

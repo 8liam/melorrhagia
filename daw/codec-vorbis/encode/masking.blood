@@ -1,0 +1,165 @@
+namespace vorbis
+
+/// Eighth octaves in one masking curve, and the place of the tone itself.
+priv const CURVE_POINTS: u64 = 56
+priv const CURVE_CENTER: u64 = 16
+priv const CURVE_LEVELS: u64 = 8
+priv const CURVES: u64 = 136
+/// Loudness of the quietest curve, in decibels.
+priv const FIRST_LEVEL: f64 = 30.0
+/// Tone masking works on this many lines per eighth octave.
+priv const LINES_PER_EIGHTH: i64 = 8
+/// Base 2 logarithm of the lines per half octave.
+priv const HALF_OCTAVE_SHIFT: i64 = 5
+priv const LINES_PER_OCTAVE: f64 = 64.0
+/// A curve is unused where it lies below this.
+priv const CURVE_BOTTOM: f32 = -200.0
+priv const NOTHING_DB: f32 = -9999.0
+priv const BARK_START: i64 = -99
+
+/// One masking curve and the range of points it is good for.
+@derive(Copy)
+priv struct ToneCurve {
+    first: u64
+    end: u64
+    values: [f32; 56]
+}
+
+/// Tables to mask one kind of block of `n` spectral lines with.
+priv struct Masking {
+    n: u64
+    profile: MaskProfile
+    /// By half octave and level.
+    curves: Vec<ToneCurve>
+    /// Noise bias and hearing threshold of each line, in decibels.
+    bias: Vec<f32>
+    hearing: Vec<f32>
+    /// Position of each line on a scale of `LINES_PER_OCTAVE`.
+    octaves: Vec<i64>
+    first_octave: i64
+    octave_lines: u64
+    /// The window of the noise mean around each line: its lines are above
+    /// `lows` and up to `highs`. A window past line 0 is mirrored there.
+    lows: Vec<u32>
+    highs: Vec<u32>
+    /// Lines below `mirrored` have a mirrored window. Those from `inside` on
+    /// reach past the end.
+    mirrored: u64
+    inside: u64
+    /// How strongly loud lines are turned down.
+    tilt: f32
+}
+
+/// The Bark scale, rounded where libvorbis rounds.
+priv fn to_bark(hz: i64) -> f64 {
+    let low = (hz.to_f32() * 0.00074f32).to_f64()
+    let high = ((hz * hz).to_f32() * 1.85e-8f32).to_f64()
+    let line = (hz.to_f32() * 1e-4f32).to_f64()
+    13.1f32.to_f64() * low.atan() + 2.24f32.to_f64() * high.atan() + line
+}
+
+/// Octaves above 62.5 Hz, and back.
+priv fn to_octave(hz: f64) -> f64 { hz.ln() * 1.442695f32.to_f64() - 5.965784f32.to_f64() }
+
+priv fn from_octave(octave: f64) -> f64 { ((octave + 5.965784f32.to_f64()) * 0.693147f32.to_f64()).exp() }
+
+/// Fast decibels: reads the exponent and mantissa of a float as a logarithm.
+@inline(always)
+priv fn to_db(x: f32) -> f32 { (x.to_bits() & 0x7fff_ffff).to_f32() * 7.17711438e-7 - 764.6161886 }
+
+/// Centers the error of `to_db`. The sum is formed in double precision.
+@inline(always)
+priv fn center_db(x: f32) -> f32 { (x.to_f64() + 0.345).to_f32() }
+
+/// Builds the tables, taking the curves from `earlier` when they are the same.
+priv fn build_masking(profile: MaskProfile, n: u64, rate: u32, earlier: Vec<Masking>) -> Masking {
+    let hz = rate.to_f64()
+    let size = n.to_f64()
+    let first = (to_octave((0.25f32 * rate.to_f32()).to_f64() * 0.5 / size) * LINES_PER_OCTAVE - LINES_PER_EIGHTH.to_f64()).to_i64()
+    let last = (to_octave(((n.to_f32() + 0.25f32) * rate.to_f32()).to_f64() * 0.5 / size) * LINES_PER_OCTAVE + 0.5).to_i64()
+    let octaves: Vec<i64> = [
+        (to_octave((i.to_f32() + 0.25f32).to_f64() * 0.5 * hz / size) * LINES_PER_OCTAVE + 0.5).to_i64()
+        for i in 0..n
+    ]
+    let curves: Vec<ToneCurve> = []
+    for old in earlier {
+        let same = old.n == n && old.profile.tone_adjust == profile.tone_adjust
+            && old.profile.tone_boost == profile.tone_boost && old.profile.tone_decay == profile.tone_decay
+        if same && curves.is_empty() { curves = old.curves.clone() }
+    }
+    if curves.is_empty() { curves = build_curves(profile, (hz * 0.5 / size).to_f32(), n) }
+    let m = Masking {
+        n
+        profile: profile.clone()
+        curves: move curves
+        bias: line_bias(profile.noise_bias, n, hz)
+        hearing: hearing_threshold(n, hz)
+        octaves: move octaves
+        first_octave: first
+        octave_lines: (last - first + 1).to_u64()
+        lows: []
+        highs: []
+        mirrored: 0
+        inside: 0
+        tilt: rate_tilt(rate)
+    }
+    place_windows(mut m, rate.to_i64() / (2 * n).to_i64())
+    m
+}
+
+priv fn rate_tilt(rate: u32) -> f32 {
+    if rate < 26000 { 0.0 } else if rate < 38000 { 0.94 } else if rate > 46000 { 1.275 } else { 1.0 }
+}
+
+priv fn hearing_threshold(n: u64, hz: f64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..ATH.len() - 1 {
+        let end = (from_octave((i + 1).to_f64() * 0.125 - 2.0) * 2.0 * n.to_f64() / hz).round_ties_even().to_u64()
+        if out.len() >= end { continue }
+        let step = (ATH[i + 1] - ATH[i]) / (end - out.len()).to_f32()
+        let level = ATH[i]
+        while out.len() < end && out.len() < n {
+            out.push(level + 100.0)
+            level += step
+        }
+    }
+    while out.len() < n { out.push(out[out.len() - 1]) }
+    out
+}
+
+priv fn line_bias(bias: [f32; 17], n: u64, hz: f64) -> Vec<f32> {
+    Vec.from_fn(n) { i =>
+        let place = (to_octave((i.to_f64() + 0.5) * hz / (2.0 * n.to_f64())) * 2.0).to_f32()
+        place = place.max(0.0).min((HALF_OCTAVES - 1).to_f32())
+        let band = std.num.min(place.to_u64(), HALF_OCTAVES - 2)
+        let rest = place - band.to_f32()
+        (bias[band].to_f64() * (1.0 - rest.to_f64()) + (bias[band + 1] * rest).to_f64()).to_f32()
+    }
+}
+
+/// Sets the noise window of each line, about half a Bark to either side.
+priv fn place_windows(mut m: Masking, line_hz: i64) {
+    let n = m.n.to_i64()
+    let guard = m.profile.guard
+    let barks: Vec<f64> = [to_bark(line_hz * k) for k in BARK_START..n + 1]
+    let low = BARK_START
+    let high: i64 = 1
+    let state: u64 = 0
+    for i in 0..n {
+        let bark = barks[(i - BARK_START).to_u64()].to_f32()
+        while low + guard[0] < i && barks[(low - BARK_START).to_u64()] < (bark - 0.5).to_f64() { low += 1 }
+        while high <= n && (high < i + guard[1] || barks[(high - BARK_START).to_u64()] < (bark + 0.5).to_f64()) { high += 1 }
+        let from = low - 1
+        let to = high - 1
+        m.lows.push(from.abs().to_u32())
+        m.highs.push(to.to_u32())
+        let line = i.to_u64()
+        if state == 0 {
+            if from < 0 && from > -n && to < n { m.mirrored = line + 1 } else { state = 1 }
+        }
+        if state == 1 {
+            if from >= 0 && from < n && to < n { m.inside = line + 1 } else { state = 2 }
+        }
+    }
+    m.inside = std.num.max(m.inside, m.mirrored)
+}

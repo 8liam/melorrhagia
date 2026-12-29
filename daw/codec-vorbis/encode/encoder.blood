@@ -1,0 +1,314 @@
+/// Cuts sound into long and short blocks and writes the stream. The choices
+/// follow libvorbis 1.3.7 `lib/block.c` (BSD, Xiph.Org Foundation).
+namespace vorbis
+
+/// Frames taken in at a time, and the step of the search for pulses.
+priv const STEP: i64 = 64
+/// Steps a mark is laid out ahead of the search, and the steps one covers.
+priv const MARK_AHEAD: i64 = 2
+priv const SEARCH_WINDOW: i64 = 4
+/// Coefficients that predict sound before the start and after the end.
+priv const LEAD_ORDER: u64 = 16
+priv const TAIL_ORDER: u64 = 32
+/// Frames that pile up before the buffers are cut.
+priv const KEEP_FRAMES: i64 = 16384
+priv const MOST_CHANNELS: u64 = 255
+priv const MOST_RATE: u32 = 200000
+
+/// Stream options that do not change the sound, and its quality.
+pub struct Settings {
+    /// -1 (about 45 kbit/s for stereo) to 10 (about 500 kbit/s).
+    pub quality: f32
+    /// Tells streams in one file apart.
+    pub serial: u32
+    pub vendor: str
+    /// Entries such as `TITLE=Name`.
+    pub comments: Vec<str>
+}
+
+/// Settings with the defaults of the Rust app.
+pub fn Settings.new(quality: f32) -> Settings {
+    Settings { quality, serial: 0x6c65_7774, vendor: "melorrhagia codec-vorbis", comments: [] }
+}
+
+@derive(Copy)
+priv enum Next { Long, Short, Unknown }
+
+/// Encodes sound as it arrives.
+pub struct Encoder {
+    analyzer: Analyzer
+    finder: PulseFinder
+    pages: ogg.PageWriter
+    /// Frames in a quarter of each block size.
+    quarters: [i64; 2]
+    /// Each channel in Vorbis order, from frame `base` on. The first half
+    /// long block lies before the sound.
+    sound: Vec<Vec<f32>>
+    base: i64
+    /// Frames the search may read, and frames taken in since.
+    ready: i64
+    waiting: u64
+    has_lead: bool
+    /// Frame at which the sound ends, once that is known.
+    end: Option<i64>
+    done: bool
+    /// Steps near a pulse, from step `first_mark` on.
+    marks: Vec<bool>
+    first_mark: i64
+    searched: i64
+    cursor: i64
+    pulse_at: i64
+    after_long: bool
+    long: bool
+    center: i64
+    granule: i64
+}
+
+/// Prepares an encoder and writes the headers to `out`.
+pub fn Encoder.new(format: Format, settings: Settings, mut out: Vec<u8>) -> Encoder fails { Error } {
+    let channels = format.channels.to_u64()
+    if channels == 0 || channels > MOST_CHANNELS || format.sample_rate == 0 { fail .InvalidInput }
+    if format.sample_rate > MOST_RATE { fail .Unsupported }
+    let choice = choose_preset(settings.quality, format.sample_rate, channels)?
+    let profile = build_profile(choice, format.sample_rate, channels)
+    let ident = ident_header(format, profile)
+    let analyzer = build_analyzer(move profile, format.sample_rate, channels)?
+    let pages = ogg.PageWriter.new(settings.serial)
+    pages.put(ident, 0, .Close, mut out)
+    pages.put(comment_header(settings.vendor, settings.comments), 0, .Open, mut out)
+    pages.put(setup_header(analyzer.plan, channels), 0, .Close, mut out)
+    let blocks = analyzer.profile.blocks
+    let lead = 1u64 << (blocks[1] - 1)
+    Encoder {
+        analyzer: move analyzer
+        finder: build_pulse_finder(channels)
+        pages: move pages
+        quarters: [1i64 << (blocks[0].to_i64() - 2), 1i64 << (blocks[1].to_i64() - 2)]
+        sound: [Vec.filled(lead, 0.0f32) for _ in 0..channels]
+        base: 0
+        ready: lead.to_i64()
+        waiting: 0
+        has_lead: false
+        end: .None
+        done: false
+        marks: []
+        first_mark: 0
+        searched: 0
+        cursor: lead.to_i64()
+        pulse_at: 0
+        after_long: false
+        long: false
+        center: lead.to_i64()
+        granule: 0
+    }
+}
+
+/// Takes in whole frames in WAVE channel order and appends finished pages to
+/// `out`. A sample that is not a number counts as silence.
+pub fn Encoder.push(mut e: Encoder, samples: [f32], mut out: Vec<u8>) fails { Error } {
+    let channels = e.sound.len()
+    if samples.len() % channels != 0 || e.end is .Some(_) { fail .InvalidInput }
+    let frames = samples.len() / channels
+    let at: u64 = 0
+    while at < frames {
+        let count = std.num.min(STEP.to_u64() - e.waiting, frames - at)
+        for c in 0..channels {
+            take_channel(samples[at * channels..(at + count) * channels], channel_place(channels, c), channels, mut e.sound[c])
+        }
+        at += count
+        e.waiting += count
+        if e.waiting == STEP.to_u64() { search_step(mut e, mut out) }
+    }
+}
+
+/// Encodes what is left and closes the stream.
+pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) fails { Error } {
+    if e.end is .Some(_) { fail .InvalidInput }
+    if e.waiting > 0 { search_step(mut e, mut out) }
+    if !e.has_lead { add_lead(mut e) }
+    e.end = .Some(e.ready)
+    let long = 4 * e.quarters[1]
+    for c in 0..e.sound.len() { add_tail(mut e.sound[c], e.ready - shift(e), long, e.quarters[0]) }
+    e.ready += 3 * long
+    drain(mut e, mut out)
+}
+
+/// Encodes a whole file.
+pub fn encode(samples: [f32], format: Format, settings: Settings) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let e = Encoder.new(format, settings, mut out)?
+    e.push(samples, mut out)?
+    e.finish(mut out)?
+    out
+}
+
+priv fn take_channel(frames: [f32], place: u64, channels: u64, mut sound: Vec<f32>) {
+    let i = place
+    while i < frames.len() {
+        let x = frames[i]
+        sound.push(if x.is_finite() { x } else { 0.0 })
+        i += channels
+    }
+}
+
+priv fn search_step(mut e: Encoder, mut out: Vec<u8>) {
+    e.ready += e.waiting.to_i64()
+    e.waiting = 0
+    if !e.has_lead && e.ready - 2 * e.quarters[1] > 4 * e.quarters[1] { add_lead(mut e) }
+    drain(mut e, mut out)
+}
+
+/// Fills the half block before the sound with a prediction made backwards.
+priv fn add_lead(mut e: Encoder) {
+    e.has_lead = true
+    let lead = (2 * e.quarters[1]).to_u64()
+    for c in 0..e.sound.len() {
+        let count = e.sound[c].len() - lead
+        if count <= 2 * LEAD_ORDER { continue }
+        let backwards = Vec.from_fn(count) { i => e.sound[c][lead + count - 1 - i] }
+        let made = predict(predictor(backwards, LEAD_ORDER), backwards, lead)
+        for i in 0..lead { e.sound[c][lead - 1 - i] = made[i] }
+    }
+}
+
+/// Carries the sound on past its end. `held` frames of it can still be seen.
+/// Only the first part of the tail reaches a block, so the rest stays silent.
+priv fn add_tail(mut sound: Vec<f32>, held: i64, long: i64, short_quarter: i64) {
+    let count = sound.len()
+    let length = 3 * long
+    let made: Vec<f32> = []
+    if held > 2 * TAIL_ORDER.to_i64() {
+        let used = std.num.min(length, 5 * long / 4 + short_quarter + 3 * STEP)
+        let seen = std.num.min(held, long).to_u64()
+        let history = sound[count - seen..]
+        made = predict(predictor(history, TAIL_ORDER), history, used.to_u64())
+    }
+    sound.append_copy(made)
+    while sound.len() < count + length.to_u64() { sound.push(0.0) }
+}
+
+/// Frame at which the block before the current one stops mattering.
+priv fn shift(e: Encoder) -> i64 { e.center - 2 * e.quarters[1] }
+
+priv fn quarter(e: Encoder, long: bool) -> i64 { e.quarters[(if long { 1u64 } else { 0u64 })] }
+
+priv fn drain(mut e: Encoder, mut out: Vec<u8>) {
+    while next_block(mut e) is .Some(block) {
+        let packet = code_block(mut e.analyzer, block, e.sound, e.base)
+        e.pages.put(packet, block.granule, if block.last { .CloseStream } else { .Open }, mut out)
+        forget(mut e)
+    }
+}
+
+/// Decides on the next block, if enough sound is there, and moves past it.
+priv fn next_block(mut e: Encoder) -> Option<Block> {
+    if !e.has_lead || e.done { return .None }
+    let next_long = match search(mut e) {
+        .Long => e.quarters[0] != e.quarters[1],
+        .Short => false,
+        .Unknown => {
+            if e.end is .None { return .None }
+            false
+        }
+    }
+    let next = e.center + quarter(e, e.long) + quarter(e, next_long)
+    if e.ready < next + 2 * quarter(e, next_long) { return .None }
+    let kind: BlockKind = if e.long {
+        if e.after_long && next_long { .Long } else { .Transition }
+    } else {
+        if near_pulse(e) { .Impulse } else { .Padding }
+    }
+    let block = Block {
+        center: e.center
+        after_long: e.after_long
+        long: e.long
+        before_long: next_long
+        kind
+        granule: e.granule
+        last: false
+    }
+    if e.end is .Some(end) && e.center >= end {
+        e.done = true
+        block.last = true
+        return .Some(block)
+    }
+    e.granule += next - e.center
+    // The last block may reach past the end. Its granule position does not.
+    if e.end is .Some(end) && next > end { e.granule -= next - end }
+    e.after_long = e.long
+    e.long = next_long
+    e.center = next
+    .Some(block)
+}
+
+/// Looks for pulses in the sound that came in, then for the first one that
+/// matters to the size of the next block.
+priv fn search(mut e: Encoder) -> Next {
+    let last = e.ready / STEP - SEARCH_WINDOW
+    for step in e.searched / STEP..last {
+        let at = (step * STEP - e.base).to_u64()
+        let pulse = find_pulse(mut e.finder, e.analyzer.profile.pulses, e.sound, at)
+        set_mark(mut e, step + MARK_AHEAD, false)
+        if pulse.rises {
+            set_mark(mut e, step, true)
+            set_mark(mut e, step + 1, true)
+        }
+        if pulse.falls {
+            set_mark(mut e, step, true)
+            if step > 0 { set_mark(mut e, step - 1, true) }
+        }
+    }
+    e.searched = last * STEP
+    let decided = e.center + quarter(e, e.long) + 2 * e.quarters[1] + e.quarters[0]
+    let at = e.cursor
+    while at < e.searched - STEP {
+        if at >= decided { return .Long }
+        e.cursor = at
+        if has_mark(e, at / STEP) && at > e.center {
+            e.pulse_at = at
+            return .Short
+        }
+        at += STEP
+    }
+    .Unknown
+}
+
+/// Whether a pulse lies in or next to the current short block.
+priv fn near_pulse(e: Encoder) -> bool {
+    let from = e.center - 2 * e.quarters[0]
+    let to = e.center + 2 * e.quarters[0]
+    if e.pulse_at >= from && e.pulse_at < to { return true }
+    for step in from / STEP..to / STEP { if has_mark(e, step) { return true } }
+    false
+}
+
+priv fn has_mark(e: Encoder, step: i64) -> bool {
+    let at = step - e.first_mark
+    at >= 0 && at.to_u64() < e.marks.len() && e.marks[at.to_u64()]
+}
+
+priv fn set_mark(mut e: Encoder, step: i64, on: bool) {
+    let at = (step - e.first_mark).to_u64()
+    while at >= e.marks.len() { e.marks.push(false) }
+    e.marks[at] = on
+}
+
+/// Drops sound and marks that no later block can reach.
+priv fn forget(mut e: Encoder) {
+    let keep = shift(e)
+    if keep - e.base >= KEEP_FRAMES {
+        for c in 0..e.sound.len() { drop_first(mut e.sound[c], (keep - e.base).to_u64()) }
+        e.base = keep
+    }
+    let step = std.num.max(std.num.min(e.cursor, keep) / STEP - 2, 0)
+    if step - e.first_mark >= KEEP_FRAMES / STEP {
+        drop_first(mut e.marks, std.num.min((step - e.first_mark).to_u64(), e.marks.len()))
+        e.first_mark = step
+    }
+}
+
+priv fn drop_first<T: Copy>(mut list: Vec<T>, count: u64) {
+    let left = list.len() - count
+    std.slice.copy_within(mut list[..], 0, count, left)
+    list.truncate(left)
+}

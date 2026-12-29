@@ -1,0 +1,223 @@
+namespace flac_file
+
+/// Partitions are halved at most this often.
+priv const MOST_SPLITS: u64 = 6
+/// Largest Rice parameters that four and five bits can hold.
+priv const NARROW_RICE: u64 = 14
+priv const WIDE_RICE: u64 = 30
+/// A residual has to fit in 32 bits.
+priv const RESIDUAL_BITS: u64 = 32
+/// The type and the flags before a channel.
+priv const SUBFRAME_HEAD_BITS: u64 = 8
+
+/// Room for the work on one channel.
+priv struct Scratch {
+    window: Vec<f64>
+    smooth: Vec<f64>
+    /// Residuals of the prediction at hand and of the best one.
+    trial: Vec<i64>
+    best: Vec<i64>
+}
+
+/// How the residuals are split and stored.
+@derive(Copy)
+priv struct Rice {
+    splits: u64
+    parameters: [u8; 64]
+    /// Never less than what is written.
+    size: u64
+}
+
+priv fn new_scratch() -> Scratch {
+    Scratch {
+        window: make_window(BLOCK)
+        smooth: Vec.filled(BLOCK, 0.0)
+        trial: Vec.filled(BLOCK, 0)
+        best: Vec.filled(BLOCK, 0)
+    }
+}
+
+/// Writes one channel of a frame in the smallest form found.
+priv fn write_subframe(mut w: BitWriter, x: [i64], depth: u64, mut s: Scratch) {
+    let n = x.len()
+    if is_constant(x) {
+        put(mut w, CONSTANT << 1, SUBFRAME_HEAD_BITS)
+        put_signed(mut w, x[0], depth)
+        return
+    }
+    let plain = n * depth
+    let order = best_fixed(x)
+    residual(FIXED_TAPS[order], order, 0, x, mut s.best[..n])
+    let rice = plan_rice(s.best[..n], order)
+    let size = order * depth + rice.size
+    if find_predictor(x, depth, mut s) is .Some(p) {
+        residual(p.taps, p.order, p.shift, x, mut s.trial[..n])
+        let other = plan_rice(s.trial[..n], p.order)
+        let total = p.order * (depth + PRECISION) + PREDICTOR_HEAD_BITS + other.size
+        if total < size && total < plain {
+            put(mut w, LINEAR + p.order - 1 << 1, SUBFRAME_HEAD_BITS)
+            for i in 0..p.order { put_signed(mut w, x[i], depth) }
+            put(mut w, PRECISION - 1, 4)
+            put_signed(mut w, p.shift, 5)
+            for i in 0..p.order { put_signed(mut w, p.taps[i], PRECISION) }
+            write_residual(mut w, s.trial[..n], p.order, other)
+            return
+        }
+    }
+    if size < plain {
+        put(mut w, FIXED + order << 1, SUBFRAME_HEAD_BITS)
+        for i in 0..order { put_signed(mut w, x[i], depth) }
+        write_residual(mut w, s.best[..n], order, rice)
+        return
+    }
+    put(mut w, VERBATIM << 1, SUBFRAME_HEAD_BITS)
+    for v in x { put_signed(mut w, v, depth) }
+}
+
+priv fn is_constant(x: [i64]) -> bool {
+    for v in x { if v != x[0] { return false } }
+    true
+}
+
+/// Samples that are judged together. A loud stretch must not decide alone,
+/// since each partition gets a parameter of its own.
+priv const STRETCH: u64 = 64
+
+/// The fixed predictor that leaves the fewest bits.
+@overflow(wrap)
+priv fn best_fixed(x: [i64]) -> u64 {
+    if x.len() <= MOST_FIXED { return 0 }
+    let bits: [f64; 5] = [0.0; 5]
+    let from = MOST_FIXED
+    while from < x.len() {
+        let to = std.num.min(from + STRETCH, x.len())
+        let sums: [i64; 5] = [0; 5]
+        for i in from..to {
+            let a = x[i]
+            let b = x[i - 1]
+            let c = x[i - 2]
+            let d = x[i - 3]
+            sums[0] += a.abs()
+            sums[1] += (a - b).abs()
+            sums[2] += (a - 2 * b + c).abs()
+            sums[3] += (a - 3 * b + 3 * c - d).abs()
+            sums[4] += (a - 4 * b + 6 * c - 4 * d + x[i - 4]).abs()
+        }
+        for k in 0..5u64 { bits[k] += likely_bits(sums[k], to - from) }
+        from = to
+    }
+    let best: u64 = 0
+    for k in 1..5u64 { if bits[k] < bits[best] { best = k } }
+    best
+}
+
+/// About how many bits `count` numbers take whose sizes add up to `sum`.
+@inline(always)
+priv fn likely_bits(sum: i64, count: u64) -> f64 {
+    let n = count.to_f64()
+    n * (sum.to_f64() / n + 1.0).log2()
+}
+
+/// What is left of each sample from `order` on after its prediction, folded so
+/// that small numbers of either sign are small.
+priv fn residual(taps: [i64; 32], order: u64, shift: i64, x: [i64], mut out: [i64]) {
+    match order {
+        0 => residual_with(taps, 0, shift, x, mut out),
+        1 => residual_with(taps, 1, shift, x, mut out),
+        2 => residual_with(taps, 2, shift, x, mut out),
+        3 => residual_with(taps, 3, shift, x, mut out),
+        4 => residual_with(taps, 4, shift, x, mut out),
+        6 => residual_with(taps, 6, shift, x, mut out),
+        8 => residual_with(taps, 8, shift, x, mut out),
+        10 => residual_with(taps, 10, shift, x, mut out),
+        12 => residual_with(taps, 12, shift, x, mut out),
+        n => residual_with(taps, n, shift, x, mut out),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn residual_with(taps: [i64; 32], order: u64, shift: i64, x: [i64], mut out: [i64]) {
+    assert order <= 32 && out.len() == x.len()
+    for i in order..x.len() {
+        let sum: i64 = 0
+        for j in 0..order { sum += taps[j] * x[i - 1 - j] }
+        let e = x[i] - (sum >> shift)
+        out[i] = e << 1 ^ e >> 63
+    }
+}
+
+/// Finds the split and the parameters that take the fewest bits.
+@overflow(wrap)
+priv fn plan_rice(folded: [i64], order: u64) -> Rice {
+    let n = folded.len()
+    let splits: u64 = 0
+    while splits < MOST_SPLITS && n >> splits & 1 == 0 && n >> (splits + 1) > order { splits += 1 }
+    let sums: [u64; 64] = [0; 64]
+    let every: u64 = 0
+    let part = n >> splits
+    for p in 0..1u64 << splits {
+        let sum: u64 = 0
+        for i in std.num.max(p * part, order)..(p + 1) * part {
+            sum += folded[i].cast_unsigned()
+            every |= folded[i].cast_unsigned()
+        }
+        sums[p] = sum
+    }
+    let best = Rice { splits: 0, parameters: [0; 64], size: std.u64.MAX }
+    if every >> RESIDUAL_BITS != 0 { return best }
+    loop {
+        let plan = Rice { splits, parameters: [0; 64], size: 6 }
+        for p in 0..1u64 << splits {
+            let count = (n >> splits) - (if p == 0 { order } else { 0u64 })
+            let k = rice_parameter(sums[p], count)
+            plan.parameters[p] = k.to_u8()
+            plan.size += 5 + count * (k + 1) + (sums[p] >> k)
+        }
+        if plan.size < best.size { best = plan }
+        if splits == 0 { return best }
+        splits -= 1
+        for p in 0..1u64 << splits { sums[p] = sums[2 * p] + sums[2 * p + 1] }
+    }
+}
+
+/// The parameter for `count` numbers that add up to `sum`.
+@overflow(wrap)
+priv fn rice_parameter(sum: u64, count: u64) -> u64 {
+    let k: u64 = 0
+    // One more bit for each number pays while it saves more than that.
+    while k < WIDE_RICE && (sum >> k) - (sum >> (k + 1)) > count { k += 1 }
+    k
+}
+
+@overflow(wrap)
+priv fn write_residual(mut w: BitWriter, folded: [i64], order: u64, rice: Rice) {
+    let parts = 1u64 << rice.splits
+    let wide = false
+    for p in 0..parts { if rice.parameters[p].to_u64() > NARROW_RICE { wide = true } }
+    put(mut w, if wide { 1 } else { 0 }, 2)
+    put(mut w, rice.splits, 4)
+    let size = folded.len() / parts
+    for p in 0..parts {
+        let k = rice.parameters[p].to_u64()
+        put(mut w, k, if wide { 5 } else { 4 })
+        for i in std.num.max(p * size, order)..(p + 1) * size { write_rice(mut w, folded[i].cast_unsigned(), k) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_rice(mut w: BitWriter, value: u64, k: u64) {
+    let zeros = value >> k
+    let tail = 1 << k | value & (1 << k) - 1
+    if zeros + 1 + k <= 32 {
+        put(mut w, tail, zeros + 1 + k)
+        return
+    }
+    while zeros > 0 {
+        let some = std.num.min(zeros, 32)
+        put(mut w, 0, some)
+        zeros -= some
+    }
+    put(mut w, tail, k + 1)
+}

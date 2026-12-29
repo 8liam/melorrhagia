@@ -1,0 +1,174 @@
+namespace vorbis
+
+/// Buffers the masking of a block works in.
+priv struct MaskScratch {
+    sums: Vec<FitSums>
+    work: Vec<f32>
+    /// Tone levels by line of the octave scale, and the same with the lines
+    /// that share a remainder by `LINES_PER_EIGHTH` next to each other.
+    seeds: Vec<f32>
+    lanes: Vec<f32>
+    places: Vec<u64>
+    levels: Vec<f32>
+}
+
+priv fn mask_scratch(maskings: Vec<Masking>) -> MaskScratch {
+    let lines: u64 = 0
+    let octave_lines: u64 = 0
+    for m in maskings {
+        lines = std.num.max(lines, m.n)
+        octave_lines = std.num.max(octave_lines, m.octave_lines)
+    }
+    MaskScratch {
+        sums: Vec.filled(lines, FitSums { weight: 0.0, x: 0.0, xx: 0.0, y: 0.0, xy: 0.0 })
+        work: Vec.filled(lines, 0.0)
+        seeds: Vec.filled(octave_lines, 0.0)
+        lanes: Vec.filled(octave_lines + LINES_PER_EIGHTH.to_u64(), 0.0)
+        places: Vec.filled(octave_lines, 0)
+        levels: Vec.filled(octave_lines, 0.0)
+    }
+}
+
+/// Works out how much each tone in the spectrum masks around it. `loudest` is
+/// the recent peak and `peak` that of this channel, in decibels.
+priv fn mask_tones(m: Masking, levels: [f32], loudest: f32, peak: f32, mut s: MaskScratch, mut out: [f32]) {
+    let shift = peak + m.profile.hearing_shift
+    if shift < m.profile.hearing_floor { shift = m.profile.hearing_floor }
+    let hearing: [f32] = m.hearing
+    for i in 0..m.n { out[i] = hearing[i] + shift }
+    let total = m.octave_lines
+    let step = LINES_PER_EIGHTH.to_u64()
+    let lane = (total + step - 1) / step
+    std.slice.fill(mut s.lanes[..lane * step], NOTHING_DB)
+    seed_tones(m, levels, m.profile.tone_full_scale - loudest, out, lane, mut s.lanes)
+    for i in 0..total { s.seeds[i] = s.lanes[i % step * lane + i / step] }
+    chase_seeds(mut s, total)
+    raise_to_seeds(m, s.seeds[..total], mut out)
+}
+
+/// Lays the curve of each tone that can be heard over the octave scale.
+priv fn seed_tones(m: Masking, levels: [f32], offset: f32, floor: [f32], lane: u64, mut lanes: [f32]) {
+    let n = m.n
+    let i: u64 = 0
+    while i < n {
+        let level = levels[i]
+        let octave = m.octaves[i]
+        while i + 1 < n && m.octaves[i + 1] == octave {
+            i += 1
+            if levels[i] > level { level = levels[i] }
+        }
+        if level + 6.0 > floor[i] {
+            let band = std.num.clamp(octave >> HALF_OCTAVE_SHIFT, 0, HALF_OCTAVES.to_i64() - 1).to_u64()
+            let loudness = std.num.clamp(((level + offset - FIRST_LEVEL.to_f32()) * 0.1).to_i64(), 0, CURVE_LEVELS.to_i64() - 1)
+            seed_curve(m.curves[band * CURVE_LEVELS + loudness.to_u64()], level, octave - m.first_octave, m.octave_lines, lane, mut lanes)
+        }
+        i += 1
+    }
+}
+
+/// Raises the seeds around line `center` to the curve above `level`.
+@overflow(wrap)
+priv fn seed_curve(c: ToneCurve, level: f32, center: i64, total: u64, lane: u64, mut lanes: [f32]) {
+    let start = center + (c.first.to_i64() - CURVE_CENTER.to_i64()) * LINES_PER_EIGHTH - LINES_PER_EIGHTH / 2
+    // Points at line 0 or below are left out.
+    let skipped: u64 = if start > 0 { 0 } else { ((-start) / LINES_PER_EIGHTH + 1).to_u64() }
+    let first = c.first + skipped
+    let at = start + skipped.to_i64() * LINES_PER_EIGHTH
+    if at >= total.to_i64() || first >= c.end { return }
+    let place = at.to_u64()
+    let step = LINES_PER_EIGHTH.to_u64()
+    let count = std.num.min(c.end - first, (total - place + step - 1) / step)
+    let from = place % step * lane + place / step
+    raise_to(level, c.values[first..first + count], mut lanes[from..from + count])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn raise_to(level: f32, curve: [f32], mut out: [f32]) {
+    assert curve.len() == out.len()
+    for i in 0..curve.len() {
+        let value = level + curve[i]
+        out[i] = if out[i] < value { value } else { out[i] }
+    }
+}
+
+/// Spreads each seed over the eighth octave after it, unless a louder one follows.
+@overflow(wrap)
+priv fn chase_seeds(mut s: MaskScratch, n: u64) {
+    let reach = LINES_PER_EIGHTH.to_u64()
+    let held: u64 = 0
+    let top: f32 = 0.0
+    for i in 0..n {
+        let level = s.seeds[i]
+        while held >= 2 {
+            let below = s.levels[held - 2]
+            if level < top || !(top <= below && i < s.places[held - 2] + reach) { break }
+            held -= 1
+            top = below
+        }
+        s.places[held] = i
+        s.levels[held] = level
+        top = level
+        held += 1
+    }
+    let at: u64 = 0
+    for k in 0..held {
+        let rising = k + 1 < held && s.levels[k + 1] > s.levels[k]
+        let end = std.num.min(if rising { s.places[k + 1] } else { s.places[k] + reach + 1 }, n)
+        if at < end {
+            std.slice.fill(mut s.seeds[at..end], s.levels[k])
+            at = end
+        }
+    }
+}
+
+/// Raises the mask of each line to the least seed over its width.
+@overflow(wrap)
+priv fn raise_to_seeds(m: Masking, seeds: [f32], mut out: [f32]) {
+    let total = seeds.len().to_i64()
+    let line: u64 = 0
+    let at = m.octaves[0] - m.first_octave - LINES_PER_EIGHTH / 2
+    while line + 1 < m.n {
+        let least = if at >= 0 && at < total { seeds[at.to_u64()] } else { NOTHING_DB }
+        let end = ((m.octaves[line] + m.octaves[line + 1]) >> 1) - m.first_octave
+        if least > m.profile.tone_ceiling { least = m.profile.tone_ceiling }
+        while at < end {
+            at += 1
+            let seed = if at >= 0 && at < total { seeds[at.to_u64()] } else { NOTHING_DB }
+            if (seed > NOTHING_DB && seed < least) || least == NOTHING_DB { least = seed }
+        }
+        let reached = at + m.first_octave
+        while line < m.n && m.octaves[line] <= reached {
+            if out[line] < least { out[line] = least }
+            line += 1
+        }
+    }
+    let last = seeds[seeds.len() - 1]
+    while line < m.n {
+        if out[line] < last { out[line] = last }
+        line += 1
+    }
+}
+
+/// Joins both masks and turns down the lines far above the noise.
+@overflow(wrap)
+priv fn join_masks(m: Masking, noise: [f32], tone: [f32], levels: [f32], mut mask: [f32], mut lines: [f32]) {
+    let n = m.n
+    let bias: [f32] = m.bias
+    assert noise.len() == n && tone.len() == n && levels.len() == n && mask.len() == n && lines.len() == n && bias.len() == n
+    let ceiling = m.profile.noise_ceiling
+    let lift = m.profile.tone_floor
+    let tilt = m.tilt.to_f64()
+    for i in 0..n {
+        let level = noise[i] + bias[i]
+        if level > ceiling { level = ceiling }
+        let tonal = tone[i] + lift
+        mask[i] = if level < tonal { tonal } else { level }
+        let away = level - levels[i]
+        let over = (away + 17.2).to_f64()
+        let hard = 1.0 - over * 0.005 * tilt
+        let down = if hard < 0.0 { 0.0001f32 } else { hard.to_f32() }
+        let up = (1.0 - over * 0.0003 * tilt).to_f32()
+        lines[i] *= if away > -17.2 { down } else { up }
+    }
+}

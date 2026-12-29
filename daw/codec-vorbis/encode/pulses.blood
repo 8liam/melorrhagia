@@ -1,0 +1,173 @@
+/// Finds sudden changes that need short blocks. Follows libvorbis 1.3.7
+/// `lib/envelope.c` (BSD, Xiph.Org Foundation).
+namespace vorbis
+
+priv const PULSE_WINDOW: u64 = 128
+priv const PULSE_WINDOW_BITS: u64 = 7
+priv const PULSE_BANDS: u64 = 7
+/// Steps of loudness remembered for each band.
+priv const PULSE_MEMORY: u64 = 17
+priv const BASS_MEMORY: u64 = 15
+priv const LEAST_STRETCH: i64 = 2
+priv const MOST_STRETCH: i64 = 12
+/// First line pair and width of each band.
+priv const BAND_STARTS: [u64; 7] = [2, 4, 6, 9, 13, 17, 22]
+priv const BAND_WIDTHS: [u64; 7] = [4, 5, 6, 8, 8, 8, 8]
+/// Samples quieter than 2^-100 leave the spectrum at zero.
+priv const TINY_BITS: u32 = 0x0d80_0000
+
+/// What a step of the search found.
+@derive(Copy)
+priv struct Pulse {
+    rises: bool
+    falls: bool
+}
+
+@derive(Copy)
+priv struct BandMemory {
+    levels: [f32; 17]
+    at: u64
+}
+
+/// Running mean of the lowest lines.
+@derive(Copy)
+priv struct BassMemory {
+    values: [f32; 15]
+    sum: f32
+    fresh_sum: f32
+    at: u64
+}
+
+priv struct PulseFinder {
+    window: Vec<f32>
+    mdct: mdct.Mdct
+    band_windows: Vec<Vec<f32>>
+    band_scales: Vec<f32>
+    /// By channel and band.
+    bands: Vec<BandMemory>
+    bass: Vec<BassMemory>
+    stretch: i64
+}
+
+priv fn build_pulse_finder(channels: u64) -> PulseFinder {
+    let band_windows: Vec<Vec<f32>> = []
+    let band_scales: Vec<f32> = []
+    for width in BAND_WIDTHS {
+        let total: f32 = 0.0
+        let window: Vec<f32> = []
+        for i in 0..width {
+            let value = ((i.to_f64() + 0.5) / width.to_f64() * std.f64.PI).sin().to_f32()
+            window.push(value)
+            total += value
+        }
+        band_windows.push(move window)
+        band_scales.push((1.0 / total.to_f64()).to_f32())
+    }
+    PulseFinder {
+        window: Vec.from_fn(PULSE_WINDOW) { i =>
+            let s = (i.to_f64() / (PULSE_WINDOW - 1).to_f64() * std.f64.PI).sin().to_f32()
+            s * s
+        }
+        mdct: mdct.build(PULSE_WINDOW_BITS)
+        band_windows: move band_windows
+        band_scales: move band_scales
+        bands: Vec.filled(channels * PULSE_BANDS, BandMemory { levels: [0.0; 17], at: 0 })
+        bass: Vec.filled(channels, BassMemory { values: [0.0; 15], sum: 0.0, fresh_sum: 0.0, at: 0 })
+        stretch: 0
+    }
+}
+
+/// Looks at one window of each channel, `at` samples into `sound`.
+priv fn find_pulse(mut f: PulseFinder, p: PulseSet, sound: Vec<Vec<f32>>, at: u64) -> Pulse {
+    f.stretch = std.num.min(f.stretch + 1, MOST_STRETCH * 2)
+    let found = Pulse { rises: false, falls: false }
+    for c in 0..sound.len() {
+        let pulse = channel_pulse(mut f, p, sound[c][at..at + PULSE_WINDOW], c)
+        found.rises = found.rises || pulse.rises
+        found.falls = found.falls || pulse.falls
+    }
+    if found.rises { f.stretch = -1 }
+    found
+}
+
+priv fn channel_pulse(mut f: PulseFinder, p: PulseSet, sound: [f32], channel: u64) -> Pulse {
+    let half = f.stretch / 2
+    let stretch = std.num.max(LEAST_STRETCH, half).to_u64()
+    let penalty = (p.stretch_penalty - (half - LEAST_STRETCH).to_f32()).max(0.0).min(p.stretch_penalty)
+    let lines: [f32; 64] = [0.0; 64]
+    if is_audible(sound) {
+        let windowed: [f32; 128] = [0.0; 128]
+        let work: [f32; 128] = [0.0; 128]
+        for i in 0..PULSE_WINDOW { windowed[i] = sound[i] * f.window[i] }
+        mdct.forward(f.mdct, windowed, mut work, mut lines)
+    }
+    let levels = pair_levels(lines, bass_level(lines, mut f.bass[channel]), p.quietest)
+    let found = Pulse { rises: false, falls: false }
+    for band in 0..PULSE_BANDS {
+        let level: f32 = 0.0
+        for k in 0..BAND_WIDTHS[band] { level += levels[BAND_STARTS[band] + k] * f.band_windows[band][k] }
+        level *= f.band_scales[band]
+        let (rise, fall) = step_change(level, stretch, mut f.bands[channel * PULSE_BANDS + band])
+        if rise > p.rise[band] + penalty { found.rises = true }
+        if fall < p.fall[band] - penalty { found.falls = true }
+    }
+    found
+}
+
+priv fn is_audible(sound: [f32]) -> bool {
+    for x in sound { if (x.to_bits() & 0x7fff_ffff) >= TINY_BITS { return true } }
+    false
+}
+
+/// Level from which the spectrum falls off, by the mean of the lowest lines.
+priv fn bass_level(lines: [f32], mut m: BassMemory) -> f32 {
+    let energy = ((lines[0] * lines[0]).to_f64() + 0.7 * lines[1].to_f64() * lines[1].to_f64()
+        + 0.2 * lines[2].to_f64() * lines[2].to_f64()).to_f32()
+    if m.at == 0 {
+        // Starting over from the last round keeps rounding errors from piling up.
+        m.sum = m.fresh_sum + energy
+        m.fresh_sum = energy
+    } else {
+        m.sum += energy
+        m.fresh_sum += energy
+    }
+    let sum = m.sum
+    m.sum -= m.values[m.at]
+    m.values[m.at] = energy
+    m.at = (m.at + 1) % BASS_MEMORY
+    let mean = (sum.to_f64() * (1.0 / (BASS_MEMORY + 1).to_f64())).to_f32()
+    (to_db(mean).to_f64() * 0.5 - 15.0).to_f32()
+}
+
+/// Level of each pair of lines, no lower than a slope of 8 dB from `start`.
+priv fn pair_levels(lines: [f32], start: f32, quietest: f32) -> [f32; 32] {
+    let out: [f32; 32] = [0.0; 32]
+    let slope = start
+    for i in 0..32 {
+        let energy = lines[2 * i] * lines[2 * i] + lines[2 * i + 1] * lines[2 * i + 1]
+        let level = to_db(energy) * 0.5
+        if level < slope { level = slope }
+        if level < quietest { level = quietest }
+        out[i] = level
+        slope = (slope.to_f64() - 8.0).to_f32()
+    }
+    out
+}
+
+/// How far the last two levels stand above and below the `stretch` before them.
+priv fn step_change(level: f32, stretch: u64, mut m: BandMemory) -> (f32, f32) {
+    let at = (m.at + PULSE_MEMORY - 1) % PULSE_MEMORY
+    let last = m.levels[at]
+    let high = if level < last { last } else { level }
+    let low = if level > last { last } else { level }
+    let old_high: f32 = -99999.0
+    let old_low: f32 = 99999.0
+    for _ in 0..stretch {
+        at = (at + PULSE_MEMORY - 1) % PULSE_MEMORY
+        if m.levels[at] > old_high { old_high = m.levels[at] }
+        if m.levels[at] < old_low { old_low = m.levels[at] }
+    }
+    m.levels[m.at] = level
+    m.at = (m.at + 1) % PULSE_MEMORY
+    (high - old_high, low - old_low)
+}

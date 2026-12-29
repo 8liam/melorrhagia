@@ -1,0 +1,117 @@
+namespace flac_file
+
+/// How a pair of channels is stored.
+@derive(Copy, Eq)
+priv enum Stereo { Plain, LeftSide, SideRight, MidSide }
+
+@derive(Copy)
+priv struct FrameHead {
+    /// Sample frames.
+    length: u64
+    stereo: Stereo
+}
+
+/// The channels of one frame, one after the other.
+priv struct Decoder {
+    info: Info
+    samples: Vec<i64>
+}
+
+/// Longest frame the format has.
+priv const MOST_FRAMES: u64 = 65536
+/// Bytes in the shortest frame.
+priv const LEAST_FRAME_BYTES: u64 = 9
+/// Depths behind the three bit code. 0 stands for the one in STREAMINFO.
+priv const DEPTHS: [u8; 8] = [0, 8, 12, 0, 16, 20, 24, 32]
+priv const RESERVED_DEPTH: u64 = 3
+
+/// Reads a frame header. None where no frame of this stream can start.
+priv fn read_head(info: Info, data: [u8], mut r: bits.BitReader) -> Option<FrameHead> {
+    let start = r.position() / 8
+    // Fourteen ones and a zero, then the kind of numbering.
+    if r.read(15) != 0x7ffc { return .None }
+    r.skip(1)
+    let length_code = r.read(4)
+    let rate_code = r.read(4)
+    let layout = r.read(4)
+    let depth = r.read(3)
+    if r.flag() || length_code == 0 || rate_code == 15 || layout > 10 || depth == RESERVED_DEPTH { return .None }
+    // The frame's number is as long as the ones in its first byte say.
+    let ones = (~r.peek()).leading_zeros()
+    if ones == 1 || ones > 7 { return .None }
+    r.skip(8 * std.num.max(ones, 1))
+    let length = match length_code {
+        1 => 192,
+        6 => r.read(8) + 1,
+        7 => r.read(16) + 1,
+        c if c < 6 => 144u64 << c,
+        c => 1u64 << c,
+    }
+    // The rate is the one of the whole stream.
+    if rate_code == 12 { r.skip(8) } else if rate_code > 12 { r.skip(16) }
+    let end = r.position() / 8
+    let sum = r.read(8)
+    if r.is_overrun() || crc8(data[start..end]).to_u64() != sum { return .None }
+    let channels = if layout < 8 { layout + 1 } else { 2 }
+    if channels != info.format.channels.to_u64() || DEPTHS[depth] != 0 && DEPTHS[depth] != info.format.bits { return .None }
+    let stereo: Stereo = match layout { 8 => .LeftSide, 9 => .SideRight, 10 => .MidSide, _ => .Plain }
+    .Some(FrameHead { length, stereo })
+}
+
+/// Decodes the frame at `at`, appends its samples to `out` and moves `at` past
+/// it. False, and nothing changed, when no whole and undamaged frame is there.
+priv fn decode_frame(mut d: Decoder, data: [u8], mut at: u64, mut out: Vec<f32>) -> bool {
+    let r = bits.BitReader.new(data)
+    r.skip(8 * at)
+    let .Some(head) = read_head(d.info, data, mut r) else { return false }
+    let n = head.length
+    let channels = d.info.format.channels.to_u64()
+    let depth = d.info.format.bits.to_u64()
+    if d.samples.len() < n * channels { d.samples = Vec.filled(n * channels, 0) }
+    for c in 0..channels {
+        // A difference needs one more bit.
+        let side = head.stereo == .SideRight && c == 0 || (head.stereo == .LeftSide || head.stereo == .MidSide) && c == 1
+        let ok = try {
+            read_subframe(mut r, if side { depth + 1 } else { depth }, mut d.samples[c * n..(c + 1) * n])?
+            true
+        } catch { Damaged {} => false }
+        if !ok || r.is_overrun() { return false }
+    }
+    r.align()
+    let end = r.position() / 8
+    let sum = r.read(16)
+    if r.is_overrun() || crc16(data[at..end]).to_u64() != sum { return false }
+    if head.stereo != .Plain { join(head.stereo, n, mut d.samples[..2 * n]) }
+    let from = out.len()
+    out.reserve(n * channels)
+    for _ in 0..n * channels { out.push(0.0) }
+    let scale = 1.0 / (1u64 << (depth - 1)).to_f64()
+    for c in 0..channels { deal(d.samples[c * n..(c + 1) * n], scale, c, channels, mut out[from..]) }
+    at = end + 2
+    true
+}
+
+@overflow(wrap)
+priv fn join(stereo: Stereo, n: u64, mut x: [i64]) {
+    assert x.len() == 2 * n
+    match stereo {
+        .LeftSide => { for i in 0..n { x[n + i] = x[i] - x[n + i] } },
+        .SideRight => { for i in 0..n { x[i] += x[n + i] } },
+        _ => {
+            for i in 0..n {
+                // The sum lost its lowest bit, which the difference has too.
+                let side = x[n + i]
+                let right = x[i] - (side >> 1)
+                x[i] = right + side
+                x[n + i] = right
+            }
+        },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn deal(from: [i64], scale: f64, first: u64, stride: u64, mut out: [f32]) {
+    assert out.len() == from.len() * stride && first < stride
+    for i in 0..from.len() { out[i * stride + first] = (from[i].to_f64() * scale).to_f32() }
+}
