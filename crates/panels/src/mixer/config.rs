@@ -204,7 +204,7 @@ pub(crate) const SEND_GLYPH_SIZE: f32 = 10.0;
 
 // What feeds the selected track.
 pub(crate) const INPUTS_TITLE: &str = "Inputs";
-pub(crate) const NO_INPUTS_LABEL: &str = "Nothing feeds this track";
+pub(crate) const NO_INPUTS_LABEL: &str = "Nothing flows in here";
 pub(crate) const ROUTE_HERE_LABEL: &str = "Route a track here";
 pub(crate) const INPUT_HINT_SELECT: &str = "Select this track";
 /// Tags of the ways a track can feed another.

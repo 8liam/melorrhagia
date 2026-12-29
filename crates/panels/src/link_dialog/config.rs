@@ -44,7 +44,7 @@ pub(super) const CANCEL: &str = "Cancel";
 pub(super) const EDIT: &str = "Edit";
 pub(super) const REMOVE: &str = "Remove";
 pub(super) const NO_LINKS: &str =
-    "No controller links. Right-click a knob and pick Link to controller.";
+    "No controller runs here yet. Right-click a knob and pick Link to controller.";
 pub(super) const PROJECT_SCOPE: &str = "Project";
 pub(super) const GLOBAL_SCOPE: &str = "Global";
 pub(super) const GONE: &str = "(gone)";

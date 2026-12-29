@@ -2,7 +2,7 @@
 
 pub(super) const TITLE: &str = "Commands";
 pub(super) const PLACEHOLDER: &str = "Type a command";
-pub(super) const EMPTY: &str = "No command matches.";
+pub(super) const EMPTY: &str = "No command matches. Not a drop.";
 /// Dialog width, in pixels.
 pub(super) const WIDTH: f32 = 560.0;
 /// Tallest list, in pixels.

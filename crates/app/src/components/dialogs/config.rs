@@ -1,7 +1,7 @@
 //! Dialog strings and sizes.
 
 pub(super) const UNSAVED_TITLE: &str = "Save changes?";
-pub(super) const UNSAVED_BODY: &str = "This project has unsaved changes.";
+pub(super) const UNSAVED_BODY: &str = "This project has unsaved changes. Discard washes them out.";
 pub(super) const SAVE: &str = "Save";
 pub(super) const DISCARD: &str = "Discard";
 pub(super) const CANCEL: &str = "Cancel";
@@ -14,7 +14,7 @@ pub(super) const HELP_WIDTH: f32 = 720.0;
 pub(super) const HELP_HEIGHT: f32 = 480.0;
 pub(super) const HELP_KEY_WIDTH: f32 = 220.0;
 pub(super) const HELP_SEARCH: &str = "Search by command, key or panel";
-pub(super) const HELP_NO_MATCH: &str = "No shortcut matches.";
+pub(super) const HELP_NO_MATCH: &str = "No shortcut matches. Not a drop.";
 /// What the bindings alone do not say.
 pub(super) const HELP_NOTES: [&str; 2] = [
     "Once a button, knob or fader has the focus, Tab moves on, Enter presses it and Esc goes back to the panel.",

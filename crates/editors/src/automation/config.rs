@@ -35,7 +35,7 @@ pub(super) const CANVAS_NAME: &str = "Automation points";
 pub(super) const SHAPE_ID: &str = "automation-shape";
 pub(super) const TOOL_ID: &str = "automation-tool";
 pub(super) const LFO_ID: &str = "automation-lfo";
-pub(super) const REMOVED: &str = "This automation clip was deleted.";
+pub(super) const REMOVED: &str = "This automation clip was deleted. Only a stain is left.";
 pub(super) const HELP: &str = "Click to add a point and drag to move the selection. Shift-click \
 adds a point to the selection, Shift-drag selects a box, Alt-drag scales the selected values. \
 Right-click deletes. Drag a round handle to bend its segment. Cmd or Ctrl inverts snap.";
