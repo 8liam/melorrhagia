@@ -1,0 +1,226 @@
+/// FL channels as Melorrhagia channels, with their samples and stand-ins.
+namespace project.flp
+
+/// The built-in that stands in for the first of `names` that `table` knows.
+fn mapped(names: [str], table: [(str, str)]) -> Option<str> {
+    for name in names {
+        for entry in table { if same(entry.0, name) { return .Some(entry.1.clone()) } }
+    }
+    .None
+}
+
+/// The processor with id `found`, or a placeholder for the FL plugin `shown`.
+fn stand_in_config(found: Option<str>, shown: str) -> plugin.ProcessorConfig {
+    plugin.ProcessorConfig.new(found ?? "$PLACEHOLDER_PREFIX$shown")
+}
+
+fn Converter.add_channels(mut c: Converter, fl: FlProject) needs { std.sys.Fs } {
+    // Layers name channels that may come later.
+    let layers: Vec<(u64, u64)> = []
+    for at in 0..fl.channels.len() {
+        let channel = fl.channels[at]
+        if c.project.channels.len() >= core.MAX_CHANNELS {
+            c.warnings.push("Only the first ${core.MAX_CHANNELS} channels were imported.")
+            break
+        }
+        // Automation is made into an envelope once every channel exists.
+        if channel.kind == TYPE_AUTOMATION || c.channels.contains(channel.iid) { continue }
+        let place = c.project.channels.len()
+        c.add_channel(channel)
+        c.channels.insert(channel.iid, place)
+        if channel.kind == TYPE_LAYER { layers.push((place, at)) }
+    }
+    for (place, at) in layers {
+        let children: Vec<core.ChannelId> = []
+        for child in fl.channels[at].children {
+            if children.len() == core.MAX_LAYER_CHILDREN { break }
+            let target = c.channels.lookup(child) ?? continue
+            if target != place { children.push(c.project.channels[target].id) }
+        }
+        c.project.channels[place].kind = .Layer { children }
+    }
+}
+
+priv fn Converter.add_channel(mut c: Converter, channel: FlChannel) needs { std.sys.Fs } {
+    let name = channel_name(channel)
+    let id = c.project.allocate_channel_id()
+    let root = match channel.root_note {
+        .Some(note) if note <= core.MIDI_KEY_MAX.to_u32() => note.to_u8(),
+        _ => core.DEFAULT_ROOT_KEY,
+    }
+    let built = core.Channel.sampler(id, name)
+    built.kind = c.channel_kind(channel, name, root)
+    if channel.color is .Some(value) { built.color = color_of(value) }
+    if channel.volume is .Some(volume) {
+        built.volume = (volume / CHANNEL_VOLUME_UNITY).clamp(0.0, core.CHANNEL_VOLUME_MAX)
+    }
+    if channel.pan is .Some(pan) {
+        built.pan = ((pan - CHANNEL_PAN_CENTRE) / CHANNEL_PAN_CENTRE).clamp(-1.0, 1.0)
+    }
+    built.muted = channel.enabled == .Some(false)
+    built.mixer_track = c.channel_insert(channel, name)
+    c.root_keys.push(root)
+    c.project.channels.push(built)
+}
+
+priv fn Converter.channel_kind(mut c: Converter, channel: FlChannel, name: str, root_key: u8) -> core.ChannelKind
+    needs { std.sys.Fs } {
+    if channel.kind == TYPE_LAYER { return .Layer { children: [] } }
+    let sample: Option<core.SampleId> = match channel.sample {
+        .Some(raw) => .Some(c.sample(raw, name)),
+        .None => .None,
+    }
+    if sample is .Some(audio) && c.audio_channels.contains(channel.iid) { return .AudioClip { sample: audio } }
+    if channel.kind == TYPE_SAMPLER { return .Sampler { sample, root_key } }
+    let internal = match channel.plugin {
+        .Some(text) => text.clone(),
+        .None => return .Sampler { sample, root_key },
+    }
+    let shown = if internal == WRAPPER_NAME { channel.name.clone() ?? internal.clone() } else { internal.clone() }
+    let found = mapped([shown.clone()], GENERATOR_MAP)
+    let processor = stand_in_config(found, shown)
+    if found == .Some(plugin.ATLAS_ID.clone()) {
+        c.take_soundfont(mut processor, shown, channel.data)
+    } else if found.is_some() {
+        c.take_settings(mut processor, shown, .Some(internal.clone()), channel.data)
+    } else {
+        c.warnings.push("$shown has no Melorrhagia match; channel \"$name\" keeps a silent placeholder.")
+    }
+    .Instrument { processor }
+}
+
+/// The sample at FL path `raw`, once per file.
+priv fn Converter.sample(mut c: Converter, raw: str, channel: str) -> core.SampleId needs { std.sys.Fs } {
+    let lookup = find_sample(raw, c.folder, c.fl_roots)
+    let key = path_key(lookup.path)
+    for at in 0..c.sample_keys.len() { if c.sample_keys[at] == key { return c.project.samples[at].id } }
+    let id = c.project.allocate_sample_id()
+    if !lookup.found {
+        c.missing.push(id)
+        if is_factory(raw) {
+            // Warned about once the library was searched.
+            c.factory.push(FactorySample { id, channel: channel.clone(), raw: raw.clone() })
+        } else {
+            c.warnings.push(
+                "Sample for \"$channel\" not found: $raw. Put it beside the .flp or in a library folder.",
+            )
+        }
+    }
+    c.sample_keys.push(key)
+    c.project.samples.push(core.SampleRef { id, path: lookup.path, relative_path: .None })
+    id
+}
+
+priv fn Converter.channel_insert(mut c: Converter, channel: FlChannel, name: str) -> core.MixerTrackIndex {
+    let insert = channel.insert ?? return core.MixerTrackIndex.MASTER
+    if insert < 0 { return core.MixerTrackIndex.MASTER }
+    if c.track(insert.to_u16()) is .Some(track) { return core.MixerTrackIndex { raw: track } }
+    let room = core.MAX_MIXER_TRACKS - 1
+    c.warnings.push(
+        "Channel \"$name\" played through insert $insert, which had no room in Melorrhagia's $room inserts, so it plays through master.",
+    )
+    core.MixerTrackIndex.MASTER
+}
+
+/// A built-in's display name, from its id.
+priv fn Converter.builtin_name(c: Converter, id: plugin.ProcessorId) -> str {
+    for info in c.infos { if info.id == id { return info.name.clone() } }
+    for entry in UNPORTED_NAMES { if entry.0 == id.text { return entry.1.clone() } }
+    id.text.clone()
+}
+
+/// Where the parameters of built-in `processor` are in `params`. They are made once.
+fn Converter.known_params(mut c: Converter, processor: plugin.ProcessorId) -> u64 {
+    c.params.find_index { known => known.processor == processor.text } ?? {
+        let params = plugin.builtins.catalog_params(processor) ?? []
+        c.params.push(KnownParams { processor: processor.text.clone(), params })
+        c.params.len() - 1
+    }
+}
+
+/// Sets a stand-in's parameters from the FL plugin's saved state, and
+/// says what did not carry over. `internal` is the FL plugin's own name and
+/// `data` its state. A wrapped plugin has a state only its maker reads.
+fn Converter.take_settings(
+    mut c: Converter,
+    mut config: plugin.ProcessorConfig,
+    shown: str,
+    internal: Option<str>,
+    data: Option<Vec<u8>>,
+) {
+    let builtin = c.builtin_name(config.processor)
+    let decoded: Decoded = match (internal, data) {
+        (.Some(name), .Some(state)) if name != WRAPPER_NAME => decode(name, state, c.project.tempo.raw),
+        _ => .Undocumented,
+    }
+    let replaced = "$shown was replaced by Melorrhagia's $builtin"
+    match decoded {
+        .Unreadable => c.warnings.push(
+            "$replaced; its saved settings are in a layout Melorrhagia does not read.",
+        ),
+        .Undocumented => c.warnings.push("$replaced; its settings were not carried over."),
+        .Read { values, skipped } => {
+            let known = c.known_params(config.processor)
+            let unmatched = apply_values(mut config.state, c.params[known].params, values)
+            let except = if skipped is .Some(what) { ", except its $what" } else { "" }
+            let left = if unmatched.is_empty() { "" } else { "; ${std.text.join(unmatched, ", ")} had no match" }
+            c.warnings.push("$replaced with its settings$except$left.")
+        }
+    }
+}
+
+/// Sets the parameters named in `values` and gives the names that are none.
+priv fn apply_values(
+    mut state: plugin.ProcessorState,
+    descriptors: [plugin.ParamDescriptor],
+    values: [Setting],
+) -> Vec<str> {
+    let unmatched: Vec<str> = []
+    for setting in values {
+        let at = descriptors.find_index { param => param.name == setting.name } ?? {
+            unmatched.push(setting.name.clone())
+            continue
+        }
+        if setting.value.is_finite() {
+            state.set_param(descriptors[at].id, .Some(descriptors[at].clamp(setting.value)))
+        }
+    }
+    unmatched
+}
+
+/// Points Atlas, standing in for FL's SoundFont player, at the same
+/// `.sf2`. One that is not on this computer becomes the built-in patch
+/// closest to its name.
+priv fn Converter.take_soundfont(
+    mut c: Converter,
+    mut config: plugin.ProcessorConfig,
+    shown: str,
+    data: Option<Vec<u8>>,
+) needs { std.sys.Fs } {
+    let state = plugin.atlas.AtlasState.new()
+    let replaced = "$shown was replaced by Melorrhagia's Atlas"
+    let raw: Option<str> = match data {
+        .Some(bytes) => soundfont_path(bytes),
+        .None => .None,
+    }
+    let line = match raw {
+        .None => "$replaced; its SoundFont could not be read, so it plays Atlas's default patch.",
+        .Some(path) => {
+            let file = file_stem(path)
+            let lookup = find_sample(path, c.folder, c.fl_roots)
+            if lookup.found {
+                state.layers[0] = .Some(.File { path: lookup.path, preset: 0 })
+                "$replaced playing $file; it plays the SoundFont's first preset, and its other settings were not carried over."
+            } else {
+                if stand_in(file, SOUNDFONT_STAND_INS) is .Some(name) { state.layers[0] = .Some(.Builtin { name }) }
+                let label = match state.layers[0] {
+                    .Some(patch) => patch.label(),
+                    .None => "",
+                }
+                "$replaced; its SoundFont was not found ($path), so it plays Atlas's \"$label\" patch."
+            }
+        }
+    }
+    config.state.blob = state.blob()
+    c.warnings.push(line)
+}

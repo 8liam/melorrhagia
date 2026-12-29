@@ -6,6 +6,7 @@
 //!     cargo run --release -p studio-project --example goldens -- --media-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --analysis-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --compile-speed target/goldens/speed
+//!     cargo run --release -p studio-project --example goldens -- --flp-speed target/goldens/speed
 
 mod analysis;
 mod audio;
@@ -16,6 +17,8 @@ mod edits;
 mod engine;
 mod extra;
 mod files;
+mod flp;
+mod flp_songs;
 mod kit;
 mod legacy;
 mod maths;
@@ -30,7 +33,7 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 12] = [
+const PARTS: [(&str, Part); 13] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
@@ -43,6 +46,7 @@ const PARTS: [(&str, Part); 12] = [
     ("compile", compile::write),
     ("compose", compose::write),
     ("analysis", analysis::write),
+    ("flp", flp::write),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -54,6 +58,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [flag, folder] if flag == "--media-speed" => media::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--compile-speed" => compile::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--analysis-speed" => analysis::print_speed(Path::new(folder)),
+        [flag, folder] if flag == "--flp-speed" => flp::print_speed(Path::new(folder)),
         [folder, parts @ ..] => {
             let folder = Path::new(folder);
             for (name, write) in PARTS {
@@ -66,7 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => Err(
             "usage: goldens FOLDER [PART...] | goldens --speed ID... | goldens --media-speed FOLDER | \
              goldens --analysis-speed FOLDER | goldens --compile-speed FOLDER | \
-             goldens --engine-speed | goldens --read-packages FOLDER"
+             goldens --flp-speed FOLDER | goldens --engine-speed | goldens --read-packages FOLDER"
                 .into(),
         ),
     }
