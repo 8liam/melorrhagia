@@ -14,18 +14,40 @@
 //! | `WINDOW_SHOT_LAYOUT` | `default` for the panel positions of a new project |
 //! | `WINDOW_SHOT_PROJECT` | A project file to show, panels included, instead of the demo |
 //! | `WINDOW_SHOT_PATTERN` | Name of the pattern to select. The last one by default |
+//!
+//! `capture_scenes` draws every scene of `window_shot/scenes.rs` in one run.
+//! `scripts/blood/capture.sh` runs it, once for each theme:
+//!
+//! | Variable | Sets |
+//! | --- | --- |
+//! | `WINDOW_SCENES_OUT` | Folder the pictures go to, as `<theme>/<scene>.png` |
+//! | `WINDOW_SCENES` | Scenes to draw, as words their names hold. All by default |
+//! | `WINDOW_SCENES_THEMES` | Themes as in `clot,gauze`. All by default |
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 
-use gpui::{HeadlessAppContext, PlatformTextSystem, platform};
-use studio_core::ThemeChoice;
+use gpui::HeadlessAppContext;
 use studio_state::ChannelSelection;
+
+use scenes::{NOT_CAPTURED, SCENES};
+use stage::{Opening, Stage};
 
 use super::*;
 
 mod demo;
+mod plugins;
+mod scenes;
+mod stage;
+#[path = "../../../../../panels/examples/plugin_gallery/themes.rs"]
+mod themes;
 
+const SCENES_OUT: &str = "WINDOW_SCENES_OUT";
+const SCENE_WORDS: &str = "WINDOW_SCENES";
+const SCENE_THEMES: &str = "WINDOW_SCENES_THEMES";
+/// Window of a scene. All tracks of the song fit.
+const SCENE_SIZE: (f32, f32) = (1600.0, 1000.0);
+const SCENE_PROJECT: &str = "Night drive.osp";
 const OUT: &str = "WINDOW_SHOT";
 const PANELS: &str = "WINDOW_SHOT_PANELS";
 const THEME: &str = "WINDOW_SHOT_THEME";
@@ -67,15 +89,6 @@ fn named<T: std::fmt::Debug + Copy>(choices: &[T], word: &str) -> T {
         .expect("a panel or theme name")
 }
 
-/// The text system of the platform. The macOS platform only starts on the main
-/// thread, which the test runner keeps, so its text system is built directly.
-fn text_system() -> Arc<dyn PlatformTextSystem> {
-    #[cfg(target_os = "macos")]
-    return Arc::new(gpui_apple::AppleTextSystem::new());
-    #[cfg(not(target_os = "macos"))]
-    return platform::current_platform(true).text_system();
-}
-
 #[test]
 #[ignore = "developer tool; set WINDOW_SHOT to a PNG path"]
 fn window_shot() {
@@ -107,11 +120,7 @@ fn window_shot() {
     );
     let wanted = option(PATTERN);
 
-    let mut cx = HeadlessAppContext::with_platform(
-        text_system(),
-        Arc::new(studio_ui::Assets),
-        platform::current_headless_renderer,
-    );
+    let mut cx = stage::headless();
     cx.update(|cx| {
         gpui::init(cx);
         studio_ui::init(cx);
@@ -173,4 +182,87 @@ fn window_shot() {
         .save(&out)
         .unwrap();
     println!("wrote {out}");
+}
+
+/// The config folder of the scenes, which they may empty. The settings show
+/// its path, so the script names one inside its own scratch folder: the same
+/// relative path each time. Without that it is a new folder.
+fn config_dir() -> PathBuf {
+    option(studio_utils::config::CONFIG_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|path| path.is_relative())
+        .map_or_else(
+            || studio_utils::paths::isolate_config_dir().to_path_buf(),
+            |path| {
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            },
+        )
+}
+
+/// Leaves the config folder as on a first launch, so a scene does not depend
+/// on the ones before it.
+fn empty(folder: &Path) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "developer tool; run scripts/blood/capture.sh"]
+fn capture_scenes() {
+    // The filter that runs `window_shot` alone picks this test too.
+    let Some(out) = option(SCENES_OUT).map(PathBuf::from) else {
+        println!("no scenes drawn: {SCENES_OUT} names no folder");
+        return;
+    };
+    let words = option(SCENE_WORDS).unwrap_or_default();
+    let words: Vec<&str> = words.split_whitespace().collect();
+    let themes = themes::parse(&option(SCENE_THEMES).unwrap_or_default()).unwrap();
+    let config = config_dir();
+    let project = tempfile::tempdir().unwrap();
+    let project = project.path().join(SCENE_PROJECT);
+    let mut failed = Vec::new();
+    for (theme, folder) in themes {
+        let folder = out.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for scene in SCENES {
+            if !words.is_empty() && !words.iter().any(|word| scene.name.contains(word)) {
+                continue;
+            }
+            empty(&config);
+            let saved = scenes::save(scene.start, &project);
+            let drawn = catch_unwind(AssertUnwindSafe(|| {
+                let mut stage = Stage::open(&Opening {
+                    theme,
+                    size: SCENE_SIZE,
+                    project: saved.then_some(project.as_path()),
+                });
+                (scene.run)(&mut stage);
+                let path = folder.join(format!("{}.png", scene.name));
+                stage.picture().save(path).unwrap();
+            }));
+            if drawn.is_err() {
+                failed.push(format!("{}/{}", folder.display(), scene.name));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "no picture of {}", failed.join(", "));
+}
+
+/// Prints the scenes, then what has no picture.
+#[test]
+#[ignore = "developer tool; run scripts/blood/capture.sh --list"]
+fn list_scenes() {
+    for scene in SCENES {
+        println!("scene\t{}", scene.name);
+    }
+    for (part, reason) in NOT_CAPTURED {
+        println!("skipped\t{part}\t{reason}");
+    }
 }

@@ -53,9 +53,18 @@ const MS_PER_SECOND: f64 = 1000.0;
 const PERCENTILES: [usize; 3] = [50, 95, 99];
 
 /// Engine whose state the bench moves by hand.
-struct Playback {
+pub(super) struct Playback {
     shared: Rc<RefCell<EngineState>>,
     snapshot: EngineState,
+}
+
+impl Playback {
+    pub(super) fn new(shared: Rc<RefCell<EngineState>>) -> Self {
+        Self {
+            shared,
+            snapshot: EngineState::default(),
+        }
+    }
 }
 
 impl EngineControl for Playback {
@@ -118,10 +127,7 @@ struct Bench<'a> {
 impl Bench<'_> {
     fn open(cx: &mut TestAppContext) -> Bench<'_> {
         let engine = Rc::new(RefCell::new(EngineState::default()));
-        let control = Playback {
-            shared: engine.clone(),
-            snapshot: EngineState::default(),
-        };
+        let control = Playback::new(engine.clone());
         let (workspace, cx) = launch_window(cx, Box::new(control));
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DENSE_DEMO);
         cx.update(|window, cx| {
