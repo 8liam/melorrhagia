@@ -1,0 +1,111 @@
+/// Transient refinement and grid slicing.
+namespace analysis.slices
+
+/// Slices a decoded buffer after averaging its channels to mono.
+pub fn slice_buffer(buffer: core.SampleBuffer, mode: SliceMode) -> SlicePoints fails { analysis.features.SoundError } {
+    slice_points(analysis.features.mono(buffer), buffer.sample_rate, mode)?
+}
+
+/// Slice starts of mono `samples`. Onset and syllable mode fall back to one slice at frame 0 when
+/// they find nothing.
+pub fn slice_points(samples: [f32], sample_rate: u32, mode: SliceMode) -> SlicePoints
+    fails { analysis.features.SoundError } {
+    if sample_rate == 0 { fail analysis.features.SoundError.InvalidSampleRate }
+    if samples.is_empty() { fail analysis.features.SoundError.Empty }
+    let frames = samples.len()
+    let points = SlicePoints { sample_rate, frames, starts: [], ends: [], bpm: .None }
+    match mode {
+        .Onsets(slicing) => points.starts = transient_frames(samples, sample_rate, slicing),
+        .Syllables(slicing) => {
+            for span in syllable_spans(samples, sample_rate, slicing) {
+                points.starts.push(span.start)
+                points.ends.push(span.end)
+            }
+        }
+        .Grid { slices } => {
+            let count = std.num.clamp(slices.to_u64(), 1, std.num.min(MAX_SLICES, frames))
+            points.starts = [index * frames / count for index in 0..count]
+        }
+        .Beats { beats, tempo } => {
+            let bpm = match tempo {
+                .Fixed(bpm) => bpm,
+                .Detect { song_bpm, beats_per_bar } =>
+                    analysis.features.mono_tempo(samples, sample_rate, beats_per_bar, song_bpm.to_f32()) ?? song_bpm,
+            }
+            points.bpm = .Some(bpm)
+            points.starts = beat_frames(frames, sample_rate, beats, bpm)
+        }
+    }
+    points.starts.truncate(MAX_SLICES)
+    points.ends.truncate(MAX_SLICES)
+    if points.starts.is_empty() { points.starts.push(0) }
+    points
+}
+
+/// Starts `beats` beats apart. Each is rounded on its own, so they never drift from the beat.
+priv fn beat_frames(length: u64, sample_rate: u32, beats: f64, bpm: f64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let step = sample_rate.to_f64() * analysis.features.SECS_PER_MINUTE.to_f64() * beats / bpm
+    if !step.is_finite() || step < 1.0 { return starts }
+    let end = length.to_f64() - step * BEAT_SLIVER
+    for index in 0..MAX_SLICES {
+        let start = index.to_f64() * step
+        if !(start < end) { break }
+        starts.push(start.round().to_u64())
+    }
+    starts
+}
+
+/// Sample-accurate transient positions, ascending.
+///
+/// Spectral-flux onsets (see `onset_analysis`) find each hit to within a flux frame. Each is then
+/// moved to the frame within +/-35 ms where the energy of the next 2 ms most exceeds the energy of
+/// the 2 ms before. That lands on the first loud sample of a sharp attack. A position closer than the
+/// shortest slice to the one before, or to the end, is dropped.
+pub fn transient_frames(samples: [f32], sample_rate: u32, slicing: OnsetSlicing) -> Vec<u64> {
+    let onsets = analysis.features.onset_analysis(samples, sample_rate)
+    let sensitivity = slicing.sensitivity.clamp(0.0, 1.0)
+    let delta = analysis.features.ONSET_DELTA
+        * analysis.features.pow32(SENSITIVITY_SPAN, (DEFAULT_SENSITIVITY - sensitivity) / DEFAULT_SENSITIVITY)
+    let rate = sample_rate.to_f64()
+    let window = std.num.max((RISE_WINDOW_SECS * rate).round().to_u64(), 1)
+    let radius = (REFINE_RADIUS_SECS * rate).round().to_u64()
+    let shortest = (slicing.min_length_secs.max(MERGE_GAP_SECS) * rate).round().to_u64()
+    let energy = running_energy(samples)
+    let refined: Vec<u64> = []
+    for time in analysis.features.onset_times(onsets.envelope, onsets.hop_secs, delta) {
+        refined.push(steepest_rise(energy, (time.to_f64() * rate).round().to_u64(), radius, window))
+    }
+    refined.sort()
+    let kept: Vec<u64> = []
+    for at in refined { if kept.is_empty() || at - kept[kept.len() - 1] >= shortest { kept.push(at) } }
+    while kept.len() > 1 && samples.len() - kept[kept.len() - 1] < shortest { kept.truncate(kept.len() - 1) }
+    kept
+}
+
+/// Prefix sums of squared samples, which give any window's energy in two steps.
+priv fn running_energy(samples: [f32]) -> Vec<f64> {
+    let energy: Vec<f64> = Vec.filled(samples.len() + 1, 0.0)
+    let total = 0.0f64
+    for i in 0..samples.len() {
+        total += samples[i].to_f64() * samples[i].to_f64()
+        energy[i + 1] = total
+    }
+    energy
+}
+
+/// The frame within `radius` of `centre` where the energy rises most, the last one of equals.
+priv fn steepest_rise(energy: [f64], centre: u64, radius: u64, window: u64) -> u64 {
+    let length = energy.len() - 1
+    let best = centre
+    let most = std.f64.NEG_INFINITY
+    for n in centre.saturating_sub(radius)..std.num.min(centre + radius + 1, length) {
+        let after = energy[std.num.min(n + window, length)] - energy[n]
+        let rise = after - (energy[n] - energy[n.saturating_sub(window)])
+        if rise >= most {
+            most = rise
+            best = n
+        }
+    }
+    best
+}

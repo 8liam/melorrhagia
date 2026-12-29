@@ -4,8 +4,11 @@
 //!     cargo run --release -p studio-project --example goldens -- target/goldens project
 //!     cargo run --release -p studio-project --example goldens -- --speed openstudio.delay kit.voices
 //!     cargo run --release -p studio-project --example goldens -- --media-speed target/goldens/speed
+//!     cargo run --release -p studio-project --example goldens -- --analysis-speed target/goldens/speed
 
+mod analysis;
 mod audio;
+mod compose;
 mod edits;
 mod engine;
 mod kit;
@@ -22,7 +25,7 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 7] = [
+const PARTS: [(&str, Part); 9] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
@@ -30,6 +33,8 @@ const PARTS: [(&str, Part); 7] = [
     ("edits", edits::write),
     ("media", media::write),
     ("engine", engine::write),
+    ("compose", compose::write),
+    ("analysis", analysis::write),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -38,6 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [flag, ids @ ..] if flag == "--speed" => audio::print_speed(ids),
         [flag] if flag == "--engine-speed" => engine::print_speed(),
         [flag, folder] if flag == "--media-speed" => media::print_speed(Path::new(folder)),
+        [flag, folder] if flag == "--analysis-speed" => analysis::print_speed(Path::new(folder)),
         [folder, parts @ ..] => {
             let folder = Path::new(folder);
             for (name, write) in PARTS {
@@ -49,7 +55,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => Err(
             "usage: goldens FOLDER [PART...] | goldens --speed ID... | goldens --media-speed FOLDER | \
-             goldens --engine-speed"
+             goldens --analysis-speed FOLDER | goldens --engine-speed"
                 .into(),
         ),
     }

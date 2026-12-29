@@ -1,0 +1,188 @@
+namespace analysis
+
+// File analysis, the JSON cache and folder batches, in memory.
+
+priv const STORE: str = "/store"
+
+priv fn write_wav(path: str, samples: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    let data = samples.len() * 4
+    bytes.push_str("RIFF")
+    bytes.push_u32_le((36 + data).to_u32())
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    // One channel of 32-bit floats.
+    for word in [3u16, 1] { bytes.push_u16_le(word) }
+    bytes.push_u32_le(analysis.testkit.RATE)
+    bytes.push_u32_le(analysis.testkit.RATE * 4)
+    for word in [4u16, 32] { bytes.push_u16_le(word) }
+    bytes.push_str("data")
+    bytes.push_u32_le(data.to_u32())
+    for sample in samples { bytes.push_u32_le(sample.to_bits()) }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "a wav is decoded and analyzed" {
+    provide { std.sys.MemFs } {
+        write_wav("/a/b/c/d/kick.wav", analysis.testkit.kick(0.5))?
+        let found = analyze_file("/a/b/c/d/kick.wav")?
+        assert found.class == .Kick
+        assert (found.duration_secs - 0.5).abs() < 0.01
+        assert (try analyze_file("/none.wav")) is .Err(.Media(_))
+    }
+}
+
+test "folder words override the audio guess" {
+    provide { std.sys.MemFs } {
+        // A kick-like sound filed under snares/ with an uninformative name.
+        write_wav("/x/snares/SN 04.wav", analysis.testkit.kick(0.5))?
+        let filed = analyze_file("/x/snares/SN 04.wav")?
+        assert filed.class == .Snare
+        assert filed.audio_class == .Kick
+        assert filed.class_source == .Path
+
+        write_wav("/x/Misc/Misc/Misc/untitled.wav", analysis.testkit.kick(0.5))?
+        let plain = analyze_file("/x/Misc/Misc/Misc/untitled.wav")?
+        assert plain.class == .Kick
+        assert plain.class_source == .Audio
+    }
+}
+
+test "a far loops folder does not make a one-shot a loop" {
+    provide { std.sys.MemFs } {
+        let path = "/Loops & One Shots/Melodic/Misc/untitled.wav"
+        write_wav(path, analysis.testkit.kick(0.5))?
+        let found = analyze_file(path)?
+        assert found.class == .Kick
+        assert found.class_source == .Audio
+    }
+}
+
+test "files are sliced and heard as songs" {
+    provide { std.sys.MemFs } {
+        write_wav("/loop.wav", analysis.testkit.click_track(120.0, 4.0))?
+        let points = slice_file("/loop.wav", .Grid(4))?
+        assert points.starts.len() == 4
+        let song = analyze_song("/loop.wav")?
+        assert (song.tempo.bpm - 120.0).abs() < 1.0
+        assert song.stereo_width == 0.0
+    }
+}
+
+test "the cache round trips and invalidates on change" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let cache = AnalysisCache.in_dir(STORE)?
+        write_wav("/hat.wav", analysis.testkit.noise_burst(0.2, 0.03))?
+        assert cache.get("/hat.wav")? is .None
+        let fresh = cache.get_or_analyze("/hat.wav")?
+        assert !fresh.hit
+        let cached = cache.get_or_analyze("/hat.wav")?
+        assert cached.hit
+        assert fresh.analysis == cached.analysis
+
+        // A different size must miss even if the clock did not tick.
+        write_wav("/hat.wav", analysis.testkit.noise_burst(0.3, 0.03))?
+        assert cache.get("/hat.wav")? is .None
+    }
+}
+
+test "corrupt and older entries read as a miss" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let cache = AnalysisCache.in_dir(STORE)?
+        write_wav("/hat.wav", analysis.testkit.noise_burst(0.2, 0.03))?
+        let fresh = cache.get_or_analyze("/hat.wav")?
+        let file = std.path.join(STORE, std.sys.Fs.list(STORE)?[0].name)
+        let text = std.sys.Fs.read_text(file)?
+        std.sys.write_text(file, std.text.replace(text, "\"version\": 3", "\"version\": 2"))?
+        assert cache.get("/hat.wav")? is .None
+        std.sys.write_text(file, "{ half")?
+        assert cache.get("/hat.wav")? is .None
+        cache.insert("/hat.wav", fresh.analysis)?
+        assert cache.get("/hat.wav")? == .Some(fresh.analysis)
+        assert std.sys.Fs.read_text(file)? == text
+    }
+}
+
+test "a silent file survives the cache" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let cache = AnalysisCache.in_dir(STORE)?
+        write_wav("/silence.wav", [0.0; 4410])?
+        let fresh = cache.get_or_analyze("/silence.wav")?
+        assert cache.get("/silence.wav")? == .Some(fresh.analysis)
+    }
+}
+
+test "a folder batch skips cached files and reports failures" {
+    provide { std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
+        let cache = AnalysisCache.in_dir(STORE)?
+        write_wav("/audio/drums/kick.wav", analysis.testkit.kick(0.4))?
+        write_wav("/audio/loop.wav", analysis.testkit.click_track(120.0, 4.0))?
+        std.sys.write_text("/audio/broken.wav", "not audio")?
+        std.sys.write_text("/audio/notes.txt", "skip me")?
+        std.sys.write_text("/audio/._kick.wav", "apple double")?
+        std.sys.Fs.make_dir_all("/audio/__MACOSX")?
+        std.sys.write_text("/audio/__MACOSX/kick.wav", "apple double")?
+
+        // An `assert` cannot run in a callback of a batch, so the callbacks only take notes.
+        let seen: Vec<(u64, u64)> = []
+        let mismatches = 0u64
+        let first = analyze_folder(cache, "/audio", { progress =>
+            if (progress.analysis is .None) != (progress.outcome == .Failed) { mismatches += 1 }
+            seen.push((progress.done, progress.total))
+        })?
+        assert mismatches == 0
+        assert first.analyzed == 2 && first.cached == 0 && first.failed.len() == 1
+        assert seen == [(1, 3), (2, 3), (3, 3)]
+
+        let second = analyze_folder(cache, "/audio", { progress =>
+            if progress.outcome == .Analyzed { mismatches += 1 }
+        })?
+        assert mismatches == 0
+        assert second.analyzed == 0 && second.cached == 2 && second.failed.len() == 1
+    }
+}
+
+test "a missing folder is an error" {
+    provide { std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
+        let cache = AnalysisCache.in_dir(STORE)?
+        assert (try analyze_folder(cache, "/no/such/folder", { _ => {} })) is .Err(.Io { .. })
+    }
+}
+
+test "a folder batch matches files analyzed alone, in path order" {
+    provide { std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
+        let (batch, alone) = (AnalysisCache.in_dir("/batch")?, AnalysisCache.in_dir("/alone")?)
+        for index in 0..12u64 {
+            let samples = if index % 2 == 0 {
+                analysis.testkit.kick(0.2 + index.to_f32() / 200.0)
+            } else {
+                analysis.testkit.click_track(90.0 + index.to_f32(), 8.0)
+            }
+            let digits = if index < 10 { "0$index" } else { "$index" }
+            write_wav("/audio/$digits.wav", samples)?
+        }
+        let paths: Vec<str> = []
+        let counts: Vec<u64> = []
+        let results: Vec<analysis.features.Analysis> = []
+        let _ = analyze_folder(batch, "/audio", { progress =>
+            paths.push(progress.path.clone())
+            counts.push(progress.done)
+            if progress.analysis is .Some(found) { results.push(found.clone()) }
+        })?
+        assert paths.len() == 12 && results.len() == 12
+        for i in 0..12u64 {
+            assert counts[i] == i + 1
+            assert i == 0 || std.text.cmp(paths[i - 1], paths[i]) == .Less
+            assert alone.get_or_analyze(paths[i])?.analysis == results[i]
+        }
+    }
+}
+
+test "a folder's files stay together" {
+    assert by_folder("a/b", "a b") == .Less
+    assert by_folder("a b", "a/b") == .Greater
+    assert by_folder("a", "a/b") == .Less
+    assert by_folder("b", "a/b") == .Greater
+    assert by_folder("a/b", "a/b") == .Equal
+}

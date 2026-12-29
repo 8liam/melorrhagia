@@ -1,0 +1,182 @@
+/// Basslines from chord roots.
+namespace compose
+
+/// One planned hit inside a chord.
+@derive(Copy)
+priv struct PlannedHit {
+    step: u32
+    /// Length in steps.
+    length: u32
+    /// Semitones above the root.
+    interval: i32
+    /// Velocity share.
+    share: f32
+}
+
+priv fn check_bass(request: BassRequest) fails { ComposeError } {
+    check_chords(request.chords, request.steps_per_chord)?
+    if request.kick is .Some(kick) {
+        if kick.len() == 0 || kick.len() > MAX_PATTERN_ENTRIES {
+            fail ComposeError.OutOfBounds { what: "kick", max: MAX_PATTERN_ENTRIES }
+        }
+        if !(kick.all { chance => is_unit(chance) }) {
+            fail ComposeError.InvalidValue { what: "kick", expected: "numbers from 0 to 1" }
+        }
+    }
+    if request.beats is .Some(beats) {
+        if beats.len() == 0 || beats.len() > MAX_PATTERN_ENTRIES {
+            fail ComposeError.OutOfBounds { what: "beats", max: MAX_PATTERN_ENTRIES }
+        }
+    }
+    if request.busyness is .Some(busyness) {
+        if !is_unit(busyness) { fail ComposeError.InvalidValue { what: "busyness", expected: "a number from 0 to 1" } }
+    }
+}
+
+/// Holds every hit until the next one, at most `LOCKED_MAX_STEPS`.
+priv fn legato(mut hits: Vec<PlannedHit>, per_chord: u32) {
+    for i in 0..hits.len() {
+        let end = if i + 1 < hits.len() { hits[i + 1].step } else { per_chord }
+        hits[i].length = std.num.min(end - hits[i].step, LOCKED_MAX_STEPS)
+    }
+}
+
+/// The hits of one chord: from per-beat notes, a kick grid or the template.
+priv fn plan_chord(request: BassRequest, rhythm: BassRhythm, chord_start: u32) -> Vec<PlannedHit> {
+    let per_chord = request.steps_per_chord
+    let hits: Vec<PlannedHit> = []
+    if request.beats is .Some(beats) {
+        for step in 0..per_chord {
+            if step % BEAT_STEPS != 0 { continue }
+            let beat = ((chord_start + step) / BEAT_STEPS).to_u64()
+            if beats[beat % beats.len()] is .Some(entry) {
+                hits.push(PlannedHit { step, length: 0, interval: entry.to_i32(), share: 1.0 })
+            }
+        }
+        legato(mut hits, per_chord)
+        return hits
+    }
+    if request.kick is .Some(kick) {
+        for step in 0..per_chord {
+            let chance = kick[(chord_start + step).to_u64() % kick.len()]
+            if chance >= KICK_LOCK_THRESHOLD { hits.push(PlannedHit { step, length: 0, interval: 0, share: chance }) }
+        }
+        legato(mut hits, per_chord)
+        return hits
+    }
+    let bar = bass_bar(rhythm)
+    let start = 0u32
+    while start < per_chord {
+        for (step, length, interval, share) in bar {
+            if start + step >= per_chord { continue }
+            hits.push(PlannedHit { step: start + step, length, interval: interval.to_i32(), share })
+        }
+        start += BAR_STEPS
+    }
+    hits
+}
+
+/// Thins hits below `SPARSE_BELOW` busyness; above `BUSY_FROM` splits hits into two, some jumping an
+/// octave.
+priv fn apply_busyness(move hits: Vec<PlannedHit>, busyness: f32, mut rng: Rng) -> Vec<PlannedHit> {
+    let changed: Vec<PlannedHit> = []
+    if busyness < SPARSE_BELOW {
+        let drop = (SPARSE_BELOW - busyness) / SPARSE_BELOW
+        for i in 0..hits.len() {
+            if i == 0 || hits[i].step % BEAT_STEPS == 0 || rng.unit() >= drop { changed.push(hits[i]) }
+        }
+        return changed
+    }
+    if busyness <= BUSY_FROM { return hits }
+    let fill = (busyness - BUSY_FROM) / (1.0 - BUSY_FROM)
+    for hit in hits {
+        if hit.length < 2 || rng.unit() >= fill {
+            changed.push(hit)
+            continue
+        }
+        let first = hit.length / 2
+        let jump = if rng.unit() < OCTAVE_JUMP_CHANCE { OCTAVE.to_i32() } else { 0 }
+        changed.push(PlannedHit { length: first, ..hit })
+        changed.push(PlannedHit {
+            step: hit.step + first,
+            length: hit.length - first,
+            interval: hit.interval + jump,
+            share: hit.share * APPROACH_SHARE,
+        })
+    }
+    changed
+}
+
+/// Replaces the end of the chord with a lead-in note toward the next root.
+priv fn approach(mut hits: Vec<PlannedHit>, style: ApproachStyle, per_chord: u32, root: u8, next: u8) {
+    if per_chord < APPROACH_STEPS * BEAT_STEPS || root == next { return }
+    let rise = next.to_i32() - root.to_i32()
+    let interval = match style {
+        .None => return,
+        .Chromatic => if rise > 0 { rise - CHROMATIC.to_i32() } else { rise + CHROMATIC.to_i32() },
+        .Fifth => FIFTH.to_i32(),
+        .Octave => rise + OCTAVE.to_i32(),
+    }
+    let at = per_chord - APPROACH_STEPS
+    hits.retain { hit => hit.step < at }
+    for hit in mut hits { hit.length = std.num.min(hit.length, at - hit.step) }
+    hits.push(PlannedHit { step: at, length: APPROACH_STEPS, interval, share: APPROACH_SHARE })
+}
+
+/// The bass root of a chord in the octave starting at `low`.
+priv fn root_key(request: BassRequest, index: u64) -> u8 fails { ComposeError } {
+    let above = (request.chords[index].root.value() + SEMITONES - request.low % SEMITONES) % SEMITONES
+    transpose(request.low, above.to_i32())?
+}
+
+/// Notes of the bassline. Hits never cross a chord change. The rhythm comes from per-beat notes, a
+/// kick grid to lock to, or the rhythm template (the genre's when none is named). Busyness thins or
+/// adds hits, the genre's lead-in note walks into each new root, 808 lines glide between keys, and
+/// velocities follow the beat.
+pub fn bassline(request: BassRequest) -> Vec<ComposedNote> fails { ComposeError } {
+    check_bass(request)?
+    let rhythm: BassRhythm = .Sustain
+    let style: ApproachStyle = .None
+    if request.genre is .Some(genre) {
+        let feel = genre_feel(genre)
+        rhythm = feel.bass_rhythm
+        style = feel.approach
+    }
+    rhythm = request.rhythm ?? rhythm
+    style = request.approach ?? style
+    let dynamics = Dynamics {
+        peak: request.velocity.clamp(0.0, 1.0) * BASS_PEAK_SHARE,
+        ..dynamics_for(request.genre)
+    }
+    let per_chord = request.steps_per_chord
+    let rng = Rng.new(request.seed)
+    let notes: Vec<ComposedNote> = []
+    for index in 0..request.chords.len() {
+        let root = root_key(request, index)?
+        let chord_start = index.to_u32() * per_chord
+        let hits = plan_chord(request, rhythm, chord_start)
+        if request.busyness is .Some(busyness) { hits = apply_busyness(move hits, busyness, mut rng) }
+        if index + 1 < request.chords.len() {
+            approach(mut hits, style, per_chord, root, root_key(request, index + 1)?)
+        }
+        for hit in hits {
+            // A split hit can start after a short chord ends. A release build of the Rust code wraps
+            // here and keeps such a hit at its full length, and songs made with it hold these notes.
+            let length = std.num.min(hit.length, per_chord.wrapping_sub(hit.step))
+            if length == 0 { continue }
+            let absolute = chord_start + hit.step
+            notes.push(ComposedNote {
+                start: core.step_to_tick(absolute.to_u64()),
+                length: core.step_to_tick(length.to_u64()),
+                key: transpose(root, hit.interval)?,
+                velocity: dynamics.velocity(hit.share, absolute),
+            })
+        }
+    }
+    if rhythm == .Glide808 {
+        for i in 1..std.num.max(notes.len(), 1) {
+            if notes[i].key != notes[i - 1].key { notes[i].glide = .Portamento }
+        }
+    }
+    humanize(notes, default_humanize(request.humanize, request.genre, request.seed))
+}

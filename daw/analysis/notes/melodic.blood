@@ -1,0 +1,117 @@
+/// One voice to notes, on the pitch editor's detector.
+namespace analysis.notes
+
+/// One note or a part of it, before its velocity is known.
+@derive(Copy)
+struct Part {
+    start: u64
+    end: u64
+    key: u8
+}
+
+/// The notes of one voice, in order and without overlaps.
+///
+/// Method: the pitch editor's detector follows the pitch every 5 ms and fits a staircase of semitones
+/// to it, so vibrato and scoops stay inside a note. A note that starts or ends in silence is then
+/// moved to where the sound does, and a note struck again on the same pitch is split at the attack.
+/// It hears 60 to 1400 Hz and one voice at a time.
+pub fn melodic_notes(samples: [f32], sample_rate: u32, options: MelodicOptions) -> Vec<core.HeardNote>
+    fails { analysis.features.SoundError } {
+    check(samples, sample_rate)?
+    let rate = sample_rate.to_f64()
+    let shortest = std.num.max((options.min_note_secs * rate).round().to_u64(), 1)
+    let doc = media.pitch.detect(media.edit.AudioDoc { sample_rate, planes: [samples.to_vec()] })
+    let attacks = [at for at in analysis.slices.transient_frames(samples, sample_rate, analysis.slices.OnsetSlicing {})
+        if rises(samples, sample_rate, at)]
+    let edges = Edges {
+        reach: (EDGE_REACH_SECS * rate).round().to_u64(),
+        span: (EDGE_PEAK_SECS * rate).round().to_u64(),
+    }
+    let parts: Vec<Part> = []
+    let count = doc.notes.len()
+    for i in 0..count {
+        let note = doc.notes[i]
+        let before = if i > 0 { doc.notes[i - 1].end } else { 0 }
+        let after = if i + 1 < count { doc.notes[i + 1].start } else { samples.len() }
+        // Edges shared with another note are pitch changes, not silence.
+        let start = if before < note.start || i == 0 { edges.sound_start(samples, note.start, before) }
+            else { analysis.slices.nearest_within(attacks, note.start, edges.reach) }
+        let end = if after > note.end { edges.sound_end(samples, note.end, after) }
+            else { analysis.slices.nearest_within(attacks, note.end, edges.reach) }
+        let key = note.center.round().clamp(0.0, core.MIDI_KEY_MAX.to_f32()).to_u8()
+        let from = start
+        for cut in attacks {
+            if cut >= from + shortest && cut + shortest <= end {
+                parts.push(Part { start: from, end: cut, key })
+                from = cut
+            }
+        }
+        if end >= from + shortest { parts.push(Part { start: from, end, key }) }
+    }
+    let levels = [rms(samples, part.start, part.end) for part in parts]
+    let loudest = analysis.features.largest32(levels)
+    let notes: Vec<core.HeardNote> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let bend: Vec<core.HeardBend> = if options.bends { bend_of(doc.track, part) } else { [] }
+        notes.push(core.HeardNote {
+            start: part.start,
+            end: part.end,
+            key: part.key,
+            velocity: velocity(levels[i], loudest),
+            bend,
+        })
+    }
+    notes
+}
+
+/// How note edges are moved to where the sound starts and stops, in frames.
+@derive(Copy)
+struct Edges {
+    /// Searched either side of the detected edge.
+    reach: u64
+    /// Part of the note its peak is taken from.
+    span: u64
+}
+
+/// Where the sound around the detected start `at` begins, no earlier than `floor`. A start over a
+/// sound that is still ringing stays.
+priv fn Edges.sound_start(edges: Edges, samples: [f32], at: u64, floor: u64) -> u64 {
+    let first = std.num.max(at.saturating_sub(edges.reach), floor)
+    let peak = analysis.features.largest_magnitude(samples[at..std.num.min(at + edges.span, samples.len())])
+    for frame in first..std.num.min(at + edges.reach, samples.len()) {
+        if samples[frame].abs() >= EDGE_LEVEL * peak {
+            return if frame == first && first > 0 { at } else { frame }
+        }
+    }
+    at
+}
+
+/// Where the sound around the detected end `at` stops, no later than `limit`.
+priv fn Edges.sound_end(edges: Edges, samples: [f32], at: u64, limit: u64) -> u64 {
+    let last = std.num.min(std.num.min(at + edges.reach, limit), samples.len())
+    let first = at.saturating_sub(edges.reach)
+    let peak = analysis.features.largest_magnitude(samples[at.saturating_sub(edges.span)..at])
+    let end = last
+    while end > first {
+        if samples[end - 1].abs() >= EDGE_LEVEL * peak {
+            return if end < last || last == samples.len() { end } else { at }
+        }
+        end -= 1
+    }
+    at
+}
+
+/// The pitch inside `part` in semitones from its key; empty when it stays on the key.
+priv fn bend_of(track: media.pitch.PitchTrack, part: Part) -> Vec<core.HeardBend> {
+    let points: Vec<core.HeardBend> = []
+    for hop in 0..track.pitch.len() {
+        let frame = hop * track.hop
+        if frame < part.start || frame >= part.end { continue }
+        if track.pitch[hop] is .Some(pitch) {
+            points.push(core.HeardBend { frame, semitones: pitch - part.key.to_f32() })
+        }
+    }
+    if (points.all { point => point.semitones.abs() < BEND_MIN_SEMITONES }) { points.clear() }
+    points
+}

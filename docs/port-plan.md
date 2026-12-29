@@ -27,6 +27,8 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
+| `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
+| `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
 | `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. A layer of `engine.Guests` for `hosting.Processor` belongs to C2 |
 | `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. Missing are the device driver and the export (C2). Tests that need a processor of another task are named in their files |
@@ -59,6 +61,15 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | a thread per channel for noise reduction | one thread, with the same processor time |
 | `walkdir` and its order | the order of a scan is the one of the file system |
 
+### What changed in analysis
+
+| Rust | Blood |
+|---|---|
+| everything in one crate | `analysis` reads files, keeps the cache and scans folders. The rest works on buffers, in packages without capabilities |
+| `AnalysisCache::get_or_analyze` returns `(Arc<Analysis>, bool)` | `CachedAnalysis { analysis, hit }` |
+| `analyze_folder` reports each file as soon as those before it are done | it reports after every group of 32 files, in the same order |
+| of several chord loops that cover a song equally well, any one, from run to run | the one heard first |
+
 ## Taken
 
 A task is taken when its branch is on `origin` or it is listed here. Add a line when you start one.
@@ -70,6 +81,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | The rest of B1, and B12 | `port/effects-a` |
 | B4 | `port/reverbs` |
 | B3, B10 | `port/instruments-a` |
+| B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
 
 ## Order

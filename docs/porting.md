@@ -50,6 +50,9 @@ daw/plugin/<family>   one processor (package plugin.<family>)
 daw/plugin/builtins   every processor in one enum, and the catalog
 daw/plugin/files      reads the audio files processors play and makes them (package plugin.files)
 daw/core              the project model, every edit with its inverse, musical time
+daw/compose           chords, melodies, bass lines, grooves, song plans, and what reads them back
+daw/analysis          tempo, key and class of audio files, the cache of results, folder batches
+daw/analysis/<part>   features, slices, notes, scan, picture, song: the same for buffers in memory
 daw/media             reading and writing audio files, the peak cache, audio editor sessions
 daw/media/signal      resampling, stretching, peaks, loudness (package media.signal)
 daw/media/edit        what the audio editor does to samples (package media.edit)
@@ -148,7 +151,7 @@ Package {
 | `#[should_panic]` | leave the test out and list it, or test the check behind it |
 | `fs::write` to a temporary file, then `rename` | `std.sys.Fs.write_durable(path, bytes, .Stable)` |
 | `path.canonicalize()` | `std.sys.Fs.resolve(path)`. `std.path` works on text only |
-| `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed` and `media-speed` |
+| `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed`, `media-speed` and `analysis-speed` |
 | `debug_assert!`, `unreachable!` | `requires` on the function, or `assert`, which traps in release builds too |
 
 ### Traits without dyn
@@ -471,6 +474,8 @@ test "output never passes the threshold" {
 | `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced | the same bytes, and the same files refused |
 | `edits` | 4,500 random edits of three projects: the inverse, the project after the edit, the project after the undo, and the message when an edit is refused | no difference |
 | `media` | decoding ten files at 44.1 and 48 kHz, four stretches, 17 edits, loudness, the pitch of a voice with its notes, edits and rendering, a search in 10,000 files, a peak file and the library lists | see below |
+| `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
+| `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
 
 Results so far:
 
@@ -562,6 +567,38 @@ The media report asks for equal bits and names a limit where the maths does not 
 | MP3, Vorbis and AAC | -115 dBFS, transforms of their own | -120.4 dBFS |
 
 The pitch track, the notes, the loudness and the search results are equal. A peak file and the library lists have the same bytes.
+
+The analysis report asks for the same tempo, key, notes, slice points and class everywhere, and gets them. Numbers with a fraction may differ by the limit, taken against the larger of the number and 1:
+
+| Part | Limit | Worst case |
+|---|---|---|
+| Loop tempo, slices, beat grids, melodies, classes, note names | none | bit equal |
+| Files, root pitch, segments, chord notes, drum hits | 1e-4 | 2.6e-7 |
+| Loudness map | 1e-4 | 9.1e-6 |
+| Songs | 1e-4, and the tempo reads the same with two decimals | 3.1e-5 |
+| Bends of a melody | 0.03 semitones | 0.023 semitones, 7 of 23,761 numbers differ |
+| Pictures | 0.1 % of the color parts | 138 of 50,054,112, each by 1 of 255 |
+| Cache entries | the same bytes, readable by both | the same bytes |
+
+The Fourier transform is bit equal to `realfft`. The fractions differ because Apple's `cosf` rounds about 1 % of the values of the Hann window the other way. The bends come from `media.pitch`, which correlates in `f32` where Rust uses `f64`. In three drum sounds, which hold no voice, two lags fit equally well and the other one wins. With the correlation summed in `f64` all bends are bit equal, but the report then takes seven times as long.
+
+Rust picks any of several chord loops that cover a song equally well, so its answer changes from run to run. The goldens mark those songs (4 of 24), and the report does not compare their loop.
+
+`daw/parity.sh analysis-speed` compares release builds. Milliseconds for the fastest of at least five passes, the lower of two runs:
+
+| Work | Rust | Blood | Change |
+|---|---:|---:|---:|
+| Decode a song of 36 bars | 16.5 | 22.2 | +34 % |
+| Analyze it, from the file | 407 | 402 | -1 % |
+| Analyze it as a sample | 288 | 210 | -27 % |
+| Notes / chords / drum hits | 81 / 44.3 / 35.1 | 51 / 41.8 / 24.9 | -37 / -6 / -29 % |
+| Loudness map | 201 | 122 | -39 % |
+| Draw a picture | 73.3 | 76.3 | +4 % |
+| Encode it as PNG | 12.4 | 1.9 | -84 % |
+| Scan a folder | 246 | 144 | -42 % |
+| Scan it again, from the cache | 1.8 | 1.4 | -20 % |
+
+Decoding belongs to `media` and is 5 % of the time a song takes, so it is left as it is.
 
 The next section says how to add a processor.
 
@@ -703,6 +740,16 @@ The tests that touch files or devices run every time, which is most of the last 
 - An argument for a `mut` parameter is a place, so `f(mut v[a..b])` works and `f(mut v.slice_mut(a, b))` does not. To write to a part in a loop bind `let part = v.slice_mut(a, b)`.
 - `Vec.push` in a loop is not turned into vector code. Fill a small array and append it with `items.copy_from_slice`: taking stereo apart became twice as fast.
 - `Fs.exists` and `Fs.stat` do not follow links. Go through `Fs.resolve` where Rust used `metadata`.
+- `type` names a refined type only. A tuple type cannot get a short name: write a small struct.
+- A function whose error holds text borrows its text argument, so `parse(text[..n])?` on a local view is refused. Let an inner function return an option and build the error outside of it.
+- `(try f(x)) is .Err(.Missing(_))` tests a failure in one expression.
+- A release build of Rust wraps where `+ - *` overflow, and Blood traps. When a golden traps, find out what Rust computed there and write `wrapping_sub` with the reason. `compose.bassline` has one: a hit that starts after a short chord.
+- An `assert` cannot run in a callback that is passed to a function with `needs { std.tasks.Tasks }`. Take notes in the callback and assert afterwards.
+- In `f(g()?) catch { .. }` a failure of `g` lands in the `catch` too. Bind the result of `g` first.
+- `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, so eight items for eight workers on 12 cores use four. For a few long jobs call `std.tasks.for_n_bounded(n, workers, f)`.
+- Text takes values as `$name` and `${expression}`. `{name}` stays as it is, without a warning.
+- `"${value}"` of an enum prints the type too: `DrumPart.Kick`.
+- A Rust `HashMap` that is walked to find a maximum breaks ties at random. Write the golden twice before you look for the fault in the port.
 - A closure that captures something cannot be kept in a `let`. Pass it straight to the function that calls it.
 - `try f()` gives `.Ok` or `.Err`. There is no `std.panic`: `assert` works outside tests too.
 - A service with a default layer still has to be in `needs`, and `main` or the test still has to provide it.

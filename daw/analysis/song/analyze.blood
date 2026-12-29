@@ -1,0 +1,111 @@
+/// Every stage run over a song.
+namespace analysis.song
+
+/// Analyzes a whole mixed song given as two channels. Pass the same slice twice for mono. Channels are
+/// cut to the shorter one.
+///
+/// Stages: two STFT passes; tempo and beats from a band-weighted onset envelope; downbeat phase from
+/// back-beat snares and chord changes; bass pitch per beat; chords per half bar, then the key, numerals
+/// and the chord loop; drum hits per sixteenth; bar features; sections from bar-feature novelty;
+/// whole-mix levels, tilt, width and texture.
+pub fn analyze_song_samples(
+    left_channel: [f32],
+    right_channel: [f32],
+    sample_rate: u32,
+) -> SongAnalysis fails { analysis.features.SoundError } {
+    if sample_rate == 0 { return fail .InvalidSampleRate }
+    let length = std.num.min(left_channel.len(), right_channel.len())
+    if length == 0 { return fail .Empty }
+    let (left, right) = (left_channel[..length], right_channel[..length])
+    let mono: Vec<f32> = [0.5 * (left[i] + right[i]) for i in 0..length]
+    let duration = analysis.features.duration_secs(mono, sample_rate)
+    let short = short_frames(mono, sample_rate)
+    let long = long_frames(mono, sample_rate)
+
+    let envelope = onset_envelope(short)
+    let track = track_beats(envelope, short.hop_secs)
+    let period = track.period_secs()
+    let tracked_chroma = beat_chroma(long.chroma, long.hop_secs, track.beats, period)
+    let cues = beat_cues(short, track.beats, tracked_chroma, period)
+    let per_bar = BEATS_PER_BAR.to_u64()
+    let (phase, downbeat_confidence) = downbeat_phase(cues, per_bar)
+    let beats = track.beats[std.num.min(phase, track.beats.len())..].to_vec()
+    let chroma = tracked_chroma[std.num.min(phase, tracked_chroma.len())..].to_vec()
+    let bars = bars_from_beats(beats, per_bar, period)
+
+    let bass = bass_line(mono, sample_rate, beats, period, short)
+    let lead = beat_chroma(long.lead, long.hop_secs, beats, period)
+    let half_chroma: Vec<[f32; 12]> = []
+    let half_bass: Vec<Option<u8>> = []
+    for half in 0..bars.len() * per_bar / HALF_BAR_BEATS {
+        let first = half * HALF_BAR_BEATS
+        half_chroma.push(total_chroma(chroma[first..first + HALF_BAR_BEATS]))
+        half_bass.push(if bass.notes[first] is .Some(midi) { .Some(midi % 12) } else { .None })
+    }
+    let halves = detect_chords(half_chroma, half_bass)
+    let chords = chord_spans(halves)
+    let key = estimate_key(total_chroma(chroma), chords, per_bar)
+    if key is .Some(k) {
+        for i in 0..chords.len() { chords[i].numeral = .Some(numeral(chords[i].root, chords[i].quality, k)) }
+    }
+    let progression = find_progression(halves, key)
+
+    let drums = analyze_drums(short, bars)
+    let peaks = analysis.features.pick_peaks(envelope, short.hop_secs, analysis.features.ONSET_DELTA)
+    let onsets: Vec<f64> = [frame.to_f64() * short.hop_secs.to_f64() for frame in peaks]
+    let bar_chroma: Vec<[f32; 12]> = [
+        total_chroma(chroma[bar * per_bar..(bar + 1) * per_bar]) for bar in 0..bars.len()
+    ]
+    let inputs = BarInputs {
+        left,
+        right,
+        sample_rate,
+        long,
+        drums: drums.activity,
+        bass: bass.notes,
+        chords: halves,
+        beat_chroma: chroma,
+        beat_lead: lead,
+        onsets,
+        beats_per_bar: per_bar,
+    }
+    let bar_list = bar_infos(bars, inputs)
+    let section_list = sections(bar_list, bars, bar_chroma, inputs)
+
+    let warnings: Vec<str> = []
+    if track.confidence < LOW_CONFIDENCE {
+        let shown = std.text.fmt_f64_fixed_ties_even(track.confidence.to_f64(), 2)
+        warnings.push("tempo is uncertain (confidence $shown)")
+    }
+    if downbeat_confidence < LOW_CONFIDENCE { warnings.push("bar lines may be off by a beat or two") }
+    if key is .None { warnings.push("no clear key") }
+    if drums.grid.bars_used == 0 { warnings.push("no drum pattern found") }
+    if !(bass.notes.any { note => note is .Some(_) }) { warnings.push("no clear bass line") }
+    if progression is .None { warnings.push("no repeating chord loop") }
+    if bars.len() < MIN_SECTION_BARS { warnings.push("too short for sections") }
+
+    SongAnalysis {
+        duration_secs: duration,
+        sample_rate,
+        tempo: TempoInfo { bpm: track.bpm, confidence: track.confidence },
+        grid: BeatGrid {
+            beats_per_bar: BEATS_PER_BAR,
+            first_downbeat_secs: if beats.is_empty() { 0.0 } else { beats[0] },
+            beat_times_secs: beats,
+            downbeat_confidence,
+        },
+        key,
+        loudness: loudness(left, right, sample_rate),
+        bands: band_levels(band_power(inputs.long, FrameRange { start: 0, end: inputs.long.bands.len() })),
+        tilt_db_per_octave: tilt(inputs.long),
+        stereo_width: stereo_width(left, right),
+        bars: bar_list,
+        sections: section_list,
+        chords,
+        progression,
+        drums: drums.grid,
+        bass,
+        texture: texture(short, onsets.len(), duration),
+        warnings,
+    }
+}
