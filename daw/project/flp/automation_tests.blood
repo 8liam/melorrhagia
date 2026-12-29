@@ -1,0 +1,185 @@
+/// Tests of automation clips and pattern control points.
+namespace project.flp
+
+/// The envelope called `name`.
+priv fn envelope(project: core.Project, name: str) -> core.Automation fails { std.NotFound } {
+    for automation in project.automation { if automation.name == name { return automation.clone() } }
+    fail std.NotFound {}
+}
+
+/// The plain value of point `at` of an envelope.
+priv fn plain_at(automation: core.Automation, param: Option<plugin.ParamDescriptor>, at: u64) -> f64 {
+    let .Some(scale) = project.compile.automation_scale(automation.target, param) else { return std.f64.NAN }
+    scale.to_plain(automation.points[at].value.to_f64())
+}
+
+test "turns automation clips into envelopes" {
+    provide { std.sys.MemFs } {
+        let w = Writer.fl20()
+        w.data(AUTOMATION_LINK, link(1, TARGET_CHANNEL_VOLUME.to_u32()))
+        w.data(AUTOMATION_LINK, link(2, mixer_setting(1, PARAM_VOLUME)))
+        w.data(AUTOMATION_LINK, link(3, TARGET_TEMPO))
+        w.data(AUTOMATION_LINK, link(4, TARGET_PLUGIN_PARAM.to_u32()))
+        w.word(CHANNEL_NEW, 0)
+        w.byte(CHANNEL_TYPE, TYPE_SAMPLER)
+        w.text(PLUGIN_NAME, "Kick")
+        w.clip(1, "Fade", [(0.0, 0.0, 0), (2.0, 0.781_25, CURVE_HOLD)])
+        w.clip(2, "Bus", [(0.0, 0.8, 0)])
+        w.clip(3, "Speed", [(0.0, 0.214_843_75, 0)])
+        w.clip(4, "Knob", [(0.0, 0.5, 0)])
+        w.data(PLAYLIST_ITEMS, item_at(0, PATTERN_BASE, 1, 384, WIDE_PLAYLIST_LAST, 0, 1.0f32.to_bits()))
+        w.dword(INSERT_OUTPUT, std.u32.MAX)
+        w.dword(INSERT_OUTPUT, std.u32.MAX)
+        let imported = import(w.finish(96))?
+        let project = imported.project
+        assert project.automation.len() == 3
+
+        let fade = project.automation[0]
+        assert fade.name == "Fade"
+        assert fade.target == .Channel { channel: project.channels[0].id, param: .Volume }
+        assert fade.points[1].time.raw == 192
+        assert fade.points[1].shape == .Hold
+        assert close(fade.points[1].value.to_f64(), 0.8, 1e-6)
+
+        let bus = project.automation[1]
+        assert bus.target == .MixerTrack { track: core.MixerTrackIndex { raw: 1 }, param: .Volume }
+        assert close(plain_at(bus, .None, 0), 1.0, 1e-3)
+
+        let speed = project.automation[2]
+        assert speed.target == .Tempo
+        assert close(plain_at(speed, .None, 0), 120.0, 0.01)
+
+        let .Automation { automation: played, offset } = project.playlist.clips[0].source else { fail std.NotFound {} }
+        assert played == fade.id
+        assert offset.raw == 96
+        assert imported.warned("\"Knob\" was not imported: Melorrhagia cannot automate plugin parameters")
+    }
+}
+
+test "turns pattern control points into pattern envelopes" {
+    provide { std.sys.MemFs } {
+        let controls: Vec<u8> = []
+        for (position, param, value) in [(0u32, 0u16, 5_000u32), (96, 0, 10_000), (48, 1, 12_800), (0, 99, 1)] {
+            controls.push_u32_le(position)
+            controls.push_u16_le(param)
+            controls.push_u16_le(0)
+            controls.push_u32_le(value)
+        }
+        let w = Writer.fl9()
+        w.word(CHANNEL_NEW, 0)
+        w.byte(CHANNEL_TYPE, TYPE_SAMPLER)
+        w.text(CHANNEL_NAME_OLD, "Kick")
+        w.word(PATTERN_NEW, 1)
+        w.data(PATTERN_NOTES, note(0, 0, 24, 60, 100, 64))
+        w.data(PATTERN_CONTROLS, controls)
+        let items = item(0, 0, FL9_BLOCK, 384, BLOCK_ROW_BASE - 1, 0)
+        items.push_bytes(item(768, 0, FL9_BLOCK, 384, BLOCK_ROW_BASE - 1, 0))
+        w.data(PLAYLIST_ITEMS, items)
+        let imported = import(w.finish(96))?
+        let project = imported.project
+        assert project.automation.len() == 2
+        let volume = project.automation[0]
+        assert volume.name == "Pattern 1 Kick volume"
+        assert volume.points.len() == 2
+        assert volume.points[1].time.raw == 96
+        assert volume.points[0].shape == .Hold
+        assert close(volume.points[0].value.to_f64(), 0.4, 1e-6)
+        let pan = project.automation[1]
+        // Full right.
+        assert close(pan.points[0].value.to_f64(), 1.0, 1e-6)
+
+        assert volume.pattern == .Some(project.patterns[0].id)
+        assert pan.pattern == .Some(project.patterns[0].id)
+        // Pattern envelopes need no clips.
+        assert project.playlist.clips.view_of().all({ clip => clip.source is .Pattern { .. } })
+        assert project.playlist.clips.len() == 2
+        assert imported.warned("1 pattern control points were dropped")
+    }
+}
+
+/// The parameter `name` of the effect in `slot` on master.
+priv fn descriptor(project: core.Project, slot: u64, name: str) -> plugin.ParamDescriptor fails { std.NotFound } {
+    let id = project.mixer.tracks[0].effects[slot].processor.processor
+    for param in plugin.builtins.catalog_params(id) ?? [] { if param.name == name { return param.clone() } }
+    fail std.NotFound {}
+}
+
+test "automates mapped plugin parameters" {
+    provide { std.sys.MemFs } {
+        let imported = import(plugin_automation_song())?
+        let project = imported.project
+        let effects = project.mixer.tracks[0].effects
+
+        // Soft Clipper post gain: 0.8 of 0 to 160 is FL's unity, 0 dB.
+        let clip = envelope(project, "Clip out")?
+        let output = descriptor(project, 0, "Output")?
+        assert clip.target == .Processor { owner: .Effect(effects[0].id), param: output.id }
+        assert close(plain_at(clip, .Some(output.clone()), 0), 0.0, 0.05)
+        assert clip.points[1].shape == .Hold
+        assert clip.points[1].time.raw == 96
+        // At zero, the quietest output.
+        assert close(plain_at(clip, .Some(output.clone()), 2), output.clamp(CLIPPER_OUTPUT_FLOOR_DB), 0.05)
+
+        // Fast Dist mix: halfway is half wet.
+        let mix = envelope(project, "Dist mix")?
+        let param = descriptor(project, 1, "Mix")?
+        assert mix.target == .Processor { owner: .Effect(effects[1].id), param: param.id }
+        assert close(plain_at(mix, .Some(param.clone()), 1), 0.5, 1e-3)
+        assert close(plain_at(mix, .Some(param.clone()), 0), 0.8, 1e-3)
+
+        for text in [
+            "\"Squash\" was not imported: Melorrhagia cannot automate parameter 2 of Fruity Compressor.",
+            "\"Serum\" was not imported: Melorrhagia cannot automate parameter 0 of Serum.",
+            "\"Send\" was not imported: Melorrhagia cannot automate the level of an insert's main output route.",
+            "\"Slot mix\" was not imported: Melorrhagia cannot automate settings that were not imported.",
+            "\"Empty\" was not imported: Melorrhagia cannot automate plugin parameters.",
+            "\"Osc\" was not imported: Melorrhagia cannot automate parameter 4 of 3x Osc.",
+            "\"Pan\" also drives the level of an insert's main output route, which Melorrhagia cannot automate",
+        ] { assert imported.warned(text) }
+        let pan = envelope(project, "Pan")?
+        assert pan.target == .MixerTrack { track: core.MixerTrackIndex { raw: 1 }, param: .Pan }
+        assert project.automation.len() == 3
+    }
+}
+
+test "automates send levels and slot switches and mix" {
+    provide { std.sys.MemFs } {
+        let w = Writer.fl20()
+        w.data(AUTOMATION_LINK, link(1, mixer_setting(2, PARAM_ROUTE_FIRST + 1)))
+        w.data(AUTOMATION_LINK, link(2, mixer_setting(0, PARAM_SLOT_ENABLED)))
+        w.data(AUTOMATION_LINK, link(3, mixer_setting(0, PARAM_SLOT_MIX)))
+        w.instrument(0, "3x Osc")
+        for (number, name) in [(1u16, "Send"), (2, "Reverb on"), (3, "Reverb mix")] {
+            w.clip(number, name, [(0.0, 0.8, 0), (1.0, 0.25, CURVE_HOLD)])
+        }
+        // Master: a reverb in slot 0. Insert 1 to master; insert 2 to master,
+        // with a send into insert 1.
+        w.word(SLOT_INDEX, 0)
+        w.text(PLUGIN_INTERNAL_NAME, "Fruity Reeverb")
+        w.dword(INSERT_OUTPUT, 0)
+        w.text(INSERT_NAME, "Bus")
+        w.data(INSERT_ROUTING, [1, 0, 0, 0])
+        w.dword(INSERT_OUTPUT, std.u32.MAX)
+        w.text(INSERT_NAME, "Lead")
+        w.data(INSERT_ROUTING, [1, 1, 0, 0])
+        w.dword(INSERT_OUTPUT, std.u32.MAX)
+        let project = import(w.finish(96))?.project
+        let reverb = project.mixer.tracks[0].effects[0].id
+
+        let send = envelope(project, "Send")?
+        assert send.target == .SendLevel {
+            track: core.MixerTrackIndex { raw: 2 },
+            to: core.MixerTrackIndex { raw: 1 },
+        }
+        // FL's full send level imports as unity, half of Melorrhagia's range.
+        assert [point.value for point in send.points] == [0.4f32, 0.125]
+
+        let on = envelope(project, "Reverb on")?
+        assert on.target == .EffectSlot { slot: reverb, param: .Enabled }
+        assert [point.value for point in on.points] == [1.0f32, 0.0]
+
+        let mix = envelope(project, "Reverb mix")?
+        assert mix.target == .EffectSlot { slot: reverb, param: .Mix }
+        assert [point.value for point in mix.points] == [0.8f32, 0.25]
+    }
+}
