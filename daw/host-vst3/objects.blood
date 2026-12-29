@@ -1,0 +1,250 @@
+/// The objects one plugin is given: the application, the component handler and the frame of its editor.
+/// They live in the plugin's pool, so their reference counts free nothing.
+namespace host.vst3
+
+/// What a plugin's edits need, in memory both threads and the callbacks see.
+@repr(C) @derive(Copy)
+struct HandlerData {
+    /// 1 while a call is in the queues. Plugins should edit on the main thread only, and some do not.
+    busy: u32
+    /// Entries of `steps`. 0 before the parameters are known.
+    count: u32
+    /// `ParamSteps`, sorted by id.
+    steps: u64
+    /// Queues to the app and to the processor.
+    changes: u64
+    edits: u64
+}
+
+/// How many steps a parameter has. 0 is continuous.
+@repr(C) @derive(Copy)
+struct ParamSteps { id: u32, count: i32 }
+
+/// Something the editor wants to be called for: a timer every `period_ns`, or a file descriptor.
+@repr(C) @derive(Copy)
+struct Watch { handler: u64, period_ns: u64, next: u64, fd: i32, used: u32 }
+
+@repr(C) @derive(Copy)
+struct FrameData { resize: u32, gap: u32, watches: u64 }
+
+@derive(Copy)
+struct HostObjects { application: u64, handler: u64, frame: u64, handler_data: u64, frame_data: u64 }
+
+fn HostObjects.new(pool: native.Pool, changes: native.Ring<host.Change>, edits: native.Ring<host.Edit>) -> HostObjects
+needs { Native, std.Unsafe } {
+    let base = native.com.unknown()
+    let application = pool.place(ApplicationTable { base, get_name: Callbacks.name(), create: Callbacks.create() })
+    let handler = pool.place(HandlerTable {
+        base, begin: Callbacks.begin(), perform: Callbacks.perform(), end: Callbacks.end(),
+        restart: Callbacks.restart()
+    })
+    let frame = pool.place(FrameTable { base, resize: Callbacks.resize() })
+    let run_loop = pool.place(RunLoopTable {
+        base, watch_fd: Callbacks.watch_fd(), unwatch_fd: Callbacks.unwatch(), watch_timer: Callbacks.watch_timer()
+        unwatch_timer: Callbacks.unwatch()
+    })
+    let handler_data = pool.place(HandlerData {
+        busy: 0, count: 0, steps: 0, changes: changes.address(), edits: edits.address()
+    })
+    let frame_data = pool.place(FrameData { resize: 0, gap: 0, watches: pool.array<Watch>(MAX_WATCHES) })
+    let shown = native.com.object(pool, plugabi.vst3.iid_frame(), frame, frame_data)
+    // Editors on Linux ask the frame for a run loop, since the system has none.
+    if std.os.target() is .Linux {
+        native.com.join([shown, native.com.object(pool, plugabi.vst3.iid_run_loop(), run_loop, frame_data)])
+    }
+    HostObjects {
+        application: native.com.object(pool, plugabi.vst3.iid_host_application(), application, 0)
+        handler: native.com.object(pool, plugabi.vst3.iid_handler(), handler, handler_data)
+        frame: shown
+        handler_data
+        frame_data
+    }
+}
+
+/// Tells the handler the parameters, sorted by id. Edits before this are dropped.
+fn HostObjects.know(o: HostObjects, pool: native.Pool, steps: [ParamSteps]) -> StepTable needs { Native, std.Unsafe } {
+    let at = pool.array<ParamSteps>(std.num.max(steps.len(), 1))
+    for i in 0..steps.len() { native.write(at + i * std.mem.size_of<ParamSteps>(), steps[i]) }
+    let data = native.read<HandlerData>(o.handler_data)
+    native.write(o.handler_data, HandlerData { steps: at, count: steps.len().to_u32(), ..data })
+    StepTable { at, count: steps.len().to_u32() }
+}
+
+/// The size the plugin asked for since the last look.
+fn HostObjects.take_resize(o: HostObjects) -> Option<(u32, u32)> needs { Native, std.Unsafe } {
+    let packed = native.swap(o.frame_data, 0)
+    if packed == 0 { .None } else { .Some(host.unpack_size(packed)) }
+}
+
+/// Calls the editor's timers and file descriptors that are due.
+fn HostObjects.run_watches(o: HostObjects) needs { Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return }
+    let now = std.perf.now_ns()
+    let first = native.read<FrameData>(o.frame_data).watches
+    for i in 0..MAX_WATCHES {
+        let at = first + i * std.mem.size_of<Watch>()
+        let watch = native.read<Watch>(at)
+        if watch.used == 0 { continue }
+        if watch.period_ns == 0 {
+            let one = PollFd { fd: watch.fd, wanted: 1, got: 0 }
+            if Calls.poll(mut one, 1, 0) > 0 {
+                Calls.on_fd(method(watch.handler, plugabi.vst3.EVENT_HANDLER_ON_FD), watch.handler, watch.fd)
+            }
+        } else if watch.next <= now {
+            native.write(at, Watch { next: now + watch.period_ns, ..watch })
+            Calls.tell(method(watch.handler, plugabi.vst3.TIMER_ON_TIMER), watch.handler)
+        }
+    }
+}
+
+@c_fn("host_vst3_name")
+priv fn on_name(_this: u64, name: u64) -> i32 {
+    if name == 0 { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } { native.write(name, plugabi.vst3.String128.of(host.HOST_NAME)) }
+    plugabi.vst3.OK
+}
+
+/// Messages and attribute lists are all a host makes for plugins.
+@c_fn("host_vst3_create")
+priv fn on_create(_this: u64, cid: u64, iid: u64, found: u64) -> i32 {
+    if cid == 0 || iid == 0 || found == 0 { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } {
+        provide { native.System } {
+            provide { Callbacks } {
+                let wanted = native.read<plugabi.vst3.Tuid>(cid)
+                let made: u64 = if wanted == plugabi.vst3.iid_message() {
+                    new_message()
+                } else if wanted == plugabi.vst3.iid_attributes() {
+                    new_attributes()
+                } else {
+                    0
+                }
+                native.write(found, made)
+                if made == 0 { plugabi.vst3.FALSE } else { plugabi.vst3.OK }
+            }
+        }
+    }
+}
+
+/// Hands an edit to the processor and to the app.
+priv fn edited(this: u64, id: u32, normalized: Option<f64>, change: host.Change) -> i32
+needs { native.System, std.Unsafe } {
+    let at = native.com.data_of(this)
+    let tries: u64 = 0
+    while native.swap(at, 1) != 0 {
+        tries += 1
+        if tries == EDIT_TRIES { return plugabi.vst3.FALSE }
+    }
+    let data = native.read<HandlerData>(at)
+    let told = change
+    let kept = true
+    if data.steps != 0 {
+        if normalized is .Some(value) {
+            let _ = native.Ring.at<host.Edit>(data.edits).push(host.Edit { id, value })
+            told = host.Change.value(id, to_plain(find_steps(this_table(data), id) ?? 0, value))
+        }
+        kept = native.Ring.at<host.Change>(data.changes).push(told)
+    }
+    native.store(at, 0)
+    if kept { plugabi.vst3.OK } else { plugabi.vst3.FALSE }
+}
+
+/// The parameters of a plugin and their steps, sorted by id, where the callbacks can read them.
+@derive(Copy)
+struct StepTable { at: u64, count: u32 }
+
+priv fn this_table(data: HandlerData) -> StepTable { StepTable { at: data.steps, count: data.count } }
+
+/// The steps of a parameter. `.None` for one the plugin did not list.
+fn find_steps(table: StepTable, id: u32) -> Option<i32> needs { std.Unsafe } {
+    let from: u32 = 0
+    let to = table.count
+    while from < to {
+        let middle = from + (to - from) / 2
+        let known = native.read_at<ParamSteps>(table.at, middle.to_u64())
+        if known.id == id { return .Some(known.count) }
+        if known.id < id { from = middle + 1 } else { to = middle }
+    }
+    .None
+}
+
+@c_fn("host_vst3_begin")
+priv fn on_begin(this: u64, id: u32) -> i32 {
+    provide { std.Unsafe } { provide { native.System } { edited(this, id, .None, host.Change.begin(id)) } }
+}
+
+@c_fn("host_vst3_perform")
+priv fn on_perform(this: u64, id: u32, value: f64) -> i32 {
+    if !value.is_finite() { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } {
+        provide { native.System } { edited(this, id, .Some(value), host.Change.value(id, value)) }
+    }
+}
+
+@c_fn("host_vst3_end")
+priv fn on_end(this: u64, id: u32) -> i32 {
+    provide { std.Unsafe } { provide { native.System } { edited(this, id, .None, host.Change.end(id)) } }
+}
+
+@c_fn("host_vst3_restart")
+priv fn on_restart(_this: u64, _flags: i32) -> i32 { plugabi.vst3.OK }
+
+/// The size a rectangle has, at least one point each way.
+priv fn rect_size(rect: plugabi.vst3.ViewRect) -> (u32, u32) {
+    let width = std.num.max(rect.right.saturating_sub(rect.left), 1)
+    (width.to_u32(), std.num.max(rect.bottom.saturating_sub(rect.top), 1).to_u32())
+}
+
+@c_fn("host_vst3_resize")
+priv fn on_resize(this: u64, _view: u64, size: u64) -> i32 {
+    if size == 0 { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } {
+        provide { native.System } {
+            let (width, height) = rect_size(native.read<plugabi.vst3.ViewRect>(size))
+            native.store(native.com.data_of(this), host.pack_size(width, height))
+        }
+    }
+    plugabi.vst3.OK
+}
+
+/// Keeps `watch` in the first free place. The run loop belongs to the main thread.
+priv fn add_watch(this: u64, watch: Watch) -> i32 needs { std.Unsafe } {
+    let first = native.read<FrameData>(native.com.data_of(this)).watches
+    for i in 0..MAX_WATCHES {
+        if native.read_at<Watch>(first, i).used == 0 {
+            native.write(first + i * std.mem.size_of<Watch>(), watch)
+            return plugabi.vst3.OK
+        }
+    }
+    plugabi.vst3.FALSE
+}
+
+@c_fn("host_vst3_watch_fd")
+priv fn on_watch_fd(this: u64, handler: u64, fd: i32) -> i32 {
+    if handler == 0 { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } { add_watch(this, Watch { handler, period_ns: 0, next: 0, fd, used: 1 }) }
+}
+
+@c_fn("host_vst3_watch_timer")
+priv fn on_watch_timer(this: u64, handler: u64, milliseconds: u64) -> i32 {
+    if handler == 0 || milliseconds == 0 { return plugabi.vst3.invalid() }
+    let period_ns = std.num.min(milliseconds, 0xFFFF_FFFF) * 1_000_000
+    provide { std.Unsafe } {
+        add_watch(this, Watch { handler, period_ns, next: std.perf.now_ns() + period_ns, fd: 0, used: 1 })
+    }
+}
+
+@c_fn("host_vst3_unwatch")
+priv fn on_unwatch(this: u64, handler: u64) -> i32 {
+    let result = plugabi.vst3.invalid()
+    provide { std.Unsafe } {
+        let first = native.read<FrameData>(native.com.data_of(this)).watches
+        for i in 0..MAX_WATCHES {
+            let watch = native.read_at<Watch>(first, i)
+            if watch.used == 0 || watch.handler != handler { continue }
+            native.write(first + i * std.mem.size_of<Watch>(), Watch { used: 0, ..watch })
+            result = plugabi.vst3.OK
+        }
+    }
+    result
+}
