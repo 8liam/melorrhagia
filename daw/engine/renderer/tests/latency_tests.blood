@@ -1,0 +1,225 @@
+/// Plugin delay compensation across inserts, buses and sends.
+///
+/// Two tests of the Rust engine export a file and wait for the export package. One more rewires a
+/// Weave chain, `a_chain_rewired_live_moves_the_compensation`, and waits for that processor.
+namespace engine
+
+/// A centered note of the steady sample, as one insert sends it to master.
+const ONE_NOTE: f32 = LEVEL * HALF_POWER
+
+/// One sampler channel per insert, every note starting together:
+/// - insert 1 goes straight to master;
+/// - insert 2 has 100 frames of latency;
+/// - insert 3 has 30 and feeds bus 4, which has 50 and its own channel;
+/// - insert 5 goes to master and sends to bus 4.
+fn latent_song() -> core.RenderSong {
+    let latent = song([note(0, 300, index) for index in 0..5u32])
+    latent.channels = [channel(index) for index in 1..6u16]
+    latent.mixer = [track(0), track(0), track(0), track(4), track(0), track(0)]
+    latent.mixer[2].effects[0] = effect(10)
+    latent.mixer[3].effects[0] = effect(11)
+    latent.mixer[4].effects[0] = effect(12)
+    latent.mixer[5].sends[0] = .Some(core.RenderSend { to: 4, level: 1.0, sidechain: false })
+    latent
+}
+
+test "every path lines up at master behind the longest latency" {
+    let rig = Rig.new(latent_song())
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent(100))
+    let _ = rig.install(11, Mock.latent(30))
+    let _ = rig.install(12, Mock.latent(50))
+    rig.send(.Play)
+    let out = rig.left(2_000)
+    // Six copies of the note (insert 5 reaches master twice) start on the same frame: insert 2's
+    // 100, which beats bus 4's 30 + 50.
+    assert silent(out[0..100])
+    for sample in out[100..] { assert near(sample, 6.0 * ONE_NOTE, 1e-5) }
+}
+
+test "an effect follows the position of the audio it gets" {
+    // Insert 2 has a probe on each side of its latency. The bus on insert 4 waits for insert 3, and
+    // the master for the slowest path.
+    let source = latent_song()
+    source.mixer[2].effects[0] = effect(20)
+    source.mixer[2].effects[1] = effect(10)
+    source.mixer[2].effects[2] = effect(21)
+    source.mixer[4].effects[0] = effect(22)
+    source.mixer[0].effects[0] = effect(23)
+    let rig = Rig.new(source)
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent(100))
+    let _ = rig.install(11, Mock.latent(30))
+    let probes: Vec<Installee> = [rig.install(slot, Mock.effect(1.0, 0.0)) for slot in 20..24u32]
+    rig.send(.Play)
+    let _ = rig.left(4_000)
+    let late: [f64; 4] = [0.0, 100.0, 30.0, 100.0]
+    for i in 0..4u64 {
+        let positions = probes[i].positions()
+        assert !positions.is_empty()
+        for (frame, position) in positions {
+            // 120 BPM at 48 kHz: 24,000 frames a beat.
+            assert (position - (frame.to_f64() - late[i]) / 24_000.0).abs() < 1e-9
+        }
+    }
+}
+
+test "removing a latent effect shortens the compensation" {
+    let rig = Rig.new(latent_song())
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent(100))
+    provide { Mocks } { assert rig.handle.remove_processor(10) }
+    let _ = rig.install(11, Mock.latent(30))
+    let _ = rig.install(12, Mock.latent(50))
+    rig.send(.Play)
+    let out = rig.left(1_000)
+    // Bus 4's chain is now the longest path.
+    assert silent(out[0..80])
+    assert near(out[80], 6.0 * ONE_NOTE, 1e-5)
+}
+
+/// Sets the delay of the latent mock in slot 10.
+fn Rig.set_delay(mut rig: Rig, frames: u64) {
+    rig.send(.SetProcessorParam { slot: 10, param: plugin.ParamId { raw: 0 }, value: frames.to_f64() })
+}
+
+test "a latency change from a parameter moves the compensation" {
+    let rig = Rig.new(latent_song())
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent(100))
+    let _ = rig.install(11, Mock.latent(30))
+    let _ = rig.install(12, Mock.latent(50))
+    // Like a lookahead knob: insert 2 drops to 20 frames, so bus 4's 80 lead.
+    rig.set_delay(20)
+    // Long enough for the change to crossfade in.
+    let _ = rig.left(2_048)
+    rig.send(.Play)
+    let out = rig.left(1_000)
+    assert silent(out[0..80])
+    assert near(out[80], 6.0 * ONE_NOTE, 1e-5)
+}
+
+/// A note and the metronome, with a latent master effect or none.
+fn clicks(latency: Option<u64>) -> Vec<f32> {
+    let source = song([note(0, 300, 0)])
+    source.mixer[0].effects[0] = effect(10)
+    let rig = Rig.new(source)
+    defer rig.close()
+    if latency is .Some(frames) { let _ = rig.install(10, Mock.latent(frames)) }
+    rig.send(.SetMetronome(true))
+    rig.send(.Play)
+    rig.left(4_000)
+}
+
+test "the metronome waits for the master latency" {
+    let plain = clicks(.None)
+    let late = clicks(.Some(100))
+    // The note and the click both arrive 100 frames late, together.
+    assert silent(late[0..100])
+    assert late[100..] == plain[0..plain.len() - 100]
+}
+
+/// Longer than the delay lines every renderer starts with.
+const LONG: u64 = DEFAULT_DELAY_FRAMES * 2 + 100
+
+/// Insert 1 plays straight to master, insert 2 through slot 10.
+fn beside_latent() -> core.RenderSong {
+    let source = song([note(0, 300, 0), note(0, 300, 1)])
+    source.channels = [channel(1), channel(2)]
+    source.mixer[2].effects[0] = effect(10)
+    source
+}
+
+test "a long latency waits for bigger lines from the UI thread" {
+    let rig = Rig.new(beside_latent())
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent_with_room(LONG, LONG + 1))
+    let _ = rig.left(512)
+    // The audio thread asked for longer lines; this allocates them.
+    let _ = rig.collect()
+    rig.send(.Play)
+    let out = rig.left(LONG + 1_000)
+    assert silent(out[0..LONG])
+    assert near(out[LONG], 2.0 * ONE_NOTE, 1e-5)
+}
+
+test "offline rendering sizes long delay lines before it starts" {
+    let rig = Rig.new(beside_latent())
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent_with_room(LONG, LONG + 1))
+    rig.send(.Play)
+    provide { Mocks } { rig.renderer.settle_offline() }
+    let out = rig.left(LONG + 1_000)
+    assert rig.renderer.output_latency() == LONG
+    assert silent(out[0..LONG])
+    assert near(out[LONG], 2.0 * ONE_NOTE, 1e-5)
+}
+
+test "recording starts when the first frame is heard" {
+    let source = song([note(0, 300, 0), note(192, 24, 0)])
+    source.mixer[0].effects[0] = effect(10)
+    let rig = Rig.new(source)
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent(120))
+    rig.send(.StartRecording { count_in_bars: 0, loop_song: false })
+    let start = std.perf.now_ns()
+    let block = [0.0f32; 256]
+    provide { Mocks } { rig.renderer.render_at(mut block, start) }
+    // 120 frames at 48 kHz are 2.5 ms.
+    assert rig.state().recording is .Some(take) && take.started_at == .Some(start + 2_500_000)
+}
+
+/// The largest step between neighbouring frames after a latency change beside a 220 Hz sine.
+fn step_across_a_change(from: u64, to: u64) -> f32 {
+    let source = beside_latent()
+    source.patterns[0].notes = [note(0, 300, 0)]
+    source.channels[0].sample = .Some(EXTRA)
+    let rig = Rig.new(source)
+    defer rig.close()
+    let turn = 220.0 * std.f32.TAU / RATE.to_f32()
+    let _ = rig.load(mono([LEVEL * (frame.to_f32() * turn).sin() for frame in 0..SECOND]))
+    let _ = rig.install(10, Mock.latent(from))
+    rig.send(.Play)
+    let out = rig.left(4_096)
+    rig.set_delay(to)
+    out.append_cloned(rig.left(4_096))
+    largest_jump(out)
+}
+
+test "a compensation change crossfades instead of jumping" {
+    // A 220 Hz sine moves at most about 0.01 per frame here.
+    assert step_across_a_change(100, 20) < 0.02
+    assert step_across_a_change(0, 100) < 0.02
+}
+
+test "a latent instrument lines up with sampler channels" {
+    let source = beside_latent()
+    source.channels[1].sample = .None
+    source.channels[1].instrument = .Some(20)
+    // A second sampler shares the instrument's bus, so the bus input and the instrument need
+    // different delays.
+    source.channels.push(channel(2))
+    source.patterns[0].notes.push(note(0, 300, 2))
+    let rig = Rig.new(source)
+    defer rig.close()
+    let _ = rig.install(20, Mock.late_synth(150))
+    rig.send(.Play)
+    let out = rig.left(1_000)
+    assert first_sound(out) == .Some(150)
+    // Everything started together: the level is steady from there on.
+    for sample in out[150..] { assert near(sample, out[150], 1e-5) }
+}
+
+test "the dry half of a latent effect waits for the wet half" {
+    let source = beside_latent()
+    source.mixer[2].effects[0] = .Some(core.RenderEffect.on(10, 0.5))
+    let rig = Rig.new(source)
+    defer rig.close()
+    let _ = rig.install(10, Mock.latent(90))
+    rig.send(.Play)
+    let out = rig.left(1_000)
+    // Dry and wet halves of insert 2 and the plain insert 1 all start on the same frame, at full
+    // level.
+    assert silent(out[0..90])
+    for sample in out[90..] { assert near(sample, 2.0 * ONE_NOTE, 1e-5) }
+}

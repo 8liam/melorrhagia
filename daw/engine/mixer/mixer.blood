@@ -1,0 +1,393 @@
+/// Mixer strips, routing and summing.
+namespace engine
+
+/// Preallocated stereo buses for every mixer track. `RenderSong.mixer` is indexed by mixer track
+/// number; the processing order is derived in `route.blood`, the delays in `compensate.blood`.
+struct Mixer {
+    /// `core.MAX_MIXER_TRACKS` strips.
+    strips: Vec<Strip>
+    buses: Vec<f32>
+    /// The sidechain input of every track, laid out like `buses`: the sum of the sidechain sends it
+    /// receives.
+    sidechains: Vec<f32>
+    /// Tracks that receive at least one sidechain send, one bit each.
+    keyed: u64 = 0
+    bus_len: u64
+    count: u64 = 1
+    order: [u64; 33] = [MASTER_TRACK; 33]
+    sample_rate: u32
+    ramp: u32
+    /// Delay compensation lines, one user for each of `compensate.blood`'s lines.
+    delays: DelayLines
+    /// What each user needs, for `DelayLines.assign`.
+    needs: Vec<u64>
+    /// The `ProcessorRack.revision` value the delays were computed for, or `.None` after the routing
+    /// changed.
+    compensated: Option<u64> = .None
+    /// Frames the master output trails the song: what every path waits plus the master's own
+    /// effects.
+    latency: u64 = 0
+    /// How long the metronome waits.
+    click_delay: Tap = Tap {}
+    /// Frames a delay change crossfades over.
+    fade: u32
+    /// Whether the next delays apply at once, with nothing to fade from.
+    snap_delays: bool = true
+    /// The instrument of each song channel.
+    instruments: Vec<Option<Instrument>>
+    /// One instrument's output on its way to the bus.
+    instrument_out: Vec<f32>
+    /// The delayed dry signal of the effect running now.
+    dry: Vec<f32>
+    /// A delayed block on its way to a bus, and the old side of a crossfade.
+    late: Vec<f32>
+    old: Vec<f32>
+    /// The track printed while recording, if any.
+    print_track: Option<u64> = .None
+    /// That track after its effects and stereo tools, before its fader, laid out like one bus.
+    print: Vec<f32>
+    /// Momentary loudness of the master output.
+    loudness: LiveLoudness
+}
+
+/// A channel played by an instrument processor.
+@derive(Copy)
+struct Instrument {
+    slot: u32
+    /// Bus the channel writes into.
+    track: u64
+    /// How long its output waits, so it lines up with the slowest source of that bus.
+    delay: Tap
+}
+
+fn Mixer.new(sample_rate: u32, max_block_frames: u64) -> Mixer {
+    let bus_len = max_block_frames * OUTPUT_CHANNELS
+    let strips: Vec<Strip> = Vec.with_capacity(core.MAX_MIXER_TRACKS)
+    for _ in 0..core.MAX_MIXER_TRACKS { strips.push(Strip { settings: unity_track() }) }
+    let mixer = Mixer {
+        strips,
+        buses: Vec.filled(bus_len * core.MAX_MIXER_TRACKS, 0.0f32),
+        sidechains: Vec.filled(bus_len * core.MAX_MIXER_TRACKS, 0.0f32),
+        bus_len,
+        sample_rate,
+        ramp: ramp_frames(sample_rate),
+        delays: DelayLines.new(DELAY_USERS, max_block_frames),
+        needs: Vec.filled(DELAY_USERS, 0u64),
+        fade: crossfade_frames(sample_rate),
+        instruments: Vec.filled(core.MAX_CHANNELS, Option.None),
+        instrument_out: Vec.filled(bus_len, 0.0f32),
+        dry: Vec.filled(bus_len, 0.0f32),
+        late: Vec.filled(bus_len, 0.0f32),
+        old: Vec.filled(bus_len, 0.0f32),
+        print: Vec.filled(bus_len, 0.0f32),
+        loudness: LiveLoudness.new(sample_rate),
+    }
+    mixer.load([], [], true)
+    mixer
+}
+
+/// Takes over the strips and instrument channels of a new song. `snap` skips the ramps.
+fn Mixer.load(mut mixer: Mixer, tracks: [core.RenderMixerTrack], channels: [core.RenderChannel], snap: bool) {
+    mixer.count = std.num.clamp(tracks.len(), 1, core.MAX_MIXER_TRACKS)
+    for track in 0..mixer.strips.len() {
+        if track < tracks.len() {
+            mixer.strips[track].load(tracks[track])
+        } else {
+            mixer.strips[track].load(unity_track())
+        }
+    }
+    for channel in 0..mixer.instruments.len() {
+        let slot: Option<u32> = if channel < channels.len() { channels[channel].instrument } else { .None }
+        let old = mixer.instruments[channel]
+        mixer.instruments[channel] = .None
+        if slot is .Some(slot) {
+            let delay = if old is .Some(before) { before.delay } else { Tap {} }
+            let track = mixer.bus_index(channels[channel].mixer_track)
+            mixer.instruments[channel] = .Some(Instrument { slot, track, delay })
+        }
+    }
+    mixer.route()
+    mixer.compensated = .None
+    if snap { mixer.snap_delays = true }
+    mixer.update_targets(snap)
+}
+
+/// Applies a live change to the settings of a strip.
+fn Mixer.edit(mut mixer: Mixer, track: u64, change: |mut core.RenderMixerTrack| -> ()) {
+    if track >= mixer.count { return }
+    let soloing = mixer.soloing()
+    change(mut mixer.strips[track].settings)
+    // Without solo every strip is audible, so the others keep their targets. Automation edits a
+    // strip every few dozen frames.
+    if soloing || mixer.soloing() {
+        mixer.update_targets(false)
+    } else {
+        mixer.strips[track].retarget_fader(true, mixer.ramp, false)
+    }
+}
+
+/// Sets the level of a send. One that does not exist is ignored.
+fn Mixer.set_send_level(mut mixer: Mixer, track: u64, to: u16, level: f32) {
+    if track >= mixer.count { return }
+    for index in 0..core.MAX_MIXER_SENDS {
+        let .Some(entry) = mixer.strips[track].settings.sends[index] else { continue }
+        if entry.to != to { continue }
+        mixer.strips[track].settings.sends[index] = .Some(core.RenderSend { level, ..entry })
+        mixer.strips[track].retarget_sends(mixer.ramp, false)
+        return
+    }
+}
+
+/// Applies a live change to the effect at `index` of `track`. Delays are worked out again when the
+/// change adds or removes latency or a dry path.
+fn Mixer.edit_effect(mut mixer: Mixer, track: u64, index: u64, change: |mut core.RenderEffect| -> ()) {
+    if track >= mixer.count || index >= core.MAX_EFFECT_SLOTS { return }
+    let .Some(effect) = mixer.strips[track].settings.effects[index] else { return }
+    let before = effect.wet()
+    change(mut effect)
+    let after = effect.wet()
+    mixer.strips[track].settings.effects[index] = .Some(effect)
+    if (before > 0.0) != (after > 0.0) || (before < 1.0) != (after < 1.0) { mixer.compensated = .None }
+    mixer.strips[track].wet[index].aim(after, mixer.ramp, false)
+}
+
+/// The bus a source routed to `track` writes into. Unknown tracks use master.
+fn Mixer.bus_index(mixer: Mixer, track: u16) -> u64 {
+    if track.to_u64() < mixer.count { track.to_u64() } else { MASTER_TRACK }
+}
+
+/// Where the bus of `track` has the frame `offset`.
+fn Mixer.bus_start(mixer: Mixer, track: u64, offset: u64) -> u64 { track * mixer.bus_len + offset * OUTPUT_CHANNELS }
+
+fn Mixer.clear(mut mixer: Mixer, frames: u64) {
+    let len = frames * OUTPUT_CHANNELS
+    for track in 0..mixer.count {
+        let start = track * mixer.bus_len
+        clear_samples(mut mixer.buses[start..start + len])
+        if mixer.is_keyed(track) { clear_samples(mut mixer.sidechains[start..start + len]) }
+    }
+    if mixer.print_track is .Some(_) { clear_samples(mut mixer.print[0..len]) }
+}
+
+/// Whether a track receives a sidechain send.
+fn Mixer.is_keyed(mixer: Mixer, track: u64) -> bool { (mixer.keyed >> track) & 1 == 1 }
+
+/// Loudest sample of a track in the last processed stretch, after its effects and before its fader.
+/// 0.0 for unknown tracks.
+fn Mixer.level(mixer: Mixer, track: u64) -> f32 { if track < mixer.count { mixer.strips[track].level } else { 0.0 } }
+
+/// Starts a stretch of `frames` at `offset`: brings the delays up to date and holds back what voices
+/// wrote into each bus. Instruments are added after this, through `add_instrument`.
+fn Mixer.prepare(mut mixer: Mixer, offset: u64, frames: u64, processors: ProcessorRack) {
+    mixer.refresh(processors)
+    let len = frames * OUTPUT_CHANNELS
+    for track in 0..mixer.count {
+        if !mixer.delays.has_line(track) { continue }
+        let start = mixer.bus_start(track, offset)
+        mixer.delays.write(track, mixer.buses[start..start + len])
+        mixer.delays.read_tap(
+            track,
+            mut mixer.strips[track].input_delay,
+            mixer.fade,
+            mut mixer.old[0..len],
+            mut mixer.buses[start..start + len],
+        )
+    }
+}
+
+/// The instrument slot of a channel.
+fn Mixer.instrument(mixer: Mixer, channel: u64) -> Option<u32> {
+    if channel < mixer.instruments.len() && mixer.instruments[channel] is .Some(instrument) {
+        .Some(instrument.slot)
+    } else {
+        .None
+    }
+}
+
+/// Runs the instrument of a channel and adds its output to its bus, held back by the channel's
+/// delay. Its notes also go to the effects of mixer track `forward`. Returns the loudest values.
+fn Mixer.run_instrument(
+    mut mixer: Mixer,
+    channel: u64,
+    forward: Option<u64>,
+    offset: u64,
+    frames: u64,
+    mut processors: ProcessorRack,
+) -> core.StereoPeak needs { Guests } {
+    let .Some(instrument) = mixer.instruments[channel] else { return core.StereoPeak {} }
+    let len = frames * OUTPUT_CHANNELS
+    clear_samples(mut mixer.instrument_out[0..len])
+    let peak = processors.run_instrument(instrument.slot, forward, mut mixer.instrument_out[0..len])
+    let start = mixer.bus_start(instrument.track, offset)
+    let user = channel_line(channel)
+    if !mixer.delays.has_line(user) {
+        add_samples(mixer.instrument_out[0..len], mut mixer.buses[start..start + len])
+        return peak
+    }
+    mixer.delays.write(user, mixer.instrument_out[0..len])
+    mixer.delays.read_tap(user, mut instrument.delay, mixer.fade, mut mixer.old[0..len], mut mixer.late[0..len])
+    mixer.instruments[channel] = .Some(instrument)
+    add_samples(mixer.late[0..len], mut mixer.buses[start..start + len])
+    peak
+}
+
+/// Captures `track` after its effects from the next `process` on.
+fn Mixer.set_print_track(mut mixer: Mixer, track: Option<u64>) {
+    mixer.print_track = .None
+    if track is .Some(at) { if at < core.MAX_MIXER_TRACKS { mixer.print_track = track } }
+}
+
+/// The printed track's `frames` from `offset`, as written by the last `process`: interleaved stereo
+/// after the effects, before the fader.
+fn Mixer.printed(mixer: Mixer, offset: u64, frames: u64) -> [f32] from { mixer } {
+    mixer.print[offset * OUTPUT_CHANNELS..(offset + frames) * OUTPUT_CHANNELS]
+}
+
+/// Frames the effects of `track` delay its input, as the delay compensation counts them.
+fn Mixer.effect_latency(mixer: Mixer, track: u64, processors: ProcessorRack) -> u64 {
+    if track >= mixer.strips.len() { return 0 }
+    let sum: u64 = 0
+    for effect in mixer.strips[track].settings.effects {
+        if effect is .Some(e) { if e.wet() > 0.0 { sum += processors.latency(e.slot).to_u64() } }
+    }
+    sum
+}
+
+/// Runs every strip, effects first, and writes the master into `out`. `clicks` is the mono metronome
+/// for the same frames. It is added after the master strip, held back by the master's latency so it
+/// stays on the beat. Call `prepare` first.
+fn Mixer.process(mut mixer: Mixer, mut out: [f32], clicks: [f32], offset: u64, mut processors: ProcessorRack)
+    needs { Guests } {
+    let len = out.len()
+    let frames = len / OUTPUT_CHANNELS
+    let decay = decay_over(frames, mixer.sample_rate)
+    let keep = mean_square_coefficient(frames, mixer.sample_rate)
+    for position in 0..mixer.count {
+        let track = mixer.order[position]
+        let start = mixer.bus_start(track, offset)
+        mixer.run_effects(track, start, len, mut processors)
+        apply_tools(mixer.strips[track].settings.stereo, mut mixer.buses[start..start + len])
+        if mixer.print_track == .Some(track) {
+            let at = offset * OUTPUT_CHANNELS
+            let _ = std.slice.copy_from(mut mixer.print[at..at + len], mixer.buses[start..start + len])
+        }
+        mixer.strips[track].fade(mut mixer.buses[start..start + len], decay, keep)
+        if track == MASTER_TRACK {
+            let _ = std.slice.copy_from(mut out, mixer.buses[start..start + len])
+            mixer.loudness.feed(out)
+            mixer.add_clicks(mut out, clicks)
+            continue
+        }
+        mixer.delays.write(output_line(track), mixer.buses[start..start + len])
+        mixer.add_route(track, offset, len)
+        mixer.add_sends(track, offset, len)
+    }
+    mixer.delays.advance(frames)
+    let quiet = core.StereoPeak {}
+    for track in mixer.count..mixer.strips.len() {
+        // Most strips past the song have fallen silent long ago.
+        if mixer.strips[track].is_quiet() { continue }
+        mixer.strips[track].settle(quiet, quiet, frames, decay, keep)
+    }
+}
+
+/// Runs the effects of a strip on its bus.
+priv fn Mixer.run_effects(mut mixer: Mixer, track: u64, start: u64, len: u64, mut processors: ProcessorRack)
+    needs { Guests } {
+    let late = mixer.strips[track].arrival
+    let keyed = mixer.is_keyed(track)
+    for index in 0..core.MAX_EFFECT_SLOTS {
+        let .Some(effect) = mixer.strips[track].settings.effects[index] else { continue }
+        processors.input_late = late
+        if effect.wet() > 0.0 { late += processors.latency(effect.slot).to_u64() }
+        // A disabled effect that has faded out does not run.
+        if !effect.enabled && mixer.strips[track].wet[index].is_silent() { continue }
+        let user = dry_line(track, index)
+        let delayed = mixer.delays.has_line(user)
+        if delayed {
+            mixer.delays.write(user, mixer.buses[start..start + len])
+            mixer.delays.read_tap(
+                user,
+                mut mixer.strips[track].dry_delays[index],
+                mixer.fade,
+                mut mixer.old[0..len],
+                mut mixer.dry[0..len],
+            )
+        }
+        let signals = EffectSignals {
+            track,
+            dry: if delayed { .Some(mixer.dry[0..len]) } else { .None },
+            key: if keyed { .Some(mixer.sidechains[start..start + len]) } else { .None },
+        }
+        let wet = mixer.strips[track].wet[index]
+        processors.run_effect(effect.slot, mut wet, mut mixer.buses[start..start + len], signals)
+        mixer.strips[track].wet[index] = wet
+    }
+}
+
+/// Adds a track's output into the bus it routes to.
+priv fn Mixer.add_route(mut mixer: Mixer, track: u64, offset: u64, len: u64) {
+    let start = mixer.bus_start(mixer.strips[track].settings.route_to.to_u64(), offset)
+    let user = output_line(track)
+    if mixer.delays.is_direct(user, mixer.strips[track].route_delay) {
+        add_samples(mixer.delays.written(len), mut mixer.buses[start..start + len])
+        return
+    }
+    mixer.delays.read_tap(
+        user,
+        mut mixer.strips[track].route_delay,
+        mixer.fade,
+        mut mixer.old[0..len],
+        mut mixer.late[0..len],
+    )
+    add_samples(mixer.late[0..len], mut mixer.buses[start..start + len])
+}
+
+/// Adds a track's post-fader output into each send destination: its bus, or its sidechain input for
+/// a sidechain send.
+priv fn Mixer.add_sends(mut mixer: Mixer, track: u64, offset: u64, len: u64) {
+    let user = output_line(track)
+    for index in 0..core.MAX_MIXER_SENDS {
+        let .Some(send) = mixer.strips[track].settings.sends[index] else { break }
+        let start = mixer.bus_start(send.to.to_u64(), offset)
+        let gain = mixer.strips[track].sends[index]
+        if mixer.delays.is_direct(user, mixer.strips[track].send_delays[index]) {
+            if send.sidechain {
+                add_with_gain(mixer.delays.written(len), mut gain, mut mixer.sidechains[start..start + len])
+            } else {
+                add_with_gain(mixer.delays.written(len), mut gain, mut mixer.buses[start..start + len])
+            }
+        } else {
+            mixer.delays.read_tap(
+                user,
+                mut mixer.strips[track].send_delays[index],
+                mixer.fade,
+                mut mixer.old[0..len],
+                mut mixer.late[0..len],
+            )
+            if send.sidechain {
+                add_with_gain(mixer.late[0..len], mut gain, mut mixer.sidechains[start..start + len])
+            } else {
+                add_with_gain(mixer.late[0..len], mut gain, mut mixer.buses[start..start + len])
+            }
+        }
+        mixer.strips[track].sends[index] = gain
+    }
+}
+
+/// Adds the metronome into the master output, `latency` frames late.
+priv fn Mixer.add_clicks(mut mixer: Mixer, mut out: [f32], clicks: [f32]) {
+    let len = out.len()
+    mixer.delays.write_mono(CLICK_LINE, clicks)
+    mixer.delays.read_tap(CLICK_LINE, mut mixer.click_delay, mixer.fade, mut mixer.old[0..len], mut mixer.late[0..len])
+    add_samples(mixer.late[0..len], mut out)
+}
+
+/// Momentary loudness of the master output, in LUFS.
+fn Mixer.momentary_loudness(mixer: Mixer) -> Option<f32> { mixer.loudness.momentary() }
+
+/// RMS of a track, linear.
+fn Mixer.rms(mixer: Mixer, track: u64) -> core.StereoPeak {
+    let power = mixer.strips[track].power
+    core.StereoPeak { left: power.left.sqrt(), right: power.right.sqrt() }
+}

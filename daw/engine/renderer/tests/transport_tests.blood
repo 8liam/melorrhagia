@@ -1,0 +1,219 @@
+/// Notes, loops, seeks and the end of the song.
+namespace engine
+
+test "it is silent while stopped" {
+    let rig = Rig.new(song([note(0, 24, 0)]))
+    defer rig.close()
+    assert first_sound(rig.left(SECOND)) == .None
+    assert !rig.state().playing
+}
+
+test "a note starts on its frame" {
+    let rig = Rig.playing(song([note(24, 24, 0)]))
+    defer rig.close()
+    let out = rig.left(20_000)
+    assert first_sound(out) == .Some(24 * TICK)
+    // Note-off at the note end, then the declick.
+    let end = 48 * TICK
+    assert out[end - 1] > 0.1
+    assert out[end + declick_frames(RATE).to_u64()] == 0.0
+}
+
+test "a command applies in the next callback" {
+    let rig = Rig.new(song([note(0, 24, 0)]))
+    defer rig.close()
+    let _ = rig.left(64)
+    rig.send(.Play)
+    assert first_sound(rig.left(64)) == .Some(0)
+    assert rig.state().playing
+}
+
+test "pattern mode loops" {
+    let rig = Rig.playing(song([note(24, 24, 0)]))
+    defer rig.close()
+    let bar = BAR * TICK
+    let out = rig.left(bar * 3)
+    for pass in 0..3u64 {
+        let start = pass * bar + 24 * TICK
+        assert out[start - 1] == 0.0
+        assert out[start] > 0.1
+    }
+    assert rig.state().playing
+}
+
+test "the playhead never reads the loop length" {
+    let rig = Rig.playing(song([]))
+    defer rig.close()
+    let _ = rig.left(BAR * TICK)
+    assert rig.state().playhead == ticks(0)
+}
+
+test "an uneven tempo does not drift" {
+    let uneven = song([note(0, 24, 0)])
+    uneven.tempo = core.Bpm { raw: 130.0 }
+    let rig = Rig.playing(uneven)
+    defer rig.close()
+    let loop_frames = BAR.to_f64() * RATE.to_f64() * 60.0 / (130.0 * 96.0)
+    let out = rig.left((loop_frames * 20.0).to_u64() + 100)
+    let start = (loop_frames * 20.0).ceil().to_u64()
+    assert out[start - 1] == 0.0
+    assert out[start] > 0.1
+}
+
+test "block size does not change the audio" {
+    let notes: Vec<core.RenderNote> = [note(0, 12, 0), note(25, 3, 0), note(190, 300, 0)]
+    let whole = Rig.playing(song(notes.clone()))
+    defer whole.close()
+    let pieces = Rig.playing(song(notes))
+    defer pieces.close()
+    let expected = whole.stereo(200_000)
+    let actual: Vec<f32> = Vec.with_capacity(expected.len())
+    let lengths: [u64; 5] = [1, 7, 64, 512, 999]
+    let step: u64 = 0
+    while actual.len() < expected.len() {
+        actual.append_cloned(pieces.stereo(std.num.min(lengths[step % 5], (expected.len() - actual.len()) / 2)))
+        step += 1
+    }
+    assert actual == expected
+}
+
+test "song mode stops at the end" {
+    let rig = Rig.arranged(song([note(0, 24, 0), note(360, 48, 0)]))
+    defer rig.close()
+    let end = BAR * TICK
+    let out = rig.left(end + SECOND)
+    assert out[end - 1] > 0.1
+    // The last note is cut at the clip end and fades out.
+    assert first_sound(out[end + declick_frames(RATE).to_u64()..]) == .None
+    let state = rig.state()
+    assert !state.playing
+    assert state.playhead == ticks(0)
+}
+
+test "song mode loops over the time selection" {
+    // Notes at 24 and 120; the selection 96..192 holds only the second.
+    let looped = song([note(24, 24, 0), note(120, 24, 0)])
+    looped.loop_region = core.LoopRegion.between(ticks(96), ticks(192))
+    let rig = Rig.arranged(looped)
+    defer rig.close()
+    let pass = 96 * TICK
+    let out = rig.left(192 * TICK + pass * 2 + pass / 2)
+    // It plays up to the selection first. Each pass after that starts at 96 and sounds the note at
+    // 120.
+    assert out[24 * TICK] > 0.1
+    for lap in 0..2u64 { assert out[192 * TICK + lap * pass + 24 * TICK] > 0.1 }
+    let state = rig.state()
+    assert state.playing
+    assert state.playhead.raw >= 96 && state.playhead.raw < 192
+}
+
+test "skip markers jump and pause markers stop song playback" {
+    // Notes at 24 and 120; a skip at 48 jumps over the second to 144, and a pause at 168 stops
+    // there.
+    let marked = song([note(24, 24, 0), note(120, 24, 0)])
+    marked.markers = [
+        core.RenderMarker { at: ticks(48), action: .Skip { to: ticks(144) } },
+        core.RenderMarker { at: ticks(168), action: .Pause },
+    ]
+    let rig = Rig.arranged(marked)
+    defer rig.close()
+    let out = rig.left(192 * TICK)
+    assert out[24 * TICK] > 0.1
+    // Unskipped, the note at 120 would sound here; skipped, this is after the pause.
+    for sample in out[121 * TICK..140 * TICK] { assert sample.abs() < 0.1 }
+    let state = rig.state()
+    assert !state.playing
+    assert state.playhead == ticks(168)
+    // Playing again starts from the pause marker without stopping at once.
+    rig.send(.Play)
+    let _ = rig.left(8 * TICK)
+    assert rig.state().playing
+}
+
+test "a pattern repeats inside a longer clip" {
+    let long = song([note(24, 24, 0)])
+    long.clips[0].end = ticks(BAR * 2 + 48)
+    long.song_length = ticks(BAR * 3)
+    let rig = Rig.arranged(long)
+    defer rig.close()
+    let out = rig.left(BAR * 3 * TICK)
+    for pass in 0..3u64 {
+        let start = (pass * BAR + 24) * TICK
+        assert out[start - 1] == 0.0
+        assert out[start] > 0.1
+    }
+}
+
+test "a clip offset skips into the pattern" {
+    let trimmed = song([note(0, 12, 0), note(48, 12, 0)])
+    trimmed.clips = [pattern_clip(96, 192, 24)]
+    trimmed.song_length = ticks(192)
+    let rig = Rig.arranged(trimmed)
+    defer rig.close()
+    assert first_sound(rig.left(60_000)) == .Some((96 + 24) * TICK)
+}
+
+test "stop rewinds and pause keeps the position" {
+    let rig = Rig.playing(song([]))
+    defer rig.close()
+    let _ = rig.left(100 * TICK)
+    rig.send(.Pause)
+    let _ = rig.left(1_000)
+    assert rig.state().playhead == ticks(100)
+    rig.send(.Stop)
+    let _ = rig.left(64)
+    assert rig.state().playhead == ticks(0)
+}
+
+test "swapping the song keeps the playhead" {
+    let rig = Rig.playing(song([]))
+    defer rig.close()
+    let _ = rig.left(100 * TICK)
+    rig.swap(song([note(0, 6, 0), note(120, 6, 0)]))
+    let out = rig.left(21 * TICK)
+    assert rig.state().playhead == ticks(121)
+    // Only the note ahead of the playhead plays.
+    assert first_sound(out) == .Some(20 * TICK)
+}
+
+test "the metronome accents the bar" {
+    let rig = Rig.new(song([]))
+    defer rig.close()
+    rig.send(.SetMetronome(true))
+    rig.send(.Play)
+    let beat = 96 * TICK
+    let out = rig.left(beat * 5)
+    for index in 0..5u64 {
+        assert out[index * beat].abs() > 0.4
+        if index > 0 { assert out[index * beat - 1] == 0.0 }
+    }
+    assert out[0..64] == out[beat * 4..beat * 4 + 64]
+    assert out[0..64] != out[beat..beat + 64]
+}
+
+test "the metronome follows the beat unit and accents each bar" {
+    let six_eight = song([])
+    six_eight.time_signature = core.TimeSignature { numerator: 6, denominator: 8 }
+    let rig = Rig.new(six_eight)
+    defer rig.close()
+    rig.send(.SetMetronome(true))
+    rig.send(.Play)
+    // Eighth-note clicks, accented every six.
+    let beat = 48 * TICK
+    let out = rig.left(beat * 7)
+    for index in 0..7u64 { assert out[index * beat].abs() > 0.4 }
+    assert out[0..64] != out[beat..beat + 64]
+    assert out[0..64] != out[beat * 5..beat * 5 + 64]
+    assert out[0..64] == out[beat * 6..beat * 6 + 64]
+}
+
+test "an empty song does not hang" {
+    let rig = Rig.empty()
+    defer rig.close()
+    rig.send(.Play)
+    let _ = rig.left(512)
+    assert rig.state().playing
+    rig.send(.SetPlayMode(.Song))
+    let _ = rig.left(512)
+    assert !rig.state().playing
+}

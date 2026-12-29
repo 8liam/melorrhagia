@@ -1,0 +1,350 @@
+/// Instruments and effects in the rack: events on their frames, order, mix and deadlines.
+///
+/// Two tests of the Rust engine wait for their processors: `a_held_step_bass_key_falls_silent_after_stop`
+/// (Step Bass) and `a_synced_half_time_curve_plays_without_jumps` (Slackline).
+namespace engine
+
+const KEY_60_ON: EngineCommand = EngineCommand.NoteOn { channel: 0, key: 60, velocity: 1.0 }
+const KEY_60_OFF: EngineCommand = EngineCommand.NoteOff { channel: 0, key: 60 }
+
+/// The instrument song with no notes, and a mock that plays it.
+fn live_rig() -> (Rig, Installee) {
+    let rig = Rig.new(instrument_song([]))
+    let mock = rig.install(0, Mock.instrument())
+    (move rig, mock)
+}
+
+test "scheduled notes reach the instrument on their frame" {
+    let rig = Rig.new(instrument_song([note(4, 8, 0), note(20, 1, 0)]))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.send(.Play)
+    let out = rig.left(SECOND / 4)
+    assert mock.kinds() == [(4 * TICK, "on"), (12 * TICK, "off"), (20 * TICK, "on"), (21 * TICK, "off")]
+    assert first_sound(out) == .Some(4 * TICK)
+    assert silent(out[12 * TICK..20 * TICK])
+}
+
+test "live notes and params reach an idle instrument" {
+    let (rig, mock) = live_rig()
+    defer rig.close()
+    rig.send(KEY_60_ON)
+    let loud = rig.last(512)
+    rig.send(.SetProcessorParam { slot: 0, param: plugin.ParamId { raw: 0 }, value: 0.5 })
+    let soft = rig.last(512)
+    assert near(soft / loud, 0.5, 1e-6)
+    rig.send(KEY_60_OFF)
+    assert rig.last(512) == 0.0
+    assert mock.kinds() == [(0, "on"), (512, "param"), (1_024, "off")]
+}
+
+/// The frame, key, kind and value of every expression event a mock saw.
+fn Installee.expressions(mock: Installee) -> Vec<(u64, u8, plugin.ExpressionKind, f32)> {
+    let events: Vec<(u64, u8, plugin.ExpressionKind, f32)> = []
+    for seen in mock.log() {
+        if seen.kind is .NoteExpression(event) { events.push((seen.frame, event.key, event.kind, event.value)) }
+    }
+    events
+}
+
+test "live expression reaches only the held key" {
+    let (rig, mock) = live_rig()
+    defer rig.close()
+    // Nothing holds the key yet.
+    rig.send(.NoteExpression { channel: 0, key: 60, kind: .Bend, value: 1.5 })
+    for key in [60u8, 64] { rig.send(.NoteOn { channel: 0, key, velocity: 1.0 }) }
+    rig.send(.NoteExpression { channel: 0, key: 64, kind: .Bend, value: 1.5 })
+    let _ = rig.left(512)
+    let seen = mock.expressions()
+    assert seen.len() == 1
+    let (frame, key, kind, value) = seen[0]
+    assert frame == 0 && key == 64 && kind == .Bend && value == 1.5
+}
+
+/// A bend from 0 to `to` semitones over 16 ticks, for note `id`.
+fn bend_curve(id: u64, to: f32) -> core.RenderCurve {
+    core.RenderCurve {
+        key: core.CurveKey {
+            pattern: core.PatternId { raw: 1 },
+            channel: core.ChannelId { raw: 1 },
+            note: core.NoteId { raw: id },
+        },
+        curves: core.NoteCurves {
+            bend: [core.CurvePoint { at: ticks(0), value: 0.0 }, core.CurvePoint { at: ticks(16), value: to }],
+        },
+    }
+}
+
+test "scheduled curves bend each note on its own" {
+    let bent = instrument_song([
+        core.RenderNote { curve: .Some(0), ..note(0, 32, 0) },
+        core.RenderNote { key: 64, curve: .Some(1), ..note(0, 32, 0) },
+        core.RenderNote { key: 67, ..note(0, 32, 0) },
+    ])
+    bent.curves = [bend_curve(1, 2.0), bend_curve(2, -4.0)]
+    let rig = Rig.new(bent)
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.send(.Play)
+    let _ = rig.left(40 * TICK)
+    let seen = mock.expressions()
+    let targets: [(u8, f32); 2] = [(60, 2.0), (64, -4.0)]
+    for (wanted, to) in targets {
+        let steps: u64 = 0
+        let last: f32 = 0.0
+        for (frame, key, kind, value) in seen {
+            assert key != 67
+            if key != wanted { continue }
+            assert kind == .Bend
+            assert near(value, to * (frame.to_f32() / (16 * TICK).to_f32()).min(1.0), 1e-3)
+            steps += 1
+            last = value
+        }
+        assert steps > 10
+        assert near(last, to, 0.01)
+    }
+}
+
+test "stop and panic end instrument notes" {
+    let rig = Rig.new(instrument_song([note(0, 300, 0)]))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    let commands: [EngineCommand; 3] = [.Play, .Stop, .Panic]
+    for command in commands {
+        rig.send(command)
+        let _ = rig.left(512)
+    }
+    // Panic also recentres the pitch bend before silencing notes.
+    assert mock.kinds() == [(0, "on"), (512, "off"), (1_024, "bend"), (1_024, "all off")]
+}
+
+test "stop and pause end live notes" {
+    let halts: [EngineCommand; 2] = [.Stop, .Pause]
+    for halt in halts {
+        let (rig, mock) = live_rig()
+        defer rig.close()
+        rig.send(.Play)
+        rig.send(KEY_60_ON)
+        let _ = rig.left(512)
+        rig.send(halt)
+        assert rig.last(512) == 0.0
+        // The key's own note off, arriving late, sends nothing more.
+        rig.send(KEY_60_OFF)
+        let _ = rig.left(512)
+        assert mock.kinds() == [(0, "on"), (512, "off")]
+    }
+}
+
+test "stop ends live sampler notes" {
+    let rig = Rig.new(song([]))
+    defer rig.close()
+    rig.send(KEY_60_ON)
+    assert rig.last(512) > 0.0
+    rig.send(.Stop)
+    assert rig.last(SECOND / 2) == 0.0
+}
+
+test "a swap that reroutes a live note ends it" {
+    let (rig, mock) = live_rig()
+    defer rig.close()
+    let other = rig.install(1, Mock.instrument())
+    rig.send(KEY_60_ON)
+    let _ = rig.left(512)
+    // An edit that keeps channel 0 on slot 0 leaves the note alone.
+    rig.swap(instrument_song([]))
+    let _ = rig.left(512)
+    assert mock.kinds() == [(0, "on")]
+    // The channels swap places: a note off for channel 0 now reaches slot 1, and slot 0 plays on as
+    // channel 1.
+    let moved = instrument_song([])
+    moved.channels[0].instrument = .Some(1)
+    moved.channels.push(core.RenderChannel { sample: .None, instrument: .Some(0), ..channel(1) })
+    rig.swap(moved)
+    let _ = rig.left(512)
+    assert mock.kinds() == [(0, "on"), (1_024, "off")]
+    assert other.kinds().is_empty()
+}
+
+/// The last of 2,000 frames of a held note without effects.
+fn dry_level() -> f32 {
+    let rig = Rig.playing(song([note(0, 300, 0)]))
+    defer rig.close()
+    rig.last(2_000)
+}
+
+test "effects run in chain order before the fader" {
+    let dry = dry_level()
+    assert near(dry, LEVEL * HALF_POWER, 1e-4)
+    let chained = song([note(0, 300, 0)])
+    chained.mixer[1].volume = 0.5
+    chained.mixer[1].effects[0] = effect(3)
+    chained.mixer[1].effects[1] = effect(4)
+    // An empty slot passes audio through.
+    chained.mixer[1].effects[2] = effect(5)
+    let rig = Rig.new(chained)
+    defer rig.close()
+    let _ = rig.install(3, Mock.effect(2.0, 0.0))
+    let _ = rig.install(4, Mock.effect(1.0, 0.1))
+    rig.send(.Play)
+    // Doubled, then 0.1 added, then the fader halves it.
+    assert near(rig.last(2_000), (dry * 2.0 + 0.1) * 0.5, 1e-4)
+}
+
+test "effect mix blends with the dry signal" {
+    let half = song([note(0, 300, 0)])
+    half.mixer[1].effects[0] = .Some(core.RenderEffect.on(0, 0.5))
+    let rig = Rig.new(half)
+    defer rig.close()
+    let _ = rig.install(0, Mock.effect(0.0, 0.0))
+    rig.send(.Play)
+    assert near(rig.last(2_000), dry_level() * 0.5, 1e-5)
+}
+
+test "a scheduled note off preserves a live synth note of the same pitch" {
+    let rig = Rig.new(instrument_song([note(4, 8, 0)]))
+    defer rig.close()
+    let config = plugin.ProcessorConfig.new(plugin.SYNTH_ID)
+    let setup = plugin.ProcessSetup { sample_rate: RATE, max_block_frames: 512 }
+    let made = plugin.builtins.instantiate(config, setup)?
+    provide { Mocks } { assert rig.handle.install_processor(0, .Builtin(made.processor)) }
+    rig.send(KEY_60_ON)
+    rig.play_song()
+    let _ = rig.left(12 * TICK + SECOND)
+    assert first_sound(rig.left(512)) is .Some(_)
+    rig.send(KEY_60_OFF)
+    let _ = rig.left(SECOND)
+    assert first_sound(rig.left(512)) is .None
+}
+
+test "a saturated instrument still receives its note off" {
+    let rig = Rig.new(instrument_song([note(0, 1, 0)]))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.send(.Play)
+    assert first_sound(rig.left(128)) is .Some(_)
+    for _ in 0..plugin.MAX_EVENTS_PER_BLOCK {
+        rig.send(.SetProcessorParam { slot: 0, param: plugin.ParamId { raw: 0 }, value: 1.0 })
+    }
+    assert rig.last(512) == 0.0
+    assert mock.kinds().any({ seen => seen == (TICK, "off") })
+}
+
+test "non finite effect output preserves the dry signal" {
+    let plain = Rig.playing(song([note(0, 300, 0)]))
+    defer plain.close()
+    let dry = plain.left(512)
+    for broken in [std.f32.NAN, std.f32.INFINITY] {
+        for mix in [0.0f32, 0.5, 1.0] {
+            let effected = song([note(0, 300, 0)])
+            effected.mixer[1].effects[0] = .Some(core.RenderEffect.on(0, mix))
+            let rig = Rig.new(effected)
+            defer rig.close()
+            let _ = rig.install(0, Mock.effect(1.0, broken))
+            rig.send(.Play)
+            let out = rig.left(512)
+            for i in 0..512u64 { assert out[i] == dry[i] * (1.0 - mix) }
+        }
+    }
+}
+
+test "pitch bend reaches the instrument" {
+    let (rig, mock) = live_rig()
+    defer rig.close()
+    rig.send(.PitchBend { channel: 0, value: 0.5 })
+    let _ = rig.left(64)
+    let sent = mock.log()
+    assert sent.len() == 1
+    assert sent[0] == Seen { frame: 0, kind: .PitchBend { channel: 0, value: 0.5 } }
+}
+
+/// How often half a second of a 480 Hz sine crosses zero upwards with the channel bent.
+fn crossings(bend: f32) -> f64 {
+    let sampled = song([])
+    sampled.channels[0].sample = .Some(EXTRA)
+    let rig = Rig.new(sampled)
+    defer rig.close()
+    let turn = 480.0 * std.f32.TAU / RATE.to_f32()
+    let _ = rig.load(mono([(frame.to_f32() * turn).sin() for frame in 0..SECOND]))
+    rig.send(.PitchBend { channel: 0, value: bend })
+    rig.send(KEY_60_ON)
+    let out = rig.left(SECOND / 2)
+    let count: u64 = 0
+    for i in 1..out.len() { if out[i - 1] < 0.0 && out[i] >= 0.0 { count += 1 } }
+    count.to_f64()
+}
+
+test "pitch bend bends sampler voices" {
+    // Bent a full two semitones up.
+    assert (crossings(1.0) / crossings(0.0) - 2.0f64.pow(2.0 / 12.0)).abs() < 0.01
+}
+
+/// Plays the notes for a quarter second and returns every note on and off the instrument got.
+fn played_notes(move notes: Vec<core.RenderNote>) -> Vec<Seen> {
+    let rig = Rig.new(instrument_song(notes))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.send(.Play)
+    let _ = rig.left(SECOND / 4)
+    mock.log()
+}
+
+test "porta and slide notes reach the instrument with their glide" {
+    // A porta note tells the instrument where to glide from, the channel's previous key, and for
+    // how long, the channel's slide time. A slide note says to bend instead of starting a voice.
+    let seen = played_notes([
+        note(4, 4, 0),
+        core.RenderNote { key: 67, glide: .Portamento, ..note(12, 4, 0) },
+        core.RenderNote { key: 72, glide: .Slide, ..note(14, 1, 0) },
+    ])
+    let glides: Vec<(u8, plugin.NoteGlide)> = []
+    for event in seen { if event.kind is .NoteOn(on) { glides.push((on.key, on.glide)) } }
+    let frames = (core.DEFAULT_SLIDE_MS * RATE.to_f32() / 1_000.0).round().to_u32()
+    assert glides == [(60, .Off), (67, .Portamento { from: 60, frames }), (72, .Slide { frames })]
+}
+
+test "fine pitch reaches the instrument on the note on" {
+    let seen = played_notes([core.RenderNote { fine_pitch: 50.0, ..note(4, 4, 0) }, note(12, 4, 0)])
+    let pitches: Vec<(str, f32)> = []
+    for event in seen {
+        if event.kind is .NoteOn(on) { pitches.push(("on", on.fine_pitch)) }
+        if event.kind is .NoteOff(off) { pitches.push(("off", off.fine_pitch)) }
+    }
+    assert pitches == [("on", 50.0), ("off", 0.0), ("on", 0.0), ("off", 0.0)]
+}
+
+test "late processors share a deadline and count one xrun per callback" {
+    let doubled = instrument_song([])
+    doubled.channels.push(core.RenderChannel { sample: .None, instrument: .Some(1), ..channel(1) })
+    let rig = Rig.new(doubled)
+    defer rig.close()
+    let first = rig.install(0, Mock.late())
+    let second = rig.install(1, Mock.late())
+    let before = rig.state().xruns
+    let started = std.perf.now_ns()
+    for _ in 0..2 { let _ = rig.left(MAX_BLOCK_FRAMES) }
+    let deadlines = first.deadlines()
+    assert deadlines.len() == 2
+    assert second.deadlines() == deadlines
+    assert deadlines[0] > started && deadlines[1] > deadlines[0]
+    assert rig.state().xruns - before == 2
+}
+
+test "processors get the position between ticks" {
+    // 97 BPM: no block starts on a whole tick except by chance.
+    let tempo = 97.0f64
+    let looped = song([])
+    looped.tempo = core.Bpm { raw: tempo }
+    looped.mixer[1].effects[0] = effect(0)
+    let rig = Rig.new(looped)
+    defer rig.close()
+    let mock = rig.install(0, Mock.effect(1.0, 0.0))
+    rig.send(.Play)
+    // Past the loop point, so the wrap is covered.
+    let _ = rig.left(SECOND * 4)
+    let positions = mock.positions()
+    assert positions.len() > 10
+    for (frame, position) in positions {
+        let beats = frame.to_f64() * tempo / 60.0 / RATE.to_f64()
+        assert (position - beats % 4.0).abs() < 1e-6
+    }
+}

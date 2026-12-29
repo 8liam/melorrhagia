@@ -55,6 +55,7 @@ daw/media/signal      resampling, stretching, peaks, loudness (package media.sig
 daw/media/edit        what the audio editor does to samples (package media.edit)
 daw/media/pitch       following and changing the pitch of a voice (package media.pitch)
 daw/codec-*           the file formats
+daw/engine            the audio engine: renderer, voices, mixer, and the handle that controls them
 daw/library           sample folders: scan, index, search, favorites
 daw/library/packs     installed sample packs and `pack:/` references
 daw/project           reading, checking and writing `.osp` files
@@ -301,6 +302,37 @@ Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the
 
 What the compressor is behind has no single cause. Taking out one part at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
 
+### Whole songs
+
+`daw/parity.sh engine-speed` renders the songs of the `engine` part in callbacks of 64 frames, which last 1,333 µs. Each callback counts at its fastest of three runs. The table has the lower of two such measurements, taken in turns on an Apple Silicon Mac that other work kept busy. The callback columns are Rust / Blood in µs.
+
+| Song | Rust, ms | Blood, ms | Change | Median | 99th percentile | Longest |
+|---|---:|---:|---:|---:|---:|---:|
+| plain | 17.9 | 19.1 | +7% | 3.0 / 3.2 | 3.6 / 3.8 | 11.5 / 10.1 |
+| tempo | 18.1 | 19.4 | +7% | 3.0 / 3.3 | 3.8 / 4.0 | 11.2 / 10.0 |
+| automation | 25.8 | 26.4 | +2% | 4.3 / 4.4 | 7.9 / 9.2 | 12.0 / 11.9 |
+| clips | 18.9 | 20.0 | +6% | 3.2 / 3.3 | 3.9 / 4.3 | 11.2 / 10.2 |
+| glides | 19.5 | 21.0 | +8% | 3.3 / 3.6 | 3.8 / 4.2 | 11.5 / 9.8 |
+| voices | 21.3 | 22.8 | +7% | 3.7 / 3.9 | 4.4 / 4.7 | 11.7 / 9.8 |
+| routing | 35.1 | 34.9 | -1% | 5.8 / 5.8 | 6.7 / 6.5 | 17.0 / 14.5 |
+| latency | 45.3 | 50.3 | +11% | 7.5 / 8.4 | 8.5 / 9.1 | 18.5 / 17.5 |
+| transport | 17.8 | 19.1 | +7% | 3.0 / 3.2 | 3.6 / 3.9 | 31.5 / 9.8 |
+| controllers | 20.4 | 21.8 | +7% | 3.4 / 3.6 | 4.1 / 4.3 | 12.1 / 10.6 |
+| launch | 22.1 | 23.7 | +7% | 3.8 / 4.0 | 4.8 / 5.0 | 12.6 / 10.8 |
+| live | 13.8 | 14.7 | +7% | 2.1 / 2.3 | 3.7 / 4.0 | 32.3 / 9.8 |
+| night-drive | 1113.8 | 1091.8 | -2% | 17.7 / 17.4 | 19.6 / 19.8 | 31.2 / 35.2 |
+| black-ice | 3041.0 | 3168.7 | +4% | 30.5 / 31.9 | 34.3 / 36.3 | 71.3 / 98.7 |
+| night-drive-swing | 1099.3 | 1086.0 | -1% | 17.5 / 17.3 | 19.0 / 19.2 | 35.1 / 37.7 |
+
+Two numbers are more than 15% behind. The 99th percentile of `automation` is, because those callbacks are cut where a curve is read again, and each part costs a little more than in Rust. The longest callback of `black-ice` is one of the first two of the song. All later ones stay below 55 µs. The cause was not traced.
+
+What brought the engine from 20% behind to this:
+
+- Remember the result of the pan law beside the pan. A sine and a cosine for each strip and voice were worked out again at each step of a volume curve.
+- When one gain moves, set the target of that gain, not of every strip.
+- Keep the end of the used part of a pool. Every loop over the voices went through all 128 slots, mostly empty ones.
+- Write a log into the snapshot of the state only when it has changed.
+
 ## Tests
 
 Port every test one for one, with the same name as a sentence: `fn keeps_the_order()` becomes `test "keeps the order"`. A test that cannot be ported yet is named in the comment at the top of the test file, with the reason. Never write a test that passes without checking anything.
@@ -325,6 +357,7 @@ test "output never passes the threshold" {
 | `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. A processor with a sidechain input is also played with a key, and the settings of old projects from Rust's `legacy_tests.rs` are cases too. 24,000 frames | null test at or below -120 dBFS |
 | `kit` | 18 pieces that families share, such as the oscillators, the crossover or the pitch detector, called without a processor around them | the same |
 | `maths` | the functions in the table above | reports only |
+| `engine` | 15 whole songs with everything the engine reports: 12 made up for one feature each, and the demos of `assets/demo`, one of them with swing. Callbacks of 700 frames | null test at or below -120 dBFS, and no heap allocation while it plays |
 | `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced | the same bytes, and the same files refused |
 | `edits` | 4,500 random edits of three projects: the inverse, the project after the edit, the project after the undo, and the message when an edit is refused | no difference |
 | `media` | decoding ten files at 44.1 and 48 kHz, four stretches, 17 edits, loudness, the pitch of a voice with its notes, edits and rendering, a search in 10,000 files, a peak file and the library lists | see below |
@@ -393,6 +426,20 @@ Twenty-seven cases miss the limit and are listed as exceptions with a limit of t
 - Three slicer cases go through that warp and reach -115.4, -102.0 and -118.2 dBFS. One step on every sample of the loop moves Rust's own output by -109.2, -100.0 and -114.9 dBFS.
 - Hex FM with everything moving reaches -18.2 dBFS. Six operators modulate each other and themselves, which is chaotic: a step in the last bit grows until the two renderings only share their character. Of 595,372 calls Apple's `exp2`, `sin` and `tan` answer 27,025 differently. With Apple's answers fed in from a table the case is bit equal, so the code is the same and only the maths library differs.
 - Strand with faint notes at the highest settings reaches -119.8 dBFS through its feedback. The same table, for 17 calls of `exp2` and 63 of `hypot`, makes it bit equal.
+
+The songs of the `engine` part:
+
+| Song | Null test | Cause |
+|---|---|---|
+| plain, tempo, automation, glides, voices, controllers, launch, live | bit equal | |
+| clips, latency, routing | -150.5 dBFS | `sinf` and `cosf` in the fades, `tanhf` and `powf` in the effects |
+| transport | -144.5 dBFS | the 64-bit sine of the metronome |
+| night-drive, with and without swing | -117.8 dBFS | the effects |
+| black-ice | -114.4 dBFS | the effects |
+
+The demos are exceptions, in `SONG_EXCEPTIONS` of `engine_report.blood`. The proof is a small library that was loaded into the Rust program and answers `sinf`, `cosf`, `tanhf`, `expf`, `powf` and the `f32` logarithms with the 64-bit result, rounded. With it black-ice is at -122.4 dBFS and night-drive at -120.5 and -120.3. Latency and routing become bit equal. macOS loads such a library through `DYLD_INSERT_LIBRARIES` and an `__interpose` section, and the Rust code needs no change for it.
+
+In the demos, an instrument that is not ported plays as the synth and an effect that is not ported is left out. When you port a processor, add its id to `PORTED` in `crates/project/examples/goldens/engine.rs`. Compiled songs have no freezing: a frozen channel is an audio clip, which `clips` covers.
 
 The media report asks for equal bits and names a limit where the maths does not allow that:
 
@@ -546,6 +593,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - An argument for a `mut` parameter is a place, so `f(mut v[a..b])` works and `f(mut v.slice_mut(a, b))` does not. To write to a part in a loop bind `let part = v.slice_mut(a, b)`.
 - `Vec.push` in a loop is not turned into vector code. Fill a small array and append it with `items.copy_from_slice`: taking stereo apart became twice as fast.
 - `Fs.exists` and `Fs.stat` do not follow links. Go through `Fs.resolve` where Rust used `metadata`.
+- A closure that captures something cannot be kept in a `let`. Pass it straight to the function that calls it.
+- `try f()` gives `.Ok` or `.Err`. There is no `std.panic`: `assert` works outside tests too.
+- A service with a default layer still has to be in `needs`, and `main` or the test still has to provide it.
+- Names of test helpers, their methods and the tests themselves are unique in the whole package.
+- A test that counts heap allocations also counts its own mock. A mock that logs events needs a fixed capacity.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate

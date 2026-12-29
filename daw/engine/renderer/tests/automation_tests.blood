@@ -1,0 +1,281 @@
+/// Automation lanes: control rate, jumps on their own frame, tempo, gains and effect switches.
+namespace engine
+
+const UNIT_SCALE: core.AutomationScale = core.AutomationScale.Linear { min: 0.0, max: 1.0 }
+/// The lane target of a mock in slot 0.
+const PARAM_0: core.RenderAutomationTarget =
+    core.RenderAutomationTarget.Processor { slot: 0, param: plugin.ParamId { raw: 0 } }
+
+fn point(time: u64, value: f32, shape: core.CurveShape) -> core.AutomationPoint {
+    core.AutomationPoint { time: ticks(time), value, shape, tension: 0.0 }
+}
+
+fn lane(
+    target: core.RenderAutomationTarget,
+    scale: core.AutomationScale,
+    start: u64,
+    end: u64,
+    points: Vec<core.AutomationPoint>,
+) -> core.RenderAutomation {
+    core.RenderAutomation {
+        target,
+        scale: scale.clone(),
+        spans: [core.RenderAutomationSpan {
+            start: ticks(start),
+            end: ticks(end),
+            offset: ticks(0),
+            points: points.clone(),
+        }],
+    }
+}
+
+/// From 0.0 to 1.0 over a bar.
+fn ramp_up() -> Vec<core.AutomationPoint> { [point(0, 0.0, .Single), point(BAR, 1.0, .Single)] }
+
+/// A hold at `before` then, from `at`, a hold at `after`.
+fn switch(before: f32, at: u64, after: f32) -> Vec<core.AutomationPoint> {
+    [point(0, before, .Hold), point(at, after, .Hold)]
+}
+
+/// The instrument song with one lane for `target`.
+fn automated(target: core.RenderAutomationTarget, end: u64, points: Vec<core.AutomationPoint>) -> core.RenderSong {
+    let played = instrument_song([])
+    played.automation = [lane(target, UNIT_SCALE, 0, end, points)]
+    played
+}
+
+test "a param lane sends values at control rate offsets" {
+    let rig = Rig.new(automated(PARAM_0, BAR, ramp_up()))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.play_song()
+    let _ = rig.left(1_024)
+    let sent = mock.params()
+    assert sent.len() == 1_024 / AUTOMATION_INTERVAL_FRAMES
+    for step in 0..sent.len() {
+        let (frame, value) = sent[step]
+        assert frame == step * AUTOMATION_INTERVAL_FRAMES
+        assert (value - frame.to_f64() / TICK.to_f64() / BAR.to_f64()).abs() < 1e-9
+    }
+}
+
+test "values hold after a clip and unchanged values are not sent again" {
+    // The clip covers ticks 0 to 4; the song runs on for a bar.
+    let hold = switch(0.25, 2, 0.75)
+    let rig = Rig.new(automated(PARAM_0, 4, hold))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.play_song()
+    let _ = rig.left(SECOND / 4)
+    rig.swap(automated(PARAM_0, 4, hold))
+    let _ = rig.left(512)
+    // Tick 2 is frame 500: the jump lands on its own sample.
+    assert mock.params() == [(0, 0.25), (500, 0.75)]
+}
+
+/// Whether every value a lane sends matches the analytic curve at its frame, and every jump of a
+/// stepped shape arrives on the first frame at or after it.
+fn plays_accurately(shape: core.CurveShape, tension: f32) -> bool {
+    let points: Vec<core.AutomationPoint> = [
+        core.AutomationPoint { tension, ..point(0, 0.1, shape) },
+        point(BAR, 0.9, .Single),
+    ]
+    let rig = Rig.new(automated(PARAM_0, 2 * BAR, points))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.play_song()
+    let _ = rig.left(BAR * TICK + 256)
+    let sent = mock.params()
+    if sent.len() < 2 { return false }
+    for (frame, value) in sent {
+        // The engine reads a hair past the frame so jumps land on it.
+        let tick = (frame.to_f64() + FRAME_EPSILON) / TICK.to_f64()
+        let exact = core.value_at(points, tick) ?? 0.0
+        if (value - exact.to_f64()).abs() >= 1e-6 { return false }
+    }
+    let edge = 0.0f64
+    while core.next_change(points, edge) is .Some(next) {
+        let exact = (core.value_at(points, next) ?? 0.0).to_f64()
+        let before = (core.value_at(points, next - 1e-3) ?? 0.0).to_f64()
+        edge = next
+        // Without a jump the curve was already there.
+        if (exact - before).abs() < 1e-3 { continue }
+        let at = (next * TICK.to_f64()).ceil().to_u64()
+        if !sent.any({ it => it.0 == at && (it.1 - exact).abs() < 1e-6 }) { return false }
+    }
+    true
+}
+
+test "every curve shape plays its analytic value and jumps on time" {
+    assert plays_accurately(.Single, 0.6)
+    assert plays_accurately(.Single, -0.4)
+    assert plays_accurately(.DoubleCurve, 0.5)
+    assert plays_accurately(.Smooth, 0.0)
+    assert plays_accurately(.Hold, 0.0)
+    assert plays_accurately(.Stairs, 0.3)
+    assert plays_accurately(.Pulse, -0.2)
+}
+
+test "tempo automation moves notes earlier" {
+    let fast = song([note(96, 24, 0)])
+    // Held at 240 BPM from the start: twice the fixture's 120 BPM.
+    fast.automation = [lane(.Tempo, .Linear { min: 0.0, max: 240.0 }, 0, BAR, [point(0, 1.0, .Hold)])]
+    let rig = Rig.arranged(fast)
+    defer rig.close()
+    assert first_sound(rig.left(SECOND)) == .Some(96 * TICK / 2)
+}
+
+test "pattern mode ignores automation" {
+    let rig = Rig.new(automated(PARAM_0, BAR, [point(0, 0.5, .Hold)]))
+    defer rig.close()
+    let mock = rig.install(0, Mock.instrument())
+    rig.send(.Play)
+    let _ = rig.left(1_024)
+    assert mock.params().is_empty()
+}
+
+const GAIN_TARGETS: [core.RenderAutomationTarget; 2] = [.MixerVolume(1), .ChannelVolume(0)]
+
+test "gain steps begin at their frame for mixer and instrument" {
+    for target in GAIN_TARGETS {
+        let stepped = automated(target, BAR, switch(1.0, 1, 0.0))
+        stepped.patterns[0].notes = [note(0, BAR, 0)]
+        let rig = Rig.new(stepped)
+        defer rig.close()
+        let _ = rig.install(0, Mock.instrument())
+        rig.play_song()
+        let out = rig.left(1_024)
+        let loud = out[0]
+        assert loud > 0.0
+        for sample in out[0..TICK] { assert sample == loud }
+        assert out[TICK + 1] < loud
+        assert out[1_023] == 0.0
+    }
+}
+
+test "seeking before a lane and switching to pattern restore the static gain" {
+    for target in GAIN_TARGETS {
+        let played = instrument_song([note(0, BAR, 0)])
+        played.automation = [lane(target, UNIT_SCALE, 8, 10, [point(0, 0.0, .Hold)])]
+        let rig = Rig.new(played)
+        defer rig.close()
+        let _ = rig.install(0, Mock.instrument())
+        rig.send(.NoteOn { channel: 0, key: 64, velocity: 1.0 })
+        rig.play_song()
+        assert rig.last(3_000) == 0.0
+
+        rig.send(.SetPosition(ticks(0)))
+        assert rig.last(512) > 0.0
+
+        // The clip has ended, but its last value still holds at this location.
+        rig.send(.SetPosition(ticks(20)))
+        assert rig.last(512) == 0.0
+
+        rig.send(.SetPlayMode(.Pattern))
+        assert rig.last(512) > 0.0
+    }
+}
+
+test "song position seconds follow tempo automation" {
+    let ramped = song([])
+    ramped.song_length = ticks(BAR * 4)
+    // 60 to 180 BPM over the first bar, then 180 held.
+    let tempo = lane(.Tempo, .Linear { min: 60.0, max: 180.0 }, 0, BAR, ramp_up())
+    ramped.automation = [tempo.clone()]
+    ramped.tempo_map = core.TempoMap.new(ramped.tempo, .Some(tempo))
+    let map = ramped.tempo_map.clone()
+    let rig = Rig.arranged(ramped)
+    defer rig.close()
+    for half in 1..7u64 {
+        let _ = rig.left(SECOND / 2)
+        let state = rig.state()
+        assert (state.position_seconds - half.to_f64() * 0.5).abs() < 0.005
+        assert (map.tick_at(state.position_seconds) - state.playhead.raw.to_f64()).abs() < 1.5
+    }
+    assert rig.state().tempo == core.Bpm { raw: 180.0 }
+}
+
+/// The fixture's dry level at master: the sample after the voice's centre pan.
+const DRY: f32 = LEVEL * HALF_POWER
+/// Frames after the note starts, past the voice's attack.
+const ATTACKED: u64 = 200
+
+/// One held note on insert 1, whose first effect is in slot 0, with a lane for `target`.
+fn through_effect(
+    target: core.RenderAutomationTarget,
+    start: u64,
+    placed: core.RenderEffect,
+    points: Vec<core.AutomationPoint>,
+) -> core.RenderSong {
+    let played = song([note(0, BAR, 0)])
+    played.mixer[1].effects[0] = .Some(placed)
+    played.automation = [lane(target, UNIT_SCALE, start, BAR, points)]
+    played
+}
+
+test "send automation ramps the send level" {
+    // Track 1 sends to track 2, which plays; its own route goes to a muted track, so master hears
+    // only the send.
+    let sent = song([note(0, BAR, 0)])
+    sent.mixer = [track(0), track(3), track(0), core.RenderMixerTrack { muted: true, ..track(0) }]
+    // The static level matches where the lane starts, so nothing ramps down first.
+    sent.mixer[1].sends[0] = .Some(core.RenderSend { to: 2, level: 0.0, sidechain: false })
+    sent.automation = [lane(.MixerSend { track: 1, to: 2 }, UNIT_SCALE, 0, BAR, ramp_up())]
+    let rig = Rig.arranged(sent)
+    defer rig.close()
+    let out = rig.left(BAR * TICK / 2)
+    let length = (BAR * TICK).to_f32()
+    for frame in [12_000u64, 24_000, 36_000, 47_000] {
+        assert near(out[frame], DRY * frame.to_f32() / length, 0.005)
+    }
+    for i in ATTACKED + 1..out.len() { assert out[i] >= out[i - 1] - 1e-6 }
+    assert largest_jump(out[ATTACKED..]) < DRY / 1_000.0
+}
+
+test "slot mix automation crossfades to the wet signal" {
+    let target: core.RenderAutomationTarget = .EffectMix { track: 1, index: 0 }
+    let rig = Rig.new(through_effect(target, 0, core.RenderEffect.on(0, 0.0), switch(0.0, 8, 1.0)))
+    defer rig.close()
+    // A silent effect, so the wet share takes the level down.
+    let _ = rig.install(0, Mock.effect(0.0, 0.0))
+    rig.play_song()
+    let out = rig.left(4_000)
+    let at = 8 * TICK
+    assert near(out[at - 1], DRY, 1e-4)
+    assert out[at + 1_000].abs() < 1e-6
+    // The step is spread over the 10 ms ramp, not taken in one sample.
+    let halfway = false
+    for sample in out[at..at + 480] { if sample > DRY * 0.4 && sample < DRY * 0.6 { halfway = true } }
+    assert halfway
+    assert largest_jump(out[ATTACKED..]) < DRY / 100.0
+}
+
+test "switching a slot off and on does not click" {
+    // On, off at tick 4, back on at tick 12.
+    let points: Vec<core.AutomationPoint> = [point(0, 1.0, .Hold), point(4, 0.0, .Hold), point(12, 1.0, .Hold)]
+    let target: core.RenderAutomationTarget = .EffectEnabled { track: 1, index: 0 }
+    let rig = Rig.new(through_effect(target, 0, core.RenderEffect.on(0, 1.0), points))
+    defer rig.close()
+    let _ = rig.install(0, Mock.effect(0.0, 0.0))
+    rig.play_song()
+    let out = rig.left(5_000)
+    // The silent effect runs, then is bypassed, then runs again.
+    assert out[4 * TICK - 1].abs() < 1e-6
+    assert near(out[12 * TICK - 1], DRY, 1e-4)
+    assert out[4_900].abs() < 1e-6
+    // A hard switch would step by the whole dry level.
+    assert largest_jump(out[ATTACKED..]) < DRY / 100.0
+}
+
+test "a disabled slot fades in when it is switched on" {
+    let off = core.RenderEffect { slot: 0, mix: 1.0, enabled: false }
+    let target: core.RenderAutomationTarget = .EffectEnabled { track: 1, index: 0 }
+    let rig = Rig.new(through_effect(target, 4, off, [point(0, 1.0, .Hold)]))
+    defer rig.close()
+    let _ = rig.install(0, Mock.effect(0.0, 0.0))
+    rig.play_song()
+    let out = rig.left(3_000)
+    assert near(out[4 * TICK - 1], DRY, 1e-4)
+    assert out[2_900].abs() < 1e-6
+    assert largest_jump(out[ATTACKED..]) < DRY / 100.0
+}

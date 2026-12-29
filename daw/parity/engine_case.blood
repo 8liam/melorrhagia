@@ -1,0 +1,154 @@
+/// One song that both engines render, as `crates/project/examples/goldens/engine.rs` writes it.
+namespace parity
+
+const SONG_SUFFIX: str = ".song"
+const SAMPLES_SUFFIX: str = ".samples"
+const SONG_RATE: u32 = 48_000
+
+/// A processor and the engine slot it runs in.
+@derive(serde.Json)
+struct Installed {
+    slot: u32
+    config: plugin.ProcessorConfig
+}
+
+/// A command and the callback it comes before.
+@derive(Copy)
+struct Timing {
+    callback: u64
+    command: engine.EngineCommand
+}
+
+struct SongCase {
+    song: core.RenderSong
+    /// In the order of their slots.
+    samples: Vec<core.SampleBuffer>
+    processors: Vec<Installed>
+    frames: u64
+    callback_frames: u64
+    script: Vec<Timing>
+}
+
+priv fn song_setup() -> plugin.ProcessSetup {
+    plugin.ProcessSetup { sample_rate: SONG_RATE, max_block_frames: engine.MAX_BLOCK_FRAMES }
+}
+
+/// Reads the case called `stem` in `folder`.
+fn read_song_case(folder: str, stem: str) -> SongCase
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, serde.Error, plugin.PluginError } {
+    let path = std.path.join(folder, stem)
+    let processors: Vec<Installed> = serde.decode(std.sys.Fs.read("$path$CASE_SUFFIX")?)?
+    let params: Vec<SlotParams> = []
+    for each in processors {
+        let made = plugin.builtins.instantiate(each.config, song_setup())?
+        params.push(SlotParams { slot: each.slot, params: made.params })
+    }
+    let words = Words { data: read_words("$path$SONG_SUFFIX")?, params }
+    let frames = words.int()
+    let callback_frames = words.int()
+    let song = words.song()
+    let script = [Timing { callback: words.int(), command: words.command() } for _ in 0..words.int()]
+    let audio = read_floats("$path$SAMPLES_SUFFIX")?
+    let samples: Vec<core.SampleBuffer> = []
+    let at: u64 = 0
+    for _ in 0..words.int() {
+        let sample_rate = words.short()
+        let channels = words.int().to_u16()
+        let length = words.int()
+        let end = at + length * channels.to_u64()
+        samples.push(core.SampleBuffer { sample_rate, channels, frames: length, data: audio[at..end].to_vec() })
+        at = end
+    }
+    SongCase { song, samples, processors, frames, callback_frames, script }
+}
+
+/// Four words: which one, two whole numbers and a float.
+priv fn Words.command(mut w: Words) -> engine.EngineCommand {
+    let kind = w.int()
+    let first = w.int()
+    let second = w.int()
+    let value = w.double()
+    let channel = first.to_u32()
+    let key = second.to_u8()
+    let level = value.to_f32()
+    let slot: core.LaunchTarget = .Slot { track: core.PlaylistTrackId { raw: channel }, scene: key }
+    match kind {
+        0 => .Play,
+        1 => .Stop,
+        2 => .SetPlayMode(if first == 1 { .Song } else { .Pattern }),
+        3 => .SetMetronome(first == 1),
+        4 => .StartRecording { count_in_bars: first.to_u8(), loop_song: second == 1 },
+        5 => .NoteOn { channel, key, velocity: level },
+        6 => .NoteOff { channel, key },
+        7 => .PitchBend { channel, value: level },
+        8 => .NoteExpression { channel, key, kind: .Pressure, value: level },
+        9 => .SetTempo(core.Bpm { raw: value }),
+        10 => .SetPosition(core.Tick { raw: first }),
+        11 => .Launch { target: slot, quantize: .None },
+        12 => .ReleaseLaunch(slot),
+        13 => .SetProcessorParam { slot: channel, param: plugin.ParamId { raw: second.to_u32() }, value },
+        14 => .SetMixerParam { track: first.to_u16(), param: .Volume, value: level },
+        _ => .SetMixerParam { track: first.to_u16(), param: .Solo, value: second.to_f32() },
+    }
+}
+
+/// An engine with a case loaded, and the next command to send.
+linear struct Player {
+    renderer: engine.Renderer
+    handle: engine.EngineHandle
+    next: u64
+}
+
+/// Loads `case` into a new engine.
+fn Player.new(case: SongCase) -> Player needs { engine.Guests } fails { plugin.PluginError } {
+    let instances: Vec<(u32, plugin.builtins.AnyProcessor)> = []
+    for each in case.processors {
+        instances.push((each.slot, plugin.builtins.instantiate(each.config, song_setup())?.processor))
+    }
+    let (renderer, handle) = engine.Renderer.new(SONG_RATE, engine.MAX_BLOCK_FRAMES)
+    let full = false
+    for sample in case.samples { if handle.load_sample(std.sync.Shared.new(sample.clone())) is .None { full = true } }
+    for (slot, processor) in move instances {
+        if !handle.install_processor(slot, .Builtin(processor)) { full = true }
+    }
+    if !handle.swap_song(case.song.clone()) { full = true }
+    assert !full
+    Player { renderer, handle, next: 0 }
+}
+
+/// Sends what comes before `callback`.
+fn Player.act(mut player: Player, case: SongCase, callback: u64) {
+    while player.next < case.script.len() && case.script[player.next].callback <= callback {
+        assert player.handle.send(case.script[player.next].command)
+        player.next += 1
+    }
+}
+
+fn Player.close(move player: Player) needs { engine.Guests } {
+    let Player { renderer, handle, .. } = move player
+    renderer.close()
+    handle.close()
+}
+
+/// The whole song, and how often rendering it used the heap.
+fn SongCase.render(case: SongCase) -> (Audio, u64) needs { engine.Guests } fails { plugin.PluginError } {
+    let player = Player.new(case)?
+    let audio = Audio { left: Vec.with_capacity(case.frames), right: Vec.with_capacity(case.frames) }
+    let block = Vec.filled(case.callback_frames * 2, 0.0f32)
+    let allocations: u64 = 0
+    for callback in 0..(case.frames + case.callback_frames - 1) / case.callback_frames {
+        player.act(case, callback)
+        let frames = std.num.min(case.callback_frames, case.frames - callback * case.callback_frames)
+        let before = std.perf.heap_allocs()
+        player.renderer.render(mut block[0..frames * 2])
+        allocations += std.perf.heap_allocs() - before
+        let _ = player.handle.collect_garbage()
+        for frame in 0..frames {
+            audio.left.push(block[frame * 2])
+            audio.right.push(block[frame * 2 + 1])
+        }
+    }
+    player.close()
+    (audio, allocations)
+}

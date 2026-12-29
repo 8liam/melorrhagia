@@ -1,0 +1,250 @@
+/// Applying commands on the audio thread.
+namespace engine
+
+/// Applies what the UI thread sent, in order.
+fn Renderer.drain_commands(mut renderer: Renderer) needs { Guests } {
+    // Changes between blocks take effect at the start of the next one.
+    renderer.stage.offset = 0
+    // Bounded, so a fast producer cannot keep the callback here.
+    for _ in 0..COMMAND_QUEUE_CAPACITY {
+        let next = renderer.waiting
+        renderer.waiting = .None
+        if next is .None { next = renderer.links.with { links => links.commands.pop() } }
+        let .Some(words) = next else { return }
+        // A box has to be sent back. It waits until there is room, and so does all that follows.
+        if words[0] <= LAST_CELL && !renderer.held.has_room() {
+            renderer.waiting = .Some(words)
+            return
+        }
+        if words[0] <= LAST_CELL {
+            renderer.exchange(words)
+        } else if EngineCommand.from_words(words) is .Some(command) {
+            renderer.apply(command)
+        }
+    }
+}
+
+/// Takes over the content of a box.
+priv fn Renderer.exchange(mut renderer: Renderer, words: [u64; 4]) needs { Guests } {
+    let cell = words[1]
+    let slot = words[2].to_u32()
+    match words[0] {
+        SONG_CELL => renderer.swap_song(cell),
+        PROCESSOR_CELL => {
+            trade_cell<Option<EngineProcessor>>(cell) { move content =>
+                match move content {
+                    .Some(processor) => renderer.stage.processors.install(slot, processor),
+                    .None => renderer.stage.processors.remove(slot),
+                }
+            }
+            renderer.forget_slot(slot)
+        }
+        SAMPLE_CELL => {
+            renderer.stage.rates.set(slot, words[3].to_u32())
+            if words[3] == 0 {
+                // Voices may still play it, see `reap`.
+                renderer.bank.retiring.push(Retiring { slot, cell })
+                return
+            }
+            trade_cell<Option<std.sync.Shared<core.SampleBuffer>>>(cell) { move sample =>
+                renderer.bank.replace(slot, sample)
+            }
+        }
+        INPUT_CELL => trade_cell<Option<MonitorInput>>(cell) { move input =>
+            std.mem.replace(mut renderer.monitor.input, move input)
+        },
+        PRINT_CELL => {
+            trade_cell<Option<PrintCapture>>(cell) { move capture =>
+                std.mem.replace(mut renderer.monitor.print, move capture)
+            }
+            renderer.follow_print_capture()
+        }
+        ROUTES_CELL => trade_cell<core.MonitorRoutes>(cell) { move routes =>
+            std.mem.replace(mut renderer.monitor.routes, move routes)
+        },
+        _ => {
+            // Without room for the loan the box goes back as it came.
+            if renderer.stage.processors.loans.add(slot, cell) { return }
+        }
+    }
+    renderer.discard(words)
+}
+
+priv fn Renderer.apply(mut renderer: Renderer, command: EngineCommand) {
+    match command {
+        .Play => renderer.play(),
+        .StartRecording { count_in_bars, loop_song } => renderer.start_recording(count_in_bars, loop_song),
+        .EndRecording => renderer.end_recording(),
+        .Pause => renderer.halt(),
+        .Stop => {
+            renderer.halt()
+            renderer.transport.seek(0.0)
+            renderer.reset_automation(false)
+        }
+        .SetPosition(tick) => if renderer.recording is .None { renderer.jump(tick) },
+        .SetPlayMode(mode) => renderer.set_mode(mode),
+        .SetCurrentPattern(pattern) => renderer.set_pattern(pattern),
+        .SetTempo(tempo) => if !renderer.edit_automated(.Tempo, tempo.raw) { renderer.change_tempo(tempo) },
+        .SetMetronome(on) => {
+            renderer.stage.metronome.enabled = on
+            if !on { renderer.stage.metronome.silence() }
+        }
+        .SetChannelParam { channel, param, value } => renderer.set_channel(channel, param, value),
+        .SetMixerParam { track, param, value } => renderer.set_mixer(track, param, value),
+        .SetMixerSendLevel { track, to, level } => {
+            if !renderer.edit_automated(.MixerSend { track, to }, level.to_f64()) {
+                renderer.mixer.set_send_level(track.to_u64(), to, level)
+            }
+        }
+        .Launch { target, quantize } => renderer.launch(target, quantize),
+        .ReleaseLaunch(target) => {
+            renderer.scheduler.launcher.release(target, renderer.transport, renderer.song, mut renderer.stage)
+        }
+        .StopLaunches { track, quantize } => {
+            renderer.scheduler.launcher.stop(track, quantize, renderer.transport, renderer.song)
+        }
+        .NoteOn { channel, key, velocity } => renderer.note_on(channel, key, velocity),
+        .NoteOff { channel, key } => renderer.note_off(channel, key),
+        .PitchBend { channel, value } => renderer.pitch_bend(channel, value),
+        .NoteExpression { channel, key, kind, value } => renderer.note_expression(channel, key, kind, value),
+        .Preview { sample, max_frames } => {
+            if renderer.stage.rates.of(sample) is .Some(rate) { renderer.preview.start(sample.raw, rate, max_frames) }
+        }
+        .StopPreview => renderer.preview.stop(),
+        .Panic => renderer.panic(),
+        .SetProcessorParam { slot, param, value } => {
+            if !renderer.edit_automated(.Processor { slot, param }, value) {
+                renderer.stage.processors.set_param(slot, param, value)
+            }
+        }
+    }
+}
+
+priv fn Renderer.play(mut renderer: Renderer) {
+    if renderer.transport.playing { return }
+    renderer.transport.playing = true
+    renderer.restart_automation()
+    renderer.reschedule()
+}
+
+/// Restores what no lane drives any more and reads the lanes that play.
+fn Renderer.restart_automation(mut renderer: Renderer) {
+    renderer.reset_automation(renderer.automating())
+    if renderer.automating() { renderer.automate() }
+}
+
+priv fn Renderer.panic(mut renderer: Renderer) {
+    renderer.stage.voices.release_where { _ => true }
+    for channel in 0..renderer.song.channels.len() { renderer.pitch_bend(channel.to_u32(), 0.0) }
+    renderer.stage.processors.panic()
+    renderer.stage.rules.reset()
+    renderer.preview.stop()
+    renderer.stage.metronome.silence()
+}
+
+/// Presses a slot or scene, starting a stopped transport. During a count-in the launch waits for
+/// playback to begin.
+priv fn Renderer.launch(mut renderer: Renderer, target: core.LaunchTarget, quantize: Option<core.LaunchQuantize>) {
+    if !renderer.song.performance.enabled { return }
+    let launched = renderer.scheduler.launcher.launch(target, quantize, renderer.transport, renderer.song)
+    if launched && renderer.recording is .None { renderer.play() }
+}
+
+/// Stops the transport and releases what it was playing. Live notes end too, as in FL: a key whose
+/// note off was lost must not keep sounding, or keep an instrument's own sequencer looping, while
+/// stopped.
+priv fn Renderer.halt(mut renderer: Renderer) {
+    renderer.stage.offset = 0
+    renderer.end_recording()
+    renderer.transport.playing = false
+    renderer.release_scheduled()
+    renderer.stage.voices.release_where { voice => voice.origin == .Live }
+    renderer.stage.processors.release_live()
+    renderer.stage.metronome.silence()
+}
+
+/// Ends launched clips and everything else the transport started.
+fn Renderer.release_scheduled(mut renderer: Renderer) {
+    renderer.scheduler.launcher.end_all(renderer.transport, renderer.song)
+    renderer.stage.voices.release_where { voice => voice.origin != .Live }
+    renderer.stage.processors.release_held()
+    renderer.stage.rules.reset()
+}
+
+/// Whether song playback has reached the end of the time selection.
+fn Renderer.loop_due(renderer: Renderer) -> bool {
+    if !renderer.transport.playing || renderer.transport.mode != .Song { return false }
+    if renderer.recording is .Some(take) { if !take.loops { return false } }
+    renderer.song.loop_region is .Some(looped) && renderer.transport.due(looped.end.raw)
+}
+
+/// Jumps back to the start of the time selection.
+fn Renderer.loop_back(mut renderer: Renderer) {
+    let .Some(looped) = renderer.song.loop_region else { return }
+    // A looping recording counts the passes, so its elapsed time keeps growing across the jump.
+    let passed = renderer.transport.tick().raw.saturating_sub(looped.start.raw)
+    let wrapped = renderer.transport.wrapped_ticks.saturating_add(passed)
+    renderer.jump(looped.start)
+    if renderer.recording is .Some(_) { renderer.transport.wrapped_ticks = wrapped }
+}
+
+/// Acts on a time marker playback reached: a skip jumps to the next marker, a pause stops with the
+/// playhead on the marker.
+fn Renderer.at_marker(mut renderer: Renderer, action: core.RenderMarkerAction) {
+    match action {
+        .Skip { to } => renderer.jump(to),
+        .Pause => {
+            let at = renderer.transport.position()
+            let offset = renderer.stage.offset
+            renderer.halt()
+            renderer.stage.offset = offset
+            renderer.transport.seek(at)
+        }
+    }
+}
+
+fn Renderer.jump(mut renderer: Renderer, tick: core.Tick) {
+    // Events of a jump inside a block reach processors at its start, as in the Rust engine.
+    let offset = renderer.stage.offset
+    renderer.stage.offset = 0
+    renderer.release_scheduled()
+    renderer.transport.seek(tick.raw.to_f64())
+    let song_mode = renderer.plays_arrangement()
+    renderer.reset_automation(song_mode)
+    if song_mode { renderer.automate() }
+    renderer.reschedule()
+    renderer.stage.offset = offset
+}
+
+/// Pattern and song positions are unrelated, so a switch starts over.
+priv fn Renderer.set_mode(mut renderer: Renderer, mode: core.PlayMode) {
+    if renderer.transport.mode == mode { return }
+    renderer.transport.mode = mode
+    // Launched clips play on: the mode shows once performance ends.
+    if !renderer.song.performance.enabled { renderer.jump(core.Tick.ZERO) }
+}
+
+priv fn Renderer.set_pattern(mut renderer: Renderer, pattern: u32) {
+    if renderer.transport.pattern == pattern { return }
+    renderer.transport.pattern = pattern
+    if renderer.transport.mode == .Pattern && !renderer.song.performance.enabled {
+        renderer.release_scheduled()
+        renderer.reschedule()
+    }
+}
+
+/// Points the scheduler at the playhead. What it starts plays from the start of the block.
+fn Renderer.reschedule(mut renderer: Renderer) {
+    let offset = renderer.stage.offset
+    renderer.stage.offset = 0
+    renderer.scheduler.seek(mut renderer.transport, renderer.song, mut renderer.stage)
+    renderer.stage.offset = offset
+}
+
+/// Follows a tempo with everything that counts frames.
+fn Renderer.change_tempo(mut renderer: Renderer, tempo: core.Bpm) {
+    let .Some(ratio) = renderer.transport.set_tempo(tempo) else { return }
+    renderer.stage.voices.stretch(ratio)
+    renderer.stage.processors.stretch(ratio)
+    renderer.stage.rules.arps.stretch(ratio)
+}
