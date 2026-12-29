@@ -1,0 +1,481 @@
+/// Tests of `edit`.
+namespace core
+
+test "every edit is undone and redone exactly" {
+    let f = fixture()?
+    for edit in every_edit(f) {
+        let project = f.project.clone()
+        let inverse = apply(mut project, edit.clone())?
+        assert project != f.project
+        let changed = project.clone()
+
+        let redo = apply(mut project, inverse)?
+        assert project == f.project
+
+        apply(mut project, redo)?
+        assert project == changed
+    }
+}
+
+test "notes and clips stay sorted" {
+    let f = fixture()?
+    let project = f.project.clone()
+    apply(
+        mut project,
+        Edit.AddNotes {
+            pattern: f.pattern,
+            channel: f.channel,
+            notes: [a_note(1010, 48), a_note(1009, 48), a_note(1011, 12)],
+        },
+    )?
+    let late = f.clips[0]
+    late.start = Tick { raw: 5000 }
+    apply(mut project, Edit.ReplaceClips { clips: [late] })?
+
+    let lane = project.patterns[0].lane(f.channel).get()?
+    assert [n.id.raw for n in lane.notes] == [1001, 1011, 1009, 1010, 1002]
+    assert [c.start.raw for c in project.playlist.clips] == [768, 5000]
+}
+
+test "empty lanes are dropped" {
+    let f = fixture()?
+    let project = f.project.clone()
+    apply(mut project, Edit.RemoveNotes { pattern: f.pattern, channel: f.channel, ids: [n.id for n in f.notes] })?
+    assert project.patterns[0].lanes.is_empty()
+}
+
+test "removing a channel removes its content" {
+    let f = fixture()?
+    let project = f.project.clone()
+    apply(mut project, Edit.RemoveChannel { id: f.channel })?
+    apply(mut project, Edit.RemoveChannel { id: f.audio_channel })?
+    assert project.patterns[0].lanes.is_empty()
+    assert project.playlist.clips.len() == 1
+}
+
+priv fn envelope(f: Fixture, id: u32, pattern: Option<PatternId>) -> Automation {
+    let target = AutomationTarget.Channel { channel: f.channel, param: .Volume }
+    Automation { pattern, ..Automation.flat(AutomationId { raw: id }, "Env", target, 0.5, Tick { raw: 96 }) }
+}
+
+test "removing a pattern removes its envelopes and undo restores them" {
+    let f = fixture()?
+    let project = f.project.clone()
+    let edits: Vec<Edit> = [
+        .AddAutomation { automation: envelope(f, 7001, .Some(f.pattern)), index: 0 },
+        .AddAutomation { automation: envelope(f, 7002, .None), index: 1 },
+        .AddAutomation { automation: envelope(f, 7003, .Some(f.pattern)), index: 2 },
+    ]
+    apply(mut project, Edit.Batch { label: EditLabel { raw: LABEL_ADD_AUTOMATION.clone() }, edits })?
+    let before = project.clone()
+    let undo = apply(mut project, Edit.RemovePattern { id: f.pattern })?
+    assert [a.id for a in project.automation] == [AutomationId { raw: 7002 }]
+    apply(mut project, undo)?
+    assert project == before
+}
+
+test "failed edits leave the project untouched" {
+    let f = fixture()?
+    let missing_note = Edit.RemoveNotes {
+        pattern: f.pattern,
+        channel: f.channel,
+        ids: [f.notes[0].id, NoteId { raw: 1 }],
+    }
+    let cases: Vec<(Edit, EditError)> = [
+        (missing_note, EditError.NoteNotFound(NoteId { raw: 1 })),
+        (.AddClips { clips: [f.clips[0]] }, .DuplicateId(f.clips[0].id.raw)),
+        (.MoveChannel { id: f.channel, to: 9 }, .IndexOutOfRange(9)),
+        (.MovePattern { id: f.pattern, to: 9 }, .IndexOutOfRange(9)),
+        (
+            Edit.SetChannel { id: f.channel, field: ChannelField.MixerTrack(MixerTrackIndex { raw: 33 }) },
+            EditError.MixerTrackOutOfRange(MixerTrackIndex { raw: 33 }),
+        ),
+        (.RemoveSample { id: SampleId { raw: 5 } }, .SampleNotFound(SampleId { raw: 5 })),
+        (
+            Edit.Batch {
+                label: EditLabel { raw: "Group" },
+                edits: [Edit.RemoveChannel { id: f.channel }, Edit.RemoveChannel { id: f.channel }],
+            },
+            EditError.ChannelNotFound(f.channel),
+        ),
+    ]
+    for (edit, expected) in cases {
+        let project = f.project.clone()
+        assert refusal(mut project, edit) == .Some(expected.clone())
+        assert project == f.project
+    }
+}
+
+test "channel count is limited" {
+    let project = Project.new_default()
+    while project.channels.len() < MAX_CHANNELS {
+        let id = project.allocate_channel_id()
+        project.channels.push(Channel.sampler(id, "Fill"))
+    }
+    let edit = Edit.AddChannel { channel: Channel.sampler(project.allocate_channel_id(), "Over"), index: 0 }
+    assert refusal(mut project, edit) == .Some(EditError.LimitReached)
+}
+
+test "labels come from config or the batch" {
+    let tempo = Edit.SetTempo { tempo: Bpm { raw: 100.0 } }
+    assert tempo.label().raw == LABEL_SET_TEMPO
+    let batch = Edit.Batch { label: EditLabel { raw: "Paint steps" }, edits: [tempo] }
+    assert batch.label().raw == "Paint steps"
+}
+
+test "edits survive serialization" {
+    let f = fixture()?
+    for edit in every_edit(f) {
+        let json = to_json(edit)
+        assert from_json<Edit>(json)? == edit
+    }
+}
+
+priv fn new_effect(id: u64) -> Edit {
+    .AddEffect {
+        track: MixerTrackIndex { raw: 2 },
+        slot: EffectSlot.new(EffectSlotId { raw: id }, plugin.ProcessorConfig.new("x")),
+        index: 0,
+    }
+}
+
+test "effect and processor edits check their targets" {
+    let f = fixture()?
+    let project = f.project.clone()
+    for id in 0..MAX_EFFECT_SLOTS { apply(mut project, new_effect(5000 + id))? }
+    assert refusal(mut project, new_effect(6000)) == .Some(EditError.LimitReached)
+    let sampler = ProcessorKey.Channel(f.channel)
+    let set = Edit.SetProcessorParam { target: sampler, param: plugin.ParamId { raw: 0 }, value: .Some(1.0) }
+    assert refusal(mut project, set) == .Some(EditError.NoProcessor(sampler))
+    assert refusal(mut project, Edit.RemoveEffect { id: EffectSlotId { raw: 1 } }) == .Some(EditError.EffectNotFound(EffectSlotId { raw: 1 }))
+}
+
+test "controller edits check ranges sources and targets" {
+    let project = Project.new_default()
+    let id = project.allocate_controller_id()
+    let controller = Controller.peak(id, "Peak", MixerTrackIndex { raw: 1 })
+    apply(mut project, Edit.AddController { controller: controller.clone(), index: 0 })?
+    let before = project.clone()
+    let tempo = AutomationTarget.Tempo
+    let cases: Vec<(ControllerField, EditError)> = [
+        (
+            ControllerField.Source(MixerTrackIndex { raw: 999 }),
+            EditError.MixerTrackOutOfRange(MixerTrackIndex { raw: 999 }),
+        ),
+        (.Base(1.5), .InvalidController),
+        (.Volume(std.f32.NAN), .InvalidController),
+        (.ReleaseMs(-1.0), .InvalidController),
+        (.Targets([TargetLink.full(tempo), TargetLink.full(tempo)]), .InvalidController),
+        (.Targets([TargetLink { output: 1, ..TargetLink.full(tempo) }]), .InvalidController),
+        (.Lfo(Lfo { speed_hz: 0.0, ..Lfo.default() }), .InvalidController),
+        (
+            ControllerField.Kind(ControllerKind.Formula(FormulaSettings { expression: "1 +", ..FormulaSettings.default() })),
+            EditError.InvalidController,
+        ),
+    ]
+    for (field, error) in cases {
+        assert refusal(mut project, Edit.SetController { id, field: field.clone() }) == .Some(error.clone())
+        assert project == before
+    }
+    assert refusal(mut project, Edit.AddController { controller, index: 0 }) == .Some(EditError.DuplicateId(id.raw.to_u64()))
+    assert refusal(mut project, Edit.RemoveController { id: ControllerId { raw: 9 } }) == .Some(EditError.ControllerNotFound(ControllerId { raw: 9 }))
+}
+
+test "peak output follows base volume and tension" {
+    let peak = PeakSettings.new(MixerTrackIndex { raw: 1 })
+    assert peak.output(0.0) == 0.0
+    assert peak.output(1.0) == 1.0
+    assert (peak.output(0.5) - 0.5).abs() < 1.0e-6
+    peak.base = 1.0
+    peak.volume = -1.0
+    assert peak.output(1.0) == 0.0
+    peak.base = 0.0
+    peak.volume = 1.0
+    peak.tension = 1.0
+    assert peak.output(0.5) < 0.1
+}
+
+test "peak settings reject other kinds and xy links take two outputs" {
+    let project = Project.new_default()
+    let id = project.allocate_controller_id()
+    let xy = Controller.new(id, "XY", ControllerKind.Xy(XySettings.default()))
+    let tempo = AutomationTarget.Tempo
+    xy.targets.push(TargetLink { output: 1, min: 0.2, max: 0.8, ..TargetLink.full(tempo) })
+    apply(mut project, Edit.AddController { controller: xy, index: 0 })?
+    assert refusal(mut project, Edit.SetController { id, field: .Base(0.5) }) == .Some(EditError.InvalidController)
+    // A keyboard controller also has two outputs, so the link survives;
+    // a formula has one, so it does not.
+    let keyboard = ControllerKind.Keyboard(KeyboardSettings.new(project.channels[0].id))
+    apply(mut project, Edit.SetController { id, field: ControllerField.Kind(keyboard) })?
+    let formula = ControllerKind.Formula(FormulaSettings.default())
+    assert refusal(mut project, Edit.SetController { id, field: .Kind(formula) }) == .Some(EditError.InvalidController)
+}
+
+priv fn send(to: u16, level: f32) -> MixerSend {
+    MixerSend.audio(MixerTrackIndex { raw: to }, level)
+}
+
+priv fn set_sends(track: u16, sends: Vec<MixerSend>) -> Edit {
+    Edit.SetMixerSends { index: MixerTrackIndex { raw: track }, sends: sends.clone() }
+}
+
+priv fn route(track: u16, to: u16) -> Edit {
+    Edit.SetMixerTrack {
+        index: MixerTrackIndex { raw: track },
+        field: MixerTrackField.RouteTo(MixerTrackIndex { raw: to }),
+    }
+}
+
+test "sends are sorted and undo restores them" {
+    let project = Project.new_default()
+    let inverse = apply(mut project, set_sends(1, [send(4, 0.5), send(2, 1.0)]))?
+    assert [s.to.raw for s in project.mixer.tracks[1].sends] == [2, 4]
+    apply(mut project, inverse)?
+    assert project == Project.new_default()
+}
+
+test "routing loops are rejected and leave the project unchanged" {
+    let project = Project.new_default()
+    apply(mut project, route(1, 2))?
+    apply(mut project, set_sends(2, [send(3, 1.0)]))?
+    let before = project.clone()
+
+    // 3 -> 1 -> 2 -> 3 through a send, and the same loop closed by a route.
+    let cases = [set_sends(3, [send(1, 1.0)]), route(3, 1), route(2, 1), route(1, 1)]
+    for edit in cases {
+        assert refusal(mut project, edit.clone()) is .Some(EditError.MixerCycle(_))
+        assert project == before
+    }
+    assert !project.can_send(MixerTrackIndex { raw: 3 }, MixerTrackIndex { raw: 1 })
+    assert !project.can_route(MixerTrackIndex { raw: 3 }, MixerTrackIndex { raw: 2 })
+    assert project.can_send(MixerTrackIndex { raw: 1 }, MixerTrackIndex { raw: 3 })
+}
+
+test "invalid sends are rejected" {
+    let project = Project.new_default()
+    let cases = [
+        set_sends(0, [send(1, 1.0)]),
+        set_sends(1, [send(1, 1.0)]),
+        set_sends(1, [send(2, 1.0), send(2, 0.5)]),
+        set_sends(1, [send(2, -0.1)]),
+        set_sends(1, [send(2, std.f32.NAN)]),
+        set_sends(1, [send(2, MIXER_SEND_LEVEL_MAX + 1.0)]),
+    ]
+    for edit in cases {
+        assert refusal(mut project, edit.clone()) is .Some(EditError.InvalidSend(_))
+    }
+    assert refusal(mut project, set_sends(1, [send(99, 1.0)])) == .Some(EditError.MixerTrackOutOfRange(MixerTrackIndex { raw: 99 }))
+    assert project == Project.new_default()
+}
+
+priv fn batched(edits: Vec<Edit>) -> Edit { .Batch { label: EditLabel { raw: "Swap" }, edits: edits.clone() } }
+
+test "a batch may pass through a loop but not end in one" {
+    let project = Project.new_default()
+    apply(mut project, route(1, 2))?
+    let before = project.clone()
+    // 2 -> 1 loops until 1 moves to master.
+    apply(mut project, batched([route(2, 1), route(1, 0)]))?
+    assert project.mixer.tracks[2].route_to == MixerTrackIndex { raw: 1 }
+    let looped = before.clone()
+    assert refusal(mut looped, batched([route(2, 3), route(3, 1)])) is .Some(EditError.MixerCycle(_))
+    assert looped == before
+}
+
+test "invalid time signatures are rejected" {
+    let project = Project.new_default()
+    let bad: Vec<(u8, u8)> = [(0, 4), (4, 3), (4, 0)]
+    for (numerator, denominator) in bad {
+        let signature = TimeSignature { numerator, denominator }
+        assert refusal(mut project, Edit.SetTimeSignature { signature }) == .Some(EditError.InvalidTimeSignature)
+    }
+    assert project == Project.new_default()
+}
+
+test "markers stay sorted and empty loop regions are rejected" {
+    let f = fixture()?
+    let project = f.project.clone()
+    let (early, edit) = new_marker(mut project, Tick { raw: 0 }, .None)
+    apply(mut project, edit)?
+    let names = [(marker.id, marker.name.clone()) for marker in project.playlist.markers]
+    assert names == [(early, "Marker 2"), (MarkerId { raw: 5001 }, "Verse")]
+    let empty: Option<LoopRegion> = .Some(LoopRegion { start: Tick { raw: 96 }, end: Tick { raw: 96 } })
+    let before = project.clone()
+    assert refusal(mut project, Edit.SetLoopRegion { r#region: empty }) == .Some(EditError.EmptyLoopRegion)
+    assert project == before
+    assert LoopRegion.between(Tick { raw: 5 }, Tick { raw: 5 }) == .None
+}
+
+test "make unique copies each shared source once" {
+    let f = fixture()?
+    let project = f.project.clone()
+    let twin = f.clips[0]
+    twin.id = ClipId { raw: 2010 }
+    twin.start = Tick { raw: 1536 }
+    apply(mut project, Edit.AddClips { clips: [twin] })?
+    let ids = [f.clips[0].id, twin.id, f.clips[1].id]
+    let edits = make_unique(mut project, ids)?
+    apply(mut project, Edit.Batch { label: EditLabel { raw: LABEL_MAKE_UNIQUE.clone() }, edits })?
+    assert project.patterns.len() == f.project.patterns.len() + 1
+    let copy = project.patterns[1].clone()
+    assert copy.name == "Pattern 1 #2"
+    let original_notes = f.project.patterns[0].lanes[0].notes.clone()
+    assert copy.lanes[0].notes.len() == original_notes.len()
+    for note in copy.lanes[0].notes { assert original_notes.all({ old => old.id != note.id }) }
+    assert project.clip(f.clips[0].id).get()?.source == project.clip(twin.id).get()?.source
+    assert project.clip(twin.id).get()?.source == ClipSource.Pattern { pattern: copy.id, offset: Tick.ZERO }
+    let audio = clip_channel(project, f.clips[1].id)?
+    assert audio != f.audio_channel
+    assert project.channel_index(audio) == .Some(2)
+    assert refused(try make_unique(mut project, [ClipId { raw: 1 }])) == .Some(EditError.ClipNotFound(ClipId { raw: 1 }))
+}
+
+test "unique names skip taken numbers" {
+    assert unique_name("Kick", ["Kick"]) == "Kick #2"
+    assert unique_name("Kick #2", ["Kick", "Kick #2"]) == "Kick #3"
+    assert unique_name("Mix #b", ["Mix #b"]) == "Mix #b #2"
+}
+
+test "inserted tracks take the row number" {
+    let project = Project.new_default()
+    let (_, edit) = insert_playlist_track(mut project, 2, .None)?
+    apply(mut project, edit)?
+    assert project.playlist.tracks[2].name == "Track 3"
+    let rows = project.playlist.tracks.len()
+    assert refused(try insert_playlist_track(mut project, rows + 1, .None)) == .Some(EditError.IndexOutOfRange(rows + 1))
+}
+
+test "cloned tracks copy settings and clips below the source" {
+    let project = Project.new_default()
+    let source = project.playlist.tracks[0].id
+    let pattern = project.patterns[0].id
+    let clip = Clip {
+        id: project.allocate_clip_id(),
+        track: source,
+        start: Tick { raw: 96 },
+        length: Tick { raw: 384 },
+        source: ClipSource.Pattern { pattern, offset: Tick.ZERO },
+        muted: false,
+    }
+    apply(mut project, Edit.AddClips { clips: [clip] })?
+    apply(mut project, Edit.SetPlaylistTrack { id: source, field: PlaylistTrackField.Mode(TrackMode.Audio) })?
+    let (copy, edits) = clone_playlist_track(mut project, source)?
+    let inverse = apply(mut project, Edit.Batch { label: EditLabel { raw: "clone" }, edits })?
+    let tracks = project.playlist.tracks.clone()
+    assert tracks[1].id == copy
+    assert tracks[1].name == tracks[0].name && tracks[1].mode == TrackMode.Audio
+    let copied = [c for c in project.playlist.clips if c.track == copy]
+    assert copied.len() == 1
+    assert copied[0].start == clip.start && copied[0].source == clip.source
+    assert copied[0].id != clip.id
+    apply(mut project, inverse)?
+    assert project.track(copy).is_none()
+    let missing = PlaylistTrackId { raw: 4_294_967_295 }
+    assert refused(try clone_playlist_track(mut project, missing)) == .Some(EditError.TrackNotFound(missing))
+}
+
+test "removing a source or track clears its launch slots" {
+    let f = fixture()?
+    let cases: Vec<(Edit, Vec<u8>)> = [
+        (.RemovePattern { id: f.pattern }, [1]),
+        (.RemoveChannel { id: f.audio_channel }, [0]),
+        (.RemovePlaylistTrack { id: f.track }, []),
+    ]
+    for (edit, left) in move cases {
+        let project = f.project.clone()
+        apply(mut project, edit)?
+        assert [s.scene for s in project.performance.slots] == left
+    }
+}
+
+test "launch slots outside the grid or without a source are rejected" {
+    let f = fixture()?
+    let missing = ClipSource.Pattern { pattern: PatternId { raw: 9999 }, offset: Tick.ZERO }
+    for bad in [a_launch_slot(f.track, MAX_LAUNCH_SCENES, f.clips[0].source), a_launch_slot(f.track, 2, missing)] {
+        let project = f.project.clone()
+        let edit = Edit.SetLaunchSlot { track: f.track, scene: bad.scene, slot: .Some(bad) }
+        assert refusal(mut project, edit) == .Some(EditError.InvalidLaunchSlot)
+        assert project == f.project
+    }
+}
+
+priv fn track_mutes(project: Project) -> Vec<bool> { [t.muted for t in project.playlist.tracks] }
+
+test "soloing a playlist track mutes the unlocked others and toggles back" {
+    let project = Project.new_default()
+    project.playlist.tracks.truncate(3)
+    let first = project.playlist.tracks[0].id
+    project.playlist.tracks[2].mute_locked = true
+    for muted in [true, false] {
+        apply_all(mut project, solo_playlist_track(project, first)?)?
+        assert track_mutes(project) == [false, muted, false]
+    }
+    let missing = PlaylistTrackId { raw: 4_294_967_295 }
+    assert refused(try solo_playlist_track(project, missing)) == .Some(EditError.TrackNotFound(missing))
+}
+
+test "track groups span the grouped rows below their parent" {
+    let project = Project.new_default()
+    project.playlist.tracks.truncate(5)
+    project.playlist.tracks[2].grouped = true
+    project.playlist.tracks[3].grouped = true
+    assert playlist_track_group(project, 0) == (0, 1)
+    assert playlist_track_group(project, 1) == (1, 4)
+    assert playlist_track_group(project, 3) == (1, 4)
+    assert playlist_track_group(project, 4) == (4, 5)
+    let group = [t.id for t in project.playlist.tracks[1..4]]
+    apply_all(mut project, solo_playlist_tracks(project, group)?)?
+    assert track_mutes(project) == [true, false, false, false, true]
+}
+
+test "auto name takes the first clips name and color" {
+    let project = Project.new_default()
+    let track = project.playlist.tracks[0].id
+    assert auto_name_playlist_track(project, track)?.is_empty()
+    let pattern = project.patterns[0].clone()
+    let source = ClipSource.Pattern { pattern: pattern.id, offset: Tick.ZERO }
+    project.playlist.clips = [a_clip(9, track, 384, source), a_clip(8, track, 0, source)]
+    apply_all(mut project, auto_name_playlist_track(project, track)?)?
+    assert project.playlist.tracks[0].name == pattern.name && project.playlist.tracks[0].color == pattern.color
+    assert auto_name_playlist_track(project, track)?.is_empty()
+}
+
+test "transposing a pattern moves every note inside the key range" {
+    let project = Project.new_default()
+    let pattern = project.patterns[0].id
+    let channel = project.channels[0].id
+    let notes: Vec<Note> = [a_note(1, 0), Note { key: 125, ..a_note(2, 96) }]
+    apply(mut project, Edit.AddNotes { pattern, channel, notes })?
+    apply_all(mut project, transpose_pattern(project, pattern, 5)?)?
+    assert [n.key for n in project.patterns[0].lane(channel).get()?.notes] == [65, 127]
+    assert transpose_pattern(project, pattern, 0)?.is_empty()
+    let missing = PatternId { raw: 4_294_967_295 }
+    assert refused(try transpose_pattern(project, missing, 1)) == .Some(EditError.PatternNotFound(missing))
+}
+
+test "a new pattern needs the channels of its lanes" {
+    let f = fixture()?
+    let project = f.project.clone()
+    let pattern = project.pattern(f.pattern).get()?.to_owned()
+    pattern.id = PatternId { raw: 9001 }
+    pattern.lanes.push(PatternLane { channel: ChannelId { raw: 9002 }, notes: [a_note(9003, 0)] })
+    let before = project.clone()
+    assert refusal(mut project, Edit.AddPattern { pattern, index: 0 }) == .Some(EditError.ChannelNotFound(ChannelId { raw: 9002 }))
+    assert project == before
+}
+
+test "the sandbox choice survives a state change but not another plugin" {
+    let project = Project.new_default()
+    let slot = project.allocate_effect_slot_id()
+    let target = ProcessorKey.Effect(slot)
+    project.mixer.tracks[1].effects.push(EffectSlot.new(slot, plugin.ProcessorConfig.new("clap:a")))
+    let undo = apply(mut project, Edit.SetProcessorSandbox { target, sandbox: .Some(true) })?
+    assert project.processor(target).get()?.sandbox == .Some(true)
+    apply(mut project, Edit.SetProcessor { target, config: plugin.ProcessorConfig.new("clap:a") })?
+    assert project.processor(target).get()?.sandbox == .Some(true)
+    apply(mut project, undo)?
+    assert project.processor(target).get()?.sandbox == .None
+    apply(mut project, Edit.SetProcessorSandbox { target, sandbox: .Some(true) })?
+    apply(mut project, Edit.SetProcessor { target, config: plugin.ProcessorConfig.new("clap:b") })?
+    assert project.processor(target).get()?.sandbox == .None
+}

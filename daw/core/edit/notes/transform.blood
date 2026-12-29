@@ -1,0 +1,360 @@
+/// The note transforms behind `NoteOp`.
+namespace core
+
+/// Shortest piece a chop makes, in ticks.
+priv const MIN_PIECE: u64 = 2
+/// Base of the strum curve: tension 1 squares the curve twice (f^4).
+priv const TENSION_BASE: f32 = 4.0
+
+/// What `op` does to `targets`, notes of `lane`. Legato also looks at the
+/// rest of the lane; every other transform only reads `targets`.
+pub fn transform_notes(lane: [Note], targets: [Note], op: NoteOp) -> NoteChanges {
+    match op {
+        .Quantize { grid, parts, strength, swing } => replaced(quantize(targets, grid, parts, strength, swing)),
+        .Humanize { amount, seed } => replaced(humanize(targets, amount, seed)),
+        .Chop { lengths } => chop(targets, lengths),
+        .Glue => glue(targets),
+        .Strum { time, tension, velocity, direction } => replaced(strum(targets, time, tension, velocity, direction)),
+        .Arpeggiate { step, gate, direction, octaves } => arpeggiate(targets, step, gate, direction, octaves),
+        .Legato => replaced(legato(lane, targets)),
+        .Flip { axis } => replaced(flip(targets, axis)),
+        .SnapToScale { scale } => replaced(changed(targets, { note => Note { key: scale.snap(note.key), ..note.clone() } })),
+        .Limit { keys, velocity } => replaced(changed(targets, { note => limited(note, keys, velocity) })),
+    }
+}
+
+/// `note` inside a range of keys and velocities.
+priv fn limited(note: Note, keys: Option<(u8, u8)>, velocity: Option<(f32, f32)>) -> Note {
+    let limited = note.clone()
+    if keys is .Some((low, high)) { limited.key = fold_key(note.key, low, high) }
+    if velocity is .Some((low, high)) { limited.velocity = note.velocity.clamp(low.min(high), high.max(low)) }
+    limited
+}
+
+/// Edits that apply `changes` to one lane, giving added notes ids from the project.
+pub fn note_change_edits(mut project: Project, pattern: PatternId, channel: ChannelId, move changes: NoteChanges) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    if !changes.replaced.is_empty() { edits.push(.ReplaceNotes { pattern, channel, notes: changes.replaced }) }
+    if !changes.removed.is_empty() { edits.push(.RemoveNotes { pattern, channel, ids: changes.removed }) }
+    if !changes.added.is_empty() {
+        let notes = [Note { id: project.allocate_note_id(), ..note.clone() } for note in changes.added]
+        edits.push(.AddNotes { pattern, channel, notes })
+    }
+    edits
+}
+
+/// The notes `filter` keeps, in their given order.
+pub fn filter_notes(notes: [Note], filter: NoteFilter) -> Vec<Note> {
+    let kept: Vec<Note> = []
+    for note in notes {
+        if filter.keys is .Some((a, b)) && (note.key < std.num.min(a, b) || note.key > std.num.max(a, b)) { continue }
+        if filter.velocity is .Some((a, b)) && !(note.velocity >= a.min(b) && note.velocity <= a.max(b)) { continue }
+        kept.push(note.clone())
+    }
+    let .Some(parity) = filter.parity else { return kept }
+    let starts = note_starts(kept)
+    let rest: u64 = if parity == .Odd { 0 } else { 1 }
+    kept.retain { note => starts.view_of().partition_point({ start => start < note.start }) % 2 == rest }
+    kept
+}
+
+/// The places notes start at, in order, each once.
+priv fn note_starts(notes: [Note]) -> Vec<Tick> {
+    let starts = [note.start for note in notes]
+    starts.sort()
+    starts.dedup()
+    starts
+}
+
+priv fn replaced(move notes: Vec<Note>) -> NoteChanges { NoteChanges { replaced: notes } }
+
+/// `change` applied to each note, keeping only the notes it changes.
+priv fn changed(notes: [Note], change: Note -> Note) -> Vec<Note> {
+    let kept: Vec<Note> = []
+    for note in notes {
+        let new = change(note)
+        if new != note { kept.push(new) }
+    }
+    kept
+}
+
+priv fn percent(value: u8) -> f64 { std.num.min(value, PERCENT_MAX).to_f64() / PERCENT_MAX.to_f64() }
+
+/// Position of grid line `line`, with odd lines swung later.
+priv fn line_at(line: u64, grid: u64, swing: u8) -> u64 {
+    let base = line.saturating_mul(grid)
+    if line % 2 == 1 {
+        base.saturating_add((grid.to_f64() * percent(swing) / 2.0).round().to_u64())
+    } else {
+        base
+    }
+}
+
+/// The nearest (swung) grid line to `tick`; a tie goes to the later line.
+priv fn nearest_line(tick: u64, grid: u64, swing: u8) -> u64 {
+    let below = tick / grid
+    let best = line_at(below.saturating_sub(1), grid, swing)
+    for line in [line_at(below, grid, swing), line_at(below.saturating_add(1), grid, swing)] {
+        let (far, best_far) = (distance(line, tick), distance(best, tick))
+        if far < best_far || far == best_far && line > best { best = line }
+    }
+    best
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The nearest grid line to `end` that lies after `start`.
+priv fn end_line(start: u64, end: u64, grid: u64, swing: u8) -> u64 {
+    let line = nearest_line(end, grid, swing)
+    if line > start { return line }
+    let index = start / grid
+    while line_at(index, grid, swing) <= start { index += 1 }
+    line_at(index, grid, swing)
+}
+
+priv fn toward(from: u64, to: u64, amount: f64) -> u64 {
+    (from.to_f64() + (to.to_f64() - from.to_f64()) * amount).round().max(0.0).to_u64()
+}
+
+priv fn quantize(notes: [Note], grid: Tick, parts: QuantizeParts, strength: u8, swing: u8) -> Vec<Note> {
+    let grid = grid.raw
+    if grid <= 1 || strength == 0 { return [] }
+    let amount = percent(strength)
+    changed(notes) { note =>
+        let start = note.start.raw
+        let end = start.saturating_add(note.length.raw)
+        let new_start = match parts {
+            .Start | .StartEnd => toward(start, nearest_line(start, grid, swing), amount),
+            .End | .Length => start,
+        }
+        let length = match parts {
+            .Start => note.length.raw,
+            .End | .StartEnd => {
+                let target = end_line(new_start, end, grid, swing)
+                std.num.max(toward(end, target, amount).saturating_sub(new_start), 1)
+            }
+            .Length => {
+                let cells = std.num.max((note.length.raw.to_f64() / grid.to_f64()).round().to_u64(), 1)
+                std.num.max(toward(note.length.raw, cells.saturating_mul(grid), amount), 1)
+            }
+        }
+        Note { start: Tick { raw: new_start }, length: Tick { raw: length }, ..note.clone() }
+    }
+}
+
+priv fn humanize(notes: [Note], amount: HumanizeAmount, seed: u64) -> Vec<Note> {
+    changed(notes) { note =>
+        let random = SplitMix { raw: seed ^ note.id.raw.rotate_left(32) }
+        let shift = (random.signed() * amount.timing.raw.to_f64()).round().to_i64()
+        let velocity = random.signed().to_f32() * amount.velocity.clamp(0.0, 1.0)
+        let pan = random.signed().to_f32() * amount.pan.clamp(0.0, 1.0)
+        let fine = random.signed().to_f32() * amount.fine_pitch.clamp(0.0, NOTE_FINE_PITCH_MAX)
+        let moved = note.clone()
+        if amount.fine_pitch > 0.0 {
+            moved.expr.fine_pitch = (note.expr.fine_pitch + fine).clamp(-NOTE_FINE_PITCH_MAX, NOTE_FINE_PITCH_MAX)
+        }
+        moved.start = if shift < 0 {
+            note.start.saturating_sub(Tick { raw: (-shift).to_u64() })
+        } else {
+            note.start.saturating_add(Tick { raw: shift.to_u64() })
+        }
+        moved.velocity = (note.velocity + velocity).clamp(0.0, 1.0)
+        moved.pan = (note.pan + pan).clamp(-1.0, 1.0)
+        moved
+    }
+}
+
+/// Splits each note into pieces cycling through `lengths`. The first piece
+/// keeps the note's id; a note that would make one piece, or more than
+/// `MAX_NOTE_PIECES`, stays whole.
+priv fn chop(notes: [Note], lengths: [Tick]) -> NoteChanges {
+    let changes = NoteChanges {}
+    if lengths.is_empty() || lengths.any({ length => length.raw < MIN_PIECE }) { return changes }
+    for note in notes {
+        let pieces = note_pieces(note, lengths)
+        if pieces.len() < 2 || pieces.len() > MAX_NOTE_PIECES { continue }
+        for i in 0..pieces.len() {
+            if i == 0 { changes.replaced.push(pieces[i].clone()) } else { changes.added.push(pieces[i].clone()) }
+        }
+    }
+    changes
+}
+
+/// `note` in pieces as long as `lengths`, over and over. Stops one piece past the limit.
+priv fn note_pieces(note: Note, lengths: [Tick]) -> Vec<Note> {
+    let end = note.start.saturating_add(note.length)
+    let pieces: Vec<Note> = []
+    let start = note.start
+    while start < end && pieces.len() <= MAX_NOTE_PIECES {
+        let length = std.num.min(lengths[pieces.len() % lengths.len()], end.saturating_sub(start))
+        let piece = Note { start, length, ..note.clone() }
+        if note.expr.curves is .Some(curves) { piece.expr.curves = curves.view().slice(start.saturating_sub(note.start), length) }
+        pieces.push(piece)
+        start = start.saturating_add(length)
+    }
+    pieces
+}
+
+/// Merges notes on the same key that touch or overlap into the earliest one.
+priv fn glue(notes: [Note]) -> NoteChanges {
+    let changes = NoteChanges {}
+    let sorted = notes.to_vec()
+    sorted.sort_by_key { note => (note.key, note.start, note.id) }
+    let at = 0u64
+    while at < sorted.len() {
+        let current = sorted[at].clone()
+        let next = at + 1
+        while next < sorted.len() && sorted[next].key == current.key {
+            let end = current.start.saturating_add(current.length)
+            let other = sorted[next].clone()
+            if other.start > end { break }
+            let other_end = other.start.saturating_add(other.length)
+            current.expr.curves = join_curves(current, other, other.start.saturating_sub(current.start))
+            current.length = std.num.max(end, other_end).saturating_sub(current.start)
+            changes.removed.push(other.id)
+            next += 1
+        }
+        if current != sorted[at] { changes.replaced.push(current) }
+        at = next
+    }
+    changes
+}
+
+/// The curves of `first` with those of `next` from `at` ticks on.
+priv fn join_curves(first: Note, next: Note, at: Tick) -> Option<Box<NoteCurves>> {
+    if first.expr.curves is .None && next.expr.curves is .None { return .None }
+    note_curves(first).joined(at, note_curves(next))
+}
+
+priv fn note_curves(note: Note) -> NoteCurves {
+    if note.expr.curves is .Some(curves) { return curves.view().to_owned() }
+    NoteCurves {}
+}
+
+/// Notes grouped by start, earliest first, each chord sorted by key then id.
+priv fn chords(notes: [Note]) -> Vec<Vec<Note>> {
+    let sorted = notes.to_vec()
+    sorted.sort_by_key { note => (note.start, note.key, note.id) }
+    let chords: Vec<Vec<Note>> = []
+    for note in sorted {
+        let last = chords.len()
+        if last > 0 && chords[last - 1][0].start == note.start {
+            chords[last - 1].push(note.clone())
+        } else {
+            chords.push([note.clone()])
+        }
+    }
+    chords
+}
+
+/// Delays each chord note along a curve so the last one starts `time` later,
+/// keeping its end (at least one tick long).
+priv fn strum(notes: [Note], time: Tick, tension: f32, velocity: f32, direction: NoteDirection) -> Vec<Note> {
+    let exponent = std.f32.pow(TENSION_BASE, tension.clamp(-1.0, 1.0))
+    let change = velocity.clamp(-1.0, 1.0)
+    let strummed: Vec<Note> = []
+    for chord in chords(notes) {
+        let chord = chord.clone()
+        if direction == .Down || direction == .DownUp { chord.reverse() }
+        let last = std.num.max(chord.len() - 1, 1).to_f32()
+        for index in 0..chord.len() {
+            let note = chord[index].clone()
+            let curve = std.f32.pow(index.to_f32() / last, exponent)
+            let delay = (time.raw.to_f32() * curve).round().to_u64()
+            let end = note.start.saturating_add(note.length)
+            note.start = note.start.saturating_add(Tick { raw: delay })
+            note.length = std.num.max(end.saturating_sub(note.start), Tick { raw: 1 })
+            note.velocity = (note.velocity * (1.0 + change * curve)).clamp(0.0, 1.0)
+            if note != chord[index] { strummed.push(note) }
+        }
+    }
+    strummed
+}
+
+/// Chord keys in play order over `octaves`, each with the note it comes from.
+priv fn arp_order(chord: [Note], direction: NoteDirection, octaves: u8) -> Vec<(u8, u64)> {
+    let keys: Vec<(u8, u64)> = []
+    for octave in 0..std.num.clamp(octaves, 1, NOTE_ARP_OCTAVES_MAX) {
+        for i in 0..chord.len() {
+            let key = chord[i].key.to_u32() + octave.to_u32() * KEYS_PER_OCTAVE.to_u32()
+            if key > MIDI_KEY_MAX.to_u32() || keys.any({ other => other.0 == key.to_u8() }) { continue }
+            keys.push((key.to_u8(), i))
+        }
+    }
+    keys.sort_by_key { entry => entry.0 }
+    if direction == .Down || direction == .DownUp { keys.reverse() }
+    if direction == .UpDown || direction == .DownUp {
+        // Back again without playing either end twice.
+        let count = keys.len()
+        for i in 2..count { keys.push(keys[count - i]) }
+    }
+    keys
+}
+
+/// Replaces each chord (or single note over several octaves) with its keys
+/// played in turn, one every `step`, until the chord's last note ends.
+priv fn arpeggiate(notes: [Note], step: Tick, gate: u8, direction: NoteDirection, octaves: u8) -> NoteChanges {
+    let changes = NoteChanges {}
+    if step == Tick.ZERO { return changes }
+    let length = std.num.max((step.raw.to_f64() * percent(std.num.max(gate, 1))).round().to_u64(), 1)
+    for chord in chords(notes) {
+        let order = arp_order(chord, direction, octaves)
+        if order.len() < 2 { continue }
+        let start = chord[0].start
+        let end = start
+        for note in chord { end = std.num.max(end, note.start.saturating_add(note.length)) }
+        let count = divided_up(end.saturating_sub(start).raw, step.raw)
+        if count > MAX_NOTE_PIECES { continue }
+        for note in chord { changes.removed.push(note.id) }
+        for index in 0..count {
+            let (key, source) = order[index % order.len()]
+            let at = start.saturating_add(Tick { raw: step.raw * index })
+            let rest = std.num.min(Tick { raw: length }, end.saturating_sub(at))
+            changes.added.push(Note { start: at, length: rest, key, ..chord[source].clone() })
+        }
+    }
+    changes
+}
+
+/// Each target up to the next start in the lane. The last one keeps its length.
+priv fn legato(lane: [Note], targets: [Note]) -> Vec<Note> {
+    let starts = note_starts(lane)
+    changed(targets) { note =>
+        let next = starts.view_of().partition_point { start => start <= note.start }
+        let length = if next < starts.len() { starts[next].saturating_sub(note.start) } else { note.length }
+        Note { length, ..note.clone() }
+    }
+}
+
+priv fn flip(notes: [Note], axis: FlipAxis) -> Vec<Note> {
+    if notes.is_empty() { return [] }
+    let (first, last) = (notes[0].start, Tick.ZERO)
+    let (low, high) = (notes[0].key, 0u8)
+    for note in notes {
+        first = std.num.min(first, note.start)
+        last = std.num.max(last, note.start.saturating_add(note.length))
+        low = std.num.min(low, note.key)
+        high = std.num.max(high, note.key)
+    }
+    changed(notes) { note =>
+        let flipped = note.clone()
+        match axis {
+            .Time => {
+                flipped.start = first.saturating_add(last).saturating_sub(note.start.saturating_add(note.length))
+                if note.expr.curves is .Some(curves) { flipped.expr.curves = curves.view().reversed(note.length) }
+            }
+            .Pitch => flipped.key = (low.to_u32() + high.to_u32() - note.key.to_u32()).to_u8(),
+        }
+        flipped
+    }
+}
+
+/// `key` moved by octaves into `low..=high`, or clamped when the range is
+/// narrower than an octave and no octave fits.
+priv fn fold_key(key: u8, low: u8, high: u8) -> u8 {
+    let (low, high) = (std.num.min(low, high), std.num.max(low, high))
+    let folded = key
+    while folded < low && folded + KEYS_PER_OCTAVE <= MIDI_KEY_MAX { folded += KEYS_PER_OCTAVE }
+    while folded > high && folded >= KEYS_PER_OCTAVE { folded -= KEYS_PER_OCTAVE }
+    std.num.clamp(folded, low, high)
+}

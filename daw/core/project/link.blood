@@ -1,0 +1,556 @@
+/// Hardware controller links, FL Studio's "Link to controller" and its
+/// Remote control settings, and the pure math that turns a MIDI message
+/// into a knob position.
+namespace core
+
+/// A MIDI control linked to a project value or a transport button, as FL
+/// Studio's "Link to controller". Links whose target is gone stay saved and
+/// do nothing. Every field after `target` came later: older files have
+/// none, which reads as a plain CC moving the whole range.
+@derive(Show, Copy, Eq, serde.Json)
+pub struct ControllerLink {
+    /// MIDI channel, 0 to 15, or `.None` for any channel.
+    @serde.Json(omit: true)
+    pub midi_channel: Option<u8> = .None
+    /// Controller number, or the key of a note source, 0 to 127. Pitch bend
+    /// links keep 0.
+    pub cc: u8
+    /// What the control moves.
+    pub target: LinkTarget
+    /// Kind of MIDI message the link listens to.
+    @serde.Json(omit: true)
+    pub source: LinkSource = LinkSource.Cc
+    /// Knob position, 0 to 1, at the control's lowest value.
+    @serde.Json(omit: true)
+    pub min: f32 = 0.0
+    /// Knob position, 0 to 1, at the control's highest value.
+    @serde.Json(omit: true)
+    pub max: f32 = 1.0
+    /// Mapping formula from control value to knob position.
+    @serde.Json(omit: true)
+    pub curve: LinkCurve = LinkCurve.Linear
+    /// Soft takeover: the control moves the value only once it reaches it.
+    @serde.Json(omit: true)
+    pub pickup: bool = false
+    /// How the control sends its value: absolute, or one of the relative
+    /// codes of endless encoders.
+    @serde.Json(omit: true)
+    pub encoder: EncoderMode = EncoderMode.Absolute
+    /// MIDI feedback: when the value moves, send its position back to the
+    /// controller so motorised faders and LED rings follow.
+    @serde.Json(omit: true)
+    pub feedback: bool = false
+}
+
+/// What a controller link moves.
+///
+/// A value target saves exactly as an [`AutomationTarget`] did, so files
+/// from before mixer send and transport links still load.
+@derive(Show, Copy, Eq)
+pub enum LinkTarget {
+    /// An automatable value.
+    Value(AutomationTarget),
+    /// A mixer send level or a transport button.
+    Action(LinkAction),
+}
+
+/// A value is written as its automation target and an action as itself. The names never clash.
+impl serde.Json for LinkTarget {
+    fn write(x: Self, mut w: serde.Writer) {
+        match x {
+            .Value(target) => serde.Json.write(target, mut w),
+            .Action(action) => serde.Json.write(action, mut w),
+        }
+    }
+
+    fn read(mut r: serde.Reader) -> Self fails { serde.Error } {
+        let text = r.raw()?.to_vec()
+        r.skip()?
+        let value: Option<AutomationTarget> =
+            try { .Some(serde.decode(text)?) } catch { serde.Error { .. } => .None }
+        if value is .Some(target) { return .Value(target) }
+        let action: LinkAction = serde.decode(text) catch {
+            serde.Error { .. } => fail r.error("data did not match any variant of untagged enum LinkTarget")
+        }
+        .Action(action)
+    }
+}
+
+/// The automation target, when this is one.
+pub fn LinkTarget.value(target: LinkTarget) -> Option<AutomationTarget> {
+    match target {
+        .Value(target) => .Some(target),
+        .Action(_) => .None,
+    }
+}
+
+/// The transport button, when this is one.
+pub fn LinkTarget.transport(target: LinkTarget) -> Option<TransportControl> {
+    if target is .Action(action) && action is .Transport(control) { .Some(control) } else { .None }
+}
+
+/// A link target that automation clips cannot reach.
+@derive(Show, Copy, Eq, serde.Json)
+pub enum LinkAction {
+    /// Level of the send from `track` into `to`. Moving it up from zero
+    /// adds the send.
+    MixerSend {
+        /// Sending track.
+        track: MixerTrackIndex,
+        /// Receiving track.
+        to: MixerTrackIndex,
+    },
+    /// A transport button, pressed when the control goes from off to on.
+    Transport(TransportControl),
+}
+
+/// A transport button a controller can press.
+@derive(Show, Copy, Eq, serde.Json)
+pub enum TransportControl {
+    /// Play, or pause while playing.
+    Play,
+    /// Stop and return to the start.
+    Stop,
+    /// Arm or disarm recording.
+    Record,
+}
+
+/// Kind of MIDI message a link listens to.
+@derive(Show, Copy, Default, Eq, Hash, serde.Json)
+pub enum LinkSource {
+    /// Control change number `cc`.
+    @std.Default(default)
+    Cc,
+    /// Key `cc`: velocity while held, zero on release (FL's Hold mode).
+    Note,
+    /// The pitch wheel, 14 bits.
+    PitchBend,
+}
+
+/// Mapping formula from control value to knob position, as FL's Remote
+/// control settings menu.
+@derive(Show, Copy, Default, Eq, serde.Json)
+pub enum LinkCurve {
+    /// One to one.
+    @std.Default(default)
+    Linear,
+    /// Higher control values give lower knob positions.
+    Inverted,
+    /// Fine in the low range, coarse in the high range.
+    Log,
+    /// Coarse in the low range, fine in the high range.
+    InvertedLog,
+}
+
+/// How a control sends its value. The relative codes are those of endless
+/// encoders; each tick moves the knob `LINK_RELATIVE_STEP` of the range.
+@derive(Show, Copy, Default, Eq, serde.Json)
+pub enum EncoderMode {
+    /// The value is the position.
+    @std.Default(default)
+    Absolute,
+    /// 1 to 63 up, 127 down to 64 down (127 is one tick down).
+    TwosComplement,
+    /// Bit 6 set means down; the low six bits count ticks.
+    SignMagnitude,
+    /// 64 is still: above goes up, below goes down.
+    BinaryOffset,
+}
+
+/// One incoming MIDI message, as links see it.
+@derive(Show, Copy, Eq)
+pub struct ControlInput {
+    /// MIDI channel, 0 to 15.
+    pub channel: u8
+    /// Message kind.
+    pub source: LinkSource
+    /// Controller number or key; 0 for pitch bend.
+    pub number: u8
+    /// 0 to 127, or 0 to 16383 for pitch bend. A note off is 0.
+    pub value: u16
+}
+
+/// The value as 0.0 to 1.0.
+pub fn ControlInput.unit(input: ControlInput) -> f64 {
+    let top = match input.source {
+        LinkSource.PitchBend => PITCH_BEND_MAX,
+        LinkSource.Cc | LinkSource.Note => MIDI_DATA_MAX.to_u16(),
+    }
+    std.num.min(input.value, top).to_f64() / top.to_f64()
+}
+
+/// Whether the control is on: at least half way.
+pub fn ControlInput.is_on(input: ControlInput) -> bool { input.unit() >= 0.5 }
+
+/// A link of controller 0 to the tempo.
+impl std.Default for ControllerLink {
+    fn default() -> Self { ControllerLink { cc: 0, target: LinkTarget.Value(.Tempo) } }
+}
+
+/// A whole-range link from CC `cc` on any channel to `target`.
+pub fn ControllerLink.on_cc(cc: u8, target: LinkTarget) -> ControllerLink { ControllerLink { cc, target } }
+
+/// Whether a control change on `channel` with number `cc` drives this link.
+pub fn ControllerLink.matches(link: ControllerLink, channel: u8, cc: u8) -> bool {
+    link.source == LinkSource.Cc && link.cc == cc && link.listens_on(channel)
+}
+
+/// Whether `input` drives this link.
+pub fn ControllerLink.hears(link: ControllerLink, input: ControlInput) -> bool {
+    link.source == input.source
+        && (link.source == LinkSource.PitchBend || link.cc == input.number)
+        && link.listens_on(input.channel)
+}
+
+priv fn ControllerLink.listens_on(link: ControllerLink, channel: u8) -> bool {
+    link.midi_channel.map_or(true, { move own => own == channel })
+}
+
+/// Whether both links listen to the same control.
+pub fn ControllerLink.same_control(link: ControllerLink, other: ControllerLink) -> bool {
+    link.source == other.source
+        && link.cc == other.cc
+        && link.midi_channel == other.midi_channel
+}
+
+/// Whether the numbers are in range: channel, controller, knob range,
+/// relative modes only on control changes, and feedback only for
+/// values.
+pub fn ControllerLink.is_valid(link: ControllerLink) -> bool {
+    link.cc <= MIDI_DATA_MAX
+        && link.midi_channel.map_or(true, { move channel => channel < MIDI_CHANNELS })
+        && is_unit(link.min)
+        && is_unit(link.max)
+        && (link.source != .PitchBend || link.cc == 0)
+        && (link.encoder == .Absolute || link.source == .Cc)
+        && !(link.feedback && link.target.transport().is_some())
+}
+
+/// The knob position, 0 to 1, an absolute value gives.
+pub fn ControllerLink.absolute_position(link: ControllerLink, input: ControlInput) -> f64 {
+    let shaped = shape(link.curve, input.unit())
+    let min = link.min.to_f64()
+    (min + (link.max.to_f64() - min) * shaped).clamp(0.0, 1.0)
+}
+
+/// The control value, 0 to 127 or 0 to 16383 for pitch bend, that puts
+/// the knob at `position`: the inverse of [`ControllerLink.absolute_position`].
+/// Positions outside the link's range give its nearest end. `.None` when
+/// min and max are equal, so every value gives the same position.
+pub fn ControllerLink.feedback_value(link: ControllerLink, position: f64) -> Option<u16> {
+    let (min, max) = (link.min.to_f64(), link.max.to_f64())
+    let span = max - min
+    if span.abs() < std.f64.EPSILON || !position.is_finite() {
+        return .None
+    }
+    let unit = unshape(link.curve, ((position - min) / span).clamp(0.0, 1.0))
+    let top = match link.source {
+        LinkSource.PitchBend => PITCH_BEND_MAX,
+        LinkSource.Cc | LinkSource.Note => MIDI_DATA_MAX.to_u16(),
+    }
+    .Some((unit * top.to_f64()).round().clamp(0.0, top.to_f64()).to_u16())
+}
+
+/// The MIDI message that sends control value `value` on `channel` (the
+/// link's own channel wins): a control change, a note on (a note off
+/// for zero) or a pitch bend.
+pub fn ControllerLink.feedback_message(link: ControllerLink, value: u16, channel: u8) -> [u8; 3] {
+    let channel = link.midi_channel.unwrap_or(channel) & MIDI_CHANNEL_MASK
+    let data = std.num.min(value, MIDI_DATA_MAX.to_u16()).to_u8()
+    match link.source {
+        .Cc => [MIDI_STATUS_CC | channel, link.cc, data],
+        .Note if value == 0 => [MIDI_STATUS_NOTE_OFF | channel, link.cc, 0],
+        .Note => [MIDI_STATUS_NOTE_ON | channel, link.cc, data],
+        .PitchBend => {
+            let value = std.num.min(value, PITCH_BEND_MAX)
+            let low = (value & MIDI_DATA_MAX.to_u16()).to_u8()
+            [MIDI_STATUS_PITCH_BEND | channel, low, (value >> 7).to_u8()]
+        }
+    }
+}
+
+/// `x`, 0 to 1, through a mapping formula.
+pub fn shape(curve: LinkCurve, x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0)
+    match curve {
+        .Linear => x,
+        .Inverted => 1.0 - x,
+        .Log => bent(x),
+        .InvertedLog => 1.0 - bent(1.0 - x),
+    }
+}
+
+priv fn bent(x: f64) -> f64 { (std.f64.pow(LINK_LOG_BASE, x) - 1.0) / (LINK_LOG_BASE - 1.0) }
+
+priv fn unbent(y: f64) -> f64 { (y * (LINK_LOG_BASE - 1.0) + 1.0).ln() / LINK_LOG_BASE.ln() }
+
+/// The inverse of [`shape`]: the `x` that gives `y`.
+pub fn unshape(curve: LinkCurve, y: f64) -> f64 {
+    let y = y.clamp(0.0, 1.0)
+    let x = match curve {
+        .Linear => y,
+        .Inverted => 1.0 - y,
+        .Log => unbent(y),
+        .InvertedLog => 1.0 - unbent(1.0 - y),
+    }
+    x.clamp(0.0, 1.0)
+}
+
+/// Encoder ticks a relative value means: positive is up. `Absolute` gives 0.
+pub fn relative_ticks(mode: EncoderMode, value: u8) -> i32 {
+    let value = std.num.min(value, MIDI_DATA_MAX).to_i32()
+    match mode {
+        EncoderMode.Absolute => 0,
+        EncoderMode.TwosComplement if value >= 64 => value - 128,
+        EncoderMode.TwosComplement => value,
+        EncoderMode.SignMagnitude if value & 0x40 != 0 => -(value & 0x3f),
+        EncoderMode.SignMagnitude => value & 0x3f,
+        EncoderMode.BinaryOffset => value - 64,
+    }
+}
+
+/// What a link remembers between messages: soft takeover and button edges.
+@derive(Show, Copy, Default, Eq)
+pub struct LinkMotion {
+    /// The control has caught the value and moves it.
+    engaged: bool
+    /// Knob position the control asked for last.
+    last: Option<f64>
+    /// Knob position the link last set.
+    sent: Option<f64>
+    /// The control was on at the last message.
+    was_on: bool
+}
+
+/// Where `input` moves the knob of `link`, now at `current` (0 to 1).
+/// `.None` when the link waits for soft takeover or the message does
+/// not move it.
+pub fn LinkMotion.next_position(mut motion: LinkMotion,
+    link: ControllerLink,
+    input: ControlInput,
+    current: f64,
+) -> Option<f64> {
+    let current = current.clamp(0.0, 1.0)
+    if link.encoder != EncoderMode.Absolute {
+        let ticks = relative_ticks(
+            link.encoder,
+            std.num.min(input.value, MIDI_DATA_MAX.to_u16()).to_u8(),
+        )
+        if ticks == 0 {
+            return .None
+        }
+        let span = link.max.to_f64() - link.min.to_f64()
+        let (low, high) = (link.min.min(link.max), link.min.max(link.max))
+        let next = (current + ticks.to_f64() * LINK_RELATIVE_STEP * span).clamp(low.to_f64(), high.to_f64())
+        motion.sent = .Some(next)
+        return .Some(next)
+    }
+    let wanted = link.absolute_position(input)
+    let previous = motion.last
+    motion.last = .Some(wanted)
+    if !link.pickup {
+        motion.sent = .Some(wanted)
+        return .Some(wanted)
+    }
+    // Something else moved the value since the link last set it.
+    if motion.sent is .Some(sent) && (sent - current).abs() > LINK_PICKUP_TOLERANCE {
+        motion.engaged = false
+    }
+    let near = (wanted - current).abs() <= LINK_PICKUP_TOLERANCE
+    let crossed = previous.map_or(false, { move previous => is_below(previous - current) != is_below(wanted - current) })
+    if motion.engaged || near || crossed {
+        motion.engaged = true
+        motion.sent = .Some(wanted)
+        .Some(wanted)
+    } else {
+        .None
+    }
+}
+
+/// Whether `input` presses a button: off to on.
+pub fn LinkMotion.pressed(mut motion: LinkMotion, input: ControlInput) -> bool {
+    let on = match input.source {
+        LinkSource.Note => input.value > 0,
+        LinkSource.Cc | LinkSource.PitchBend => input.is_on(),
+    }
+    let pressed = on && !motion.was_on
+    motion.was_on = on
+    pressed
+}
+
+/// Where "Link to controller" stands.
+@derive(Show, Copy, Default, Eq)
+pub enum LearnState {
+    /// No link being made.
+    @std.Default(default)
+    Idle,
+    /// The dialog is open for `draft`. With `auto_detect` the next MIDI
+    /// message fills the draft's channel, source and number.
+    Listening {
+        /// The link as set so far.
+        draft: ControllerLink,
+        /// Moving a control fills the source.
+        auto_detect: bool,
+        /// A control was detected or typed in.
+        detected: bool,
+        /// The saved link the dialog changes; accepting replaces it.
+        editing: Option<EditedLink>,
+    },
+}
+
+/// A saved link opened in "Link to controller" to change.
+@derive(Show, Copy, Eq)
+pub struct EditedLink {
+    /// The link as saved.
+    pub link: ControllerLink
+    /// It is a global link, saved in the settings.
+    pub global: bool
+}
+
+/// A link "Link to controller" made, and the saved link it replaces.
+@derive(Show, Copy, Eq)
+pub struct LearnedLink {
+    /// The link to save.
+    pub link: ControllerLink
+    /// The saved link the dialog was opened to change, to remove.
+    pub replaces: Option<EditedLink>
+}
+
+/// Why a learned link was not made.
+@derive(Copy, Eq)
+pub enum LearnError {
+    /// Nothing is being linked.
+    NotListening,
+    /// No control was moved or chosen yet.
+    NothingDetected,
+    /// The settings are out of range.
+    Invalid,
+}
+
+impl Show for LearnError {
+    fn show(x: Self, mut s: str) {
+        let text = match x {
+            .NotListening => "no link is being made",
+            .NothingDetected => "move a control on your MIDI controller first",
+            .Invalid => "the link settings are out of range",
+        }
+        s.push(text)
+    }
+}
+
+/// Opens the dialog for `target` with default settings and auto detect.
+pub fn LearnState.arm(mut state: LearnState, target: LinkTarget) {
+    state = .Listening {
+        draft: ControllerLink { cc: 0, target },
+        auto_detect: true,
+        detected: false,
+        editing: .None,
+    }
+}
+
+/// Opens the dialog to change `link`, auto detect off. `global` says
+/// where it is saved. Accepting replaces it, even when the control or
+/// target changed.
+pub fn LearnState.edit(mut state: LearnState, link: ControllerLink, global: bool) {
+    state = .Listening {
+        draft: link,
+        auto_detect: false,
+        detected: true,
+        editing: .Some(EditedLink { link, global }),
+    }
+}
+
+/// Closes the dialog without linking.
+pub fn LearnState.cancel(mut state: LearnState) { state = .Idle }
+
+/// The link being made, if any.
+pub fn LearnState.draft(state: LearnState) -> Option<ControllerLink> {
+    match state {
+        .Idle => .None,
+        .Listening { draft, .. } => .Some(draft),
+    }
+}
+
+/// Changes the draft's settings.
+pub fn LearnState.update(mut state: LearnState, change: |mut ControllerLink| -> ()) {
+    if state is .Listening { draft, auto_detect, detected, editing } {
+        let changed = draft
+        change(mut changed)
+        state = .Listening { draft: changed, auto_detect, detected, editing }
+    }
+}
+
+/// Turns auto detect on or off.
+pub fn LearnState.set_auto_detect(mut state: LearnState, on: bool) {
+    if state is .Listening { draft, detected, editing, .. } {
+        state = .Listening { draft, auto_detect: on, detected, editing }
+    }
+}
+
+/// Marks the typed-in source as chosen.
+pub fn LearnState.choose(mut state: LearnState) {
+    if state is .Listening { draft, auto_detect, editing, .. } {
+        state = .Listening { draft, auto_detect, detected: true, editing }
+    }
+}
+
+/// Feeds an incoming MIDI message. Returns true when it filled the
+/// draft: auto detect is on and it is not a note off. A detected
+/// pitch bend keeps number 0; relative modes reset on a non-CC source.
+pub fn LearnState.feed(mut state: LearnState, input: ControlInput) -> bool {
+    let .Listening { draft, auto_detect, editing, .. } = state else { return false }
+    if !auto_detect || input.source == .Note && input.value == 0 { return false }
+    let heard = draft
+    heard.midi_channel = .Some(input.channel)
+    heard.source = input.source
+    heard.cc = match input.source {
+        .PitchBend => 0,
+        .Cc | .Note => input.number,
+    }
+    if input.source != .Cc { heard.encoder = .Absolute }
+    state = .Listening { draft: heard, auto_detect, detected: true, editing }
+    true
+}
+
+/// Closes the dialog and returns the link to save, with the link it
+/// replaces when the dialog was opened to change one.
+pub fn LearnState.accept(mut state: LearnState) -> LearnedLink fails { LearnError } {
+    let .Listening { draft, detected, editing, .. } = state else { fail LearnError.NotListening }
+    if !detected { fail LearnError.NothingDetected }
+    if !draft.is_valid() { fail LearnError.Invalid }
+    let learned = LearnedLink { link: draft, replaces: editing }
+    state = .Idle
+    learned
+}
+
+/// `links` with `link` added, replacing a link on the same control.
+pub fn with_link(links: [ControllerLink], link: ControllerLink) -> Vec<ControllerLink> { replace_link(links, .None, link) }
+
+/// `links` with `old` swapped for `link`, which takes its place in the
+/// list. A link on the same control as `link` goes too. Without `old`, or
+/// when `old` is not in `links`, `link` goes at the end.
+pub fn replace_link(links: [ControllerLink], old: Option<ControllerLink>, link: ControllerLink) -> Vec<ControllerLink> {
+    let index: Option<u64> = if old is .Some(old) { links.find_index({ other => other == old }) } else { .None }
+    let kept: Vec<ControllerLink> = []
+    let at: Option<u64> = .None
+    for i in 0..links.len() {
+        if index == .Some(i) { at = .Some(kept.len()) } else if !links[i].same_control(link) { kept.push(links[i]) }
+    }
+    kept.insert(at ?? kept.len(), link) ?? ()
+    kept
+}
+
+/// `links` without `old`.
+pub fn without_link(links: [ControllerLink], old: ControllerLink) -> Vec<ControllerLink> {
+    [link for link in links if link != old]
+}
+
+/// The links `input` drives: project links first; a global link only when
+/// no project link listens to the same control (FL's override rule).
+pub fn active_links(project: [ControllerLink], global: [ControllerLink], input: ControlInput) -> Vec<ControllerLink> {
+    let own = [link for link in project if link.hears(input)]
+    if own.is_empty() { [link for link in global if link.hears(input)] } else { own }
+}
+
+/// Whether the sign bit is set, as Rust's `signum` tells the two sides apart.
+priv fn is_below(x: f64) -> bool { std.f64.copysign(1.0, x) < 0.0 }

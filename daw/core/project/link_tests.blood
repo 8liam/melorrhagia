@@ -1,0 +1,301 @@
+/// Tests of `link`.
+namespace core
+
+priv fn cc_input(number: u8, value: u16) -> ControlInput {
+    ControlInput { channel: 0, source: LinkSource.Cc, number, value }
+}
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-6 }
+
+priv fn volume_target() -> LinkTarget {
+    LinkTarget.Value(AutomationTarget.Channel { channel: ChannelId { raw: 1 }, param: ChannelAutomation.Volume })
+}
+
+test "ranges and curves shape absolute values" {
+    let link = ControllerLink.on_cc(7, volume_target())
+    assert close_to(link.absolute_position(cc_input(7, 0)), 0.0)
+    assert close_to(link.absolute_position(cc_input(7, 127)), 1.0)
+    link.min = 0.25
+    link.max = 0.75
+    assert close_to(link.absolute_position(cc_input(7, 127)), 0.75)
+    assert close_to(link.absolute_position(cc_input(7, 0)), 0.25)
+    // max below min inverts within the range.
+    link.min = 0.8
+    link.max = 0.2
+    assert close_to(link.absolute_position(cc_input(7, 127)), 0.2)
+
+    assert close_to(shape(LinkCurve.Inverted, 0.25), 0.75)
+    for curve in [LinkCurve.Linear, LinkCurve.Log, LinkCurve.InvertedLog] {
+        assert close_to(shape(curve, 0.0), 0.0)
+        assert close_to(shape(curve, 1.0), 1.0)
+    }
+    assert shape(LinkCurve.Log, 0.5) < 0.5
+    assert shape(LinkCurve.InvertedLog, 0.5) > 0.5
+    let bend = ControlInput { channel: 3, source: LinkSource.PitchBend, number: 0, value: PITCH_BEND_MAX }
+    assert close_to(bend.unit(), 1.0)
+}
+
+test "relative modes decode ticks" {
+    let cases: Vec<(EncoderMode, u8, i32)> = [
+        (.TwosComplement, 1, 1),
+        (.TwosComplement, 3, 3),
+        (.TwosComplement, 127, -1),
+        (.TwosComplement, 125, -3),
+        (.SignMagnitude, 1, 1),
+        (.SignMagnitude, 65, -1),
+        (.SignMagnitude, 67, -3),
+        (.BinaryOffset, 65, 1),
+        (.BinaryOffset, 63, -1),
+        (.BinaryOffset, 64, 0),
+        (.Absolute, 100, 0),
+    ]
+    for (mode, value, ticks) in cases {
+        assert relative_ticks(mode, value) == ticks
+    }
+}
+
+test "relative links step from the current value and stay in range" {
+    let link = ControllerLink.on_cc(20, volume_target())
+    link.encoder = EncoderMode.TwosComplement
+    let motion = LinkMotion.default()
+    let up = motion.next_position(link, cc_input(20, 2), 0.5).get()?
+    assert close_to(up, 0.5 + 2.0 * LINK_RELATIVE_STEP)
+    let down = motion.next_position(link, cc_input(20, 127), 0.5).get()?
+    assert close_to(down, 0.5 - LINK_RELATIVE_STEP)
+    assert close_to(motion.next_position(link, cc_input(20, 60), 0.99).get()?, 1.0)
+    link.min = 0.2
+    link.max = 0.4
+    assert close_to(motion.next_position(link, cc_input(20, 127), 0.2).get()?, 0.2)
+    link.encoder = EncoderMode.BinaryOffset
+    assert motion.next_position(link, cc_input(20, 64), 0.3).is_none()
+}
+
+test "pickup waits until the control reaches the value" {
+    let link = ControllerLink.on_cc(7, volume_target())
+    link.pickup = true
+    let motion = LinkMotion.default()
+    // The value sits at 0.5; the knob starts low and is ignored.
+    assert motion.next_position(link, cc_input(7, 10), 0.5).is_none()
+    assert motion.next_position(link, cc_input(7, 40), 0.5).is_none()
+    // Jumping past the value catches it.
+    let caught = motion.next_position(link, cc_input(7, 70), 0.5).get()?
+    assert close_to(caught, 70.0 / 127.0)
+    // Engaged now: every move follows.
+    let next = motion.next_position(link, cc_input(7, 20), caught).get()?
+    assert close_to(next, 20.0 / 127.0)
+    // The mouse moves the value away: the control lets go again.
+    assert motion.next_position(link, cc_input(7, 22), 0.9).is_none()
+    // Coming near catches it.
+    assert motion.next_position(link, cc_input(7, 114), 0.9).is_some()
+
+    // Without pickup every move jumps.
+    link.pickup = false
+    let motion = LinkMotion.default()
+    assert motion.next_position(link, cc_input(7, 0), 0.9).is_some()
+}
+
+test "buttons press on the rising edge" {
+    let motion = LinkMotion.default()
+    assert motion.pressed(cc_input(1, 127))
+    assert !motion.pressed(cc_input(1, 127))
+    assert !motion.pressed(cc_input(1, 0))
+    assert motion.pressed(cc_input(1, 100))
+    let motion = LinkMotion.default()
+    assert motion.pressed(ControlInput { source: .Note, ..cc_input(36, 10) })
+    assert !motion.pressed(ControlInput { source: .Note, ..cc_input(36, 0) })
+}
+
+test "links hear their own source and channel" {
+    let link = ControllerLink.on_cc(7, volume_target())
+    assert link.hears(cc_input(7, 1))
+    assert !link.hears(cc_input(8, 1))
+    link.midi_channel = .Some(2)
+    assert !link.hears(cc_input(7, 1))
+    link.source = LinkSource.Note
+    let note = ControlInput { channel: 2, source: LinkSource.Note, number: 7, value: 100 }
+    assert link.hears(note)
+    assert !link.matches(2, 7)
+    link.source = LinkSource.PitchBend
+    link.cc = 0
+    let bend = ControlInput { source: LinkSource.PitchBend, number: 0, ..note }
+    assert link.hears(bend)
+}
+
+test "project links override global links on the same control" {
+    let tempo = ControllerLink.on_cc(7, LinkTarget.Value(.Tempo))
+    let pan = ControllerLink.on_cc(
+        7,
+        .Value(.MixerTrack { track: MixerTrackIndex { raw: 0 }, param: .Pan }),
+    )
+    let other = ControllerLink.on_cc(8, LinkTarget.Value(.Tempo))
+    let input = cc_input(7, 64)
+    let global = [pan, other]
+    assert active_links([tempo], global, input) == [tempo]
+    assert active_links([], global, input) == [pan]
+}
+
+test "invalid settings are caught" {
+    let good = ControllerLink.on_cc(7, volume_target())
+    assert good.is_valid()
+    for bad in [
+        ControllerLink { cc: 128, ..good },
+        ControllerLink { midi_channel: .Some(16), ..good },
+        ControllerLink { min: -0.1, ..good },
+        ControllerLink { max: std.f32.NAN, ..good },
+        ControllerLink { source: LinkSource.Note, encoder: EncoderMode.BinaryOffset, ..good },
+        ControllerLink { source: LinkSource.PitchBend, cc: 3, ..good },
+        ControllerLink {
+            feedback: true,
+            target: LinkTarget.Action(LinkAction.Transport(TransportControl.Play)),
+            ..good
+        },
+    ] {
+        assert !bad.is_valid()
+    }
+    let heard = ControllerLink { feedback: true, ..good }
+    assert heard.is_valid()
+}
+
+test "learning fills the draft from the moved control" {
+    let learn = LearnState.default()
+    assert refused(try learn.accept()) == .Some(LearnError.NotListening)
+    assert !learn.feed(cc_input(1, 1))
+
+    learn.arm(volume_target())
+    assert refused(try learn.accept()) == .Some(LearnError.NothingDetected)
+    learn.update({ draft =>
+        draft.pickup = true
+        draft.curve = LinkCurve.Log
+        draft.encoder = EncoderMode.TwosComplement
+    })
+    let release = ControlInput { channel: 4, source: LinkSource.Note, number: 60, value: 0 }
+    assert !learn.feed(release)
+    assert learn.feed(ControlInput { channel: 4, source: LinkSource.Cc, number: 74, value: 30 })
+    // A later message replaces the detected control.
+    assert learn.feed(ControlInput { channel: 5, source: LinkSource.Cc, number: 75, value: 31 })
+    let learned = learn.accept()?
+    assert learned.replaces == .None
+    let link = learned.link
+    assert link.cc == 75
+    assert link.midi_channel == .Some(5)
+    assert link.pickup
+    assert link.curve == LinkCurve.Log
+    assert link.encoder == EncoderMode.TwosComplement
+    assert learn == LearnState.Idle
+
+    // Pitch bend drops a relative mode and keeps number 0.
+    learn.arm(volume_target())
+    learn.update({ draft => draft.encoder = EncoderMode.BinaryOffset })
+    let _ = learn.feed(ControlInput { channel: 0, source: LinkSource.PitchBend, number: 9, value: 8192 })
+    let link = learn.accept()?.link
+    assert link.source == .PitchBend && link.cc == 0 && link.encoder == .Absolute
+
+    // Auto detect off: input is ignored, a typed control can be accepted.
+    learn.arm(volume_target())
+    learn.set_auto_detect(false)
+    assert !learn.feed(cc_input(1, 1))
+    learn.update({ draft => draft.cc = 12 })
+    learn.choose()
+    assert learn.accept()?.link.cc == 12
+
+    // Editing keeps the link and cancel drops it.
+    learn.edit(link, false)
+    assert learn.draft() == .Some(link)
+    learn.cancel()
+    assert learn.draft() == .None
+
+    // An edit that moves the link to another control still replaces it.
+    learn.edit(link, true)
+    learn.set_auto_detect(true)
+    assert learn.feed(cc_input(20, 64))
+    let learned = learn.accept()?
+    assert learned.link.cc == 20
+    assert learned.replaces == .Some(EditedLink { link, global: true })
+}
+
+test "replace link swaps the edited link in place" {
+    let a = ControllerLink.on_cc(1, LinkTarget.Value(.Tempo))
+    let b = ControllerLink.on_cc(2, volume_target())
+    let c = ControllerLink.on_cc(3, volume_target())
+    let moved = ControllerLink { cc: 9, ..b }
+    assert replace_link([a, b, c], .Some(b), moved) == [a, moved, c]
+    // Moving onto another link's control drops that one too.
+    let onto_c = ControllerLink { cc: 3, ..b }
+    assert replace_link([a, b, c], .Some(b), onto_c) == [a, onto_c]
+    let onto_a = ControllerLink { cc: 1, ..c }
+    assert replace_link([a, b, c], .Some(c), onto_a) == [b, onto_a]
+    // An old link that is gone just adds.
+    assert replace_link([a], .Some(b), moved) == [a, moved]
+    assert without_link([a, b, c], b) == [a, c]
+}
+
+test "feedback values invert the mapping" {
+    let link = ControllerLink.on_cc(7, volume_target())
+    for curve in [LinkCurve.Linear, LinkCurve.Inverted, LinkCurve.Log, LinkCurve.InvertedLog] {
+        link.curve = curve
+        link.min = 0.2
+        link.max = 0.8
+        for value in [0u16, 1, 40, 64, 100, 127] {
+            let position = link.absolute_position(cc_input(7, value))
+            assert link.feedback_value(position) == .Some(value)
+        }
+    }
+    link.curve = LinkCurve.Linear
+    assert link.feedback_value(0.0) == .Some(0)
+    assert link.feedback_value(1.0) == .Some(127)
+    link.max = 0.2
+    assert link.feedback_value(0.5) == .None
+
+    let bend = ControllerLink { source: LinkSource.PitchBend, cc: 0, ..ControllerLink.on_cc(0, volume_target()) }
+    assert bend.feedback_value(0.5) == .Some(8192)
+    assert bend.feedback_message(8192, 3) == [0xe3, 0x00, 0x40]
+    assert bend.feedback_message(16_383, 0) == [0xe0, 0x7f, 0x7f]
+    let on_five = ControllerLink { midi_channel: .Some(5), ..ControllerLink.on_cc(74, volume_target()) }
+    assert on_five.feedback_message(100, 0) == [0xb5, 74, 100]
+    let key = ControllerLink { source: LinkSource.Note, ..ControllerLink.on_cc(60, volume_target()) }
+    assert key.feedback_message(90, 1) == [0x91, 60, 90]
+    assert key.feedback_message(0, 1) == [0x81, 60, 0]
+}
+
+test "old links load and plain links save as before" {
+    let old = "{\"midi_channel\":2,\"cc\":10,\"target\":{\"MixerTrack\":{\"track\":1,\"param\":\"Pan\"}}}"
+    let link: ControllerLink = from_json(old)?
+    assert link.min == 0.0
+    assert link.max == 1.0
+    assert link.source == LinkSource.Cc
+    assert !link.pickup
+    assert !link.feedback
+    assert to_json(link) == old
+    let tempo: ControllerLink = from_json("{\"cc\":1,\"target\":\"Tempo\"}")?
+    assert tempo.target == LinkTarget.Value(.Tempo)
+
+    let full = ControllerLink {
+        midi_channel: .None,
+        cc: 0,
+        target: LinkTarget.Action(LinkAction.MixerSend {
+            track: MixerTrackIndex { raw: 1 },
+            to: MixerTrackIndex { raw: 2 },
+        }),
+        source: LinkSource.PitchBend,
+        min: 0.1,
+        max: 0.9,
+        curve: LinkCurve.InvertedLog,
+        pickup: true,
+        encoder: EncoderMode.Absolute,
+        feedback: true,
+    }
+    let text = to_json(full)
+    assert from_json<ControllerLink>(text)? == full
+    let play = ControllerLink.on_cc(5, LinkTarget.Action(LinkAction.Transport(TransportControl.Play)))
+    let text = to_json(play)
+    assert from_json<ControllerLink>(text)? == play
+    assert play.target.transport() == .Some(TransportControl.Play)
+}
+
+test "with link replaces the same control" {
+    let a = ControllerLink.on_cc(7, LinkTarget.Value(.Tempo))
+    let b = ControllerLink.on_cc(7, volume_target())
+    let note = ControllerLink { source: LinkSource.Note, ..a }
+    let links = with_link([a, note], b)
+    assert links == [note, b]
+}
