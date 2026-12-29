@@ -106,7 +106,6 @@ The spike before this port had a worse p99 than Rust: 79 against 31 µs in its w
 - The sandbox is off on Windows, as in Rust. Its parts are there: named memory, events, handles.
 - The atomics of `native` are plain accesses with a fence on Windows, see `atomics.blood`.
 - No commercial plugin was tried.
-- `crates/hosting/tests/export_render.rs` renders projects through the engine, which is not ported. `run.sh` plays the same plugins without a project.
 - Audio Units get no sidechain. Loop points are not reported to plugins. Neither does the Rust version.
 
 ## What Blood 0.0.26 cannot do here

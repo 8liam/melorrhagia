@@ -4,8 +4,7 @@
 /// sample, and noise comes almost free: whole pre-transformed frames of it are scaled into the same
 /// spectrum. The oscillator bank it is checked against is in `bank_tests.blood`.
 ///
-/// Rust shares the tables between instances through a static list. Blood has no statics, so every
-/// Filament has its own, 1.1 MB at 48 kHz.
+/// The Filaments of one host read the same tables, 1.1 MB at 48 kHz.
 namespace plugin.filament
 
 /// Bins a window's main lobe covers, the values one vector operation handles.
@@ -69,10 +68,8 @@ struct Partials {
     count: u64 = 0
 }
 
-/// The spectrum being filled, and the transform out of it.
-struct Synth {
-    priv size: u64
-    priv fft: dsp.Fft
+/// What every spectrum at one rate reads, a megabyte of it.
+pub struct SpectrumTables {
     /// `TAPS` bins of the lobe for each fraction of a bin.
     priv lobes: Vec<f32>
     /// Turns the window into a triangle, from the frame's centre outwards.
@@ -80,11 +77,48 @@ struct Synth {
     /// Transformed frames of one stretch of white noise, a hop apart. Played in order they
     /// overlap-add back to exactly that stretch, so the noise has no flutter at the frame rate.
     priv noise: Bins
-    /// Frames of noise before it repeats.
-    noise_count: u64
     /// Each bin's place on the band grid: the point below it and the share of the way to the next.
     priv bands: Vec<u32>
     priv mixes: Vec<f32>
+}
+
+priv fn SpectrumTables.new(rate: f64, mut fft: dsp.Fft) -> SpectrumTables {
+    let size = fft.size()
+    let hop = size / OVERLAP
+    let bins = size / 2 + 1
+    let tables = SpectrumTables {
+        lobes: Vec.with_capacity(LOBE_STEPS * TAPS),
+        reshape: Vec.with_capacity(hop + 1),
+        noise: noise_frames(mut fft, NOISE_FRAMES / hop, hop),
+        bands: Vec.with_capacity(bins),
+        mixes: Vec.with_capacity(bins),
+    }
+    for step in 0..LOBE_STEPS {
+        let fraction = step.to_f64() / LOBE_STEPS.to_f64()
+        for tap in 0..TAPS {
+            tables.lobes.push(lobe(tap.to_f64() - (TAPS / 2 - 1).to_f64() - fraction).to_f32())
+        }
+    }
+    for n in 0..hop + 1 {
+        let triangle = 1.0 - n.to_f64() / hop.to_f64()
+        tables.reshape.push((triangle / window(n.to_f64() / size.to_f64())).to_f32())
+    }
+    for bin in 0..bins {
+        let place = grid_position((bin.to_f64() * rate / size.to_f64()).max(1.0).log2().to_f32())
+        let band = std.num.min(place.to_u64(), GRID - 2)
+        tables.bands.push(band.to_u32())
+        tables.mixes.push(place - band.to_f32())
+    }
+    tables
+}
+
+/// The spectrum being filled, and the transform out of it.
+struct Synth {
+    priv size: u64
+    priv fft: dsp.Fft
+    priv tables: kit.Lent<SpectrumTables>
+    /// Frames of noise before it repeats.
+    noise_count: u64
     priv left: Bins
     priv right: Bins
     priv packed_re: Vec<f64>
@@ -92,46 +126,27 @@ struct Synth {
     priv time: Vec<f64>
 }
 
-/// A synth for `rate`. Allocates.
-fn Synth.new(rate: f64) -> Synth {
+/// A synth for `rate`, with its tables from `shelf`. Allocates.
+fn Synth.new(rate: f64, shelf: kit.Shelf<u64, SpectrumTables>) -> Synth {
     let size = size_for(rate)
-    let hop = size / OVERLAP
     let bins = size / 2 + 1
     let fft = dsp.Fft.new(size)
-    let noise = noise_frames(mut fft, NOISE_FRAMES / hop, hop)
-    let synth = Synth {
+    let tables = shelf.lend(rate.to_bits(), { => SpectrumTables.new(rate, mut fft) })
+    Synth {
         size,
         fft,
-        lobes: Vec.with_capacity(LOBE_STEPS * TAPS),
-        reshape: Vec.with_capacity(hop + 1),
-        noise,
-        noise_count: NOISE_FRAMES / hop,
-        bands: Vec.with_capacity(bins),
-        mixes: Vec.with_capacity(bins),
+        tables,
+        noise_count: NOISE_FRAMES / (size / OVERLAP),
         left: .new(bins + 2 * PAD),
         right: .new(bins + 2 * PAD),
         packed_re: Vec.filled(bins, 0.0),
         packed_im: Vec.filled(bins, 0.0),
         time: Vec.filled(size, 0.0),
     }
-    for step in 0..LOBE_STEPS {
-        let fraction = step.to_f64() / LOBE_STEPS.to_f64()
-        for tap in 0..TAPS {
-            synth.lobes.push(lobe(tap.to_f64() - (TAPS / 2 - 1).to_f64() - fraction).to_f32())
-        }
-    }
-    for n in 0..hop + 1 {
-        let triangle = 1.0 - n.to_f64() / hop.to_f64()
-        synth.reshape.push((triangle / window(n.to_f64() / size.to_f64())).to_f32())
-    }
-    for bin in 0..bins {
-        let place = grid_position((bin.to_f64() * rate / size.to_f64()).max(1.0).log2().to_f32())
-        let band = std.num.min(place.to_u64(), GRID - 2)
-        synth.bands.push(band.to_u32())
-        synth.mixes.push(place - band.to_f32())
-    }
-    synth
 }
+
+/// Lets go of the shared tables. UI thread.
+fn Synth.close(mut synth: Synth) { synth.tables.close() }
 
 /// `count` transformed frames of white noise, each a hop after the last.
 priv fn noise_frames(mut fft: dsp.Fft, count: u64, hop: u64) -> Bins {
@@ -179,6 +194,12 @@ priv fn lay(mut bins: [f32], at: u64, taps: simd<f32, 8>, value: f32) {
 
 /// Adds partials at the gains of the two channels. Steps must lie from 0 to 1/2.
 fn Synth.add(mut synth: Synth, partials: Partials, left: f32, right: f32) {
+    let held = std.mem.replace(mut synth.tables, kit.Lent.away())
+    held.with({ tables => synth.add_lobes(tables.lobes, partials, left, right) })
+    synth.tables = held
+}
+
+priv fn Synth.add_lobes(mut synth: Synth, lobes: [f32], partials: Partials, left: f32, right: f32) {
     let size = synth.size.to_f32()
     let start = 0
     while start < partials.count {
@@ -196,7 +217,7 @@ fn Synth.add(mut synth: Synth, partials: Partials, left: f32, right: f32) {
             let bin = partials.step[start + i] * size
             let whole = bin.to_u32()
             let row = std.num.min(((bin - whole.to_f32()) * LOBE_STEPS.to_f32()).to_u32().to_u64(), LOBE_STEPS - 1)
-            let taps = std.simd.f32x8.load_slice(synth.lobes, row * TAPS)
+            let taps = std.simd.f32x8.load_slice(lobes, row * TAPS)
             let first = whole.to_u64() + PAD + 1 - TAPS / 2
             lay(mut synth.left.re, first, taps, re[i] * left)
             lay(mut synth.left.im, first, taps, im[i] * left)
@@ -212,15 +233,19 @@ fn Synth.add(mut synth: Synth, partials: Partials, left: f32, right: f32) {
 fn Synth.add_noise(mut synth: Synth, channel: u64, frame: u64, levels: [f32; 73], gain: f32) {
     let shaped = levels
     for i in 0..GRID { shaped[i] = levels[i] * gain }
-    let bins = synth.mixes.len()
-    let from = (frame % synth.noise_count) * bins
-    let re = synth.noise.re[from..from + bins]
-    let im = synth.noise.im[from..from + bins]
-    if channel == 0 {
-        lay_noise(mut synth.left.re, mut synth.left.im, re, im, synth.bands, synth.mixes, shaped)
-    } else {
-        lay_noise(mut synth.right.re, mut synth.right.im, re, im, synth.bands, synth.mixes, shaped)
-    }
+    let held = std.mem.replace(mut synth.tables, kit.Lent.away())
+    held.with({ tables =>
+        let bins = tables.mixes.len()
+        let from = (frame % synth.noise_count) * bins
+        let re = tables.noise.re[from..from + bins]
+        let im = tables.noise.im[from..from + bins]
+        if channel == 0 {
+            lay_noise(mut synth.left.re, mut synth.left.im, re, im, tables.bands, tables.mixes, shaped)
+        } else {
+            lay_noise(mut synth.right.re, mut synth.right.im, re, im, tables.bands, tables.mixes, shaped)
+        }
+    })
+    synth.tables = held
 }
 
 priv fn lay_noise(
@@ -253,9 +278,11 @@ fn Synth.finish(mut synth: Synth, channel: u64, mut ready: [f32], mut overlap: [
     let hop = synth.hop()
     let early = synth.time[synth.size - hop..synth.size]
     let late = synth.time[0..hop]
-    let shape = synth.reshape[0..hop + 1]
-    for n in 0..hop { ready[n] = overlap[n] + early[n].to_f32() * shape[hop - n] }
-    for n in 0..hop { overlap[n] = late[n].to_f32() * shape[n] }
+    synth.tables.with({ tables =>
+        let shape = tables.reshape[0..hop + 1]
+        for n in 0..hop { ready[n] = overlap[n] + early[n].to_f32() * shape[hop - n] }
+        for n in 0..hop { overlap[n] = late[n].to_f32() * shape[n] }
+    })
 }
 
 /// The bins without their padding: what fell past either end comes back mirrored.

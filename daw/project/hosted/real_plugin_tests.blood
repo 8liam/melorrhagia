@@ -1,0 +1,178 @@
+/// Hosted CLAP, VST3 and Audio Unit plugins in projects, rendered through the WAV export the way the
+/// app does it.
+///
+/// Set `MELORRHAGIA_TEST_PLUGINS` to a folder with the clack examples (`clack-plugin-polysynth.clap`,
+/// `clack-plugin-gain.clap`) and the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`,
+/// `again.vst3`). A test whose files are not there passes without a check. The Audio Unit test uses
+/// Apple's built-in units and always runs on macOS.
+namespace project.hosted
+
+const PLUGINS_ENV: str = "MELORRHAGIA_TEST_PLUGINS"
+/// An effect gets its first parameter set to this share of its default, so one whose default leaves the
+/// signal alone still changes it.
+const PARAM_SCALE: f64 = 0.25
+/// The smallest RMS of a difference that counts as "the effect changed the signal".
+const MIN_DIFFERENCE: f32 = 0.005
+/// The smallest peak that counts as sound.
+const MIN_PEAK: f32 = 0.01
+
+/// Every plugin of the test folder and every Audio Unit, scanned in this process.
+fn catalog(mut modules: host.Modules, folder: Option<str>) -> hosting.PluginCatalog
+    needs { hosting.Native, std.sys.Fs, std.Unsafe } {
+    let entries: Vec<hosting.CatalogEntry> = []
+    if folder is .Some(root) {
+        for path in host.clap.find_plugins([root.clone()]) {
+            let scan = try host.clap.scan_file(mut modules, path)
+            entries.push(entry(.Clap, path, scan))
+        }
+        for path in host.vst3.find_plugins([root.clone()]) {
+            let scan = try host.vst3.scan_file(mut modules, path)
+            entries.push(entry(.Vst3, path, scan))
+        }
+    }
+    entries.push(hosting.CatalogEntry { format: .Au, path: "", modified: 0, result: .Ok(host.au.list_plugins()) })
+    hosting.PluginCatalog { entries }
+}
+
+fn entry(format: host.PluginFormat, path: str, scan: Result<Vec<host.PluginDescriptor>, host.ScanError>)
+    -> hosting.CatalogEntry {
+    let result: hosting.ScanResult = match scan {
+        .Ok(found) => .Ok(found.clone()),
+        .Err(error) => .Err(error.reason.clone()),
+    }
+    hosting.CatalogEntry { format, path: path.clone(), modified: 0, result }
+}
+
+/// The plugin of `format` whose name or id is `key`.
+fn named(catalog: hosting.PluginCatalog, format: host.PluginFormat, key: str) -> Option<host.PluginDescriptor> {
+    catalog.plugins().find { about => about.format == format && (about.format_id == key || about.name == key) }
+}
+
+/// A config for `about` with its first parameter moved off its default.
+fn moved_config(about: host.PluginDescriptor) -> plugin.ProcessorConfig
+    needs { project.processors.Plugins } fails { plugin.PluginError } {
+    let config = plugin.ProcessorConfig.new(about.processor_id().text)
+    let setup = plugin.ProcessSetup { sample_rate: RATE, max_block_frames: engine.MAX_BLOCK_FRAMES }
+    let made = project.processors.Plugins.create(config, setup)?
+    if !made.params.is_empty() {
+        let first = made.params[0]
+        let from = if first.default > first.min { first.default } else { first.max }
+        let _ = config.state.set_param(first.id, .Some(first.min + (from - first.min) * PARAM_SCALE))
+    }
+    project.processors.Plugins.close(made.controller)
+    project.processors.Plugins.discard(made.processor)
+    config
+}
+
+/// Checks that an instrument plays, by itself and in a helper, and that an effect changes the sound, on
+/// an insert and as a node of a chain. Says what it measured.
+fn check(session: Session, about: host.PluginDescriptor) needs {
+    Testing, project.processors.Plugins, engine.Guests, std.Log, std.sys.Fs, std.sys.Stdio,
+    std.tasks.Tasks, std.Unsafe,
+} fails { engine.export.ExportError, plugin.PluginError, plugin.ChainError } {
+    let options = engine.export.ExportOptions { sample_rate: RATE }
+    let played = plugin.ProcessorConfig.new(about.processor_id().text)
+    if about.kind == .Instrument {
+        for sandbox in [false, true] {
+            let (model, _) = bar_of(plugin.ProcessorConfig { sandbox: .Some(sandbox), ..played.clone() })
+            let samples = exported(session, model, options)?
+            std.sys.Stdio.eprintln("${about.name}: helper $sandbox, peak ${peak(samples)}, rms ${rms(samples)}")
+            assert peak(samples) > MIN_PEAK
+        }
+        return
+    }
+    let moved = moved_config(about)?
+    let (dry_model, _) = bar_of(plugin.ProcessorConfig.new(plugin.SYNTH_ID))
+    let dry = exported(session, dry_model, options)?
+    for (sandbox, chained) in [(false, false), (true, false), (false, true), (true, true)] {
+        let config = plugin.ProcessorConfig { sandbox: .Some(sandbox), ..moved.clone() }
+        let model = dry_model.clone()
+        if chained { let _ = add_chain(mut model, config)? } else { let _ = add_effect(mut model, config) }
+        let wet = exported(session, model, options)?
+        let shared = std.num.min(dry.len(), wet.len())
+        let difference = rms([dry[i] - wet[i] for i in 0..shared])
+        let place = if chained { "in a chain" } else { "on an insert" }
+        std.sys.Stdio.eprintln("${about.name}: helper $sandbox, $place, peak ${peak(wet)}, difference rms $difference")
+        assert peak(wet) > MIN_PEAK && difference > MIN_DIFFERENCE
+    }
+}
+
+/// Whether there is something to test: macOS has Audio Units, the other formats need the folder.
+fn has_plugins(format: host.PluginFormat) -> bool needs { std.sys.Env } {
+    format == .Au || std.sys.Env.var_non_empty(PLUGINS_ENV).is_some()
+}
+
+/// Scans the test folder and the Audio Units for a test, or serves as its helper. `.None` when there is no
+/// folder and `format` needs one.
+fn scanned_session(format: host.PluginFormat) -> Option<(hosting.PluginCatalog, Session)>
+    needs { Testing, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
+    let helper = helper_or_serve()
+    if !has_plugins(format) { return .None }
+    let folder = std.sys.Env.var_non_empty(PLUGINS_ENV)
+    let modules = host.Modules.new()
+    let found = catalog(mut modules, folder)
+    let known = hosting.plugins_of(found, .Some(hosting.Sandbox { helper, by_default: false }))
+    .Some((found, Session.new(known, move modules)?))
+}
+
+/// Checks the plugins of `format` named in `keys`.
+fn check_all(session: Session, found: hosting.PluginCatalog, format: host.PluginFormat, keys: [str]) needs {
+    Testing, project.processors.Plugins, engine.Guests, std.Log, std.sys.Fs, std.sys.Stdio,
+    std.tasks.Tasks, std.Unsafe,
+} fails { engine.export.ExportError, plugin.PluginError, plugin.ChainError } {
+    for key in keys {
+        let .Some(about) = named(found, format, key) else {
+            for about in found.plugins() { std.sys.Stdio.eprintln("${about.name}, ${about.format_id}") }
+            std.sys.Stdio.eprintln("$key is not among them")
+            assert false
+        }
+        check(session, about)?
+        assert session.open_halves() == (0, 0)
+    }
+}
+
+test "CLAP plugins render through an export" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null, std.sys.SystemStdio } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let scanned = scanned_session(.Clap)
+            assert scanned.is_some() == has_plugins(.Clap)
+            if scanned is .Some((found, session)) {
+                defer session.close()
+                provide { HostedPlugins(session), engine.hosted.HostedGuests } {
+                    check_all(session, found, .Clap, ["org.rust-audio.clack.polysynth", "org.rust-audio.clack.gain"])?
+                }
+            }
+        }
+    }
+}
+
+test "VST3 plugins render through an export" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null, std.sys.SystemStdio } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let scanned = scanned_session(.Vst3)
+            assert scanned.is_some() == has_plugins(.Vst3)
+            if scanned is .Some((found, session)) {
+                defer session.close()
+                provide { HostedPlugins(session), engine.hosted.HostedGuests } {
+                    check_all(session, found, .Vst3, ["Note Expression Synth", "ADelay", "AGain VST3"])?
+                }
+            }
+        }
+    }
+}
+
+test "Audio Units render through an export" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null, std.sys.SystemStdio } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let scanned = scanned_session(.Au)
+            assert scanned.is_some() == has_plugins(.Au)
+            if scanned is .Some((found, session)) {
+                defer session.close()
+                provide { HostedPlugins(session), engine.hosted.HostedGuests } {
+                    check_all(session, found, .Au, ["aumu:0x646c7320:appl", "aufx:dely:appl"])?
+                }
+            }
+        }
+    }
+}
