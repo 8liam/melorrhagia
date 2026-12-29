@@ -1,0 +1,201 @@
+/// Commands for clips of every kind: placing, moving, resizing, chopping and what they play.
+namespace control.apply
+
+/// The clip `id`, by value.
+fn clip_of(model: core.Project, id: core.ClipId) -> core.Clip fails { core.EditError } {
+    if model.clip(id) is .Some(clip) { clip.to_owned() } else { fail .ClipNotFound(id) }
+}
+
+fn place_patterns(mut model: core.Project, specs: [control.PatternClipSpec]) -> Built
+    fails { control.Invalid, core.EditError } {
+    let clips: Vec<core.Clip> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        check_track(model, spec.track)?
+        let .Some(pattern) = model.pattern(spec.pattern) else { fail .PatternNotFound(spec.pattern) }
+        let length = if spec.length is .Some(length) {
+            check_length(length) catch { error => fail error.at(control.CLIPS_FIELD, i) }
+        } else {
+            pattern.length_ticks(model.time_signature)
+        }
+        check_song_end(spec.start, length) catch { error => fail error.at(control.CLIPS_FIELD, i) }
+        clips.push(core.Clip {
+            id: model.allocate_clip_id(),
+            track: spec.track,
+            start: spec.start,
+            length,
+            source: .Pattern { pattern: spec.pattern, offset: core.Tick.ZERO },
+            muted: false,
+        })
+    }
+    let response: control.Response = .ClipsPlaced { clips: [clip.id for clip in clips] }
+    Built { edits: [.AddClips { clips }], response }
+}
+
+/// The audio clip channel for a sample: an existing one, rerouted if asked, or a new one.
+fn audio_channel(
+    mut model: core.Project,
+    path: str,
+    route: Option<core.MixerTrackIndex>,
+    mut edits: Vec<core.Edit>,
+) -> (core.ChannelId, core.SampleId) needs { std.sys.Fs } fails { control.ControlError, core.EditError } {
+    if route is .Some(track) { check_mixer_track(model, track)? }
+    let sample = sample_for(mut model, path, mut edits)?
+    for channel in model.channels {
+        if !(channel.kind is .AudioClip { sample: used } && used == sample) { continue }
+        if route is .Some(track) && track != channel.mixer_track {
+            edits.push(.SetChannel { id: channel.id, field: .MixerTrack(track) })
+        }
+        return (channel.id, sample)
+    }
+    let id = model.allocate_channel_id()
+    let channel = core.Channel.sampler(id, file_stem(path))
+    channel.kind = .AudioClip { sample }
+    channel.mixer_track = route ?? core.MixerTrackIndex.MASTER
+    edits.push(.AddChannel { channel, index: model.channels.len() })
+    (id, sample)
+}
+
+/// Fields of `place_audio_clip`.
+struct NewAudioClip {
+    track: core.PlaylistTrackId
+    sample: str
+    start: core.Tick
+    length: Option<core.Tick>
+    mixer_track: Option<core.MixerTrackIndex>
+}
+
+fn place_audio(mut model: core.Project, new: NewAudioClip, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    check_track(model, new.track)?
+    let length = if new.length is .Some(length) {
+        check_length(length)?
+    } else {
+        control.outside.check_sample_path(new.sample)?
+        audio_length(model, new.sample, files)?
+    }
+    check_song_end(new.start, length)?
+    let edits: Vec<core.Edit> = []
+    let (channel, sample) = audio_channel(mut model, new.sample, new.mixer_track, mut edits)?
+    let clip = core.Clip {
+        id: model.allocate_clip_id(),
+        track: new.track,
+        start: new.start,
+        length,
+        source: .Audio { channel, offset_frames: 0 },
+        muted: false,
+    }
+    edits.push(.AddClips { clips: [clip] })
+    Built { edits, response: .AudioClipPlaced { clip: clip.id, channel, sample, length } }
+}
+
+fn move_clips(model: core.Project, moves: [control.ClipMove]) -> Built fails { control.Invalid, core.EditError } {
+    let clips: Vec<core.Clip> = Vec.with_capacity(moves.len())
+    for i in 0..moves.len() {
+        let clip = clip_of(model, moves[i].clip)?
+        check_song_end(moves[i].start, clip.length) catch { error => fail error.at(control.MOVES_FIELD, i) }
+        clip.start = moves[i].start
+        if moves[i].track is .Some(track) {
+            check_track(model, track)?
+            clip.track = track
+        }
+        clips.push(clip)
+    }
+    Built.one(.ReplaceClips { clips })
+}
+
+fn resize_clips(model: core.Project, resizes: [control.ClipResize]) -> Built
+    fails { control.Invalid, core.EditError } {
+    let clips: Vec<core.Clip> = Vec.with_capacity(resizes.len())
+    for i in 0..resizes.len() {
+        let clip = clip_of(model, resizes[i].clip)?
+        clip.length = check_length(resizes[i].length) catch { error => fail error.at(control.RESIZES_FIELD, i) }
+        check_song_end(clip.start, clip.length) catch { error => fail error.at(control.RESIZES_FIELD, i) }
+        clips.push(clip)
+    }
+    Built.one(.ReplaceClips { clips })
+}
+
+fn delete_clips(model: core.Project, ids: [core.ClipId]) -> Built fails { core.EditError } {
+    for id in ids { if model.clip(id) is .None { fail .ClipNotFound(id) } }
+    Built.one(.RemoveClips { ids: ids.to_vec() })
+}
+
+fn make_clips_unique(mut model: core.Project, ids: [core.ClipId]) -> Built fails { core.EditError } {
+    let edits = core.make_unique(mut model, ids)?
+    let copies: Map<core.ClipId, core.Clip> = Map.new()
+    for edit in edits {
+        let .ReplaceClips { clips } = edit else { continue }
+        for clip in clips { let _ = copies.insert(clip.id, clip) }
+    }
+    let clips: Vec<control.ClipSummary> = []
+    for id in ids { if copies.lookup(id) is .Some(clip) { clips.push(control.ClipSummary.of(clip)) } }
+    Built { edits, response: .ClipsMadeUnique { clips } }
+}
+
+/// FL's clip menu Chop. An audio clip's pieces advance through the sample at the file's own sample
+/// rate, since `offset_frames` counts sample frames.
+fn chop_clips(mut model: core.Project, ids: [core.ClipId], grid: core.ChopGrid, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    let every = grid.ticks(model.time_signature)
+    let tempo = model.tempo
+    let replaced: Vec<core.Clip> = []
+    let added: Vec<core.Clip> = []
+    let summaries: Vec<control.ClipSummary> = []
+    for id in ids {
+        let clip = clip_of(model, id)?
+        let scale = 1.0
+        if clip.source is .Audio { channel, .. } && sample_rate_of(model, channel, files)? is .Some(rate) {
+            scale = core.frames_per_tick(rate, tempo)
+        }
+        let pieces = core.chop_clip(clip, every, scale, tempo)
+        for i in 0..pieces.len() {
+            let piece = pieces[i]
+            if i == 0 {
+                replaced.push(piece)
+            } else {
+                piece.id = model.allocate_clip_id()
+                added.push(piece)
+            }
+            summaries.push(control.ClipSummary.of(piece))
+        }
+    }
+    if added.is_empty() { fail .NothingToChop }
+    Built {
+        edits: [.ReplaceClips { clips: replaced }, .AddClips { clips: added }],
+        response: .ClipsChopped { clips: summaries },
+    }
+}
+
+fn set_clip_source(model: core.Project, id: core.ClipId, source: control.ClipSourceView) -> Built
+    fails { core.EditError } {
+    let clip = clip_of(model, id)?
+    clip.source = match source {
+        .Pattern { pattern, offset } => {
+            check_pattern(model, pattern)?
+            .Pattern { pattern, offset }
+        }
+        .Audio { channel, offset_frames } => {
+            let .Some(found) = model.channel(channel) else { fail .ChannelNotFound(channel) }
+            if !(found.kind is .AudioClip { .. }) { fail .ChannelNotFound(channel) }
+            // A new channel or offset keeps the clip's fades and stretch.
+            let audio = if clip.source is .Audio { audio, .. } { audio } else { core.AudioClipParams {} }
+            .Audio { channel, offset_frames, audio }
+        }
+        .Automation { automation, offset } => {
+            if model.automation(automation) is .None { fail .AutomationNotFound(automation) }
+            .Automation { automation, offset }
+        }
+    }
+    Built.one(.ReplaceClips { clips: [clip] })
+}
+
+fn mute_clips(model: core.Project, ids: [core.ClipId], muted: bool) -> Built fails { core.EditError } {
+    let clips: Vec<core.Clip> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let clip = clip_of(model, id)?
+        clip.muted = muted
+        clips.push(clip)
+    }
+    Built.one(.ReplaceClips { clips })
+}

@@ -1,0 +1,143 @@
+namespace control.apply
+
+/// Writes a pattern of two channels with a note each at 150 BPM.
+priv fn write_midi(path: str)
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError, project.ProjectError, std.sys.IoError } {
+    let model = core.Project.new_default()
+    let pattern = model.patterns[0].id
+    let lanes: Vec<(u64, u8)> = [(0, 60), (1, 36)]
+    for (index, key) in lanes {
+        let channel = model.channels[index].id
+        let note = control.NoteSpec { start: tick(96), length: tick(96), key }
+        let _ = run(mut model, .WriteNotes { pattern, channel, notes: [note] })?
+    }
+    model.tempo = core.Bpm { raw: 150.0 }
+    std.sys.Fs.make_dir_all("/midi")?
+    let _ = project.midi.save_midi(model, .Pattern(pattern), path)?
+}
+
+test "midi import adds channels or fills one piano roll" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path = "/midi/two.mid"
+        write_midi(path)?
+        let model = core.Project.new_default()
+        let before = model.channels.len()
+        let imported = run(mut model, .ImportMidi { path: path.clone() })?
+        let .MidiImported { channels, notes, tempo_bpm, .. } = imported else { assert false; return }
+        assert channels.len() == 2 && notes == 2
+        assert model.channels.len() == before + 2
+        assert (tempo_bpm - 150.0).abs() < 0.01 && (model.tempo.raw - 150.0).abs() < 0.01
+        let .Some(first) = model.channel(channels[0]) else { assert false; return }
+        assert first.kind is .Instrument { .. }
+
+        // Into one channel's piano roll, replacing what is there; the tempo stays.
+        let channel = model.channels[0].id
+        let pattern = model.patterns[0].id
+        model.tempo = core.Bpm { raw: 100.0 }
+        for _ in 0..2 {
+            let _ = run(mut model, .ImportMidi {
+                path: path.clone(),
+                channel: .Some(channel),
+                pattern: .Some(pattern),
+                replace: true,
+            })?
+        }
+        assert notes_in(model, pattern, channel).len() == 2
+        assert model.tempo.raw == 100.0
+
+        for bad in ["relative.mid", "/midi/missing.mid"] {
+            let _ = refusal(mut model, .ImportMidi { path: bad.clone() })
+        }
+        let gone: Option<core.ChannelId> = .Some(core.ChannelId { raw: 9_999 })
+        assert refusal(mut model, .ImportMidi { path: path.clone(), channel: gone }) is .NotFound { .. }
+    }
+}
+
+test "controller links are made replaced and removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let channel = model.channels[0].id
+        let _ = run(mut model, .LinkController { cc: 7, target: .Value(.ChannelVolume { channel }) })?
+        let _ = run(mut model, .LinkController { cc: 7, target: .Value(.Tempo) })?
+        let _ = run(mut model, .LinkController {
+            cc: 7,
+            midi_channel: .Some(1),
+            target: .Value(.ChannelPan { channel }),
+        })?
+        assert model.controller_links.len() == 2
+        assert model.controller_links[0].target == .Value(.Tempo)
+        assert model.controller_links[1].midi_channel == .Some(1)
+
+        let gone: control.AutomationTargetSpec = .ChannelVolume { channel: core.ChannelId { raw: 9_999 } }
+        let bad: Vec<control.Command> = [
+            .LinkController { cc: 128, target: .Value(.Tempo) },
+            .LinkController { cc: 1, midi_channel: .Some(16), target: .Value(.Tempo) },
+            .LinkController { cc: 1, target: .Value(gone) },
+            .UnlinkController { cc: 9 },
+        ]
+        for command in bad { let _ = refusal(mut model, command) }
+        let history = project.history.History.new()
+        let _ = apply_recorded(mut model, mut history, .UnlinkController { cc: 7 }, no_files())?
+        assert model.controller_links.len() == 1
+        assert history.undo(mut model)?.is_some()
+        assert model.controller_links.len() == 2
+        // Deleting the channel leaves its link. The query that lists links reports it as missing.
+        let _ = run(mut model, .DeleteChannel { channel })?
+        assert model.controller_links.len() == 2
+    }
+}
+
+test "controller links keep their settings and reach sends and transport" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let send: control.LinkTargetSpec = .Action(.MixerSend { track: strip(1), to: strip(2) })
+        let _ = run(mut model, .LinkController {
+            cc: 36,
+            midi_channel: .Some(9),
+            target: send,
+            source: .Note,
+            min: .Some(0.25),
+            max: .Some(0.75),
+            curve: .Log,
+            pickup: true,
+            feedback: true,
+        })?
+        let _ = run(mut model, .LinkController {
+            cc: 36,
+            midi_channel: .Some(9),
+            target: .Action(.TransportPlay),
+        })?
+        let _ = run(mut model, .LinkController {
+            cc: 0,
+            target: .Value(.Tempo),
+            source: .PitchBend,
+            curve: .Inverted,
+        })?
+        let links = model.controller_links.clone()
+        // A note and a control change on 36 are different controls.
+        assert links.len() == 3
+        assert links[0].source == .Note && links[0].min == 0.25 && links[0].max == 0.75
+        assert links[0].curve == .Log && links[0].pickup && links[0].feedback && !links[2].feedback
+        assert links[0].target == send.model()
+
+        let far: control.LinkTargetSpec = .Action(.MixerSend { track: strip(1), to: strip(99) })
+        let bad: Vec<control.Command> = [
+            .LinkController { cc: 1, target: .Value(.Tempo), source: .Note, encoder: .TwosComplement },
+            .LinkController { cc: 1, target: .Value(.Tempo), min: .Some(1.5) },
+            .LinkController { cc: 1, target: far },
+            .LinkController { cc: 1, target: .Action(.TransportStop), feedback: true },
+        ]
+        for command in bad { let _ = refusal(mut model, command) }
+        let _ = run(mut model, .UnlinkController { cc: 36, midi_channel: .Some(9), source: .Note })?
+        assert model.controller_links.len() == 2
+
+        // The wire form of a send target and a transport button.
+        let target = "{\"target\":\"transport_record\"}"
+        let button = "{\"op\":\"link_controller\",\"cc\":5,\"target\":$target,\"encoder\":\"binary_offset\"}"
+        let record: control.Command = serde.decode(std.bytes.of_str(button))?
+        assert record is .LinkController { target: .Action(.TransportRecord), encoder: .BinaryOffset, .. }
+        let knob = "{\"op\":\"link_controller\",\"cc\":5,\"target\":{\"target\":\"mixer_volume\",\"track\":0}}"
+        let volume: control.Command = serde.decode(std.bytes.of_str(knob))?
+        assert volume is .LinkController { target: .Value(.MixerVolume { .. }), .. }
+    }
+}

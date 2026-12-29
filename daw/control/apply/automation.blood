@@ -1,0 +1,160 @@
+/// Automation commands.
+namespace control.apply
+
+/// One checked point.
+fn point_from(spec: control.PointSpec) -> core.AutomationPoint fails { control.Invalid } {
+    core.AutomationPoint {
+        time: spec.time,
+        value: check_point_value(spec.value)?,
+        shape: if spec.curve is .Some(curve) { curve.model() } else { .Single },
+        tension: check_tension(spec.tension ?? 0.0)?,
+    }
+}
+
+/// Checks and sorts points. The last point must be after zero so a clip made from them has a length.
+priv fn points_from(specs: [control.PointSpec]) -> Vec<core.AutomationPoint> fails { control.Invalid } {
+    let points: Vec<core.AutomationPoint> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        points.push(point_from(specs[i]) catch { error => fail error.at(control.POINTS_FIELD, i) })
+    }
+    points.sort_by_key { point => point.time }
+    let last = end_of(points)
+    if points.len() < control.MIN_AUTOMATION_POINTS || last == core.Tick.ZERO { fail .TooFewPoints(points.len()) }
+    check_song_end(last, core.Tick.ZERO) catch {
+        error => fail error.at(control.POINTS_FIELD, specs.len() - 1)
+    }
+    points
+}
+
+/// The time of the last of sorted points.
+priv fn end_of(points: [core.AutomationPoint]) -> core.Tick {
+    if points.is_empty() { core.Tick.ZERO } else { points[points.len() - 1].time }
+}
+
+/// Points that hold `target`'s own value for a bar, or `.None` when it has none to read: a processor
+/// target without its parameter's descriptor.
+pub fn current_points(model: core.Project, target: core.AutomationTarget, param: Option<plugin.ParamDescriptor>)
+    -> Option<Vec<control.PointSpec>> {
+    let value = project.compile.automation_current(model, target, param)?
+    .Some([
+        control.PointSpec { time: core.Tick.ZERO, value },
+        control.PointSpec { time: core.ticks_per_bar(model.time_signature), value },
+    ])
+}
+
+priv fn lfo_setting(name: str, value: f64, min: f64, max: f64) -> f64 fails { control.Invalid } {
+    if value.is_finite() && value >= min && value <= max { return value }
+    fail .LfoSetting { name: name.clone(), value, min, max }
+}
+
+/// An LFO setting from 0 to 1.
+priv fn lfo_share(name: str, value: f32) -> f32 fails { control.Invalid } {
+    lfo_setting(name, value.to_f64(), 0.0, 1.0)?.to_f32()
+}
+
+/// Checks an LFO fill and draws it over `points`.
+priv fn with_lfo(points: [core.AutomationPoint], spec: control.LfoFillSpec) -> Vec<core.AutomationPoint>
+    fails { control.Invalid } {
+    check_tick_range(spec.start, spec.end)?
+    check_song_end(spec.end, core.Tick.ZERO)?
+    let beats = (spec.end.raw - spec.start.raw).to_f64() / core.PPQ.to_f64()
+    let slowest = beats / core.AUTOMATION_LFO_MAX_CYCLES
+    let lfo = core.LfoFill {
+        shape: spec.shape.model(),
+        rate: lfo_setting("rate", spec.rate, slowest, u32.MAX.to_f64())?,
+        amplitude: lfo_share("amplitude", spec.amplitude ?? 1.0)?,
+        center: lfo_share("center", spec.center ?? 0.5)?,
+        phase: lfo_setting("phase", spec.phase ?? 0.0, 0.0, 1.0)?,
+        tension: check_tension(spec.tension ?? 0.0)?,
+    }
+    core.fill_lfo(points, spec.start, spec.end, lfo)
+}
+
+/// Checks that what an envelope, controller or link moves is there.
+fn check_target(model: core.Project, target: core.AutomationTarget) fails { control.Invalid, core.EditError } {
+    match target {
+        .Channel { channel, .. } => check_channel(model, channel)?,
+        .MixerTrack { track, .. } => check_mixer_track(model, track)?,
+        .SendLevel { track, to } => {
+            check_mixer_track(model, track)?
+            check_mixer_track(model, to)?
+            let .Some(strip) = model.mixer_track(track) else { fail .MixerTrackOutOfRange(track) }
+            if strip.send(to) is .None { fail .NoSend { track: track.raw, to: to.raw } }
+        }
+        .EffectSlot { slot, .. } => check_effect(model, slot)?,
+        .Processor { owner, .. } => if model.processor(owner) is .None { fail .NoProcessor(owner) },
+        .Tempo => {}
+    }
+}
+
+/// Fields of `create_automation`.
+struct NewAutomation {
+    name: Option<str>
+    target: control.AutomationTargetSpec
+    points: Vec<control.PointSpec>
+    place: Option<control.ClipPlacement>
+    pattern: Option<core.PatternId>
+}
+
+fn create_automation(mut model: core.Project, new: NewAutomation) -> Built
+    fails { control.Invalid, core.EditError } {
+    let target = new.target.model()
+    check_target(model, target)?
+    let points = if new.points.is_empty() {
+        let .Some(held) = current_points(model, target, .None) else { fail .TooFewPoints(0) }
+        points_from(held)?
+    } else {
+        points_from(new.points)?
+    }
+    let length = end_of(points)
+    if new.place is .Some(place) {
+        check_track(model, place.track)?
+        check_song_end(place.start, length)?
+    }
+    if new.pattern is .Some(pattern) {
+        if new.place.is_some() { fail .PatternEnvelopeClip }
+        check_pattern(model, pattern)?
+    }
+    let id = model.allocate_automation_id()
+    let automation = core.Automation {
+        id,
+        name: if new.name is .Some(name) { name.clone() } else { control.DEFAULT_AUTOMATION_NAME },
+        color: core.DEFAULT_AUTOMATION_COLOR,
+        target,
+        points,
+        pattern: new.pattern,
+    }
+    let edits: Vec<core.Edit> = [.AddAutomation { automation, index: model.automation.len() }]
+    let clip: Option<core.ClipId> = .None
+    if new.place is .Some(place) {
+        let made = core.Clip {
+            id: model.allocate_clip_id(),
+            track: place.track,
+            start: place.start,
+            length,
+            source: .Automation { automation: id, offset: core.Tick.ZERO },
+            muted: false,
+        }
+        clip = .Some(made.id)
+        edits.push(.AddClips { clips: [made] })
+    }
+    Built { edits, response: .AutomationCreated { automation: id, clip } }
+}
+
+fn set_automation_points(
+    model: core.Project,
+    id: core.AutomationId,
+    specs: [control.PointSpec],
+    lfo: Option<control.LfoFillSpec>,
+) -> Built fails { control.Invalid, core.EditError } {
+    let .Some(automation) = model.automation(id) else { fail .AutomationNotFound(id) }
+    if specs.is_empty() && lfo.is_none() { fail .TooFewPoints(0) }
+    let points = if specs.is_empty() { automation.points.clone() } else { points_from(specs)? }
+    if lfo is .Some(fill) { points = with_lfo(points, fill)? }
+    Built.one(.SetAutomation { id, field: .Points(points) })
+}
+
+fn delete_automation(model: core.Project, id: core.AutomationId) -> Built fails { core.EditError } {
+    if model.automation(id) is .None { fail .AutomationNotFound(id) }
+    Built.one(.RemoveAutomation { id })
+}

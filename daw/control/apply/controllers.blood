@@ -1,0 +1,162 @@
+/// Internal controller commands: peak, envelope, keyboard, formula and X-Y.
+namespace control.apply
+
+/// `value` inside `range`, else the failure of the setting `name`.
+fn check_setting(name: str, value: f32, range: (f32, f32)) -> f32 fails { control.Invalid } {
+    if value >= range.0 && value <= range.1 { return value }
+    fail .PeakSetting { name: name.clone(), value, min: range.0, max: range.1 }
+}
+
+/// The controller `id`, by value.
+priv fn controller_of(model: core.Project, id: core.ControllerId) -> core.Controller fails { core.EditError } {
+    if model.controller(id) is .Some(found) { found.to_owned() } else { fail .ControllerNotFound(id) }
+}
+
+fn kind_name(tag: core.ControllerKindTag) -> str {
+    match tag {
+        .Peak => "peak",
+        .Envelope => "envelope",
+        .Keyboard => "keyboard",
+        .Formula => "formula",
+        .Xy => "xy",
+    }
+}
+
+/// A checked link of a controller of kind `tag`.
+priv fn link_from(model: core.Project, tag: core.ControllerKindTag, spec: control.ControllerLinkSpec)
+    -> core.TargetLink fails { control.Invalid, core.EditError } {
+    let target = spec.target.model()
+    check_target(model, target)?
+    if spec.output >= tag.outputs() { fail .ControllerOutput { output: spec.output, outputs: tag.outputs() } }
+    core.TargetLink {
+        output: spec.output,
+        target,
+        min: check_setting("min", spec.min ?? 0.0, core.LINK_VALUE_RANGE)?,
+        max: check_setting("max", spec.max ?? 1.0, core.LINK_VALUE_RANGE)?,
+        curve: check_setting("curve", spec.curve ?? 0.0, core.LINK_CURVE_RANGE)?,
+    }
+}
+
+priv fn kind_from(model: core.Project, spec: control.ControllerKindSpec) -> core.ControllerKind
+    fails { control.Invalid, core.EditError } {
+    match spec {
+        .Peak { source } => {
+            check_mixer_track(model, source)?
+            .Peak(core.PeakSettings.new(source))
+        }
+        .Envelope { channel } => {
+            check_channel(model, channel)?
+            .Envelope(core.EnvelopeSettings.new(channel))
+        }
+        .Keyboard { channel } => {
+            check_channel(model, channel)?
+            .Keyboard(core.KeyboardSettings.new(channel))
+        }
+        .Formula { expression } => {
+            let formula = core.FormulaSettings.default()
+            if expression is .Some(text) { formula.expression = checked_formula(text)? }
+            .Formula(formula)
+        }
+        .Xy => .Xy(core.XySettings.default()),
+    }
+}
+
+/// `text` when it is a formula that can be worked out.
+fn checked_formula(text: str) -> str fails { control.Invalid } {
+    let _ = core.parse_formula(text) catch { error => fail .Formula(error.clone()) }
+    text.clone()
+}
+
+/// Adds a controller of `spec`'s kind. No name, or a blank one, is the kind's own with a number.
+fn create_controller(
+    mut model: core.Project,
+    spec: control.ControllerKindSpec,
+    name: Option<str>,
+    targets: [control.ControllerLinkSpec],
+) -> Built fails { control.Invalid, core.EditError } {
+    let kind = kind_from(model, spec)?
+    let tag = kind.tag()
+    let linked: Vec<core.TargetLink> = []
+    for target in targets {
+        let link = link_from(model, tag, target)?
+        if !linked.any({ other => other.target == link.target }) { linked.push(link) }
+    }
+    check_count(linked.len(), core.MAX_PEAK_CONTROLLER_TARGETS)?
+    let shown = if name is .Some(given) { given.trim().clone() } else { "" }
+    if shown.is_empty() { shown = "${tag.default_name()} ${model.controllers.len() + 1}" }
+    let id = model.allocate_controller_id()
+    let controller = core.Controller.new(id, shown, kind)
+    controller.targets = linked
+    Built {
+        edits: [.AddController { controller, index: model.controllers.len() }],
+        response: if tag == .Peak {
+            .PeakControllerCreated { controller: id }
+        } else {
+            .ControllerCreated { controller: id }
+        },
+    }
+}
+
+/// Links that carry the whole range of a controller to each of `targets`.
+fn full_links(targets: [control.AutomationTargetSpec]) -> Vec<control.ControllerLinkSpec> {
+    [control.ControllerLinkSpec { target } for target in targets]
+}
+
+fn set_peak_controller(model: core.Project, id: core.ControllerId, setting: control.PeakControllerSetting) -> Built
+    fails { control.Invalid, core.EditError } {
+    if model.controller(id) is .None { fail .ControllerNotFound(id) }
+    let field: core.ControllerField = match setting {
+        .Name(name) => .Name(name.trim().clone()),
+        .Source(source) => {
+            check_mixer_track(model, source)?
+            .Source(source)
+        }
+        .Base(value) => .Base(check_setting("base", value, core.LINK_VALUE_RANGE)?),
+        .Volume(value) => .Volume(check_setting("volume", value, core.PEAK_VOLUME_RANGE)?),
+        .Tension(value) => .Tension(check_setting("tension", value, core.PEAK_TENSION_RANGE)?),
+        .AttackMs(value) => .AttackMs(check_setting("attack_ms", value, core.PEAK_TIME_RANGE_MS)?),
+        .ReleaseMs(value) => .ReleaseMs(check_setting("release_ms", value, core.PEAK_TIME_RANGE_MS)?),
+    }
+    Built.one(.SetController { id, field })
+}
+
+/// Links a controller to `target` over its whole range. A link that is there stays as it is.
+fn link_controller_fully(model: core.Project, id: core.ControllerId, target: control.AutomationTargetSpec) -> Built
+    fails { control.Invalid, core.EditError } {
+    let current = controller_of(model, id)?
+    let wanted = target.model()
+    if current.targets.any({ link => link.target == wanted }) {
+        check_target(model, wanted)?
+        return Built { edits: [] }
+    }
+    link_controller(model, id, control.ControllerLinkSpec { target })?
+}
+
+/// Links a controller to a target, or changes the link that is there.
+fn link_controller(model: core.Project, id: core.ControllerId, spec: control.ControllerLinkSpec) -> Built
+    fails { control.Invalid, core.EditError } {
+    let current = controller_of(model, id)?
+    let link = link_from(model, current.kind.tag(), spec)?
+    let targets = current.targets.clone()
+    if targets.find_index({ other => other.target == link.target }) is .Some(at) {
+        if targets[at] == link { return Built { edits: [] } }
+        targets[at] = link
+    } else {
+        targets.push(link)
+    }
+    Built.one(.SetController { id, field: .Targets(targets) })
+}
+
+fn unlink_controller(model: core.Project, id: core.ControllerId, target: control.AutomationTargetSpec) -> Built
+    fails { core.EditError } {
+    let current = controller_of(model, id)?
+    let gone = target.model()
+    let targets = [link for link in current.targets if link.target != gone]
+    if targets.len() == current.targets.len() { return Built { edits: [] } }
+    Built.one(.SetController { id, field: .Targets(targets) })
+}
+
+fn delete_controller(model: core.Project, id: core.ControllerId) -> Built fails { core.EditError } {
+    if model.controller(id) is .None { fail .ControllerNotFound(id) }
+    Built.one(.RemoveController { id })
+}

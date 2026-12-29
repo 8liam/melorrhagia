@@ -1,0 +1,176 @@
+namespace control.apply
+
+test "steps toggle root key notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = model.patterns[0].id
+        let channel = model.channels[0].id
+        let steps = [true, false, false, false, true, false, false, false]
+        let first = run(mut model, .SetSteps { pattern, channel, steps: steps.to_vec() })?
+        let .StepsSet { added, removed } = first else { assert false; return }
+        assert added.len() == 2 && removed == 0
+        let again = run(mut model, .SetSteps {
+            pattern,
+            channel,
+            steps: [true, false, false, false, false],
+            velocity: .Some(1.0),
+        })?
+        assert again == .StepsSet { added: [], removed: 1 }
+        let notes = notes_in(model, pattern, channel)
+        assert notes.len() == 1
+        assert notes[0].length == core.ticks_per_step()
+    }
+}
+
+priv fn note(start: u64, key: u8) -> control.NoteSpec { control.NoteSpec { start: tick(start), length: tick(48), key } }
+
+test "write notes replace lane and clear range" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = model.patterns[0].id
+        let channel = model.channels[1].id
+        let _ = run(mut model, .WriteNotes { pattern, channel, notes: [note(0, 60), note(96, 64)] })?
+        let replaced = run(mut model, .WriteNotes {
+            pattern,
+            channel,
+            notes: [note(0, 67), note(192, 69), note(384, 71)],
+            mode: .ReplaceLane,
+        })?
+        let .NotesWritten { notes, removed } = replaced else { assert false; return }
+        assert notes.len() == 3 && removed == 2
+        let selection: control.NoteSelection = .Range { start: tick(100), end: tick(400) }
+        assert run(mut model, .ClearNotes { pattern, channel, selection })? == .NotesCleared { removed: 2 }
+        assert [left.key for left in notes_in(model, pattern, channel)] == [67]
+    }
+}
+
+priv fn loud(velocity: f32) -> control.NoteSpec {
+    control.NoteSpec { start: tick(0), length: tick(24), key: 60, velocity: .Some(velocity) }
+}
+
+test "a bad list entry names its index and value" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = model.patterns[0].id
+        let channel = model.channels[0].id
+        let error = refusal(mut model, .WriteNotes { pattern, channel, notes: [loud(0.5), loud(1.5)] })
+        assert "$error" == "notes[1]: velocity 1.5 is outside 0..=1"
+    }
+}
+
+test "write notes sets expression" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = model.patterns[0].id
+        let channel = model.channels[1].id
+        let slide = control.NoteSpec {
+            start: tick(0),
+            length: tick(48),
+            key: 60,
+            release: .Some(0.2),
+            mod_x: .Some(0.3),
+            mod_y: .Some(0.7),
+            glide: .Some(.Slide),
+            color: .Some(5),
+            bend: [(0, 0.0), (48, -2.5)],
+            timbre: [(12, 0.75)],
+        }
+        let _ = run(mut model, .WriteNotes { pattern, channel, notes: [slide, note(96, 60)] })?
+        let notes = notes_in(model, pattern, channel)
+        let expr = notes[0].expr.clone()
+        assert expr.release == 0.2 && expr.mod_x == 0.3 && expr.mod_y == 0.7
+        assert expr.glide == .Slide && expr.color.raw == 5
+        let .Some(boxed) = expr.curves else { assert false; return }
+        let curves = boxed.get()
+        assert curves.bend.len() == 2 && curves.timbre.len() == 1 && curves.pressure.is_empty()
+        assert notes[1].expr.is_default()
+    }
+}
+
+test "write notes rejects bad expression" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let pattern = model.patterns[0].id
+        let channel = model.channels[1].id
+        let base = control.NoteSpec { start: tick(0), length: tick(24), key: 60 }
+        let bad = [base.clone() for _ in 0..6]
+        bad[0].release = .Some(1.5)
+        bad[1].mod_x = .Some(-0.1)
+        bad[2].mod_y = .Some(std.f32.NAN)
+        bad[3].bend = [(0, 97.0)]
+        bad[4].timbre = [(24, 0.1), (24, 0.2)]
+        bad[5].color = .Some(core.NOTE_COLOR_GROUPS)
+        for spec in bad {
+            let refused = refusal(mut model, .WriteNotes { pattern, channel, notes: [spec.clone()] })
+            assert refused.on_wire().code == .InvalidArgument
+        }
+    }
+}
+
+/// Start, length and key of each note, sorted.
+priv fn shape_of(model: core.Project, pattern: core.PatternId, channel: core.ChannelId) -> Vec<(u64, u64, u8)> {
+    let shape = [(found.start.raw, found.length.raw, found.key) for found in notes_in(model, pattern, channel)]
+    shape.sort()
+    shape
+}
+
+test "transform notes runs tools on filtered notes as one undo step" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let history = project.history.History.new()
+        let pattern = model.patterns[0].id
+        let channel = model.channels[1].id
+        let starts: Vec<(u64, u8)> = [(0, 60), (30, 64), (50, 72), (96, 48)]
+        let notes = [control.NoteSpec { start: tick(start), length: tick(96), key } for (start, key) in starts]
+        let _ = run(mut model, .WriteNotes { pattern, channel, notes })?
+        let before = shape_of(model, pattern, channel)
+        // Quantize only the notes from key 62 up.
+        let quantize: control.Command = .TransformNotes {
+            pattern,
+            channel,
+            filter: control.NoteFilterSpec { keys: .Some([62, 127]) },
+            tool: .Quantize { grid: tick(24) },
+        }
+        let applied = apply_recorded(mut model, mut history, quantize, no_files())?
+        assert applied == .NotesTransformed { changed: 2, added: [], removed: 0 }
+        assert shape_of(model, pattern, channel) == [(0, 96, 60), (24, 96, 64), (48, 96, 72), (96, 96, 48)]
+        assert history.undo(mut model)?.is_some()
+        assert shape_of(model, pattern, channel) == before
+
+        // Chop the first note into 3-3-2 steps.
+        let chopped = run(mut model, .TransformNotes {
+            pattern,
+            channel,
+            selection: .Range { start: tick(0), end: tick(1) },
+            tool: .Chop { lengths: [tick(36), tick(36), tick(24)] },
+        })?
+        let .NotesTransformed { changed, added, .. } = chopped else { assert false; return }
+        assert changed == 1 && added.len() == 2
+        let shape = shape_of(model, pattern, channel)
+        assert shape[0] == (0, 36, 60) && shape[1] == (30, 96, 64) && shape[2] == (36, 36, 60)
+
+        // Settings out of range are refused before anything changes.
+        let error = refusal(mut model, .TransformNotes {
+            pattern,
+            channel,
+            tool: .Arpeggiate { step: tick(24), octaves: 9 },
+        })
+        assert "$error".contains("octaves 9")
+    }
+}
+
+test "patterns insert at an index and move" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let first = model.patterns[0].id
+        let made = run(mut model, .CreatePattern { index: .Some(0) })?
+        let .PatternCreated { pattern: inserted } = made else { assert false; return }
+        assert [pattern.id for pattern in model.patterns] == [inserted, first]
+        // Numbered after the last pattern, not by position.
+        assert model.patterns[0].name == "Pattern 2"
+        let _ = run(mut model, .MovePattern { pattern: inserted, to: 1 })?
+        assert [pattern.id for pattern in model.patterns] == [first, inserted]
+        let past_end = refusal(mut model, .MovePattern { pattern: inserted, to: 2 })
+        assert past_end is .Edit(.IndexOutOfRange(2))
+    }
+}
