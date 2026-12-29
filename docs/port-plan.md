@@ -19,6 +19,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B2 and B3 |
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
+| `builtin/weave` | `daw/plugin/weave`, and `chain.blood` in `daw/plugin/builtins` | Done for chains of built-in processors. A chain cannot run a hosted plugin yet: that belongs to C2 |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
@@ -80,6 +81,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | B4 | `port/reverbs` |
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
+| B8, B5 | `port/synths-b` |
 
 ## Order
 

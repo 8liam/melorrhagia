@@ -8,9 +8,11 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
+use crate::chains;
 use crate::legacy;
 use serde::Serialize;
 use studio_plugin::builtin::kit_goldens::PIECES;
+use studio_plugin::chain::Chain;
 use studio_plugin::{
     Event, EventKind, ExpressionKind, NoteEvent, NoteExpressionEvent, NoteGlide, ParamDescriptor,
     ParamId, ParamKind, ProcessBlock, ProcessSetup, Processor, ProcessorConfig, ProcessorId,
@@ -47,6 +49,9 @@ struct Case {
     /// Whether it gets `input.f32` with its channels swapped as sidechain.
     has_sidechain: bool,
     params: Vec<Setting>,
+    /// What a chain processor plays, unless it is what a new one starts with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain: Option<Chain>,
     events: Vec<Timed>,
 }
 
@@ -57,14 +62,14 @@ struct Setting {
 }
 
 #[derive(Serialize)]
-struct Timed {
-    at: usize,
-    play: Play,
+pub struct Timed {
+    pub at: usize,
+    pub play: Play,
 }
 
 #[derive(Serialize, Clone, Copy)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Play {
+pub enum Play {
     On {
         key: u8,
         velocity: f32,
@@ -158,7 +163,11 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
         if listens {
             cases.extend(keyed(&params));
         }
-        for (name, settings, moves) in cases {
+        let chain = chains::wired(info.id.as_str())?;
+        let cases = cases.into_iter().map(|case| (case, None));
+        let cases =
+            cases.chain(chain.map(|chain| ((WIRED, Vec::new(), chains::moves()), Some(chain))));
+        for ((name, settings, moves), chain) in cases {
             let case = Case {
                 processor: info.id.as_str().to_owned(),
                 sample_rate: SAMPLE_RATE,
@@ -168,6 +177,7 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
                 has_input: info.kind == ProcessorKind::Effect,
                 has_sidechain: name.starts_with(KEYED),
                 params: settings,
+                chain,
                 events: merged(performance(), moves),
             };
             let output = render(&registry, &case, &input)?;
@@ -203,11 +213,17 @@ pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
         }
         let (name, case) = id.split_once('@').unwrap_or((id, DEFAULT_CASE));
         let (params, _) = facts_of(&registry, &ProcessorId::new(name))?;
-        let (_, settings, _) = variations(&params)
-            .into_iter()
-            .find(|(each, ..)| *each == case)
-            .ok_or("no such case")?;
-        let config = config_of(name, &settings);
+        let config = if case == WIRED {
+            let mut config = config_of(name, &[]);
+            config.state.chain = chains::wired(name)?.map(Box::new);
+            config
+        } else {
+            let (_, settings, _) = variations(&params)
+                .into_iter()
+                .find(|(each, ..)| *each == case)
+                .ok_or("no such case")?;
+            config_of(name, &settings)
+        };
         let mut processor = registry.instantiate(&config, &setup(128))?.processor;
         let events: Vec<Event> = chord().iter().map(|timed| event(timed, 0)).collect();
         print_fastest(id, || {
@@ -265,6 +281,9 @@ fn saved_projects(id: &str) -> Vec<Variation> {
 const KEYED: &str = "keyed";
 /// What the choices call the sidechain.
 const SIDECHAIN_LABELS: [&str; 2] = ["External", "Sidechain"];
+
+/// The case that plays a chain with several nodes, on a track with a sidechain signal.
+const WIRED: &str = "keyed-wired";
 
 /// The defaults with a sidechain signal, first as they are and then with every choice that picks
 /// where the detector listens set to the sidechain.
@@ -420,7 +439,10 @@ fn config_of(processor: &str, settings: &[Setting]) -> ProcessorConfig {
 }
 
 fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<dyn Error>> {
-    let config = config_of(&case.processor, &case.params);
+    let mut config = config_of(&case.processor, &case.params);
+    if let Some(chain) = &case.chain {
+        config.state.chain = Some(Box::new(chain.clone()));
+    }
     let mut instance = registry.instantiate(&config, &setup(case.block_frames))?;
     let silence = [vec![0.0; case.frames], vec![0.0; case.frames]];
     let input = if case.has_input { input } else { &silence };

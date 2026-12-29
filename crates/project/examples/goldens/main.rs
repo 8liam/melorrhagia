@@ -8,6 +8,7 @@
 
 mod analysis;
 mod audio;
+mod chains;
 mod compose;
 mod edits;
 mod engine;
