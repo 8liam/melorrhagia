@@ -1,0 +1,406 @@
+/// Tideline's own editor: a graph with the spectra before and after the EQ, the resting and the live
+/// response and a node to drag for each band, then a chip for each band with its live gain. The controls
+/// of the selected band under them come from the layout.
+namespace param_editor
+
+const TIDE_BANDS: u64 = 8
+const TIDE_HEIGHT: f32 = 270.0
+const TIDE_CORNER: f32 = 3.0
+/// Frequencies with a grid line, and their names if they have one.
+const FREQ_LINES: [(f64, str); 10] = [
+    (50.0, ""), (100.0, "100"), (200.0, ""), (500.0, ""), (1_000.0, "1k"), (2_000.0, ""), (5_000.0, ""),
+    (10_000.0, "10k"), (15_000.0, ""), (30.0, ""),
+]
+const GAIN_LINES: [(f64, str); 5] = [(18.0, "+18"), (9.0, "+9"), (0.0, "0"), (-9.0, "-9"), (-18.0, "-18")]
+const TIDE_LABEL_INSET: f32 = 3.0
+const TIDE_LABEL_HEIGHT: f32 = 14.0
+const TIDE_LABEL_WIDTH: f32 = 40.0
+/// Strength of the spectrum before the EQ, and of the one after it.
+const BEFORE_ALPHA: f32 = 0.16
+const AFTER_ALPHA: f32 = 0.55
+/// Strength of the curve of the selected band alone, and of the resting curve while the dynamics hold
+/// the live one elsewhere.
+const BAND_ALPHA: f32 = 0.2
+const RESTING_ALPHA: f32 = 0.45
+const OFF_ALPHA: f32 = 0.3
+/// Strength of the bar that shows how far a band may move.
+const RANGE_ALPHA: f32 = 0.35
+const NODE_SIZE: f32 = 18.0
+const RANGE_WIDTH: f32 = 4.0
+const MARKER_HEIGHT: f32 = 3.0
+const MARKER_WIDTH: f32 = 14.0
+/// How far from the middle of a node a press still takes it.
+const GRAB_RADIUS: f32 = 13.0
+/// Octaves of Q that a drag over the whole height covers, for shapes without a gain.
+const DRAG_Q_OCTAVES: f64 = 8.0
+/// Octaves of Q for one step of the wheel.
+const SCROLL_Q_OCTAVES: f64 = 0.125
+const TIDE_CHIP_GAP: f32 = 4.0
+const TIDE_CHIP_PAD: f32 = 6.0
+const TIDE_CHIP_LINE: f32 = 19.4
+const TIDE_CHIP_HEIGHT: f32 = 62.8
+const GAUGE_HEIGHT: f32 = 4.0
+/// Gain at either end of a gauge, in dB.
+const GAUGE_SPAN_DB: f32 = 24.0
+/// A smaller change of the gain is not shown, in dB.
+const MOVING_DB: f32 = 0.05
+const NO_MOVE: str = "--"
+const GRAPH_EDIT: str = "Move EQ band"
+const GRAPH_HINT: str = "Drag: frequency and gain. Scroll: Q. Double-click: reset gain. Right-click: on or off."
+/// Color of the first band, and how far around the wheel the others go.
+const FIRST_HUE: f32 = 0.42
+const HUE_SPAN: f32 = 0.62
+const BAND_STRENGTH: f32 = 0.62
+
+/// What the page remembers.
+struct Tide {
+    /// The band whose controls show.
+    selected: u64 = 0
+    drag: Option<TideDrag> = .None
+}
+
+/// A node under drag. The project gets its values when it is let go.
+@derive(Copy)
+struct TideDrag { band: u64, from: [f32; 2], start: plugin.tideline.BandView, moved: bool = false }
+
+/// The page under the graph: the controls of the selected band and the global ones.
+fn ParamEditor.band_page(e: ParamEditor) -> layout.Tab {
+    let tabs = e.own.layout.tabs
+    let page = tabs[std.num.min(e.tide.selected + 1, tabs.len() - 1)].clone()
+    page.sections.push(tabs[0].sections[1].clone())
+    page
+}
+
+fn ParamEditor.tide_bands(e: ParamEditor) -> Vec<plugin.tideline.BandView> { plugin.tideline.bands(e.own.current()) }
+
+/// Each band has a blood of its own. Neighbours take hues far apart.
+fn band_ink(band: u64, theme: bloodkit.Theme) -> bloodkit.Ink {
+    let hue = FIRST_HUE + HUE_SPAN * band.to_f32() / (TIDE_BANDS - 1).to_f32()
+    theme.project_color(bloodkit.Hsl { h: hue - hue.floor(), s: BAND_STRENGTH, l: BAND_STRENGTH }.ink().hex())
+}
+
+/// The middle of a node, from 0 to 1 with the bottom at 0.
+priv fn node_of(band: plugin.tideline.BandView) -> [f32; 2] {
+    [plugin.tideline.freq_to_x(band.freq).to_f32(), plugin.tideline.gain_to_y(band.gain).to_f32()]
+}
+
+/// The band whose node is under `at`. The selected one wins where nodes overlap.
+priv fn grabbed(bands: [plugin.tideline.BandView], selected: u64, at: [f32; 2], room: ui.Size) -> Option<u64> {
+    let away: fn(plugin.tideline.BandView, [f32; 2], ui.Size) -> f32 = { band, to, size =>
+        let node = node_of(band)
+        std.f32.hypot(to[0] - size.w * node[0], to[1] - size.h * (1.0 - node[1]))
+    }
+    if away(bands[selected], at, room) <= GRAB_RADIUS { return .Some(selected) }
+    let best: Option<u64> = .None
+    let least = GRAB_RADIUS
+    for i in 0..bands.len() {
+        let distance = away(bands[i], at, room)
+        if distance < least {
+            least = distance
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn scaled_q(q: f64, octaves: f64) -> f64 { q * std.f64.pow(2.0, octaves) }
+
+/// The words of a change of the gain.
+fn move_text(gain_db: f32) -> str {
+    if gain_db.abs() < MOVING_DB { NO_MOVE.clone() } else { "${signed(gain_db, 1)} dB" }
+}
+
+priv fn ParamEditor.band_gain(e: ParamEditor, band: u64) -> f32 {
+    if band < e.live.band_gains.len() { e.live.band_gains[band] } else { 0.0 }
+}
+
+fn ParamEditor.tide_view(e: ParamEditor, mut v: ui.View<Msg>, touch: bloodkit.Touch, theme: bloodkit.Theme) {
+    let width = page_width(e.own.layout)
+    let bands = e.tide_bands()
+    let id = canvas(TIDE_GRAPH)
+    let paper = v.style(ui.Style { bg: .Some(theme.background.color()), radius: TIDE_CORNER })
+    let rev = bloodkit.Rev {}.int(e.tide.selected).int(e.live.count)
+    for value in e.own.shown { rev = rev.num(value.to_f32()) }
+    let count = rev.count()
+    v.stack("graph", ui.Box { style: paper, w: pt(width), h: pt(TIDE_HEIGHT) }) { mut v =>
+        v.painted_sized("curves", .Fill, .Fill, id, count)
+        for i in 0..bands.len() {
+            let node = node_of(bands[i])
+            let at = ui.Rect.new(
+                width * node[0] - NODE_SIZE * 0.5, TIDE_HEIGHT * (1.0 - node[1]) - NODE_SIZE * 0.5, NODE_SIZE, NODE_SIZE,
+            )
+            e.node_view(mut v, i, bands[i], at, theme)
+        }
+    }
+    bloodkit.listen(mut v, bloodkit.Control { id, sense: .Surface, cursor: .Default, tab: false, menu: true }, touch, sent)
+    v.describe_image("Response")
+    let chip = (width - TIDE_CHIP_GAP * (TIDE_BANDS - 1).to_f32()) / TIDE_BANDS.to_f32()
+    v.row("chips", ui.Box { w: .Fill, h: pt(TIDE_CHIP_HEIGHT), gap: TIDE_CHIP_GAP }) { mut v =>
+        for i in 0..bands.len() { e.band_view(mut v, i, bands[i], chip, touch, theme) }
+    }
+}
+
+/// The numbered buoy of a band. One with dynamics floats: it is round.
+priv fn ParamEditor.node_view(
+    e: ParamEditor, mut v: ui.View<Msg>, index: u64, band: plugin.tideline.BandView, at: ui.Rect, theme: bloodkit.Theme,
+) {
+    let picked = index == e.tide.selected
+    let ink = band_ink(index, theme)
+    let alpha: f32 = if band.on { 1.0 } else { OFF_ALPHA }
+    let style = v.style(ui.Style {
+        bg: .Some((if picked { ink } else { theme.panel }).fade(alpha).color()),
+        border: .Some((if picked { theme.text } else { ink }).fade(alpha).color()), border_w: 1.0,
+        radius: if band.dynamics != .Off { NODE_SIZE * 0.5 } else { TIDE_CORNER },
+    })
+    lay_at(mut v, "node", index, at) { mut v =>
+        v.stack("face", ui.Box { style, w: .Fill, h: .Fill }) { mut v =>
+            let rev = bloodkit.Rev {}.flag(picked).flag(band.on)
+            v.painted_sized("number", .Fill, .Fill, canvas(TIDE_NODE, index), rev.count())
+        }
+    }
+}
+
+/// A chip: the switch, number and frequency of a band over its live gain.
+priv fn ParamEditor.band_view(
+    e: ParamEditor, mut v: ui.View<Msg>, index: u64, band: plugin.tideline.BandView, width: f32, touch: bloodkit.Touch,
+    theme: bloodkit.Theme,
+) {
+    let id = canvas(TIDE_CHIP, index)
+    let led = canvas(TIDE_LED, index)
+    let picked = index == e.tide.selected
+    let edge = if picked { band_ink(index, theme) } else { theme.border }
+    let style = v.style(ui.Style {
+        bg: .Some(theme.panel.color()), border: .Some(edge.color()), border_w: 1.0, radius: TIDE_CORNER,
+    })
+    let words = e.band_words(index)
+    let rev = bloodkit.Rev {}.state(touch.state(id)).text(words).flag(band.on).num(e.band_gain(index)).count()
+    v.stack_at("chip", index, ui.Box { style, w: pt(width), h: .Fill }) { mut v =>
+        v.painted_sized("face", .Fill, .Fill, id, rev)
+        let at = ui.Rect.new(TIDE_CHIP_PAD, TIDE_CHIP_PAD + (TIDE_CHIP_LINE - LED_SIZE) * 0.5, LED_SIZE, LED_SIZE)
+        lay_at(mut v, "led", index, at) { mut v => switch_view(mut v, led, "Band ${index + 1} on", band.on, touch) }
+    }
+    bloodkit.listen(mut v, bloodkit.Control { id, sense: .Press }, touch, sent)
+    v.describe(if picked { ui.CHECKED } else { 0 }, words)
+    v.describe_label("Band ${index + 1}")
+}
+
+/// The frequency of a band in words.
+priv fn ParamEditor.band_words(e: ParamEditor, band: u64) -> str {
+    let at = e.own.place(plugin.tideline.param_id(band, .Frequency)) ?? return ""
+    e.own.texts[at].clone()
+}
+
+fn ParamEditor.paint_tide(
+    e: ParamEditor, mut b: bloodkit.Brush, spot: ui.CanvasSpot, touch: bloodkit.Touch, theme: bloodkit.Theme,
+) {
+    let area = bloodkit.whole(spot)
+    let seed = bloodkit.Seed.canvas(spot.id)
+    let index = spot.id.index.to_u64()
+    let bands = e.tide_bands()
+    if index >= bands.len() { return }
+    match spot.id.family {
+        TIDE_NODE => {
+            let ink = if index == e.tide.selected { theme.background } else { band_ink(index, theme) }
+            let alpha: f32 = if bands[index].on { 1.0 } else { OFF_ALPHA }
+            b.words("${index + 1}", 0.0, 0.0, area.w, area.h, small(.Center), ink.fade(alpha))
+        }
+        TIDE_LED => paint_led(mut b, area, bands[index].on, touch.state(spot.id), theme, seed),
+        TIDE_CHIP => e.paint_band(mut b, area, index, bands[index].on, touch.state(spot.id), theme, seed),
+        _ => e.paint_response(mut b, area, bands, theme.for_pictures(), seed),
+    }
+}
+
+priv fn ParamEditor.paint_band(
+    e: ParamEditor, mut b: bloodkit.Brush, area: ui.Rect, index: u64, on: bool, now: bloodkit.State,
+    theme: bloodkit.Theme, seed: bloodkit.Seed,
+) {
+    let ink = band_ink(index, theme)
+    let room = area.w - TIDE_CHIP_PAD * 2.0
+    let after = TIDE_CHIP_PAD + LED_SIZE + TIDE_CHIP_GAP
+    b.words("${index + 1}", after, TIDE_CHIP_PAD, room, TIDE_CHIP_LINE, small(.Left), ink)
+    b.words(
+        e.band_words(index), after, TIDE_CHIP_PAD, area.w - TIDE_CHIP_PAD - after, TIDE_CHIP_LINE, small(.Right),
+        if on { theme.text } else { theme.text_muted },
+    )
+    // A bar from the middle: left while the band cuts, right while it boosts.
+    let gain = e.band_gain(index)
+    let top = TIDE_CHIP_PAD + TIDE_CHIP_LINE + TIDE_CHIP_GAP
+    b.fill(TIDE_CHIP_PAD, top, room, GAUGE_HEIGHT, theme.step_off)
+    let length = room * 0.5 * (gain / GAUGE_SPAN_DB).clamp(-1.0, 1.0)
+    b.fill(TIDE_CHIP_PAD + room * 0.5 + length.min(0.0), top, length.abs(), GAUGE_HEIGHT, ink)
+    let below = top + GAUGE_HEIGHT + TIDE_CHIP_GAP
+    b.words(move_text(gain), TIDE_CHIP_PAD, below, room, TIDE_CHIP_LINE, small(.Left), theme.text_muted)
+    b.focus_line(area, theme, now, seed)
+}
+
+/// Fills between a curve and the height `base`.
+priv fn paint_between(mut b: bloodkit.Brush, area: ui.Rect, points: [[f32; 2]], base: f32, ink: bloodkit.Ink) {
+    let floor = area.h * (1.0 - base)
+    for i in 1..std.num.max<u64>(points.len(), 1) {
+        let (x0, y0) = (area.w * points[i - 1][0], area.h * (1.0 - points[i - 1][1].clamp(0.0, 1.0)))
+        let (x1, y1) = (area.w * points[i][0], area.h * (1.0 - points[i][1].clamp(0.0, 1.0)))
+        b.slab(x0, y0.min(floor), y0.max(floor), x1, y1.min(floor), y1.max(floor), ink)
+    }
+}
+
+priv fn paint_line(mut b: bloodkit.Brush, area: ui.Rect, points: [[f32; 2]], ink: bloodkit.Ink, seed: bloodkit.Seed) {
+    b.line.clear()
+    for at in points { b.line.push([area.w * at[0], area.h * (1.0 - at[1].clamp(0.0, 1.0))]) }
+    b.trace(LINE_WIDTH, ink, seed)
+}
+
+priv fn ParamEditor.paint_response(
+    e: ParamEditor, mut b: bloodkit.Brush, area: ui.Rect, bands: [plugin.tideline.BandView], theme: bloodkit.Theme,
+    seed: bloodkit.Seed,
+) {
+    for (freq, name) in FREQ_LINES {
+        let x = area.w * plugin.tideline.freq_to_x(freq).to_f32()
+        b.fill(x, 0.0, 1.0, area.h, theme.grid_step)
+        let top = area.h - TIDE_LABEL_HEIGHT - TIDE_LABEL_INSET
+        b.words(name, x + TIDE_LABEL_INSET, top, TIDE_LABEL_WIDTH, TIDE_LABEL_HEIGHT, small(.Left), theme.text_muted)
+    }
+    for (gain, name) in GAIN_LINES {
+        let y = area.h * (1.0 - plugin.tideline.gain_to_y(gain).to_f32())
+        b.fill(0.0, y, area.w, 1.0, if gain == 0.0 { theme.grid_bar } else { theme.grid_step })
+        let top = y - TIDE_LABEL_HEIGHT
+        b.words(name, TIDE_LABEL_INSET, top, TIDE_LABEL_WIDTH, TIDE_LABEL_HEIGHT, small(.Left), theme.text_muted)
+    }
+    let gains = e.live.band_gains.view_of()
+    let rate = e.live.rate
+    paint_between(mut b, area, e.live.before, 0.0, theme.text_muted.fade(BEFORE_ALPHA).matt())
+    paint_line(mut b, area, e.live.spectrum, theme.text_muted.fade(AFTER_ALPHA).matt(), seed.part(1))
+    // The selected band alone, whatever part of the signal it works on.
+    let alone = bands[e.tide.selected]
+    alone.on = true
+    alone.channel = .Stereo
+    let own = plugin.tideline.response([alone], [e.band_gain(e.tide.selected)], false, rate)
+    let zero = plugin.tideline.gain_to_y(0.0).to_f32()
+    paint_between(mut b, area, own, zero, band_ink(e.tide.selected, theme).fade(BAND_ALPHA).matt())
+    for i in 0..bands.len() {
+        if bands[i].on && bands[i].dynamics != .Off { e.paint_move(mut b, area, i, bands[i], theme) }
+    }
+    if gains.any({ gain => gain.abs() >= MOVING_DB }) {
+        let resting = plugin.tideline.response(bands, [], false, rate)
+        paint_line(mut b, area, resting, theme.text.fade(RESTING_ALPHA).matt(), seed.part(2))
+    }
+    if bands.any({ band => band.on && band.channel != .Stereo }) {
+        paint_line(mut b, area, plugin.tideline.response(bands, gains, true, rate), theme.clip_audio, seed.part(3))
+    }
+    paint_line(mut b, area, plugin.tideline.response(bands, gains, false, rate), theme.accent, seed)
+}
+
+/// The bar a band may move along and a marker where it is.
+priv fn ParamEditor.paint_move(
+    e: ParamEditor, mut b: bloodkit.Brush, area: ui.Rect, index: u64, band: plugin.tideline.BandView, theme: bloodkit.Theme,
+) {
+    let height: fn(plugin.tideline.BandView, f64, f32) -> f32 = { own, by, tall =>
+        tall * (1.0 - plugin.tideline.gain_to_y(own.gain + by).to_f32())
+    }
+    let x = area.w * plugin.tideline.freq_to_x(band.freq).to_f32()
+    let (rest, most) = (height(band, 0.0, area.h), height(band, band.range, area.h))
+    let now = height(band, e.band_gain(index).to_f64(), area.h)
+    let ink = band_ink(index, theme)
+    let top = rest.min(most)
+    b.fill(x - RANGE_WIDTH * 0.5, top, RANGE_WIDTH, rest.max(most) - top, ink.fade(RANGE_ALPHA).matt())
+    b.fill(x - MARKER_WIDTH * 0.5, now - MARKER_HEIGHT * 0.5, MARKER_WIDTH, MARKER_HEIGHT, ink)
+}
+
+fn ParamEditor.pick_band(mut e: ParamEditor, band: u64) {
+    if e.tide.selected == band { return }
+    e.tide.selected = band
+    e.stale = true
+}
+
+fn ParamEditor.tide_heard(mut e: ParamEditor, event: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch) {
+    let index = event.id.index.to_u64()
+    match event.id.family {
+        TIDE_CHIP => if touch.press(event) { e.pick_band(index) },
+        TIDE_LED => if touch.press(event) { e.switch_band(index, mut s) },
+        _ => e.graph_heard(event, mut s, mut touch),
+    }
+}
+
+priv fn ParamEditor.switch_band(mut e: ParamEditor, band: u64, mut s: state.Studio) {
+    let at = e.own.place(plugin.tideline.param_id(band, .On)) ?? return
+    e.set(mut s, at, if e.own.is_on(at) { 0.0 } else { 1.0 })
+}
+
+priv fn ParamEditor.graph_heard(mut e: ParamEditor, event: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch) {
+    let _ = touch.press(event)
+    let room = ui.Size { w: event.box.w.max(1.0), h: event.box.h.max(1.0) }
+    let at = [event.x, event.y]
+    match event.act {
+        .Menu => {
+            // The right button switches the band and opens nothing.
+            touch.menu = .None
+            let band = grabbed(e.tide_bands(), e.tide.selected, at, room) ?? return
+            e.pick_band(band)
+            e.switch_band(band, mut s)
+        }
+        .Down { clicks } => {
+            let bands = e.tide_bands()
+            let band = grabbed(bands, e.tide.selected, at, room) ?? return
+            e.pick_band(band)
+            if clicks == 2 || event.mods.opt {
+                let gain = e.own.place(plugin.tideline.param_id(band, .Gain)) ?? return
+                if bands[band].shape.has_gain() { e.set(mut s, gain, 0.0) }
+                return
+            }
+            e.tide.drag = .Some(TideDrag { band, from: at, start: bands[band] })
+        }
+        .Drag => e.node_dragged(at, room, mut s),
+        .Up => if std.mem.replace(mut e.tide.drag, .None) is .Some(drag) && drag.moved { e.drop_node(drag, mut s) },
+        .Cancel => if std.mem.replace(mut e.tide.drag, .None) is .Some(_) {
+            e.drags.clear_owner(e.key)
+            e.dragged()
+        },
+        .Scroll { dy, .. } => {
+            if dy == 0.0 { return }
+            let q = e.own.place(plugin.tideline.param_id(e.tide.selected, .Q)) ?? return
+            let octaves = if dy < 0.0 { SCROLL_Q_OCTAVES } else { -SCROLL_Q_OCTAVES }
+            e.set(mut s, q, e.own.params[q].clamp(scaled_q(e.own.values[q], octaves)))
+        }
+        _ => {}
+    }
+}
+
+/// The numbers of the two parameters a node moves: its frequency, and its gain, or Q for a shape without
+/// one.
+priv fn ParamEditor.node_params(e: ParamEditor, drag: TideDrag) -> Option<[u64; 2]> {
+    let up: plugin.tideline.Field = if drag.start.shape.has_gain() { .Gain } else { .Q }
+    let across = e.own.place(plugin.tideline.param_id(drag.band, .Frequency))?
+    .Some([across, e.own.place(plugin.tideline.param_id(drag.band, up))?])
+}
+
+/// Follows the pointer and keeps the distance between it and the node.
+priv fn ParamEditor.node_dragged(mut e: ParamEditor, to: [f32; 2], room: ui.Size, mut s: state.Studio) {
+    let .Some(drag) = e.tide.drag else { return }
+    let held = e.node_params(drag) ?? return
+    let (across, up) = (held[0], held[1])
+    let x = plugin.tideline.freq_to_x(drag.start.freq) + ((to[0] - drag.from[0]) / room.w).to_f64()
+    let rise = ((drag.from[1] - to[1]) / room.h).to_f64()
+    let has_gain = drag.start.shape.has_gain()
+    let height = if has_gain {
+        plugin.tideline.y_to_gain(plugin.tideline.gain_to_y(drag.start.gain) + rise)
+    } else { scaled_q(drag.start.q, rise * DRAG_Q_OCTAVES) }
+    let values = [e.own.params[across].clamp(plugin.tideline.x_to_freq(x)), e.own.params[up].clamp(height)]
+    e.tide.drag = .Some(TideDrag { moved: true, ..drag })
+    let _ = e.preview(mut s, across, values[0])
+    let _ = e.preview(mut s, up, values[1])
+    let name = if has_gain { "gain" } else { "Q" }
+    let words = [e.own.params[across].format(values[0]), e.own.params[up].format(values[1])]
+    s.set_hint("Band ${drag.band + 1} ${words[0]}, $name ${words[1]}")
+    e.dragged()
+}
+
+priv fn ParamEditor.drop_node(mut e: ParamEditor, drag: TideDrag, mut s: state.Studio) {
+    let moved = e.node_params(drag) ?? return
+    let edits: Vec<core.Edit> = []
+    for at in moved {
+        let id = e.own.params[at].id
+        edits.push(.SetProcessorParam { target: e.key, param: id, value: .Some(e.own.shown[at]) })
+        e.drags.clear(e.key, id)
+    }
+    s.apply_all(GRAPH_EDIT, edits) catch { why => s.set_hint("$why") }
+    e.stale = true
+}
