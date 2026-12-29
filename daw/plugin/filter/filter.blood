@@ -1,0 +1,177 @@
+/// The filter processor: up to four trapezoidal state-variable filters in
+/// series, each with an input envelope and an LFO on its cutoff, then a
+/// dry/wet mix.
+namespace plugin.filter
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.FILTER_ID, NAME, .Effect) }
+
+/// The id of a slot parameter. Slot 0's mode, cutoff and resonance are the
+/// original single filter's.
+fn slot_id(slot: u64, offset: u32) -> u32 {
+    if slot == 0 && offset <= SLOT_RESONANCE { return MODE + offset }
+    SLOT_BASE + slot.to_u32() * SLOT_STRIDE + offset
+}
+
+/// The slot and offset of a slot parameter id.
+priv fn slot_of(id: u32) -> Option<(u64, u32)> {
+    if id <= RESONANCE { return .Some((0, id - MODE)) }
+    if id < SLOT_BASE { return .None }
+    let slot = ((id - SLOT_BASE) / SLOT_STRIDE).to_u64()
+    let offset = (id - SLOT_BASE) % SLOT_STRIDE
+    // Slot 0 has no ids of its own for the first three offsets.
+    let legacy = slot == 0 && offset <= SLOT_RESONANCE
+    if slot < SLOT_COUNT && offset <= LFO_SYNC && !legacy { .Some((slot, offset)) } else { .None }
+}
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let list: Vec<plugin.ParamDescriptor> = [
+        .choice(MODE, MODE_NAME, MODE_LABELS, LOW_PASS.to_u64()),
+        kit.hz_param(CUTOFF, CUTOFF_NAME, CUTOFF_RANGE, CUTOFF_DEFAULT),
+        kit.percent_param(RESONANCE, RESONANCE_NAME, RESONANCE_RANGE, RESONANCE_DEFAULT),
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+        .stepped(SLOTS, SLOTS_NAME, SLOTS_RANGE, SLOTS_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+    ]
+    for slot in 0..SLOT_COUNT {
+        if slot > 0 { list.append_move(filter_params(slot)) }
+        list.append_move(modulation_params(slot))
+    }
+    list
+}
+
+/// Mode, cutoff and resonance of a slot after the first.
+priv fn filter_params(slot: u64) -> Vec<plugin.ParamDescriptor> {
+    let names = SLOT_NAMES[slot]
+    let (mode, cutoff) = SLOT_DEFAULTS[slot]
+    [
+        .choice(slot_id(slot, SLOT_MODE), names[0], MODE_LABELS, mode.to_u64()),
+        kit.hz_param(slot_id(slot, SLOT_CUTOFF), names[1], CUTOFF_RANGE, cutoff),
+        kit.percent_param(slot_id(slot, SLOT_RESONANCE), names[2], RESONANCE_RANGE, RESONANCE_DEFAULT),
+    ]
+}
+
+/// The envelope and the LFO of a slot.
+priv fn modulation_params(slot: u64) -> Vec<plugin.ParamDescriptor> {
+    let names = SLOT_NAMES[slot]
+    [
+        kit.number_param(slot_id(slot, ENV_AMOUNT), names[3], ENV_AMOUNT_RANGE, ENV_AMOUNT_DEFAULT),
+        kit.ms_param(slot_id(slot, ENV_ATTACK), names[4], ENV_ATTACK_RANGE, ENV_ATTACK_DEFAULT),
+        kit.ms_param(slot_id(slot, ENV_RELEASE), names[5], ENV_RELEASE_RANGE, ENV_RELEASE_DEFAULT),
+        kit.number_param(slot_id(slot, LFO_AMOUNT), names[6], LFO_AMOUNT_RANGE, LFO_AMOUNT_DEFAULT),
+        kit.hz_param(slot_id(slot, LFO_RATE), names[7], LFO_RATE_RANGE, LFO_RATE_DEFAULT),
+        .choice(slot_id(slot, LFO_SYNC), names[8], dsp.NOTE_LABELS, LFO_SYNC_DEFAULT),
+    ]
+}
+
+/// The filter as a processor.
+pub fn new() -> kit.EffectProcessor<Filter> { kit.EffectProcessor.metered(Filter.new()) }
+
+pub struct Filter {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv drive_db: f32
+    priv drive: f32 = 1.0
+    priv slot_count: u64
+    priv mix: dsp.SmoothedParam
+    /// `SLOT_COUNT` of them.
+    priv slots: [Slot; 4]
+    /// The output, for the editor's analyzer.
+    priv spectrum: dsp.SpectrumTap
+}
+
+priv fn Filter.new() -> Filter {
+    let filter = Filter {
+        drive_db: DRIVE_DEFAULT.to_f32(),
+        slot_count: SLOTS_DEFAULT.to_u64(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        slots: [Slot.new(0), Slot.new(1), Slot.new(2), Slot.new(3)],
+        spectrum: .new(),
+    }
+    filter.update()
+    filter
+}
+
+priv fn Filter.update(mut e: Filter) {
+    e.drive = dsp.db_to_lin(e.drive_db)
+    for i in 0..SLOT_COUNT {
+        e.slots[i].update_coefficients(e.slots[i].cutoff.current(), e.rate)
+        e.slots[i].env.set(e.slots[i].env_attack, e.slots[i].env_release, e.rate)
+    }
+}
+
+/// Holds both channels against the drive curve, which blends in over the first `DRIVE_FADE_DB`.
+priv fn Filter.saturate(e: Filter, mut left: [f32], mut right: [f32]) {
+    let (drive, amount) = (e.drive, e.drive_db / DRIVE_FADE_DB)
+    for n in 0..left.len() { left[n] = dsp.saturate(left[n], drive, amount) }
+    for n in 0..right.len() { right[n] = dsp.saturate(right[n], drive, amount) }
+}
+
+impl kit.Effect for Filter {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.spectrum.set_rate(sample_rate)
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        for i in 0..SLOT_COUNT {
+            e.slots[i].cutoff.set_rate(sample_rate)
+            e.slots[i].cutoff.snap()
+        }
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        for i in 0..SLOT_COUNT { e.slots[i].reset() }
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            DRIVE => e.drive_db = kit.within(value, DRIVE_RANGE).to_f32(),
+            SLOTS => {
+                e.slot_count = kit.within(value.round(), SLOTS_RANGE).to_u64()
+                return
+            }
+            MIX => {
+                e.mix.set(kit.within(value, MIX_RANGE).to_f32())
+                return
+            }
+            _ => {
+                if slot_of(id) is .Some(place) {
+                    if !e.slots[place.0].set_param(place.1, value) { return }
+                } else {
+                    return
+                }
+            }
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let _ = std.slice.copy_from(mut left, block.input.left)
+        let _ = std.slice.copy_from(mut right, block.input.right)
+        for index in 0..e.slot_count {
+            let step = e.slots[index].lfo_step(block.transport.tempo, e.rate)
+            let start: u64 = 0
+            while start < block.frames {
+                let end = start + e.slots[index].next_stretch(block.frames - start)
+                // The envelope hears the first slot's input before the drive.
+                e.slots[index].modulate(left[start..end], right[start..end], step, e.rate)
+                if index == 0 && e.drive_db > 0.0 { e.saturate(mut left[start..end], mut right[start..end]) }
+                e.slots[index].render(mut left[start..end], mut right[start..end])
+                start = end
+            }
+        }
+        if e.mix.is_ramping() || e.mix.current() < 1.0 {
+            let mix = e.mix
+            for frame in 0..block.frames {
+                let wet = mix.peek(frame)
+                left[frame] = block.input.left[frame] * (1.0 - wet) + left[frame] * wet
+                right[frame] = block.input.right[frame] * (1.0 - wet) + right[frame] * wet
+            }
+        }
+        e.mix.advance(block.frames)
+        e.spectrum.push(left, right)
+    }
+
+    fn report(e: Self, mut live: plugin.Live) { live.output.fill(e.spectrum) }
+}

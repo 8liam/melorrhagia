@@ -1,0 +1,214 @@
+/// Filament's editor: the source as a ridge of spectra with the moment playing lit, the drawn partial
+/// filter with a point to drag for each of its steps, and what the ripple and cutoff leave of the
+/// harmonics.
+namespace plugin.filament
+
+/// Points across each drawn curve.
+priv const CURVE_POINTS: u64 = 192
+/// Spectra in the ridge, and points across each.
+priv const RIDGE_FRAMES: u64 = 24
+priv const RIDGE_POINTS: u64 = 128
+/// Octaves the ridge spans, from one below the first harmonic.
+priv const RIDGE_OCTAVES: f32 = 9.0
+/// Quietest level drawn on the ridge, in octaves of amplitude (-54 dB).
+priv const RIDGE_FLOOR: f32 = 9.0
+/// Pitch the picture of the harmonics is drawn at: middle C.
+priv const DRAW_HZ: f64 = UNPITCHED_ROOT
+/// Held levels that stand for the random LFO shape.
+priv const RANDOM_STEPS: [f64; 8] = [0.3, -0.7, 0.9, -0.2, 0.5, -0.9, 0.1, 0.7]
+
+/// `map` as spectra over the octaves above half its root, each partial a spike as tall as its level in
+/// dB. The host keeps the ridge of a file and hands it to the editor as the frames of oscillator 0.
+pub fn ridge(map: PartialMap) -> Vec<Vec<f32>> {
+    let count = std.num.clamp(map.frames, 2, RIDGE_FRAMES)
+    let (pitch, amp) = (Vec.filled(map.slots, 0.0f32), Vec.filled(map.slots, 0.0f32))
+    let rows: Vec<Vec<f32>> = []
+    let loudest = std.f32.MIN_POSITIVE
+    for frame in 0..count {
+        let _ = map.read(frame.to_f32() / (count - 1).to_f32(), mut pitch, mut amp)
+        let row: Vec<f32> = Vec.filled(RIDGE_POINTS, 0.0)
+        for slot in 0..map.slots {
+            let at = (pitch[slot] + 1.0) / RIDGE_OCTAVES * (RIDGE_POINTS - 1).to_f32()
+            if !(at >= 0.0) || at.round() >= RIDGE_POINTS.to_f32() { continue }
+            let point = at.round().to_u64()
+            row[point] = row[point].max(amp[slot])
+            loudest = loudest.max(row[point])
+        }
+        rows.push(row)
+    }
+    for frame in 0..count {
+        for point in 0..RIDGE_POINTS {
+            let octaves = (rows[frame][point] / loudest).max(std.f32.MIN_POSITIVE).log2()
+            rows[frame][point] = (1.0 + octaves / RIDGE_FLOOR).clamp(0.0, 1.0)
+        }
+    }
+    rows
+}
+
+priv fn source_picture(values: layout.Values, imported: Option<[Vec<f32>]>) -> layout.FrameStack {
+    let source = values.of(SOURCE.to_u32()).round().max(0.0).to_u64()
+    let frames = if source < GENERATED { ridge(generated(source)) } else if imported is .Some(file) {
+        file.to_vec()
+    } else {
+        ridge(generated(0))
+    }
+    let position = values.of(SCAN_POSITION.to_u32()).clamp(0.0, 1.0).to_f32()
+    if frames.is_empty() { return layout.FrameStack { position } }
+    let place = position * (frames.len() - 1).to_f32()
+    let first = place.to_u64()
+    let next = std.num.min(first + 1, frames.len() - 1)
+    let mix = place.fract()
+    let current = [
+        frames[first][i] + (frames[next][i] - frames[first][i]) * mix
+        for i in 0..std.num.min(frames[first].len(), frames[next].len())
+    ]
+    layout.FrameStack { frames, current, position }
+}
+
+priv fn across(draw: f64 -> f64) -> Vec<[f32; 2]> {
+    let points: Vec<[f32; 2]> = Vec.with_capacity(CURVE_POINTS + 1)
+    for step in 0..CURVE_POINTS + 1 {
+        let x = step.to_f64() / CURVE_POINTS.to_f64()
+        points.push([x.to_f32(), draw(x).clamp(0.0, 1.0).to_f32()])
+    }
+    points
+}
+
+/// A gain in dB as its height on the drawn filter.
+priv fn shape_height(gain: f64) -> f64 { (gain - SHAPE_DB.0) / (SHAPE_DB.1 - SHAPE_DB.0) }
+
+/// The drawn filter in dB over log harmonics, through its own points.
+priv fn shape_picture(values: layout.Values) -> Vec<[f32; 2]> {
+    let points: [[f64; 2]; 6] = [[0.0, 0.0]; 6]
+    for index in 0..SHAPE_POINTS {
+        let at = (SHAPE + index * SHAPE_STRIDE).to_u32()
+        points[index] = [values.of(at), values.of(at + 1)]
+    }
+    sort_points(mut points)
+    let drawn = across({ place => shape_height(shape_db(points, place)) })
+    // The corners themselves, which the even steps may miss.
+    for i in 0..SHAPE_POINTS {
+        drawn.push([points[i][0].to_f32(), shape_height(points[i][1]).clamp(0.0, 1.0).to_f32()])
+    }
+    drawn.sort_by({ a, b => order(a[0].to_f64(), b[0].to_f64()) })
+    drawn
+}
+
+/// What the ripple and cutoff leave of each harmonic at middle C.
+priv fn left_over(values: layout.Values) -> Vec<[f32; 2]> {
+    let cutoff = values.of(CUTOFF.to_u32())
+    let poles = values.of(FILTER_SLOPE.to_u32()) / DB_PER_OCTAVE
+    let resonance = values.of(RESONANCE.to_u32())
+    let depth = values.of(RIPPLE_DEPTH.to_u32())
+    let density = values.of(RIPPLE_DENSITY.to_u32())
+    let comb = values.of(RIPPLE_MODE.to_u32()).round().to_u64() == RIPPLE_COMB
+    let offset = values.of(RIPPLE_OFFSET.to_u32())
+    across({ x =>
+        let harmonic = x * SHAPE_OCTAVES.to_f64()
+        let above = (DRAW_HZ * harmonic.exp2() / cutoff.max(1.0)).log2()
+        let low = 1.0 / (1.0 + (2.0 * poles * above).exp2()).sqrt()
+        let near = above / RESONANCE_WIDTH.to_f64()
+        let peak = 1.0 + resonance * RESONANCE_GAIN.to_f64() * (-near * near).exp2()
+        let place = if comb { harmonic.exp2() / COMB_HARMONICS.to_f64() } else { harmonic }
+        let wave = (std.f64.TAU * (place * density + offset)).cos()
+        // Halved so a resonant peak has room above the flat level.
+        0.5 * low * peak * (1.0 - depth * (0.5 - 0.5 * wave))
+    })
+}
+
+/// One cycle of an LFO. The random shape draws as held steps.
+priv fn lfo_picture(values: layout.Values, index: u64) -> Vec<[f32; 2]> {
+    let shape = values.of((LFO + index * LFO_STRIDE + LFO_SHAPE).to_u32()).round().to_u64()
+    let lfo = LfoPatch { shape }
+    across({ x =>
+        let held = RANDOM_STEPS[std.num.min((x * RANDOM_STEPS.len().to_f64()).to_u64(), RANDOM_STEPS.len() - 1)]
+        0.5 + 0.45 * lfo.at(x, held)
+    })
+}
+
+priv fn lfo_1(values: layout.Values) -> Vec<[f32; 2]> { lfo_picture(values, 0) }
+priv fn lfo_2(values: layout.Values) -> Vec<[f32; 2]> { lfo_picture(values, 1) }
+
+priv fn prefixed(title: str, prefix: str, move rows: Vec<Vec<layout.ItemSpec>>) -> layout.SectionSpec {
+    layout.SectionSpec { title: title.clone(), prefix: .Some(prefix.clone()), rows }
+}
+
+priv fn lfo_section(number: u64, draw: fn(layout.Values) -> Vec<[f32; 2]>) -> layout.SectionSpec {
+    let prefix = "LFO $number "
+    prefixed("LFO $number", prefix, [
+        [layout.curve(draw)],
+        layout.params(["${prefix}Shape", "${prefix}Sync"]),
+        layout.params(["${prefix}Rate", "${prefix}Retrigger"]),
+    ])
+}
+
+priv fn envelope_section(title: str, prefix: str) -> layout.SectionSpec {
+    prefixed(title, prefix, [[layout.envelope(prefix)], layout.adsr(prefix)])
+}
+
+priv fn partial_filter() -> layout.SectionSpec {
+    let handles: Vec<[str; 2]> = [["Shape $n Place", "Shape $n Gain"] for n in 1..SHAPE_POINTS + 1]
+    let names: Vec<str> = []
+    for handle in handles {
+        names.push(handle[0].clone())
+        names.push(handle[1].clone())
+    }
+    prefixed("Partial filter", "Shape ", [
+        [layout.point_curve(shape_picture, handles)],
+        layout.params(["Shape Amount"]),
+        layout.params(names[0..SHAPE_POINTS]),
+        layout.params(names[SHAPE_POINTS..2 * SHAPE_POINTS]),
+    ])
+}
+
+priv fn matrix() -> layout.SectionSpec {
+    layout.section("Matrix", [
+        layout.params(["Mod $slot Source", "Mod $slot Destination", "Mod $slot Amount"])
+        for slot in 1..MOD_SLOTS + 1
+    ])
+}
+
+pub fn editor() -> layout.LayoutSpec {
+    let source: Vec<layout.SectionSpec> = [
+        layout.section("Source", [
+            [layout.frames(source_picture, 0)],
+            layout.params(["Source", "Scan Mode", "Freeze"]),
+            layout.params(["Scan Position", "Scan Speed", "Blur"]),
+        ]),
+        layout.section("Pitch", [
+            layout.params(["Transpose", "Fine (cents)", "Pitch Follow", "Glide"]),
+            layout.params(["Auto Root", "Root Key (MIDI)"]),
+        ]),
+        layout.section("Voice", [
+            layout.params(["Formant Keep", "Formant Shift", "Noise Balance"]),
+            layout.params(["Partials", "Harmonic Stretch", "Phase Random"]),
+        ]),
+        layout.section("Unison", [layout.params(["Unison", "Detune (cents)", "Spread"])]),
+        layout.section("Output", [layout.params(["Polyphony", "Velocity", "Pan"]), [layout.slider("Level")]]),
+    ]
+    let spectrum: Vec<layout.SectionSpec> = [
+        partial_filter(),
+        layout.section("Ripple and cutoff", [
+            [layout.curve(left_over)],
+            layout.params(["Ripple Mode", "Ripple Depth", "Ripple Density"]),
+            layout.params(["Ripple Rate", "Ripple Offset"]),
+            layout.params(["Cutoff", "Resonance", "Filter Slope"]),
+            layout.params(["Key Track", "Filter Env"]),
+        ]),
+    ]
+    let motion: Vec<layout.SectionSpec> = [
+        envelope_section("Amp", "Amp "),
+        envelope_section("Env 2", "Env 2 "),
+        lfo_section(1, lfo_1),
+        lfo_section(2, lfo_2),
+        matrix(),
+    ]
+    layout.LayoutSpec {
+        width: .Wide,
+        tabs: [
+            layout.TabSpec { title: "Source", sections: source },
+            layout.TabSpec { title: "Spectrum", sections: spectrum },
+            layout.TabSpec { title: "Motion", sections: motion },
+        ],
+    }
+}
