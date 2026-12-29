@@ -4,7 +4,7 @@ namespace plugin.weave
 /// Plays a chain of processors of type `P`.
 pub struct Weave<P> {
     priv graph: Graph<P>
-    /// The box it shares with its controller. 0 for a chain nobody edits.
+    /// The box it shares with its controller, which owns it. Gone for a chain nobody edits.
     priv mail: u64
     priv meter: visual.Meter = visual.Meter.new()
     priv instrument: bool
@@ -29,9 +29,23 @@ fn Weave.over<P>(move graph: Graph<P>, mail: u64, instrument: bool) -> Weave<P> 
     Weave { graph, mail, instrument, notes: plugin.EventList.new(), sent_notes: plugin.EventList.new(), sends_notes }
 }
 
-/// Tells the controller that nothing plays its chain any more. UI thread, before the processor is
-/// dropped. Without it the controller finds out when its messages pile up.
-pub fn Weave.close<P: std.Portable + std.Storable>(move weave: Weave<P>) { leave<P>(weave.mail, true) }
+/// Tells the controller that nothing plays its chain any more, and returns the nodes, to be ended. UI
+/// thread. A processor that is dropped instead leaks nothing, but the controller finds out only when its
+/// messages pile up.
+pub fn Weave.close<P: std.Portable + std.Storable>(move weave: Weave<P>) -> Vec<P> {
+    let _ = with_mail(weave.mail, { (mut held: Mail<P>) -> bool =>
+        held.played = false
+        true
+    })
+    let nodes: Vec<P> = []
+    weave.graph.scrap(mut nodes)
+    nodes
+}
+
+/// Calls `f` with every node.
+pub fn Weave.each_node<P>(weave: Weave<P>, f: |P| -> ()) {
+    for stage in weave.graph.stages { for processor in stage.unit.processor { f(processor) } }
+}
 
 /// Allocates for `setup`. The nodes are prepared already.
 fn Weave.allocate<P: plugin.Processor>(mut weave: Weave<P>, setup: plugin.ProcessSetup) {
@@ -40,32 +54,39 @@ fn Weave.allocate<P: plugin.Processor>(mut weave: Weave<P>, setup: plugin.Proces
     start_ramp(mut weave.output, setup.sample_rate)
     start_ramp(mut weave.mix, setup.sample_rate)
     weave.meter.set_sample_rate(setup.sample_rate.to_f64())
-    let _ = weave.graph.refresh()
+    let _ = weave.graph.refresh({ mut _ => () })
     weave.sample_rate = setup.sample_rate
     weave.prepared = true
 }
 
 /// Takes the controller's changes, in order. When the controller holds the box this very moment,
 /// they wait for the next block.
-priv fn Weave.receive<P: plugin.Processor + std.Portable + std.Storable>(mut weave: Weave<P>) {
+priv fn Weave.receive<P: plugin.Processor + std.Portable + std.Storable>(
+    mut weave: Weave<P>,
+    settle: |mut P| -> () from {},
+) {
     match std.hot.try_box_claim<Mail<P>>(weave.mail) {
         .Claimed { value } => {
             let mail = value
-            weave.open(mut mail)
+            weave.open(mut mail, settle)
             std.hot.box_put(weave.mail, mail)
         }
         .Invalid | .Busy => {},
     }
 }
 
-priv fn Weave.open<P: plugin.Processor + std.Storable>(mut weave: Weave<P>, mut mail: Mail<P>) {
+priv fn Weave.open<P: plugin.Processor + std.Storable>(
+    mut weave: Weave<P>,
+    mut mail: Mail<P>,
+    settle: |mut P| -> () from {},
+) {
     while mail.messages.front() is .Some(next) {
         // The old graph goes back to the UI thread to be dropped there.
         if next is .Graph(_) && mail.garbage.len() >= GARBAGE_CAPACITY { return }
         let taken = mail.messages.pop_front()
         let .Some(message) = move taken else { return }
         match move message {
-            .Graph(graph) => mail.garbage.push(weave.adopt(graph)),
+            .Graph(graph) => mail.garbage.push(weave.adopt(graph, settle)),
             .Param { node, id, value } => {
                 if weave.graph.stage_of(node) is .Some(at) { weave.graph.stages[at].set_param(id, value) }
             }
@@ -80,7 +101,11 @@ priv fn Weave.open<P: plugin.Processor + std.Storable>(mut weave: Weave<P>, mut 
 }
 
 /// Runs `graph` from now on and returns the one it replaces.
-priv fn Weave.adopt<P: plugin.Processor + std.Storable>(mut weave: Weave<P>, move graph: Graph<P>) -> Graph<P> {
+priv fn Weave.adopt<P: plugin.Processor + std.Storable>(
+    mut weave: Weave<P>,
+    move graph: Graph<P>,
+    settle: |mut P| -> () from {},
+) -> Graph<P> {
     let next = graph
     next.take_over(mut weave.graph)
     if next.release {
@@ -88,7 +113,7 @@ priv fn Weave.adopt<P: plugin.Processor + std.Storable>(mut weave: Weave<P>, mov
         let _ = weave.sent_notes.push(plugin.Event { offset: 0, kind: .AllNotesOff })
     }
     next.apply_macros(weave.macros, .None)
-    let _ = next.refresh()
+    let _ = next.refresh(settle)
     let _ = next.align()
     if next.latency != weave.graph.latency { weave.latency_changed = true }
     // Notes the old wiring sent out still need their end.
@@ -136,6 +161,57 @@ priv fn Weave.set_own<P>(mut weave: Weave<P>, id: plugin.ParamId, value: f64) {
     }
 }
 
+/// `plugin.Processor.process` for a chain with guests, nodes that only the engine can call, such as
+/// hosted plugins: a trait cannot ask for services, and a closure brings those of its caller. `play`
+/// renders the guest behind a handle and returns whether it came too late. `settle` hands a node the
+/// calls it could only write down, before it plays or its latency is read.
+pub fn Weave.process_with<P: plugin.Processor + std.Portable + std.Storable>(
+    mut p: Weave<P>,
+    block: plugin.Block,
+    mut left: [f32],
+    mut right: [f32],
+    settle: |mut P| -> () from {},
+    play: |u64, plugin.Block, mut [f32], mut [f32]| -> bool from {},
+) {
+    if !p.prepared {
+        kit.pass_through(block.input, mut left, mut right)
+        return
+    }
+    p.sends_notes = !p.graph.out_notes.is_empty()
+    p.sent_notes.clear()
+    p.receive(settle)
+    p.take_events(block.events)
+    let context = Context {
+        frames: block.frames,
+        input: block.input,
+        key: block.sidechain,
+        notes: p.notes.view_of(),
+        transport: block.transport,
+        sample_rate: p.sample_rate,
+        deadline: p.deadline,
+    }
+    p.missed = p.graph.run(context, mut p.scratch, settle, play)
+    p.graph.mix_down(context, mut p.scratch, mut left, mut right)
+    p.collect_sent_notes()
+    scale(mut left, mut right, mut p.output)
+    if !p.instrument {
+        let frames = block.frames
+        let _ = std.slice.copy_from(mut p.scratch.in_left[0..frames], block.input.left)
+        let _ = std.slice.copy_from(mut p.scratch.in_right[0..frames], block.input.right)
+        p.graph.dry.run(mut p.scratch.in_left[0..frames], mut p.scratch.in_right[0..frames])
+        let dry = plugin.Stereo { left: p.scratch.in_left[0..frames], right: p.scratch.in_right[0..frames] }
+        blend(dry, mut p.mix, mut left, mut right)
+    }
+    if p.graph.refresh(settle) { p.latency_changed = true }
+    p.meter.record(visual.MeterBlock {
+        input_left: block.input.left,
+        input_right: block.input.right,
+        output_left: left,
+        output_right: right,
+        reduction_db: 0.0,
+    })
+}
+
 impl<P: plugin.Processor + std.Portable + std.Storable> plugin.Processor for Weave<P> {
     fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
         p.graph.prepare(setup)
@@ -148,44 +224,15 @@ impl<P: plugin.Processor + std.Portable + std.Storable> plugin.Processor for Wea
         p.mix.snap()
     }
 
+    /// Guests stay silent here. See `process_with`.
     fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
-        if !p.prepared {
-            kit.pass_through(block.input, mut left, mut right)
-            return
-        }
-        p.sends_notes = !p.graph.out_notes.is_empty()
-        p.sent_notes.clear()
-        p.receive()
-        p.take_events(block.events)
-        let context = Context {
-            frames: block.frames,
-            input: block.input,
-            key: block.sidechain,
-            notes: p.notes.view_of(),
-            transport: block.transport,
-            sample_rate: p.sample_rate,
-            deadline: p.deadline,
-        }
-        p.missed = p.graph.run(context, mut p.scratch)
-        p.graph.mix_down(context, mut p.scratch, mut left, mut right)
-        p.collect_sent_notes()
-        scale(mut left, mut right, mut p.output)
-        if !p.instrument {
-            let frames = block.frames
-            let _ = std.slice.copy_from(mut p.scratch.in_left[0..frames], block.input.left)
-            let _ = std.slice.copy_from(mut p.scratch.in_right[0..frames], block.input.right)
-            p.graph.dry.run(mut p.scratch.in_left[0..frames], mut p.scratch.in_right[0..frames])
-            let dry = plugin.Stereo { left: p.scratch.in_left[0..frames], right: p.scratch.in_right[0..frames] }
-            blend(dry, mut p.mix, mut left, mut right)
-        }
-        if p.graph.refresh() { p.latency_changed = true }
-        p.meter.record(visual.MeterBlock {
-            input_left: block.input.left,
-            input_right: block.input.right,
-            output_left: left,
-            output_right: right,
-            reduction_db: 0.0,
-        })
+        p.process_with(
+            block,
+            mut left,
+            mut right,
+            { mut _ => () },
+            { _guest, _own, mut _a, mut _b => false },
+        )
     }
 
     fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {

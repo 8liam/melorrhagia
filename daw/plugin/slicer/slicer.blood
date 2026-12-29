@@ -34,7 +34,7 @@ struct KeyTarget {
 
 pub struct Slicer {
     /// Silent without one.
-    priv audio: Option<kit.Sample>
+    priv audio: Option<kit.Lent<kit.Sample>>
     priv regions: Vec<Region>
     /// What each key plays, by its distance from the base key plus `MAX_KEY`.
     priv keys: Vec<Option<KeyTarget>>
@@ -47,7 +47,7 @@ pub struct Slicer {
 }
 
 /// A slicer that plays the slices of `cut` from `audio`. Silent without either.
-pub fn new(move audio: Option<kit.Sample>, cut: Option<SlicerLoop>) -> Slicer {
+pub fn new(move audio: Option<kit.Lent<kit.Sample>>, cut: Option<SlicerLoop>) -> Slicer {
     let limits = params()
     let regions = regions_of(audio, cut)
     Slicer {
@@ -89,9 +89,13 @@ priv fn loop_of(blob: plugin.StateBlob) -> Option<SlicerLoop> fails { plugin.Plu
     })
 }
 
-priv fn regions_of(audio: Option<kit.Sample>, cut: Option<SlicerLoop>) -> Vec<Region> {
-    let .Some(sample) = audio else { return [] }
+priv fn regions_of(audio: Option<kit.Lent<kit.Sample>>, cut: Option<SlicerLoop>) -> Vec<Region> {
+    let .Some(held) = audio else { return [] }
     let .Some(slices) = cut else { return [] }
+    held.with({ sample => slices_of(sample, slices) })
+}
+
+priv fn slices_of(sample: kit.Sample, slices: SlicerLoop) -> Vec<Region> {
     // The decoder keeps the file's rate, so this scale is 1 unless
     // the file changed since it was sliced.
     let scale = sample.rate / slices.sample_rate.to_f64()
@@ -128,8 +132,11 @@ priv fn key_table(cut: Option<SlicerLoop>, slices: u64) -> Vec<Option<KeyTarget>
 
 /// Peaks of the loop for the editor's display.
 pub fn Slicer.overview(p: Slicer) -> Option<Vec<f32>> {
-    if p.audio is .Some(audio) { .Some(audio.overview(OVERVIEW_COLUMNS)) } else { .None }
+    if p.audio is .Some(held) { .Some(held.with({ audio => audio.overview(OVERVIEW_COLUMNS) })) } else { .None }
 }
+
+/// Lets go of the loop. UI thread.
+pub fn Slicer.close(mut p: Slicer) { if std.mem.replace(mut p.audio, .None) is .Some(audio) { audio.close() } }
 
 /// The value of the parameter `id`.
 @inline
@@ -144,7 +151,7 @@ priv fn Slicer.target(p: Slicer, key: u8) -> Option<KeyTarget> {
 }
 
 priv fn Slicer.note_on(mut p: Slicer, note: plugin.NoteEvent) {
-    let source = if p.audio is .Some(audio) { audio.rate } else { return }
+    let source = if p.audio is .Some(held) { held.with({ audio => audio.rate }) } else { return }
     let .Some(target) = p.target(note.key) else { return }
     let slice = target.slice
     // A grouped slice cuts its own group; Cut Itself makes one more group
@@ -191,13 +198,16 @@ priv fn Slicer.cut_group(mut p: Slicer, group: f64) {
 /// Turns the formant warp of voice `at` on and fills its latency from the slice, so its output lines
 /// up with the note.
 priv fn Slicer.fill_warp(mut p: Slicer, at: u64, warp: f64) {
-    let .Some(audio) = p.audio else { return }
+    let .Some(held) = std.mem.replace(mut p.audio, .None) else { return }
     p.warps[at].reset()
     let latency = p.warps[at].latency()
     let voice = p.voices.slots[at].data
     voice.warp = .Some(warp)
     voice.tail = latency
-    for _ in 0..latency { let _ = voice.next_warped(mut p.warps[at], audio.view_of(), warp) }
+    held.with({ audio =>
+        for _ in 0..latency { let _ = voice.next_warped(mut p.warps[at], audio.view_of(), warp) }
+    })
+    p.audio = .Some(held)
     p.voices.slots[at].data = voice
 }
 
@@ -229,6 +239,28 @@ priv fn Slicer.envelope(p: Slicer, slice: u64) -> kit.Adsr {
     kit.Adsr.new(attack.max(MIN_ATTACK_MS), 1.0, 1.0, release, p.rate)
 }
 
+/// Adds every sounding voice.
+priv fn Slicer.add_voices(mut p: Slicer, audio: plugin.Stereo, mut left: [f32], mut right: [f32]) {
+    let level = p.params[LEVEL]
+    for i in 0..p.voices.slots.len() {
+        if !p.voices.slots[i].amp.active() { continue }
+        let adsr = p.envelope(p.voices.slots[i].data.slice)
+        if p.voices.slots[i].data.warp is .Some(warp) {
+            add_warped(
+                mut p.voices.slots[i],
+                mut p.warps[i],
+                audio,
+                Sound { adsr, level, warp },
+                mut left,
+                mut right,
+            )
+        } else {
+            let sound = Sound { adsr, level, warp: 1.0 }
+            add_voice(mut p.voices.slots[i], audio, sound, mut left, mut right)
+        }
+    }
+}
+
 impl kit.Segmented for Slicer {
     fn event(mut p: Self, kind: plugin.EventKind) {
         match kind {
@@ -243,25 +275,9 @@ impl kit.Segmented for Slicer {
     fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
         std.slice.fill(mut left, 0.0)
         std.slice.fill(mut right, 0.0)
-        let .Some(audio) = p.audio else { return }
-        let level = p.params[LEVEL]
-        for i in 0..p.voices.slots.len() {
-            if !p.voices.slots[i].amp.active() { continue }
-            let adsr = p.envelope(p.voices.slots[i].data.slice)
-            if p.voices.slots[i].data.warp is .Some(warp) {
-                add_warped(
-                    mut p.voices.slots[i],
-                    mut p.warps[i],
-                    audio.view_of(),
-                    Sound { adsr, level, warp },
-                    mut left,
-                    mut right,
-                )
-            } else {
-                let sound = Sound { adsr, level, warp: 1.0 }
-                add_voice(mut p.voices.slots[i], audio.view_of(), sound, mut left, mut right)
-            }
-        }
+        let .Some(held) = std.mem.replace(mut p.audio, .None) else { return }
+        held.with({ audio => p.add_voices(audio.view_of(), mut left, mut right) })
+        p.audio = .Some(held)
         for n in 0..left.len() {
             left[n] = kit.output(left[n].to_f64())
             right[n] = kit.output(right[n].to_f64())
