@@ -17,6 +17,12 @@ daw/parity.sh                         # compares the port with the Rust code
 
 `blood show NAME` prints a definition with its documentation and `blood map --sig PREFIX` lists signatures. Look there before you write a helper: `std` is large. There is no formatter. Keep lines under 120 characters and indent by four spaces.
 
+Blood keeps build results in a cache in your home folder, and it grows quickly when several checkouts build. Move it to a disk with room and limit it with two variables:
+
+```sh
+export BLOOD_CACHE_DIR=/path/on/a/big/disk BLOOD_CACHE_MAX_GB=60
+```
+
 ## Port one part
 
 1. Read the Rust module and its tests from start to end.

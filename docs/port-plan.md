@@ -19,6 +19,20 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
+## Taken
+
+A task is taken when its branch is on `origin` or it is listed here. Add a line when you start one.
+
+| Task | Branch |
+|---|---|
+| A1, A2 | `port/core` |
+| B17 | `port/ui-base` |
+| B19, C5 | `port/hosting` |
+| The device driver for C2 | `port/audio-io` |
+| Decoding MP3, part of B15 | `port/codec-mp3` |
+| Decoding Vorbis, AAC and PCM, part of B15 | `port/codecs` |
+| A3, A4 | started from `port/foundation` |
+
 ## Order
 
 ```mermaid
@@ -109,7 +123,7 @@ These need only `core`.
 
 B17 fixes how a gpui view becomes a Blood view, so its author should write that chapter of the guide before wave D starts.
 
-B19 has a problem that needs a decision. The hosts talk to plug-ins through C function pointers and Objective-C, and the port may hold no C. Find out first what `pkg/abi` and `pkg/objc` cover.
+Hosting needs no C: a spike loaded plug-ins of all formats from Blood. A trait in Blood cannot ask for services, and a hosted plug-in needs some, so it enters the engine as its own case of the enum of processors.
 
 ### Wave C: engine and project
 
@@ -167,6 +181,5 @@ Test counts of tasks that split a crate are estimates; the counts per crate are 
 ## Open questions
 
 - gpui has no Blood counterpart with the same layout rules. `pkg/ui` is the closest. B17 decides.
-- Plug-in hosting without C (B19).
-- Audio devices: Rust uses cpal. No package that comes with Blood 0.0.26 mentions CoreAudio, so C2 needs a decision about the driver before it starts.
+- Audio devices: no package that comes with Blood 0.0.26 mentions CoreAudio. `port/audio-io` writes the driver that Rust gets from cpal.
 - Saved projects must stay readable by the released Rust app for as long as both exist, so a change of the format waits until the end of the port.
