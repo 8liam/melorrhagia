@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Puts the pinned Blood release in the folder $1 and checks its SHA-256 first. For CI. On your
-# own machine, use Blood's installer.
+# Puts the pinned Blood release in the folder $1, after checking its SHA-256, and prints the folder
+# that holds the program. For CI. On your own machine, use Blood's installer.
 set -euo pipefail
 version=0.0.26
 target=$1
+# The Windows archive keeps its programs in `bin`.
+where() { if [[ -e $target/bin/blood.exe ]]; then echo "$target/bin"; else echo "$target"; fi; }
 
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) file=linux-x86_64.tar.gz sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
@@ -13,7 +15,7 @@ case "$(uname -s)-$(uname -m)" in
     *) echo "no Blood $version for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 
-if [[ -d $target/std-store ]]; then exit 0; fi
+if [[ -e $target/LICENSE ]]; then where; exit 0; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 curl --fail --silent --show-error --location --retry 3 --output "$work/$file" \
@@ -34,3 +36,4 @@ if [[ $file == *.zip ]]; then
 else
     tar -xzf "$work/$file" -C "$target"
 fi
+where
