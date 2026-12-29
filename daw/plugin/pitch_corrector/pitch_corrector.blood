@@ -1,0 +1,313 @@
+/// The pitch corrector.
+///
+/// A YIN detector follows the pitch of the mono sum, inside the chosen
+/// voice range. Each analysis picks the nearest note the key and scale (or
+/// the custom note switches) allow, with a little hysteresis, and sets the
+/// shift that lands on it. Humanize keeps part of the input's own movement
+/// around a slow average, so vibrato survives. The shift glides to its
+/// target over the speed time and drives a delay-line shifter. With formants
+/// kept, a formant warp undoes the envelope move the shift causes.
+/// Unpitched input relaxes the shift back to zero.
+///
+/// In MIDI target mode the newest held note (from a channel whose notes are
+/// routed to this mixer track) is the target instead of the scale. Note
+/// events arrive between rendered slices on their own frame and retarget at
+/// once. With no note held it falls back to the scale or passes the input
+/// through. Held notes live in a fixed array, so no event allocates.
+///
+/// Low latency mode swaps in a short shifter window, a short formant frame
+/// and a faster analysis hop, for monitoring a live voice. Both sets are
+/// allocated in `prepare`, so the switch never allocates.
+namespace plugin.pitch_corrector
+
+pub fn info() -> plugin.ProcessorInfo {
+    plugin.ProcessorInfo.builtin(plugin.PITCH_CORRECTOR_ID, NAME, .Effect)
+}
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let scales = [scale.label.clone() for scale in SCALES]
+    let ranges = [range.label.clone() for range in RANGES]
+    let params: Vec<plugin.ParamDescriptor> = [
+        .choice(KEY, KEY_NAME, dsp.NOTE_NAMES, KEY_DEFAULT),
+        .choice(SCALE, SCALE_NAME, scales, SCALE_DEFAULT),
+        kit.ms_linear_param(SPEED, SPEED_NAME, SPEED_RANGE, SPEED_DEFAULT),
+        kit.percent_param(HUMANIZE, HUMANIZE_NAME, HUMANIZE_RANGE, HUMANIZE_DEFAULT),
+        .toggle(KEEP_FORMANTS, KEEP_FORMANTS_NAME, KEEP_FORMANTS_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        .continuous(REFERENCE, REFERENCE_NAME, REFERENCE_RANGE, REFERENCE_DEFAULT, .Hertz, .Linear),
+        .toggle(LOW_LATENCY, LOW_LATENCY_NAME, LOW_LATENCY_DEFAULT),
+        .choice(RANGE, RANGE_NAME, ranges, RANGE_DEFAULT),
+    ]
+    for class in 0..dsp.PITCH_CLASSES {
+        params.push(.toggle(NOTE_FIRST + class.to_u32(), NOTE_PARAM_NAMES[class], NOTE_DEFAULT))
+    }
+    params.push(.choice(TARGET, TARGET_NAME, TARGETS, TARGET_DEFAULT))
+    params.push(.choice(FALLBACK, FALLBACK_NAME, FALLBACKS, FALLBACK_DEFAULT))
+    params
+}
+
+/// The pitch corrector as a processor.
+pub fn new() -> kit.EffectProcessor<PitchCorrector> { kit.EffectProcessor.new(PitchCorrector.new()) }
+
+/// One-pole coefficient that reaches 63% of a step in `ms` at `frames_per_second`.
+priv fn glide_coef(ms: f64, frames_per_second: f64) -> f64 {
+    let frames = ms / dsp.MS_PER_SECOND * frames_per_second
+    if frames <= 0.0 { 0.0 } else { (-1.0 / frames).exp() }
+}
+
+/// The pitch classes, C first, that `key` and `scale` allow.
+pub fn scale_mask(key: u64, scale: u64, notes: [bool; 12]) -> [bool; 12] {
+    if scale == CUSTOM_SCALE { return notes }
+    let mask = [false; 12]
+    for step in SCALES[std.num.min(scale, CUSTOM_SCALE)].steps {
+        mask[(key + step.to_u64()) % dsp.PITCH_CLASSES] = true
+    }
+    mask
+}
+
+pub struct PitchCorrector {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    /// Follow held MIDI notes instead of the scale.
+    priv midi: bool = false
+    /// With MIDI on and no note held, leave the input as it is.
+    priv pass_through: bool = false
+    priv held: dsp.HeldNotes
+    priv key: u64 = KEY_DEFAULT
+    priv scale: u64 = SCALE_DEFAULT
+    priv speed_ms: f64 = SPEED_DEFAULT
+    priv humanize: f64 = HUMANIZE_DEFAULT
+    priv keep_formants: bool = KEEP_FORMANTS_DEFAULT
+    priv reference: f64 = REFERENCE_DEFAULT
+    priv low_latency: bool = LOW_LATENCY_DEFAULT
+    priv range: u64 = RANGE_DEFAULT
+    /// The note switches, C first.
+    priv notes: [bool; 12] = [true; 12]
+    /// Pitch classes the input may land on, C first.
+    priv mask: [bool; 12] = [true; 12]
+    priv detector: dsp.PitchDetector
+    priv taps: dsp.TapShifter
+    /// Half shifter windows of the normal and low latency modes, in frames.
+    priv halves: (u64, u64)
+    priv formants: dsp.FormantWarp
+    priv formants_low: dsp.FormantWarp
+    priv left: dsp.DelayLine
+    priv right: dsp.DelayLine
+    priv mix: dsp.SmoothedParam
+    /// Note the input is pulled to, as a MIDI key.
+    priv note: Option<i32> = .None
+    /// Slow average of the input pitch, in MIDI keys, for humanize.
+    priv slow: f64 = 0.0
+    /// Shift the glide is heading for, in semitones.
+    priv target: f64 = 0.0
+    /// Current shift, in semitones.
+    priv shift: f64 = 0.0
+    /// Per-frame glide coefficient.
+    priv glide: f64 = 0.0
+    /// Per-analysis coefficient of the slow pitch.
+    priv settle: f64 = 0.0
+    /// The latest analysis, for the editor.
+    priv reading: Option<plugin.CorrectionReading> = .None
+}
+
+priv fn PitchCorrector.new() -> PitchCorrector {
+    let e = PitchCorrector {
+        held: .new(),
+        detector: .new(),
+        taps: .new(),
+        halves: (1, 1),
+        formants: .new(),
+        formants_low: .new(),
+        left: .new(),
+        right: .new(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+    }
+    e.update()
+    e
+}
+
+priv fn PitchCorrector.hop(e: PitchCorrector) -> u64 { if e.low_latency { LOW_LATENCY_HOP } else { DETECT_HOP } }
+
+priv fn PitchCorrector.update(mut e: PitchCorrector) {
+    e.glide = glide_coef(e.speed_ms, e.rate)
+    e.settle = glide_coef(HUMANIZE_SMOOTHING_MS, e.rate / e.hop().to_f64())
+    e.mask = scale_mask(e.key, e.scale, e.notes)
+    e.detector.set_range(RANGES[e.range].low, RANGES[e.range].high)
+    e.detector.set_hop(e.hop())
+    e.taps.set_half(if e.low_latency { e.halves.1 } else { e.halves.0 })
+}
+
+/// Clears the formant warp of the current mode.
+priv fn PitchCorrector.reset_warp(mut e: PitchCorrector) {
+    if e.low_latency { e.formants_low.reset() } else { e.formants.reset() }
+}
+
+/// Extra frames the formant stage adds, while it runs.
+priv fn PitchCorrector.formant_latency(e: PitchCorrector) -> u64 {
+    if !e.keep_formants { return 0 }
+    if e.low_latency { e.formants_low.latency() } else { e.formants.latency() }
+}
+
+/// The note to pull `pitch` to: the newest held MIDI note in MIDI mode,
+/// else the nearest allowed one. `None` leaves the input alone.
+priv fn PitchCorrector.choose(e: PitchCorrector, pitch: f64) -> Option<i32> {
+    if e.midi {
+        if !e.held.is_empty() { return .Some(e.held.newest(0).0.to_i32()) }
+        if e.pass_through { return .None }
+    }
+    dsp.nearest_note(e.mask, pitch, e.note)
+}
+
+/// Leaves the input alone from now on.
+priv fn PitchCorrector.let_go(mut e: PitchCorrector) {
+    e.note = .None
+    e.target = 0.0
+    e.reading = .None
+}
+
+/// Picks a new target shift from the latest analysis.
+priv fn PitchCorrector.retarget(mut e: PitchCorrector) {
+    let found = match e.detector.latest() {
+        .Some(found) => found,
+        .None => {
+            e.let_go()
+            e.taps.set_period(.None)
+            return
+        }
+    }
+    e.taps.set_period(.Some(e.rate / found.frequency))
+    let pitch = dsp.REFERENCE_KEY + dsp.SEMITONES_PER_OCTAVE * dsp.log2(found.frequency / e.reference)
+    let note = match e.choose(pitch) {
+        .Some(note) => note,
+        .None => {
+            e.let_go()
+            return
+        }
+    }
+    e.slow = if e.note == .Some(note) { pitch + (e.slow - pitch) * e.settle } else { pitch }
+    e.note = .Some(note)
+    e.target = note.to_f64() + e.humanize * (pitch - e.slow) - pitch
+    e.reading = .Some(plugin.CorrectionReading {
+        input: plugin.PitchReading.of(found.frequency.to_f32(), pitch.to_f32()),
+        target: std.num.clamp(note, 0, std.u8.MAX.to_i32()).to_u8(),
+        shift_cents: e.target.to_f32() * dsp.CENTS_PER_SEMITONE.to_f32(),
+    })
+}
+
+impl kit.Effect for PitchCorrector {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.detector.allocate(sample_rate, e.hop())
+        e.formants.allocate(sample_rate)
+        e.formants_low.allocate_frame(sample_rate, LOW_LATENCY_FORMANT_SECONDS)
+        e.halves = (
+            dsp.ms_to_frames(SHIFT_WINDOW_MS, sample_rate) / 2,
+            dsp.ms_to_frames(LOW_LATENCY_WINDOW_MS, sample_rate) / 2,
+        )
+        let capacity = dsp.ms_to_frames(SHIFT_WINDOW_MS, sample_rate) + e.formants.latency() + 4
+        e.left.allocate(capacity)
+        e.right.allocate(capacity)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+        e.detector.clear()
+        e.formants.reset()
+        e.formants_low.reset()
+        e.taps.reset()
+        e.held.clear()
+        e.shift = 0.0
+        e.let_go()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            KEY => e.key = kit.choice_of(value, dsp.PITCH_CLASSES),
+            SCALE => e.scale = kit.choice_of(value, SCALES.len()),
+            SPEED => e.speed_ms = kit.within(value, SPEED_RANGE),
+            HUMANIZE => e.humanize = kit.within(value, HUMANIZE_RANGE),
+            REFERENCE => e.reference = kit.within(value, REFERENCE_RANGE),
+            RANGE => e.range = kit.choice_of(value, RANGES.len()),
+            KEEP_FORMANTS => {
+                let keep = kit.is_on(value)
+                if keep != e.keep_formants {
+                    e.keep_formants = keep
+                    e.reset_warp()
+                }
+            }
+            LOW_LATENCY => {
+                let low = kit.is_on(value)
+                if low != e.low_latency {
+                    e.low_latency = low
+                    e.reset_warp()
+                    e.taps.reset()
+                }
+            }
+            MIX => {
+                e.mix.set(kit.within(value, MIX_RANGE).to_f32())
+                return
+            }
+            TARGET => {
+                e.midi = kit.choice_of(value, TARGETS.len()) == MIDI_TARGET
+                e.retarget()
+            }
+            FALLBACK => {
+                e.pass_through = kit.choice_of(value, FALLBACKS.len()) == PASS_THROUGH
+                e.retarget()
+            }
+            _ => {
+                if id < NOTE_FIRST || id >= NOTE_FIRST + dsp.PITCH_CLASSES.to_u32() { return }
+                e.notes[(id - NOTE_FIRST).to_u64()] = kit.is_on(value)
+            }
+        }
+        e.update()
+    }
+
+    fn accepts_notes(_e: Self) -> bool { true }
+
+    fn note(mut e: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => e.held.press(note.key, note.velocity),
+            .NoteOff(note) => e.held.release(note.key),
+            .AllNotesOff => e.held.clear(),
+            _ => return,
+        }
+        if e.midi { e.retarget() }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let behind = e.taps.half() + e.formant_latency()
+        let (mix, glide, keep, low) = (e.mix, e.glide, e.keep_formants, e.low_latency)
+        for frame in 0..block.frames {
+            if e.detector.push(0.5 * (in_left[frame] + in_right[frame])) { e.retarget() }
+            e.shift = e.target + (e.shift - e.target) * glide
+            let ratio = kit.ratio(e.shift)
+            let now = e.taps.taps()
+            let dry_left = e.left.delayed(in_left[frame], behind)
+            let dry_right = e.right.delayed(in_right[frame], behind)
+            let wet = (now.read(e.left), now.read(e.right))
+            if keep {
+                wet = if low {
+                    e.formants_low.tick(wet.0, wet.1, ratio)
+                } else {
+                    e.formants.tick(wet.0, wet.1, ratio)
+                }
+            }
+            let share = mix.peek(frame)
+            left[frame] = dry_left * (1.0 - share) + wet.0 * share
+            right[frame] = dry_right * (1.0 - share) + wet.1 * share
+            e.taps.advance(e.taps.speed(ratio))
+        }
+        e.mix.advance(block.frames)
+    }
+
+    fn latency(e: Self) -> u32 { (e.taps.half() + e.formant_latency()).to_u32() }
+
+    fn report(e: Self, mut live: plugin.Live) { live.readout = .Some(.Correction(e.reading)) }
+}

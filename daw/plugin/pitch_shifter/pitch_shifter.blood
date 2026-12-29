@@ -1,0 +1,131 @@
+/// The pitch shifter.
+///
+/// Each channel writes into a delay line that a `dsp.TapShifter` reads at the
+/// wanted pitch ratio. The mean delay is half a window, which is the
+/// reported latency; the dry path is delayed to match.
+///
+/// With formants kept, the shifted signal also runs through a `dsp.FormantWarp`
+/// that puts its spectral envelope back where the input had it, moved by the
+/// formant shift. That adds the warp's latency, and the dry path follows.
+namespace plugin.pitch_shifter
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.PITCH_SHIFTER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.semitones_param(PITCH, PITCH_NAME, PITCH_RANGE, PITCH_DEFAULT),
+        kit.number_param(FINE, FINE_NAME, FINE_RANGE, FINE_DEFAULT),
+        kit.ms_linear_param(WINDOW, WINDOW_NAME, WINDOW_RANGE, WINDOW_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.semitones_param(FORMANT, FORMANT_NAME, FORMANT_RANGE, FORMANT_DEFAULT),
+        .toggle(KEEP_FORMANTS, KEEP_FORMANTS_NAME, KEEP_FORMANTS_DEFAULT),
+    ]
+}
+
+/// The pitch shifter as a processor.
+pub fn new() -> kit.EffectProcessor<PitchShifter> { kit.EffectProcessor.metered(PitchShifter.new()) }
+
+pub struct PitchShifter {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv semitones: f64 = PITCH_DEFAULT
+    priv cents: f64 = FINE_DEFAULT
+    priv window_ms: f64 = WINDOW_DEFAULT
+    priv formant: f64 = FORMANT_DEFAULT
+    priv keep_formants: bool = KEEP_FORMANTS_DEFAULT
+    priv taps: dsp.TapShifter
+    /// Phasor step per frame.
+    priv speed: f64 = 0.0
+    /// Envelope warp of the formant stage: pitch ratio over formant ratio.
+    priv warp: f64 = 1.0
+    priv formants: dsp.FormantWarp
+    priv mix: dsp.SmoothedParam
+    priv left: dsp.DelayLine
+    priv right: dsp.DelayLine
+}
+
+priv fn PitchShifter.new() -> PitchShifter {
+    let e = PitchShifter {
+        taps: .new(),
+        formants: .new(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        left: .new(),
+        right: .new(),
+    }
+    e.update()
+    e
+}
+
+priv fn PitchShifter.update(mut e: PitchShifter) {
+    e.taps.set_half(dsp.ms_to_frames(e.window_ms, e.rate) / 2)
+    let pitch = kit.ratio(e.semitones + e.cents / dsp.CENTS_PER_SEMITONE)
+    e.speed = e.taps.speed(pitch)
+    e.warp = pitch / kit.ratio(e.formant)
+}
+
+/// Extra frames the formant stage adds, while it runs.
+priv fn PitchShifter.formant_latency(e: PitchShifter) -> u64 { if e.keep_formants { e.formants.latency() } else { 0 } }
+
+impl kit.Effect for PitchShifter {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.formants.allocate(sample_rate)
+        let capacity = dsp.ms_to_frames(WINDOW_RANGE.1, sample_rate) + e.formants.latency() + 4
+        e.left.allocate(capacity)
+        e.right.allocate(capacity)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+        e.formants.reset()
+        e.taps.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            PITCH => e.semitones = kit.within(value, PITCH_RANGE),
+            FINE => e.cents = kit.within(value, FINE_RANGE),
+            WINDOW => e.window_ms = kit.within(value, WINDOW_RANGE),
+            FORMANT => e.formant = kit.within(value, FORMANT_RANGE),
+            KEEP_FORMANTS => {
+                let keep = kit.is_on(value)
+                if keep != e.keep_formants {
+                    e.keep_formants = keep
+                    e.formants.reset()
+                }
+            }
+            MIX => {
+                e.mix.set(kit.within(value, MIX_RANGE).to_f32())
+                return
+            }
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let behind = e.taps.half() + e.formant_latency()
+        let (taps, mix, speed, keep, warp) = (e.taps, e.mix, e.speed, e.keep_formants, e.warp)
+        for frame in 0..block.frames {
+            let now = taps.taps()
+            let dry_left = e.left.delayed(in_left[frame], behind)
+            let dry_right = e.right.delayed(in_right[frame], behind)
+            let wet = (now.read(e.left), now.read(e.right))
+            if keep { wet = e.formants.tick(wet.0, wet.1, warp) }
+            let share = mix.peek(frame)
+            left[frame] = dry_left * (1.0 - share) + wet.0 * share
+            right[frame] = dry_right * (1.0 - share) + wet.1 * share
+            taps.advance(speed)
+        }
+        e.taps = taps
+        e.mix.advance(block.frames)
+    }
+
+    fn latency(e: Self) -> u32 { (e.taps.half() + e.formant_latency()).to_u32() }
+}
