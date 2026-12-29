@@ -3,15 +3,16 @@
 # the Blood program reproduce it. Exits with an error when a ported part differs too much.
 #
 #   daw/parity.sh            every comparison
-#   daw/parity.sh audio      one of them: maths, kit, audio, project or edits
+#   daw/parity.sh audio      one of them: maths, kit, audio, project, edits or media
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood
+#   daw/parity.sh media-speed  milliseconds for decoding, stretching, pitch, edits and search
 #
 # GOLDENS  Folder for the golden data. Defaults to target/goldens, which git ignores.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-goldens=${GOLDENS:-target/goldens}
+goldens=${GOLDENS:-$PWD/target/goldens}
 rust=target/release/examples/goldens
 blood=target/parity
 
@@ -32,9 +33,23 @@ if [[ ${1:-} == speed ]]; then
     "$blood" speed "$goldens" "$@"
     exit
 fi
+if [[ ${1:-} == media-speed ]]; then
+    folder=$goldens/media-speed
+    # One after the other, so that they do not take each other's processor time.
+    "$rust" --media-speed "$folder" > "$goldens/media-speed.rust"
+    "$blood" media-speed "$folder" > "$goldens/media-speed.blood"
+    paste -d ' ' "$goldens/media-speed.rust" "$goldens/media-speed.blood" |
+        awk -F ', | ms ?' 'BEGIN { print "part, Rust ms, Blood ms, change" }
+            { if ($1 != $3) { print "the reports differ at " $1; exit 1 }
+              printf "%s, %s, %s, %+.0f %%\n", $1, $2, $4, ($4 / $2 - 1) * 100 }'
+    exit
+fi
 
+# The peak cache and the library lists that the Rust code writes and the Blood code reads.
+export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/config
+rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio project edits
+    set -- maths kit audio project edits media
 fi
 "$rust" "$goldens" "$@"
 failed=0

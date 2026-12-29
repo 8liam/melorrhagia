@@ -1,0 +1,132 @@
+/// What can be asked of the audio being edited.
+namespace media.edit
+
+/// Silent audio of `frames` frames.
+pub fn AudioDoc.silent(sample_rate: u32, channels: u64, frames: u64) -> AudioDoc {
+    AudioDoc { sample_rate, planes: [Vec.filled(frames, 0.0) for _ in 0..std.num.max(channels, 1)] }
+}
+
+/// Copies a decoded buffer. A channel the buffer has no samples for is silent.
+pub fn AudioDoc.from_buffer(buffer: core.SampleBuffer) -> AudioDoc {
+    let (frames, data) = (buffer.frames, buffer.data.view_of())
+    let doc = AudioDoc.silent(buffer.sample_rate, buffer.channels.to_u64(), frames)
+    for channel in 0..doc.planes.len() {
+        let start = channel * frames
+        if start + frames <= data.len() { doc.planes[channel] = data[start..start + frames].to_vec() }
+    }
+    doc
+}
+
+/// A planar buffer of the audio, for waveform peaks and playback.
+pub fn AudioDoc.to_buffer(doc: AudioDoc) -> core.SampleBuffer {
+    let data: Vec<f32> = Vec.with_capacity(doc.samples())
+    for plane in doc.planes { data.append_copy(plane) }
+    core.SampleBuffer { sample_rate: doc.sample_rate, channels: doc.channels(), frames: doc.frames(), data }
+}
+
+/// Waveform peaks of the audio.
+pub fn AudioDoc.peaks(doc: AudioDoc) -> core.WaveformPeaks {
+    let planes = doc.planes.view_of()
+    // Only the first two channels have a place in a bin.
+    let peaks = match planes.len() {
+        0 => media.signal.compute_plane_peaks([], 0),
+        1 => media.signal.compute_plane_peaks([planes[0].view_of()], doc.frames()),
+        _ => media.signal.compute_plane_peaks([planes[0].view_of(), planes[1].view_of()], doc.frames()),
+    }
+    peaks.channels = doc.channels()
+    peaks
+}
+
+/// The channels summed at `frame`.
+priv fn sum_at(doc: AudioDoc, frame: u64) -> f32 {
+    let sum: f32 = 0.0
+    for plane in doc.planes { sum += plane[frame] }
+    sum
+}
+
+/// Whether the audio crosses zero right before `frame`, or is zero there.
+/// The start and end of the audio count.
+priv fn crosses_at(doc: AudioDoc, frame: u64) -> bool {
+    if frame == 0 || frame >= doc.frames() { return true }
+    let (before, after) = (sum_at(doc, frame - 1), sum_at(doc, frame))
+    after == 0.0 || (before < 0.0) != (after < 0.0)
+}
+
+/// The zero crossing of the summed channels nearest to `frame`, or
+/// `frame` when there is none within `ZERO_SNAP_SECONDS`.
+/// A frame past the end stays, so an edit there still fails.
+pub fn AudioDoc.zero_crossing(doc: AudioDoc, frame: u64) -> u64 {
+    if frame > doc.frames() { return frame }
+    let reach = (doc.sample_rate.to_f64() * ZERO_SNAP_SECONDS).to_u64()
+    for distance in 0..reach + 1 {
+        if distance <= frame && crosses_at(doc, frame - distance) { return frame - distance }
+        if distance <= doc.frames() - frame && crosses_at(doc, frame + distance) { return frame + distance }
+    }
+    frame
+}
+
+/// `range` with both ends on zero crossings, or `range` itself when they
+/// would meet.
+pub fn AudioDoc.snap_range(doc: AudioDoc, range: FrameRange) -> FrameRange {
+    let snapped = FrameRange.new(doc.zero_crossing(range.start), doc.zero_crossing(range.end))
+    if snapped.is_empty() { range } else { snapped }
+}
+
+/// Frames per channel.
+pub fn AudioDoc.frames(doc: AudioDoc) -> u64 { if doc.planes.is_empty() { 0 } else { doc.planes[0].len() } }
+
+/// Channel count.
+pub fn AudioDoc.channels(doc: AudioDoc) -> u16 { std.num.min(doc.planes.len(), std.u16.MAX.to_u64()).to_u16() }
+
+/// Samples over all channels.
+pub fn AudioDoc.samples(doc: AudioDoc) -> u64 { doc.frames() * doc.planes.len() }
+
+/// The whole audio as a range.
+pub fn AudioDoc.all(doc: AudioDoc) -> FrameRange { FrameRange.new(0, doc.frames()) }
+
+/// Largest absolute sample in `range`, 0 for an empty one.
+pub fn AudioDoc.peak_in(doc: AudioDoc, range: FrameRange) -> f32 {
+    if range.start > range.end || range.end > doc.frames() { return 0.0 }
+    let peaks = std.simd.f32x4.splat(0.0)
+    let rest: f32 = 0.0
+    for plane in doc.planes {
+        let part = plane[range.start..range.end]
+        let n = 0u64
+        // The sample comes first, so that one that is no number never becomes the peak.
+        while n + 4 <= part.len() {
+            peaks = std.simd.f32x4.max(std.simd.f32x4.load_slice(part, n).abs(), peaks)
+            n += 4
+        }
+        for sample in part[n..] { if sample.abs() > rest { rest = sample.abs() } }
+    }
+    rest.max(peaks.reduce_max())
+}
+
+/// Largest absolute sample.
+pub fn AudioDoc.peak(doc: AudioDoc) -> f32 { doc.peak_in(doc.all()) }
+
+/// Facts for a report.
+pub fn AudioDoc.report(doc: AudioDoc) -> EditReport {
+    EditReport {
+        frames: doc.frames(),
+        sample_rate: doc.sample_rate,
+        channels: doc.channels(),
+        peak: doc.peak(),
+    }
+}
+
+/// A copy of the frames in `range`, which must lie inside the audio.
+fn AudioDoc.slice(doc: AudioDoc, range: FrameRange) -> AudioDoc {
+    AudioDoc { sample_rate: doc.sample_rate, planes: [plane[range.start..range.end].to_vec() for plane in doc.planes] }
+}
+
+/// Puts `insert` in place of the `removed` frames from `start` on. The rest of the plane moves.
+fn splice(mut plane: Vec<f32>, start: u64, removed: u64, insert: [f32])
+    requires start + removed <= plane.len() {
+    let (length, added) = (plane.len(), insert.len())
+    let tail = length - start - removed
+    if added > removed { plane.append_copy(Vec.filled(added - removed, 0.0)) }
+    if added != removed { plane.copy_within(start + added, start + removed, tail) }
+    if added < removed { plane.truncate(start + added + tail) }
+    plane.items.copy_from_slice(start, insert, 0, added)
+}

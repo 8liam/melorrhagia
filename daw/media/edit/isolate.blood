@@ -1,0 +1,174 @@
+/// Splits audio into its harmonic and percussive parts.
+namespace media.edit
+
+/// Values each median looks at.
+priv const REACH: u64 = 2 * ISOLATE_RADIUS + 1
+/// Spectra kept at a time, a power of two: those a median reaches and the ones transformed with
+/// the last of them.
+priv const KEPT: u64 = 32
+
+/// The last `KEPT` spectra. Spectrum `n` is in row `n % KEPT`.
+struct Near {
+    bins: u64
+    re: Vec<f32>
+    im: Vec<f32>
+    magnitudes: Vec<f32>
+}
+
+/// The harmonic or percussive part of `samples`, the same length.
+///
+/// Median filtering of the magnitude spectrogram (Fitzgerald 2010): a held
+/// tone is a line along time, so a median over neighbouring frames keeps it
+/// and drops hits. A hit is a line along frequency, so a median over
+/// neighbouring bins does the opposite. The two medians make a soft mask,
+/// so the harmonic and percussive parts of one sound add up to it again.
+/// Consonants and breaths go with the hits. This is no vocal isolation.
+fn split_layer(samples: [f32], sample_rate: u32, percussive: bool) -> Vec<f32> {
+    let size = 2 * ISOLATE_OVERLAP
+    while size < (ISOLATE_FRAME_SECS * sample_rate.to_f32()).to_u64() { size *= 2 }
+    let hop = size / ISOLATE_OVERLAP
+    // The square root of a Hann window on both sides overlaps to a constant.
+    let window = [(std.f32.PI * index.to_f32() / size.to_f32()).sin() for index in 0..size]
+    let stft = Stft.new(window, hop)
+    let scale = 2.0 / (size * ISOLATE_OVERLAP).to_f32()
+    let bins = stft.spectra.bins()
+    let output: Vec<f32> = Vec.filled(samples.len(), 0.0)
+    // Frame n starts at (n + 1) * hop - size, so the first and last samples
+    // lie under as many windows as the others.
+    let lead = size.to_i64() - hop.to_i64()
+    let count = (samples.len() + hop - 1) / hop + ISOLATE_OVERLAP - 1
+    let batch = media.signal.SPECTRA_FRAMES
+    let near = Near {
+        bins,
+        re: Vec.filled(KEPT * bins, 0.0),
+        im: Vec.filled(KEPT * bins, 0.0),
+        magnitudes: Vec.filled(KEPT * bins, 0.0),
+    }
+    let known = 0u64
+    let frame = 0u64
+    while frame < count {
+        // Mask a batch, then turn it back at once.
+        while known < std.num.min(frame + batch + ISOLATE_RADIUS, count) {
+            stft.analyze(samples, (known * hop).to_i64() - lead)
+            near.keep(known, stft.re, stft.im)
+            known += batch
+        }
+        for index in 0..batch {
+            let (from, to) = (index * bins, (index + 1) * bins)
+            if frame + index < count {
+                near.mask(frame + index, count, percussive, mut stft.re[from..to], mut stft.im[from..to])
+            } else {
+                std.slice.fill(mut stft.re[from..to], 0.0)
+                std.slice.fill(mut stft.im[from..to], 0.0)
+            }
+        }
+        stft.synthesize(mut output, (frame * hop).to_i64() - lead, scale)
+        frame += batch
+    }
+    output
+}
+
+/// Stores a batch of spectra whose first is spectrum `first`.
+priv fn Near.keep(mut near: Near, first: u64, re: [f32], im: [f32]) {
+    // Rows of a batch follow each other: `KEPT` is a multiple of its length.
+    let at = first % KEPT * near.bins
+    near.re.items.copy_from_slice(at, re, 0, re.len())
+    near.im.items.copy_from_slice(at, im, 0, im.len())
+    let magnitudes = near.magnitudes.slice_mut(at, at + re.len())
+    for n in 0..re.len() { magnitudes[n] = (re[n] * re[n] + im[n] * im[n]).sqrt() }
+}
+
+/// Writes the part to keep of spectrum `frame` out of `count` to `re` and `im`.
+priv fn Near.mask(near: Near, frame: u64, count: u64, percussive: bool, mut re: [f32], mut im: [f32]) {
+    let bins = near.bins
+    let row = frame % KEPT * bins
+    let first = frame.saturating_sub(ISOLATE_RADIUS)
+    let last = std.num.min(frame + ISOLATE_RADIUS + 1, count)
+    let own = near.magnitudes[row..row + bins]
+    let magnitudes = near.magnitudes.view_of()
+    let zero = std.simd.f32x4.splat(0.0)
+    let half = std.simd.f32x4.splat(0.5)
+    let values: [simd<f32, 4>; 17] = [zero; 17]
+    let bin = 0u64
+    while bin < bins {
+        // The last group is moved back so that it fits; its bins come out the same twice.
+        let at = std.num.min(bin, bins - 4)
+        for n in 0..last - first {
+            values[n] = std.simd.f32x4.load_slice(magnitudes, (first + n) % KEPT * bins + at)
+        }
+        let harmonic = median_of(mut values, last - first)
+        let whole = at >= ISOLATE_RADIUS && at + 4 + ISOLATE_RADIUS <= bins
+        let hit = if whole {
+            for n in 0..REACH { values[n] = std.simd.f32x4.load_slice(own, at + n - ISOLATE_RADIUS) }
+            median_of(mut values, REACH)
+        } else {
+            std.simd.f32x4.from_array([around(own, at), around(own, at + 1), around(own, at + 2), around(own, at + 3)])
+        }
+        let (harmonic, hit) = (harmonic * harmonic, hit * hit)
+        let total = harmonic + hit
+        let share = std.simd.f32x4.select(total > zero, hit / total, half)
+        let share = if percussive { share } else { std.simd.f32x4.splat(1.0) - share }
+        (std.simd.f32x4.load_slice(near.re, row + at) * share).store_slice(mut re, at)
+        (std.simd.f32x4.load_slice(near.im, row + at) * share).store_slice(mut im, at)
+        bin += 4
+    }
+}
+
+/// The median of the bins around `bin`, fewer at the ends.
+priv fn around(own: [f32], bin: u64) -> f32 {
+    let first = bin.saturating_sub(ISOLATE_RADIUS)
+    let last = std.num.min(bin + ISOLATE_RADIUS + 1, own.len())
+    let values: [simd<f32, 4>; 17] = [std.simd.f32x4.splat(0.0); 17]
+    for n in 0..last - first { values[n] = std.simd.f32x4.splat(own[first + n]) }
+    median_of(mut values, last - first).lane(0)
+}
+
+/// The middle of the first `count` values in every lane, the higher one of two. Each round drops
+/// the lowest and the highest of a group, neither of which can be the middle, and takes in one
+/// more value.
+priv fn median_of(mut values: [simd<f32, 4>; 17], count: u64) -> simd<f32, 4> {
+    // Fill up with values that keep the middle where it is.
+    let low = REACH / 2 - count / 2
+    for n in count..REACH {
+        values[n] = std.simd.f32x4.splat(if n < count + low { std.f32.NEG_INFINITY } else { std.f32.INFINITY })
+    }
+    let group = REACH / 2 + 2
+    let next = group
+    loop {
+        let least = values[0]
+        for n in 1..group {
+            let value = values[n]
+            let less = value < least
+            values[n] = std.simd.f32x4.select(less, least, value)
+            least = std.simd.f32x4.select(less, value, least)
+        }
+        let most = values[group - 1]
+        for n in 1..group - 1 {
+            let value = values[n]
+            let more = value > most
+            values[n] = std.simd.f32x4.select(more, most, value)
+            most = std.simd.f32x4.select(more, value, most)
+        }
+        group -= 1
+        if next == REACH { break }
+        values[0] = values[next]
+        next += 1
+    }
+    values[1]
+}
+
+/// `part` of the channel pair `left` and `right`: what both share, or how
+/// they differ.
+fn split_width(mut left: [f32], mut right: [f32], part: IsolatePart) {
+    for n in 0..left.len() {
+        if part == .Side {
+            let side = (left[n] - right[n]) * 0.5
+            left[n] = side
+            right[n] = -side
+        } else {
+            let mid = (left[n] + right[n]) * 0.5
+            left[n] = mid
+            right[n] = mid
+        }
+    }
+}

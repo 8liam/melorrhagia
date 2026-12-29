@@ -1,0 +1,162 @@
+namespace media
+
+const SOURCE_RATE: u32 = 44_100
+const TARGET_RATE: u32 = 48_000
+const TONE_FRAMES: u64 = 22_050
+const TONE_LEVEL: f32 = 0.25
+
+/// Interleaved: 440 Hz in every channel, each quieter than the one before.
+fn tone_samples(channels: u16, frames: u64) -> Vec<f32> {
+    let samples: Vec<f32> = Vec.with_capacity(frames * channels.to_u64())
+    for frame in 0..frames {
+        let phase = frame.to_f32() * 440.0 / SOURCE_RATE.to_f32() * std.f32.TAU
+        for channel in 0..channels { samples.push(phase.sin() * TONE_LEVEL / (channel + 1).to_f32()) }
+    }
+    samples
+}
+
+fn tone_wav(channels: u16, frames: u64) -> Vec<u8> fails { codec.Error } {
+    wav.encode(tone_samples(channels, frames), wav.Format { sample_rate: SOURCE_RATE, channels, depth: .Sixteen })?
+}
+
+fn expected_frames(frames: u64) -> f64 { frames.to_f64() * TARGET_RATE.to_f64() / SOURCE_RATE.to_f64() }
+
+fn loudest(samples: [f32]) -> f32 {
+    let peak = 0.0f32
+    for sample in samples { peak = peak.max(sample.abs()) }
+    peak
+}
+
+test "decodes and resamples mono and stereo" {
+    for channels in [1u16, 2] {
+        let buffer = decode_bytes(tone_wav(channels, TONE_FRAMES)?, TARGET_RATE)?
+        assert buffer.sample_rate == TARGET_RATE
+        assert buffer.channels == channels
+        assert (buffer.frames.to_f64() - expected_frames(TONE_FRAMES)).abs() <= 1.0
+        assert buffer.data.len() == buffer.frames * channels.to_u64()
+        assert (loudest(buffer.data[..buffer.frames]) - TONE_LEVEL).abs() < 0.01
+    }
+}
+
+test "very short files keep the ratio" {
+    for frames in [1u64, 10, 1023, 1025] {
+        let buffer = decode_bytes(tone_wav(1, frames)?, TARGET_RATE)?
+        assert (buffer.frames.to_f64() - expected_frames(frames)).abs() <= 1.0
+    }
+}
+
+test "matching rate is not resampled" {
+    let buffer = decode_bytes(tone_wav(2, TONE_FRAMES)?, SOURCE_RATE)?
+    assert buffer.frames == TONE_FRAMES
+    assert decode_bytes(tone_wav(2, TONE_FRAMES)?, 0)? == buffer
+}
+
+test "more than two channels become stereo" {
+    let samples = tone_samples(4, 100)
+    let bytes = wav.encode(samples, wav.Format { sample_rate: SOURCE_RATE, channels: 4, depth: .Float })?
+    let buffer = decode_bytes(bytes, SOURCE_RATE)?
+    assert buffer.channels == 2
+    assert buffer.frames == 100
+    for i in 0..100 {
+        let extra = (samples[4 * i + 2] + samples[4 * i + 3]) * DOWNMIX_EXTRA_GAIN
+        assert (buffer.data[i] - (samples[4 * i] + extra) * 0.5).abs() < 1e-6
+        assert (buffer.data[100 + i] - (samples[4 * i + 1] + extra) * 0.5).abs() < 1e-6
+    }
+}
+
+test "probe reads the header" {
+    let info = probe_bytes(tone_wav(2, TONE_FRAMES)?)?
+    assert info.channels == 2
+    assert info.sample_rate == SOURCE_RATE
+    assert (info.duration_secs - 0.5).abs() < 1e-6
+    assert info.format == "wave"
+}
+
+test "missing and garbage files are errors" {
+    provide { std.sys.MemFs } {
+        let missing = try decode_file("/nope.wav", TARGET_RATE)
+        assert missing is .Err(.Io(_))
+        std.sys.write_text("/junk.wav", "not audio at all")?
+        let junk = try decode_file("/junk.wav", TARGET_RATE)
+        assert junk is .Err(_)
+        let probed = try probe_info("/junk.wav")
+        assert probed is .Err(_)
+    }
+}
+
+test "a format is recognised by its content" {
+    let samples = tone_samples(2, 2_000)
+    let flac = encode_bytes(samples, 2, SOURCE_RATE, .Flac { bits: .Sixteen })?
+    let ogg = encode_bytes(samples, 2, SOURCE_RATE, .Ogg { quality: 3.0 })?
+    let mp3 = encode_bytes(samples, 2, SOURCE_RATE, .Mp3 { kbps: 128 })?
+    assert probe_bytes(flac)?.format == "flac"
+    assert probe_bytes(ogg)?.format == "ogg"
+    assert probe_bytes(mp3)?.format == "mp3"
+    // An ID3 tag of 20 bytes in front changes nothing.
+    let tagged: Vec<u8> = b"ID3\x04\x00\x00\x00\x00\x00\x0a0123456789".to_vec()
+    tagged.push_bytes(flac)
+    assert probe_bytes(tagged)?.format == "flac"
+    assert decode_bytes(tagged, 0)?.frames == 2_000
+}
+
+/// Puts `body` into a chunk of a RIFF file.
+priv fn push_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    out.push_bytes(kind)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push(0) }
+}
+
+test "MP3 plays from inside a WAV file" {
+    let mp3 = encode_bytes(tone_samples(2, 20_000), 2, SOURCE_RATE, .Mp3 { kbps: 128 })?
+    let format: Vec<u8> = []
+    format.push_u16_le(WAVE_FORMAT_MP3)
+    format.push_u16_le(2)
+    format.push_u32_le(SOURCE_RATE)
+    format.push_u32_le(16_000)
+    format.push_u16_le(1)
+    format.push_u16_le(0)
+    let body: Vec<u8> = b"WAVE".to_vec()
+    push_chunk(mut body, b"fmt ", format)
+    push_chunk(mut body, b"data", mp3)
+    let file: Vec<u8> = []
+    push_chunk(mut file, b"RIFF", body)
+    assert decode_bytes(file, 0)? == decode_bytes(mp3, 0)?
+    assert probe_bytes(file)?.format == "wave"
+}
+
+test "MP3 plays from inside a CAF file" {
+    let mp3 = encode_bytes(tone_samples(2, 20_000), 2, SOURCE_RATE, .Mp3 { kbps: 128 })?
+    let file: Vec<u8> = b"caff\x00\x01\x00\x00desc".to_vec()
+    file.push_u64_be(32)
+    file.push_u64_be(SOURCE_RATE.to_f64().to_bits())
+    file.push_bytes(b".mp3")
+    // No flags, a fixed packet size, frames in a packet, channels and no bits.
+    for value in [0u32, 1, 1152, 2, 0] { file.push_u32_be(value) }
+    file.push_bytes(b"data")
+    file.push_u64_be(4 + mp3.len())
+    file.push_u32_be(0)
+    file.push_bytes(mp3)
+    assert decode_bytes(file, 0)? == decode_bytes(mp3, 0)?
+}
+
+test "keeps the order of the paths and reports each failure" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("decode-many")?
+        defer dir.close_quiet()
+        let paths: Vec<str> = []
+        for frames in [10u64, 20, 0, 30, 40] {
+            // No file is written for the third one.
+            let path = dir.join("$frames.wav")?
+            if frames > 0 { std.sys.Fs.write(path, tone_wav(1, frames)?)? }
+            paths.push(path)
+        }
+        let decoded = decode_files(paths, 0)
+        for i in 0..paths.len() {
+            let alone = try decode_file(paths[i], 0)
+            assert alone == decoded[i]
+            assert (decoded[i] is .Err(_)) == (i == 2)
+            if decoded[i] is .Ok(buffer) { assert buffer.frames == [10u64, 20, 0, 30, 40][i] }
+        }
+    }
+}

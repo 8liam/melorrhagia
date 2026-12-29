@@ -3,12 +3,14 @@
 //!
 //!     cargo run --release -p studio-project --example goldens -- target/goldens project
 //!     cargo run --release -p studio-project --example goldens -- --speed openstudio.delay kit.voices
+//!     cargo run --release -p studio-project --example goldens -- --media-speed target/goldens/speed
 
 mod audio;
 mod edits;
 mod kit;
 mod legacy;
 mod maths;
+mod media;
 mod project;
 mod random;
 
@@ -18,18 +20,20 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 5] = [
+const PARTS: [(&str, Part); 6] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
     ("project", project::write),
     ("edits", edits::write),
+    ("media", media::write),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.as_slice() {
         [flag, ids @ ..] if flag == "--speed" => audio::print_speed(ids),
+        [flag, folder] if flag == "--media-speed" => media::print_speed(Path::new(folder)),
         [folder, parts @ ..] => {
             let folder = Path::new(folder);
             for (name, write) in PARTS {
@@ -39,6 +43,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
-        _ => Err("usage: goldens FOLDER [PART...] | goldens --speed ID...".into()),
+        _ => Err(
+            "usage: goldens FOLDER [PART...] | goldens --speed ID... | goldens --media-speed FOLDER"
+                .into(),
+        ),
     }
 }

@@ -1,0 +1,179 @@
+/// Pitch-synchronous overlap-add.
+///
+/// The voice is cut into grains two periods long, one around each mark.
+/// Laying them out closer together raises the pitch, and repeating or
+/// skipping some changes the length. Each grain keeps the shape of the
+/// vocal tract, so the formants stay put; reading a grain faster or slower
+/// moves them on purpose. Grains laid out where they came from add up to
+/// the source exactly.
+namespace media.pitch
+
+/// What happens to the audio at each hop of the source.
+struct Treatment {
+    hop: u64
+    shift: Vec<f32>
+    formant: Vec<f32>
+    gain: Vec<f32>
+}
+
+priv fn Treatment.new(doc: PitchDoc) -> Treatment {
+    let count = doc.track.pitch.len()
+    let formant: Vec<f32> = Vec.filled(count, 0.0)
+    let gain: Vec<f32> = Vec.filled(count, 1.0)
+    for note in doc.notes {
+        let hops = doc.hops(note)
+        std.slice.fill(mut formant[hops.start..hops.end], note.formant)
+        std.slice.fill(mut gain[hops.start..hops.end], db_gain(note.gain_db))
+    }
+    Treatment { hop: doc.track.hop, shift: doc.shifts(), formant, gain }
+}
+
+/// A curve at a source frame, between its two hops.
+priv fn Treatment.value(treatment: Treatment, curve: [f32], at: f64) -> f64 {
+    if curve.is_empty() { return 0.0 }
+    let position = (at / treatment.hop.to_f64()).max(0.0)
+    let index = position.to_u64()
+    let last = curve.len() - 1
+    let (near, far) = (curve[std.num.min(index, last)], curve[std.num.min(index + 1, last)])
+    near.to_f64() + (far - near).to_f64() * position.fract()
+}
+
+/// One grain ready to add.
+@derive(Copy)
+struct Grain {
+    /// Middle in the source.
+    source: f64
+    /// Middle in the result.
+    at: f64
+    /// Length of the fade before the middle, in result frames.
+    left: f64
+    /// Length of the fade after it.
+    right: f64
+    /// Source frames read per result frame; negative reads backwards.
+    speed: f64
+    gain: f64
+}
+
+/// The audio with the edits of `doc` made. Slow: run it off the UI thread.
+pub fn render(audio: media.edit.AudioDoc, doc: PitchDoc) -> media.edit.AudioDoc {
+    render_part(audio, doc, VoiceMarks.find(audio, doc), media.edit.FrameRange.new(0, doc.out_frames()))
+}
+
+/// The frames `part` of what `render` makes, without rendering the rest.
+/// `marks` are those of the same audio; edits to the notes keep them.
+pub fn render_part(
+    audio: media.edit.AudioDoc,
+    doc: PitchDoc,
+    marks: VoiceMarks,
+    part: media.edit.FrameRange,
+) -> media.edit.AudioDoc {
+    let frames = doc.out_frames()
+    let end = std.num.min(part.end, frames)
+    let start = std.num.min(part.start, end)
+    let result = media.edit.AudioDoc.silent(audio.sample_rate, audio.planes.len(), end - start)
+    let sinc = Sinc.new()
+    let weight: Vec<f32> = Vec.filled(end - start, 0.0)
+    for grain in lay_out(marks.view_marks(), Treatment.new(doc), doc.time_map(), frames.to_f64()) {
+        add(audio, grain, sinc, mut result, mut weight, start)
+    }
+    // Grains packed closer than their fades overlap more than once.
+    for channel in 0..result.planes.len() {
+        let plane = result.planes[channel].view_of_mut()
+        for frame in 0..plane.len() { plane[frame] /= weight[frame].max(1.0) }
+    }
+    result
+}
+
+/// Distance from mark `index` to the one before and the one after.
+priv fn sides(marks: [Mark], index: u64) -> (f64, f64) {
+    let at = marks[index].at
+    let (before, after) = (index > 0, index + 1 < marks.len())
+    let right = if after { marks[index + 1].at - at } else { 1.0 }
+    let left = if before { at - marks[index - 1].at } else { right }
+    (left, if after { right } else { left })
+}
+
+priv fn nearest(marks: [Mark], at: f64) -> u64 {
+    let after = marks.partition_point({ mark => mark.at < at })
+    let before = after.saturating_sub(1)
+    if after >= marks.len() { return marks.len() - 1 }
+    if at - marks[before].at > marks[after].at - at { after } else { before }
+}
+
+/// Picks a source mark for every grain of the result and spaces them.
+priv fn lay_out(marks: [Mark], treatment: Treatment, map: TimeMap, frames: f64) -> Vec<Grain> {
+    let grains: Vec<Grain> = []
+    let at = 0.0f64
+    let last: Option<u64> = .None
+    let backwards = false
+    while at <= frames {
+        let index = nearest(marks, map.to_source(at))
+        let mark = marks[index]
+        let (left, right) = sides(marks, index)
+        // Repeating a piece of noise makes it buzz, unless every other copy
+        // plays backwards.
+        backwards = !mark.voiced && last == .Some(index) && !backwards
+        last = .Some(index)
+        let sung = mark.voiced && index + 1 < marks.len() && marks[index + 1].voiced
+        let formant = if mark.voiced {
+            std.f64.pow(2.0, treatment.value(treatment.formant, mark.at) / OCTAVE)
+        } else {
+            1.0
+        }
+        let space = if sung {
+            right / std.f64.pow(2.0, treatment.value(treatment.shift, mark.at) / OCTAVE)
+        } else {
+            unvoiced_space(marks, index, map, at, right)
+        }
+        let (left, right) = if backwards { (right, left) } else { (left, right) }
+        // Grains further apart than their fades overlap less than once.
+        let sparse = if sung { space * formant / right } else { 1.0 }
+        grains.push(Grain {
+            source: mark.at,
+            at,
+            left: left / formant,
+            right: right / formant,
+            speed: if backwards { -formant } else { formant },
+            gain: treatment.value(treatment.gain, mark.at) * sparse.max(1.0),
+        })
+        at += space
+    }
+    grains
+}
+
+/// Distance to the grain after an unvoiced one. At the original speed it
+/// lands on the next mark's own place, so the audio passes unchanged again
+/// after a shifted note.
+priv fn unvoiced_space(marks: [Mark], index: u64, map: TimeMap, at: f64, right: f64) -> f64 {
+    if index + 1 >= marks.len() { return right }
+    let (place, rate) = map.to_result(marks[index + 1].at)
+    let space = place - at
+    let near = space >= right * RESYNC && space <= right * (1.0 + RESYNC)
+    if (rate - 1.0).abs() < UNITY_RATE && near { space } else { right }
+}
+
+/// Adds the frames of `grain` that fall inside `result`, whose first frame is
+/// frame `start` of the whole.
+priv fn add(
+    audio: media.edit.AudioDoc,
+    grain: Grain,
+    sinc: Sinc,
+    mut result: media.edit.AudioDoc,
+    mut weight: [f32],
+    start: u64,
+) {
+    let first = std.num.max((grain.at - grain.left).ceil().max(0.0).to_u64(), start)
+    let last = std.num.min(((grain.at + grain.right).floor() + 1.0).max(0.0).to_u64(), start + weight.len())
+    let speed = grain.speed.abs()
+    for frame in first..last {
+        let away = frame.to_f64() - grain.at
+        let side = if away < 0.0 { grain.left } else { grain.right }
+        let fade = 0.5 + 0.5 * (std.f64.PI * (away / side).clamp(-1.0, 1.0)).cos()
+        weight[frame - start] += fade.to_f32()
+        let level = (fade * grain.gain).to_f32()
+        let source = grain.source + away * grain.speed
+        for channel in 0..audio.planes.len() {
+            result.planes[channel][frame - start] += level * sinc.read(audio.planes[channel], source, speed)
+        }
+    }
+}

@@ -49,6 +49,12 @@ daw/plugin/display    curves the effect pictures share (package display)
 daw/plugin/<family>   one processor (package plugin.<family>)
 daw/plugin/builtins   every processor in one enum, and the catalog
 daw/core              the project model, every edit with its inverse, musical time
+daw/media             reading and writing audio files, the peak cache, audio editor sessions
+daw/media/signal      resampling, stretching, peaks, loudness (package media.signal)
+daw/media/edit        what the audio editor does to samples (package media.edit)
+daw/media/pitch       following and changing the pitch of a voice (package media.pitch)
+daw/codec-*           the file formats
+daw/library           sample folders: scan, index, search, favorites
 daw/library/packs     installed sample packs and `pack:/` references
 daw/project           reading, checking and writing `.osp` files
 daw/testkit           test signals, measurements, an offline rig for processors
@@ -138,7 +144,7 @@ Package {
 | `#[should_panic]` | leave the test out and list it, or test the check behind it |
 | `fs::write` to a temporary file, then `rename` | `std.sys.Fs.write_durable(path, bytes, .Stable)` |
 | `path.canonicalize()` | `std.sys.Fs.resolve(path)`. `std.path` works on text only |
-| `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed` |
+| `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed` and `media-speed` |
 | `debug_assert!`, `unreachable!` | `requires` on the function, or `assert`, which traps in release builds too |
 
 ### Traits without dyn
@@ -269,6 +275,7 @@ test "output never passes the threshold" {
 | `maths` | the functions in the table above | reports only |
 | `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced | the same bytes, and the same files refused |
 | `edits` | 4,500 random edits of three projects: the inverse, the project after the edit, the project after the undo, and the message when an edit is refused | no difference |
+| `media` | decoding ten files at 44.1 and 48 kHz, four stretches, 17 edits, loudness, the pitch of a voice with its notes, edits and rendering, a search in 10,000 files, a peak file and the library lists | see below |
 
 Results so far:
 
@@ -298,6 +305,18 @@ Six cases miss the limit and are listed as exceptions with a limit of their own,
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
+
+The media report asks for equal bits and names a limit where the maths does not allow that:
+
+| Part | Limit | Worst case |
+|---|---|---|
+| WAV, AIFF, CAF, FLAC and Apple Lossless at their own rate, peaks, most edits | bit equal | bit equal |
+| Stretching, fades, gains in dB, the tuned voice | -140 dBFS, one step of an `f32` from `sin`, `cos` and `pow` | -144.5 dBFS |
+| Noise reduction, splitting tones from hits | -130 dBFS, a Fourier transform with another order of sums | -135.0 dBFS |
+| Decoding at another rate | -120 dBFS, a filter and transform of its own in place of rubato | -123.7 dBFS |
+| MP3, Vorbis and AAC | -115 dBFS, transforms of their own | -120.4 dBFS |
+
+The pitch track, the notes, the loudness and the search results are equal. A peak file and the library lists have the same bytes.
 
 The next section says how to add a processor.
 
@@ -403,6 +422,13 @@ The tests that touch files or devices run every time, which is most of the last 
 - A function stored in a field cannot fail or take an argument with `move`, and what it returns counts as a view of its arguments.
 - A `static` list has no counterpart. What Rust shares that way, such as the convolver's kernels, every instance owns.
 - `blood check` in a fresh worktree needs a `package.lock`. Run `blood pkg lock`, and do not commit the file.
+- `Dep { name: "utils.paths" }` is not enough for a package with capabilities. Grant them: `Dep { name: "utils.paths", caps: [.Env, .Fs] }`.
+- A `Vec` cannot hold slices. A parameter of the type `[[f32]]` takes a literal: `f([left[..], right[..]])`.
+- A tuple is no place: `(a, b) = f()` is refused. Bind new names and assign each.
+- A `catch` arm names its type: `PitchError.Stretch(_) => ..`. An arm that covers several types cannot read the error. Where `main` only prints it, let `main` fail with it.
+- An argument for a `mut` parameter is a place, so `f(mut v[a..b])` works and `f(mut v.slice_mut(a, b))` does not. To write to a part in a loop bind `let part = v.slice_mut(a, b)`.
+- `Vec.push` in a loop is not turned into vector code. Fill a small array and append it with `items.copy_from_slice`: taking stereo apart became twice as fast.
+- `Fs.exists` and `Fs.stat` do not follow links. Go through `Fs.resolve` where Rust used `metadata`.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate
