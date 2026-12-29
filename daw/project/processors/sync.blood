@@ -20,13 +20,15 @@ pub fn ProcessorHost.sync(mut host: ProcessorHost, project: core.Project) -> Vec
 
 /// Lets go of the instances whose owner is gone. Their slots wait in `removing`.
 priv fn ProcessorHost.drop_unwanted(mut host: ProcessorHost, wanted: Set<core.ProcessorKey>) needs { Plugins } {
-    for each in host.live {
-        if wanted.contains(each.key) { continue }
-        if each.controller is .Some(.Guest(handle)) { Plugins.close(handle) }
-        host.slots.forget(each.key)
-        host.removing.push(each.slot)
-    }
-    host.live.retain { each => wanted.contains(each.key) }
+    Vec.drain_with(std.mem.replace(mut host.live, Vec.new_linear()), { move each =>
+        if wanted.contains(each.key) {
+            host.live.push_linear(each)
+        } else {
+            host.slots.forget(each.key)
+            host.removing.push(each.slot)
+            each.close()
+        }
+    })
 }
 
 priv fn ProcessorHost.sync_one(
@@ -43,24 +45,55 @@ priv fn ProcessorHost.sync_one(
             return
         }
         host.slots.put(key, slot)
-        host.live.push(Live { key, slot, config: config.clone(), controller: .None, sandboxed })
+        let fresh = Live { key, slot, config: config.clone(), controller: .None, chain: Vec.new_linear(), sandboxed }
+        host.live.push_linear(fresh)
         host.create(host.live.len() - 1, config, mut commands)
         return
     }
     if host.live[at].plays(config) {
-        if host.live[at].sandboxed == sandboxed {
+        if host.live[at].sandboxed == sandboxed && host.follow_chain(at, config.state) {
             host.send_params(at, config.state, mut commands)
             return
         }
-        // Only the process changes, so the state carries over.
+        // Only the process or the wiring changes, so the state carries over.
         host.live[at].reinstall()
-    } else if host.live[at].takes_blob(config, sandboxed) {
+    } else if host.live[at].takes_blob(config, sandboxed, mut commands) {
         host.live[at].config.state.blob = config.state.blob.clone()
         host.send_params(at, config.state, mut commands)
         return
     }
     host.live[at].sandboxed = sandboxed
     host.create(at, config, mut commands)
+}
+
+/// Brings a running chain in line with the project's. Returns false when the instance has to be created
+/// again; true for every other processor.
+priv fn ProcessorHost.follow_chain(mut host: ProcessorHost, at: u64, state: plugin.ProcessorState) -> bool
+    needs { Plugins, std.sys.Fs } {
+    if host.live[at].chain.is_empty() { return true }
+    let same = host.live[at].config.state.chain == state.chain
+    if same && !host.live[at].chain[0].needs_update({ config => Plugins.sandboxes(config) }) { return true }
+    if !update_chain(mut host.live[at].chain[0], state, mut host.sources) { return false }
+    host.live[at].config.state.chain = state.chain.clone()
+    // The macros have the names the user gave them.
+    host.slots.describe(host.live[at].key, .Some(host.live[at].chain[0].params.clone()))
+    true
+}
+
+priv fn update_chain(
+    mut chain: plugin.weave.ChainController<plugin.builtins.AnyProcessor>,
+    state: plugin.ProcessorState,
+    mut sources: Sources,
+) -> bool needs { Plugins, std.sys.Fs } {
+    let update = chain.update(
+        state,
+        { config => Plugins.sandboxes(config) },
+        { handle => Plugins.save_blob(handle) },
+        { order => chain_node(order, mut sources) },
+    )
+    for handle in update.closed { Plugins.close(handle) }
+    for change in update.moved { Plugins.host_param_changed(change.control, change.id, change.value) }
+    update.followed
 }
 
 /// Whether the instance should play a file that is not analyzed yet. Notes the file for `take_pending`.
@@ -72,8 +105,8 @@ priv fn ProcessorHost.waits_for_file(
     if !host.deferring { return false }
     if host.place(key) is .Some(at) { if host.live[at].plays(config) { return false } }
     let .Some(reference) = plugin.filament.resynthesis_file(config) else { return false }
-    let .Some(stamp) = stamp_of(reference, host.packs) else { return false }
-    if !host.maps.is_pending(stamp) { return false }
+    let .Some(stamp) = plugin.files.stamp_of(reference, host.sources.packs) else { return false }
+    if !host.sources.maps.is_pending(stamp) { return false }
     if !host.pending.contains(reference) { host.pending.push(reference) }
     true
 }
@@ -89,10 +122,23 @@ priv fn Live.plays(live: Live, config: plugin.ProcessorConfig) -> bool {
 }
 
 /// Whether the running instance took the data of `config` without being made again.
-priv fn Live.takes_blob(live: Live, config: plugin.ProcessorConfig, sandboxed: bool) -> bool needs { Plugins } {
+priv fn Live.takes_blob(
+    live: Live,
+    config: plugin.ProcessorConfig,
+    sandboxed: bool,
+    mut commands: Vec<HostCommand>,
+) -> bool needs { Plugins } {
     if live.stale || live.config.processor != config.processor || live.sandboxed != sandboxed { return false }
-    let .Some(.Guest(handle)) = live.controller else { return false }
-    Plugins.load_blob(handle, config.state.blob)
+    match live.controller {
+        .Some(.Guest(handle)) => Plugins.load_blob(handle, config.state.blob),
+        .Some(.Builtin) => {
+            let edit = plugin.builtins.live_edit(config.processor, live.config.state.blob, config.state.blob)
+            let .Some(change) = move edit else { return false }
+            commands.push(.Edit { slot: live.slot, edit: change })
+            true
+        }
+        .Some(.Chain) | .None => false,
+    }
 }
 
 /// Makes the instance in place `at` and the command that installs it, or that silences its slot when it
@@ -107,18 +153,19 @@ priv fn ProcessorHost.create(
         .Some(carried) => carried.resume(config),
         .None => config.clone(),
     }
-    if host.live[at].controller is .Some(.Guest(handle)) { Plugins.close(handle) }
+    host.live[at].let_go()
     host.live[at].carried = .None
     host.live[at].stale = false
     host.live[at].config = config.clone()
     let key = host.live[at].key
     let slot = host.live[at].slot
-    let created = try instance(resumed, host.packs, host.setup, mut host.maps)
+    let created = try instance(resumed, mut host.sources, host.setup)
     match move created {
         .Ok(made) => {
-            let Made { processor, control, params } = move made
+            let Made { processor, control, chain, params } = move made
             host.slots.describe(key, .Some(params))
             host.live[at].controller = .Some(control)
+            Vec.drain_with(std.mem.replace(mut host.live[at].chain, chain), { move old => close_chain(old) })
             host.live[at].error = .None
             commands.push(.Install { slot, processor })
         }
@@ -136,22 +183,72 @@ priv fn ProcessorHost.create(
 struct Made {
     processor: engine.EngineProcessor
     control: Control
+    /// One for a chain.
+    chain: Vec<plugin.weave.ChainController<plugin.builtins.AnyProcessor>>
     params: Vec<plugin.ParamDescriptor>
 }
 
-/// A built-in, or a plugin when no built-in has that id.
+/// A built-in, a chain, or a plugin when no built-in has that id.
 priv fn instance(
     config: plugin.ProcessorConfig,
-    packs: Option<str>,
+    mut sources: Sources,
     setup: plugin.ProcessSetup,
-    mut maps: plugin.filament.MapCache,
 ) -> Made needs { Plugins, std.sys.Fs } fails { plugin.PluginError } {
-    let made = create_builtin(config, packs, setup, mut maps) catch {
+    if plugin.is_chain_host(config.processor) {
+        let pair = plugin.weave.create(config.processor, config.state, setup, { order =>
+            chain_node(order, mut sources)
+        })?
+        let plugin.weave.Pair { processor, controller } = move pair
+        let params = controller.params.clone()
+        let chain: Vec<plugin.weave.ChainController<plugin.builtins.AnyProcessor>> = Vec.new_linear()
+        chain.push_linear(controller)
+        return Made { processor: .Builtin(.Weave(Box.new(processor))), control: .Chain, chain, params }
+    }
+    let made = create_builtin(config, mut sources, setup) catch {
         plugin.PluginError.UnknownProcessor(_) => return guest_instance(config, setup)?
         error => fail error
     }
     let plugin.builtins.Instance { processor, params, .. } = move made
-    Made { processor: .Builtin(processor), control: .Builtin, params }
+    Made { processor: .Builtin(processor), control: .Builtin, chain: Vec.new_linear(), params }
+}
+
+/// Makes one node of a chain: a built-in, or a plugin when no built-in has that id.
+priv fn chain_node(order: plugin.weave.Order, mut sources: Sources)
+    -> plugin.weave.Made<plugin.builtins.AnyProcessor> needs { Plugins, std.sys.Fs } {
+    let config = order.config
+    let sandboxed = Plugins.sandboxes(config)
+    let made = try create_builtin(config, mut sources, order.setup)
+    if made is .Err(.UnknownProcessor(_)) {
+        let created = Plugins.create(config, order.setup)
+        return match move created {
+            .Ok(guest) => guest_node(guest, sandboxed),
+            .Err(error) => plugin.weave.Made {
+                processor: .None,
+                params: [],
+                error: .Some(error),
+                instrument: false,
+                sandboxed,
+            },
+        }
+    }
+    plugin.builtins.node_of(config, made)
+}
+
+/// A hosted plugin as a node.
+priv fn guest_node(guest: Guest, sandboxed: bool) -> plugin.weave.Made<plugin.builtins.AnyProcessor> {
+    let node = plugin.builtins.GuestNode.new(
+        guest.processor,
+        guest.latency,
+        guest.sidechain_input,
+        guest.realtime_safe,
+    )
+    plugin.weave.Made {
+        processor: .Some(.Guest(Box.new(node))),
+        params: guest.params.clone(),
+        instrument: guest.instrument,
+        sandboxed,
+        control: guest.controller,
+    }
 }
 
 priv fn guest_instance(config: plugin.ProcessorConfig, setup: plugin.ProcessSetup) -> Made
@@ -161,6 +258,7 @@ priv fn guest_instance(config: plugin.ProcessorConfig, setup: plugin.ProcessSetu
         .Ok(made) => Made {
             processor: .Guest(made.processor),
             control: .Guest(made.controller),
+            chain: Vec.new_linear(),
             params: made.params.clone(),
         },
         .Err(error) => fail error,

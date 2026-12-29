@@ -283,7 +283,7 @@ fn print_fastest(id: &str, mut run: impl FnMut()) {
     println!("{id} {fastest:.2} ns/frame");
 }
 
-fn setup(max_block_frames: usize) -> ProcessSetup {
+pub fn setup(max_block_frames: usize) -> ProcessSetup {
     ProcessSetup {
         sample_rate: SAMPLE_RATE,
         max_block_frames,
@@ -519,7 +519,7 @@ fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<
 /// Renders `input` in blocks, with `events` at frames from its start. The song plays from the
 /// start when there is a tempo. The sidechain, when there is one, is the input with its channels
 /// swapped.
-fn play(
+pub fn play(
     processor: &mut dyn Processor,
     input: &Audio,
     has_sidechain: bool,
