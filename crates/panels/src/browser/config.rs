@@ -20,8 +20,7 @@ pub(super) const REFRESH_HINT: &str = "Rescan folders";
 pub(super) const COLLAPSE_ALL: &str = "Collapse all";
 pub(super) const PLUGIN_HINT: &str = "Add plugins with + in the channel rack or a mixer slot.";
 pub(super) const NO_PLUGINS: &str = "No plugins found. Not a trace.";
-pub(super) const NO_PROJECT_FILES: &str =
-    "The project has drawn no files from the browser folders.";
+pub(super) const NO_PROJECT_FILES: &str = "The project uses no files from the browser folders.";
 pub(super) const NO_PRESETS: &str = "The browser folders are dry of presets.";
 pub(super) const NO_STARRED: &str = "Nothing marked yet. Star a file to list it here.";
 pub(super) const INSTRUMENTS: &str = "Instruments";

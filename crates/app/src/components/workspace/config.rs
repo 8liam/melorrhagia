@@ -304,7 +304,7 @@ pub(super) const FIRST_HINT: &str =
 
 pub(super) const RECOVERY_TITLE: &str = "Recover an autosave?";
 pub(super) const RECOVERY_BODY: &str =
-    "Melorrhagia did not close cleanly. Open the last backup that dried, as an unsaved copy?";
+    "Melorrhagia did not close cleanly. Open the latest backup as an unsaved copy? It is dry.";
 pub(super) const RECOVERY_OPEN: &str = "Open backup";
 pub(super) const RECOVERY_SKIP: &str = "Skip";
 
