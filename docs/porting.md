@@ -1,0 +1,273 @@
+# Porting Melorrhagia to Blood
+
+Melorrhagia is moving from Rust to [Blood](https://github.com/anomalyco/blood). This page tells you how to port one part. What to port and in which order is in [port-plan.md](port-plan.md).
+
+The Rust code in `crates/` stays untouched and buildable until the last part is ported. It is the reference: ported code is right when it gives the same results.
+
+## Set up
+
+```sh
+export PATH=$HOME/.blood/bin:$PATH    # Blood 0.0.26, pinned in workspace.blood
+blood guide language                  # the language, also: std, tests, perf, concurrency, style
+blood check --all-errors              # every error in the workspace
+blood lint
+blood test plugin.delay               # one package, blood test runs them all
+daw/parity.sh                         # compares the port with the Rust code
+```
+
+`blood show NAME` prints a definition with its documentation and `blood map --sig PREFIX` lists signatures. Look there before you write a helper: `std` is large. There is no formatter. Keep lines under 120 characters and indent by four spaces.
+
+## Port one part
+
+1. Read the Rust module and its tests from start to end.
+2. Create `daw/<crate>/` with a `package.blood`, or a folder below it for a part that stands alone.
+3. Port constants and types, then functions, then every test. Keep names, documentation comments and order, so that both sides can be read next to each other.
+4. Run `blood check --all-errors` often. A full check takes about two seconds.
+5. Add a parity comparison if the part computes audio, writes files or changes projects.
+6. Go through the [finish gate](#finish-gate).
+
+Port what the code does and write it the way Blood wants it. A line-by-line copy of iterator chains and builder types reads badly and often does not compile.
+
+## Packages and files
+
+```text
+daw/serde             JSON with the layout Rust's serde writes
+daw/utils             pure helpers, with utils.paths and utils.parallel below it
+daw/plugin            the processor API: parameters, events, state, chains
+daw/plugin/dsp        filters, delay lines, smoothing (package dsp)
+daw/plugin/kit        what processors share: effect wrapper, voices (package kit)
+daw/plugin/<family>   one processor (package plugin.<family>)
+daw/plugin/builtins   every processor in one enum, and the catalog
+daw/testkit           test signals, measurements, an offline rig for processors
+daw/parity            the comparison with the Rust code
+```
+
+- A package has the name of its crate without `studio-`. Two crates would clash with packages that come with Blood and keep the prefix: `studio_ui` and `studio_mcp`.
+- Every file of a package shares one namespace, whatever its folder. There are no imports. A name from another package is always written in full: `plugin.ParamId`, `dsp.Biquad`. That is why shared packages have short names. `dsp.X` cannot stand for `plugin.dsp.X`.
+- A file starts with a `///` comment and `namespace <package>`.
+- Names are unique in a package. When two Rust modules both have a `Curve`, rename one or give the part a package of its own.
+- Constants go to `config.blood`. Tests go to `<file>_tests.blood` beside the code.
+- Split at 500 lines, by topic. Methods of one type may be spread over files.
+- Visibility: `pub` for other packages, nothing for this package, `priv` for this package too when it stands before a free function or constant, and for this file only when it stands before a method. Use no keyword for a method that another file of the package calls. Fields need `pub` or `priv` too.
+
+A new package is found through `members: ["daw/**"]`. Its `package.blood` lists the packages it uses:
+
+```blood
+/// The subtractive synth: one oscillator, a linear envelope and a low-pass filter per voice.
+Package {
+    name: "plugin.synth"
+    caps: []
+    deps: [Dep { name: "plugin" }, Dep { name: "dsp" }, Dep { name: "kit" }]
+}
+```
+
+## Authority
+
+`caps` lists what a package may touch: `.Fs`, `.Env`, `.Scheduler`, `.Process`, `.Clock`, `.Net`, `.Random`, `.Stdio`, `.Tty`, `.Db`. A package that uses another one must carry its caps too. One file helper in `utils` would have forced `.Fs` on the synth, so `utils.paths` and `utils.parallel` are separate packages.
+
+- Model, DSP, compile and layout code has `caps: []`. Keep it so: split off the part that needs more.
+- A function says what it uses with `needs { std.sys.Fs }`, and `main` or a test provides it. Pass data in, instead of a service, where the caller has the data already.
+- Tests of code with file access use `std.sys.MemFs`, `std.sys.Env.Test` or `std.test.TempDir`. They replace the global test folders the Rust tests share.
+- No C. Packages that ship with Blood and carry C themselves are fine.
+
+## Rust to Blood
+
+| Rust | Blood |
+|---|---|
+| `struct Tick(pub u64)` | `pub struct Tick { pub raw: u64 }`. Tuple structs do not exist |
+| `#[derive(Debug, Clone, Copy, PartialEq, Default)]` | `@derive(Show, Copy, Eq, Default)`. Every type can `.clone()`. `Eq` works with floats |
+| `#[default]` on a variant | `@std.Default(default)` on the variant |
+| `impl Default` with other values | defaults on the fields: `pub mix: f64 = 0.5`, then `Setting {}` |
+| `enum E { A { x: u8 } }`, `E::A { x }` | the same, `.A { x }` where the type is known |
+| `x as f32`, `x as usize` | `x.to_f32()`, `x.to_u64()`. Float to integer saturates as in Rust. Integer to a smaller integer traps when it does not fit |
+| `usize` | `u64` |
+| `&T`, `&mut T` parameters | `x: T`, `mut x: T`. The caller writes `f(mut x)`, a method call `x.f()` needs no mark |
+| parameter by value | `move x: T`, `f(move x)` |
+| `let mut x` | `let x`. Every local can change |
+| `trait` with associated types | `trait`. Most traits of the app need no associated type |
+| `dyn Trait`, closed set | an enum of the implementations, see [Traits without dyn](#traits-without-dyn) |
+| `Box<dyn Fn>` in a field | `fn(T) -> R`. A stored function captures nothing. Store the captured data beside it |
+| `impl Fn(T) -> R` parameter | `f: T -> R`, `(A, B) -> R`. It may capture and may not be stored |
+| `|x| x + 1`, `|| 0` | `{ x => x + 1 }`, `{ => 0 }` |
+| `Option`, `?` on it | `Option`, `.Some(x)`, `.None`, `?` works in a function that returns an option |
+| `Result<T, E>`, `?` | `fn f() -> T fails { E }`, `f()?` |
+| `Err(e)` | `fail e` |
+| `match f() { Err(E::Missing) => .. }` | `f() catch { E.Missing => .., error => .. }` |
+| `thiserror` | an enum with `impl Show`. `"$error"` prints it |
+| `serde` derive | `@derive(serde.Json)`, see [JSON](#json) |
+| `Arc<T>`, never changed | a plain value where one owner is enough, else `std.sync.Shared<T>` |
+| `Rc<RefCell<T>>`, `Cell` | one owner and `mut` parameters. An index into a `Vec` replaces a pointer |
+| `Mutex`, atomics | `std.sync.Mutex<T>` with `m.with { mut v => .. }`, `std.sync.Atomic<T>` with the same orderings |
+| `mpsc`, `crossbeam` | `std.sync.Channel<T>`: `try_send`, `try_recv`, `drain`. It is linear: somebody has to release it |
+| `thread::scope`, `spawn` | `scope { fork { .. } }`, or `utils.parallel.map` for work over a list |
+| `HashMap`, `BTreeMap`, `HashSet` | `Map` (keeps insertion order until a key is removed), `std.BTreeMap`, `Set` |
+| `xs.iter().map(f).collect()` | `[f(x) for x in xs]`, with a filter: `[f(x) for x in xs if x.on]` |
+| `.any`, `.all`, `.position`, `.fold`, `.retain`, `.sort_by_key` | methods of a `Vec`: `xs.any { x => x.on }`. `.position` is `.find_index` |
+| `for (i, x) in xs.iter().enumerate()` | `for i in 0..xs.len() { let x = xs[i] .. }` |
+| `for x in &mut xs` | `for i in 0..xs.len() { xs[i].volume = 0.0 }` |
+| `a..b` as a value | two numbers. Indexing with `xs[a..b]` works |
+| `let [a, b] = xs` | return a tuple: `let (a, b) = pair()` |
+| `const N` as an array length | the number written out: `[f32; 24]`. State the relation in a comment and test it |
+| `<const N: usize>` | a field with the size |
+| `const TABLE: [E; 3]` | the same. A list that holds functions has to be a function that returns a `Vec` |
+| `LazyLock` table | compute it in `prepare` or build it once and pass it along |
+| operator traits | methods: `.plus()`, `.minus()`. Only `==` and `<` can be defined, by `Eq` and `Ord` |
+| builder that takes `self` | a struct with default fields: `Param { id, name, range: (0.0, 1.0) }` |
+| `wrapping_add`, `saturating_sub` | the same names. `@overflow(wrap)` on a function changes `+ - *`. Plain `+` traps in release builds too |
+| `i.min(j)` for integers | `std.num.min(i, j)`, also `max` and `clamp`. Floats have the methods |
+| `x.powi(2)`, `10f32.powf(x)` | `x * x`, `std.f32.pow(10.0, x)` |
+| `x.mul_add(a, b)` | `std.f32.fma(x, a, b)` |
+| `x.copysign(y)` | `std.f32.copysign(x, y)` |
+| `#[test]`, `assert_eq!` | `test "a sentence" { assert a == b }`. A failed assert shows both sides |
+| `#[should_panic]` | leave the test out and list it, or test the check behind it |
+| `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed` |
+| `debug_assert!`, `unreachable!` | `requires` on the function, `assert`, `trap("why")` |
+
+### Traits without dyn
+
+Blood has no trait objects. The set of built-in processors is known, so [any_processor.blood](../daw/plugin/builtins/any_processor.blood) has one enum with a boxed variant each. Two functions match on it, one for calls that change the processor and one for facts about it. Everything else goes through those two. A payload cannot be changed in place, so its box is moved out and put back, which copies a pointer and allocates nothing.
+
+Generic code takes the trait as a bound: `EffectProcessor<E: Effect>`. It is compiled for each type, as in Rust.
+
+### Ownership
+
+There are no lifetimes to write and no reference counts behind your back. `let a = b` moves or copies. A copy of a value that owns memory is only made by `.clone()`, and the compiler asks for it where a view would outlive its owner.
+
+- `xs[i]` and a pattern `.Some(x)` are views. Clone before you store one. To change what is inside an option or enum, build the new value and assign it.
+- A struct that holds a slice, such as `plugin.Block`, can be passed down and never kept.
+- `match move x` takes the value apart.
+- A method that changes its receiver needs a place. `make().render()` is refused: bind the value first.
+- Return an index and use it twice where Rust returned `&mut T`. `project.channel_index(id)?` and `project.channels[at].volume = 0.5` replace `project.channel_mut(id)?.volume = 0.5`.
+
+### JSON
+
+`daw/serde` writes what `serde_json` writes, byte for byte, floats included. Blood's own `std.Json` differs for enums, so do not use it for projects, presets or the control protocol.
+
+| serde | `@serde.Json(..)` |
+|---|---|
+| `default` | a default on the field |
+| `default, skip_serializing_if` | a default on the field and `omit: true` |
+| `rename`, `alias`, `rename_all = "snake_case"` | the same names. Snake case is the only case the app uses |
+| `transparent`, or a tuple struct with one field | `transparent: true` on the struct |
+| `tag = "type"` | `tag: "type"` |
+| `deny_unknown_fields` | `deny_unknown_fields: true` |
+| `flatten`, `untagged`, `tag` with `content`, `with` | write `impl serde.Json` by hand |
+
+An `Option` field without a default may be missing in the text, as in serde.
+
+## Numbers and maths
+
+Blood never joins `a * b + c` into one operation, and neither does rustc. Ported DSP is therefore bit equal as long as it uses `+ - * /` and square roots. The functions below differ from Apple's maths library in the last bit for some inputs, never by more than 1 ULP except for `f64.tan` (3 ULP). Counts are of 200,000 inputs, measured by `daw/parity.sh maths`.
+
+| Function | f32 | f64 |
+|---|---:|---:|
+| sin | 2,518 | 8,739 |
+| cos | 2,653 | 8,814 |
+| tan | 8,812 | 76,415 |
+| tanh | 613 | 391 |
+| exp | 55,576 | 1,089 |
+| exp2 | 52,469 | 11,153 |
+| ln | 3 | 6,223 |
+| log10 | 0 | 518 |
+| log2 | 0 | 492 |
+| pow(10, x) | 1,180 | 529 |
+
+A filter coefficient or a waveshaper that goes through one of them is a little different, and a feedback path carries the difference on. That is fine below the limit in [Parity](#parity-with-the-rust-code). No difference came from denormals.
+
+Tests that compared with a literal within a tolerance keep the tolerance. Do not widen one: a ported test that only passes with a wider tolerance has found a bug.
+
+## The audio thread
+
+`process`, `reset` and `set_param` allocate nothing, take no lock and do no input or output.
+
+- Allocate in `prepare`, with `Vec.filled(count, 0.0)`. Clear with `reset`.
+- `testkit.Rig` compares `std.perf.heap_allocs()` before and after every `process` and `set_param`, so each test that renders sound also proves this. For other code put `@budget(max_heap_allocs: 0)` on a private wrapper in the test: it traps on the line that allocates.
+- Hidden allocations are `.clone()` on a `Vec` or `str`, text interpolation, a list literal typed as `Vec`, `push` beyond the capacity, and `Box.new`.
+- Data for the audio thread arrives by `try_recv` or `drain` on a channel. What it replaces goes back over another one and is freed on the UI thread.
+- An index out of range, an overflow and a failed `requires` stop the program in release builds too. Clamp values from files and from the host before they become an index.
+
+Speed comes close to Rust when the loop is written with care. The synth took 23.8 ns per frame at first and 15.1 ns after one change: state that moves with every frame is copied to locals before the loop and written back after it. Behind a `mut` parameter it is stored and loaded each time. Slices whose length the compiler can see (`let out = left[0..frames]`) also help.
+
+Measure with `daw/parity.sh speed openstudio.delay`, which prints the fastest of 21 runs for both languages.
+
+## Tests
+
+Port every test one for one, with the same name as a sentence: `fn keeps_the_order()` becomes `test "keeps the order"`. A test that cannot be ported yet is named in the comment at the top of the test file, with the reason. Never write a test that passes without checking anything.
+
+Rust helpers map to `testkit`: `noise`, `sine`, `sweep`, `hits`, `rms`, `peak`, `level_at`, and `Rig` for a prepared processor:
+
+```blood
+test "output never passes the threshold" {
+    let rig = testkit.Rig.new(new(), params())
+    rig.set(THRESHOLD, -6.0)
+    let output = rig.mono(testkit.noise(1.0, 48_000, 5))
+    assert testkit.peak(output) <= std.f32.pow(10.0, -6.0 / 20.0)
+}
+```
+
+## Parity with the Rust code
+
+`daw/parity.sh` builds a Rust example (`crates/project/examples/goldens`), lets it write golden data to `target/goldens`, and has `daw/parity` reproduce the data. Goldens are never committed. The script fails when anything ported differs too much.
+
+| Part | What it compares | Accepted |
+|---|---|---|
+| `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. 24,000 frames | null test at or below -120 dBFS |
+| `maths` | the functions in the table above | reports only |
+
+Results so far:
+
+| Processor | Null test, worst of five |
+|---|---|
+| Delay | bit equal |
+| Synth | bit equal |
+| Soft Clipper | -126.4 dBFS, from `tanh` |
+
+Aim for bit equality. When a case is not equal, find the first frame that differs and the function behind it before you accept it. Accepted reasons are the maths functions above. A wrong order of operations, a missed `f32` rounding or an event one frame late are not.
+
+To add a processor:
+
+1. Give its package `info()`, `params()` and `new()`.
+2. Add a variant and two arms in [any_processor.blood](../daw/plugin/builtins/any_processor.blood), an entry in [catalog.blood](../daw/plugin/builtins/catalog.blood), and the dependency in the `package.blood` beside them.
+3. Run `daw/parity.sh audio`. The goldens cover all 71 processors already, so nothing changes on the Rust side.
+
+To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
+
+## Traps
+
+- Literals without a place that gives them a type are refused or become `i64`. Write `0u64`, `[0.0f64, 1.0]`, `(0.0f64, 0u64)`.
+- The words `test`, `region`, `scope`, `recur` and `const` are reserved. A field called `region` needs another name, or `r#region`.
+- A closure in the condition of an `if` needs parentheses around the call: `if (xs.any { x => x.on }) { .. }`.
+- `for` binds one pattern and has no index form.
+- `X {}` works outside the package only when every field has a default and none is `priv`. Offer an `X.new()` otherwise.
+- A default on a field is a literal, a constant, a struct of constants or a plain function call. Name anything that has to be computed.
+- `.default()` and other functions that come from a trait need the type in front: `dsp.Lfo.default()`. Functions written for the type can be shortened to `.new()`.
+- Inside `impl Processor`, call another method of the trait as `plugin.Processor.reset(mut p)`. The short form finds an inherent method of the same name first.
+- `Copy` is refused for a type that holds a `str` or `Vec`. The lint asks to drop it above 64 bytes and to add it below. Parameters are borrowed anyway, so dropping it costs nothing.
+- Generic wrappers can never be `Copy`, and the lint does not see that. They are listed under `affine` in `blood-lint.json`.
+- `catch { _ => x }` is reported as a silent catch. Name the errors you expect.
+- `Vec.pop`, `get`, `remove` and `insert` can fail. Use `last()`, an index after a length check, `try_remove`, or `?? ()`.
+- `Channel.recv` and values handed to a callback count as borrowed. Use `drain(mut list)` or clone.
+- `text[..at]` counts bytes and is a view.
+- `std.sys.config_dir()` answers `~/.config` on macOS. Rust's `dirs` answers `~/Library/Application Support`. Use `utils.paths`.
+- Rust reads a JSON number of 17 digits up to 1 ULP off, because `serde_json` is built without `float_roundtrip`. Blood reads it exactly.
+- The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
+
+## Finish gate
+
+All of these pass before a pull request:
+
+```sh
+blood check
+blood lint
+blood test
+daw/parity.sh
+```
+
+Then check by hand:
+
+- Every Rust test has a counterpart, or a line in the test file that says why not.
+- Every Rust `pub` item that other crates use exists.
+- No stub, no `trap("todo")`, no constant that stands in for a result.
+- `caps` is as small as before, or the pull request says why it grew.
+- The state table in [port-plan.md](port-plan.md) is up to date, and so is the table of null tests above.
+- A trap that cost you time is in the list above.
