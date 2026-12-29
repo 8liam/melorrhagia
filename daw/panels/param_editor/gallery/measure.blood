@@ -1,0 +1,166 @@
+/// What a frame of an editor costs while a song plays through its plugin. The graphics card draws into a
+/// picture, and its time does not count: only the time this thread spends on a core does.
+namespace param_editor.gallery
+
+const FRAMES: u64 = 600
+const WARM: u64 = 60
+/// Frames of audio between two pictures.
+const SOUND_FRAMES: u64 = 800
+/// Turns after Stop: the reverbs ring out in the first ones, and nothing may move in the last ones.
+const FADE_TURNS: u64 = 1200
+const REST_TURNS: u64 = 300
+const CHORD: [u8; 4] = [48, 60, 63, 67]
+const BAR: u32 = 4
+const VELOCITY: f32 = 0.85
+/// What plays through an effect.
+const SOURCE: (str, str) = ("openstudio.prism", "Wide Saw Pad")
+/// `CLOCK_THREAD_CPUTIME_ID` of macOS: the time this thread has spent on a core.
+const THREAD_CLOCK: u32 = 16
+
+/// The editors that draw most, with the preset that each of them shows.
+const HEAVY: [(str, str); 8] = [
+    ("openstudio.visualizer", ""),
+    ("openstudio.spectrum", ""),
+    ("openstudio.tideline", "Vocal Resonance Tamer"),
+    ("openstudio.wavetable", "Neon Supersaw"),
+    ("openstudio.prism", "Wide Saw Pad"),
+    ("openstudio.weave", "Parallel Drum Crush"),
+    ("openstudio.eq", "Telephone"),
+    ("openstudio.filament", "Slow Vowel Pad"),
+]
+
+extern service Core {
+    fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+/// Only macOS (1) has this clock. Elsewhere the wall counts.
+fn spent_ns() -> u64 needs { Core } {
+    if std.os.target_os() == 1u8 { Core.clock_ns(THREAD_CLOCK) } else { std.perf.now_ns() }
+}
+
+/// The plugin with the values of a factory preset, or as it is new without a name.
+priv fn preset(id: str, name: str) -> plugin.ProcessorConfig fails { Trouble } {
+    if name.len() == 0 { return plugin.ProcessorConfig.new(id) }
+    for entry in plugin.preset.factory.factory_entries() {
+        if entry.processor != id || entry.name != name { continue }
+        let built = plugin.preset.factory.build_factory_preset(entry) catch { why => fail .Picture("$why") }
+        return built.config
+    }
+    fail .Picture("no preset $name of $id")
+}
+
+/// Adds the plugin of `id` and a chord that sounds through it.
+priv fn score(mut s: state.Studio, id: str, name: str) -> core.ProcessorKey fails { Trouble } {
+    let config = preset(id, name)?
+    let infos = plugin.builtins.infos()
+    let info = infos.find({ each => each.id.text == id }) ?? fail .Picture("no plugin $id")
+    let effect: Option<core.EffectSlotId> = .None
+    let channel = s.allocate({ mut p => p.allocate_channel_id() })
+    if info.kind == .Effect {
+        let slot = s.allocate({ mut p => p.allocate_effect_slot_id() })
+        let track = core.MixerTrackIndex { raw: TRACK }
+        s.apply(.AddEffect { track, slot: core.EffectSlot.new(slot, config), index: 0 }) catch { why => fail .Edit(why) }
+        effect = .Some(slot)
+        config = preset(SOURCE.0, SOURCE.1)?
+    }
+    let index = s.project().channels.len()
+    let made = core.Channel { mixer_track: core.MixerTrackIndex { raw: TRACK }, ..core.Channel.instrument(channel, "Gallery", config) }
+    s.apply(.AddChannel { channel: made, index }) catch { why => fail .Edit(why) }
+    let length = core.Tick { raw: (core.PPQ * BAR).to_u64() }
+    let notes: Vec<core.Note> = []
+    for key in CHORD {
+        notes.push(core.Note {
+            id: s.allocate({ mut p => p.allocate_note_id() }), start: core.Tick { raw: 0 }, length, key,
+            velocity: VELOCITY, pan: 0.0, muted: false,
+        })
+    }
+    let pattern = s.workspace.current_pattern
+    s.apply(.AddNotes { pattern, channel, notes }) catch { why => fail .Edit(why) }
+    if effect is .Some(slot) { .Effect(slot) } else { .Channel(channel) }
+}
+
+/// Nanoseconds at a share of the way through the sorted times, as milliseconds with two places.
+priv fn at_share(times: Vec<u64>, share: f64) -> str {
+    if times.is_empty() { return "none" }
+    let sorted = times.clone()
+    sorted.sort()
+    let ns = sorted[((sorted.len() - 1).to_f64() * share + 0.5).to_u64()]
+    plugin.fixed(ns.to_f64() / 1000000.0, 2)
+}
+
+/// Plays through the plugin of `id` and prints a line of a table.
+priv fn time_one(id: str, name: str, program: str)
+    needs {
+        ui.WindowHost, Core, audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins,
+        std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+    } fails { Trouble } {
+    let s = state.Studio.new()
+    let bench = Bench.new(mut s, program)
+    defer bench.close()
+    let key = score(mut s, id, name)?
+    bench.rig.watch_live(.Some(key))
+    let first = param_editor.ParamEditor.new(key, "")
+    bench.settle(mut s, mut first)
+    // Now the window of the plugin opens, as when the user double-clicks its slot.
+    let opened = std.perf.now_ns()
+    let params = plugin.builtins.catalog_params(plugin.ProcessorId.new(id)) ?? []
+    let editor = param_editor.ParamEditor.new(key, "")
+    let _ = bench.turn(mut s, mut editor)
+    let size = ui.Size { w: param_editor.editor_width(plugin.ProcessorId.new(id), params), h: TALL }
+    let app = param_editor.EditorWindow.new(move editor, move s, .Clot, size)
+    let host = bloodkit.Host.open<param_editor.Msg, param_editor.EditorWindow>(
+        "gallery", size.w, size.h, .Headless { scale: .Retina2x }, move app
+    ) catch { why => fail .Kit(why) }
+    defer host.window.close()
+    let framed = std.perf.now_ns()
+    let _ = host.frame()
+    let shown = std.perf.now_ns()
+    host.app.studio.play()
+    let frames: Vec<u64> = []
+    let turns: Vec<u64> = []
+    let drawn: u64 = 0
+    for i in 0..WARM + FRAMES {
+        bench.sound()
+        let began = spent_ns()
+        let moved = bench.turn(mut host.app.studio, mut host.app.editor)
+        let served = spent_ns()
+        // The Rust editor paints everything again in each frame, so this does too. The app would only
+        // do it when something moved.
+        host.scene.invalidate()
+        let _ = host.frame()
+        if i < WARM { continue }
+        if moved { drawn += 1 }
+        frames.push(spent_ns() - began)
+        turns.push(served - began)
+    }
+    host.app.studio.send(.Stop)
+    let late: u64 = 0
+    for i in 0..FADE_TURNS + REST_TURNS {
+        bench.sound()
+        if bench.turn(mut host.app.studio, mut host.app.editor) { host.scene.invalidate() }
+        if host.frame() && i >= FADE_TURNS { late += 1 }
+    }
+    let opening = "${at_share([framed - opened], 0.5)} + ${at_share([shown - framed], 0.5)}"
+    std.sys.Stdio.eprintln(
+        "| $id | $drawn | ${at_share(frames, 0.5)} | ${at_share(frames, 0.95)} | ${at_share(frames, 0.99)} | ${at_share(turns, 0.5)} | $opening | $late |"
+    )
+}
+
+/// Prints the table for the heavy editors whose id holds one of the words.
+fn measure(program: str, words: [str]) -> bool
+    needs {
+        ui.WindowHost, Core, audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins,
+        std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+    } {
+    std.sys.Stdio.eprintln("| Editor | Moving frames of $FRAMES | p50 | p95 | p99 | Turn p50 | Window + first frame, wall | Frames at rest |")
+    std.sys.Stdio.eprintln("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    let well = true
+    for (id, name) in HEAVY {
+        if words.len > 0 && !words.any({ word => id.contains(word) }) { continue }
+        time_one(id, name, program) catch { why => {
+            std.sys.Stdio.eprintln("$id: $why")
+            well = false
+        } }
+    }
+    well
+}
