@@ -90,6 +90,8 @@ daw/control/session   one open project without a window, which answers every req
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
 daw/panels/*          one package for each panel: `toolbar`, `levels`
+daw/editors           the playlist and the piano roll, and the timeline they share
+daw/editors/bench     pictures of both, and what their frames cost in a long song
 daw/app               the window, the loop, the keys and the commands
 daw/app/launcher      the small program that opens the library of the app
 daw/testkit           test signals, measurements, an offline rig for processors

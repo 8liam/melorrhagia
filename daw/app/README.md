@@ -1,10 +1,11 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has a toolbar and a list of the channels with faders and meters. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has a toolbar, a list of the channels with faders and meters, the playlist and the piano roll. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
+| `desk.blood` | the playlist and the piano roll side by side, their menus, and what is dragged between panels |
 | `app.blood` | the state of the window, its messages, opening and saving |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
@@ -61,7 +62,7 @@ The two longest frames on the clock were 12.6 and 65 ms. The window counts as at
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". There is no menu bar, no recording and no MIDI input, and no autosave.
+- Commands whose panel is not ported say "Not available yet", and so do Edit pitch, Convert to MIDI, Consolidate, Edit automation and the search for a tempo in the playlist. The playlist and the piano roll share the window side by side, because floating panels are not ported. There is no menu bar, no recording and no MIDI input, and no autosave.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.
