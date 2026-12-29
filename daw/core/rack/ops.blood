@@ -1,174 +1,134 @@
 /// Clone channels, fill steps and route channels to free mixer inserts.
 namespace core
 
-/// Every how many steps a fill turns a step on, from step 0.
-pub type FillEvery = NonZeroU32
-
 /// The key a channel's steps play on: a sampler's root key, otherwise the
 /// default root key.
 pub fn channel_root_key(kind: ChannelKind) -> u8 {
-    match kind {
-        ChannelKind.Sampler { root_key, .. } => root_key.min(MIDI_KEY_MAX),
-        ChannelKind.AudioClip { .. }
-        | ChannelKind.Instrument { .. }
-        | ChannelKind.Layer { .. } => DEFAULT_ROOT_KEY,
-    }
+    if kind is .Sampler { root_key, .. } { std.num.min(root_key, MIDI_KEY_MAX) } else { DEFAULT_ROOT_KEY }
 }
 
 /// Steps in a pattern at `signature`, rounded up to whole steps.
-pub fn pattern_steps(pattern: Pattern, signature: TimeSignature) -> u32 {
-    let steps = pattern
-        .length_ticks(signature)
-        .0
-        .div_ceil(ticks_per_step().raw)
-    u32.try_from(steps).unwrap_or(u32.MAX)
-}
+pub fn pattern_steps(pattern: Pattern, signature: TimeSignature) -> u32 { whole_steps(pattern.length_ticks(signature)) }
 
 /// Edits that clone `ids` with their notes in every pattern. Each clone
 /// goes right below the last channel cloned before it and gets new ids from
 /// the project's counter. Returns the edits and the new channel ids in rack
 /// order.
-pub fn clone_channels(
-    project: mut Project,
-    ids: [ChannelId],
-) -> (Vec<Edit>, Vec<ChannelId>) fails { EditError } {
-    if ids.find({ id => project.channel(**id).is_none() }) is .Some(missing) {
-        fail EditError.ChannelNotFound(missing)
-    }
-    let sources = project
-        .channels.enumerate().filter({ (_, channel) => ids.contains(channel.id) }).map({ (index, channel) =>
-            let lanes = project
-                .patterns
-                .filter_map({ pattern =>
-                    pattern
-                        .lane(channel.id).map({ lane => (pattern.id, lane.notes.clone()) })
-                })
-                
-            (index, channel.clone(), lanes)
-        })
-        
-    if project.channels.len() + sources.len() > MAX_CHANNELS {
-        fail EditError.LimitReached
-    }
-    let edits = []
-    let cloned = Vec.with_capacity(sources.len())
-    for (offset, (index, mut channel, lanes)) in sources.enumerate() {
+pub fn clone_channels(mut project: Project, ids: [ChannelId]) -> (Vec<Edit>, Vec<ChannelId>) fails { EditError } {
+    for id in ids { let _ = channel_at(project, id)? }
+    let sources = [i for i in 0..project.channels.len() if ids.contains(project.channels[i].id)]
+    if project.channels.len() + sources.len() > MAX_CHANNELS { fail .LimitReached }
+    let edits: Vec<Edit> = []
+    let cloned: Vec<ChannelId> = Vec.with_capacity(sources.len())
+    for offset in 0..sources.len() {
+        let channel = project.channels[sources[offset]].clone()
+        let source = channel.id
         let id = project.allocate_channel_id()
         cloned.push(id)
         channel.id = id
-        channel.name.push_str(CLONED_CHANNEL_SUFFIX)
-        edits.push(Edit.AddChannel {
-            channel,
-            index: index + offset + 1,
-        })
-        for (pattern, mut notes) in lanes {
-            for note in mut notes {
-                note.id = project.allocate_note_id()
-            }
-            edits.push(Edit.AddNotes {
-                pattern,
-                channel: id,
-                notes,
-            })
+        channel.name.push(CLONED_CHANNEL_SUFFIX)
+        edits.push(.AddChannel { channel, index: sources[offset] + offset + 1 })
+        for i in 0..project.patterns.len() {
+            let notes = lane_notes(project.patterns[i], source)
+            if notes.is_empty() { continue }
+            for note in 0..notes.len() { notes[note].id = project.allocate_note_id() }
+            edits.push(.AddNotes { pattern: project.patterns[i].id, channel: id, notes })
         }
     }
-    .Ok((edits, cloned))
+    (edits, cloned)
 }
 
-/// Edits that replace the steps of one lane with a step every `every`
-/// steps from step `offset`, as FL's "Fill each N steps". Notes that are not
-/// plain steps stay. New steps get `velocity` and play on the lane's key.
-pub fn fill_steps(
-    project: mut Project,
-    pattern: PatternId,
-    channel: ChannelId,
-    every: FillEvery,
-    offset: u32,
-    velocity: f32,
-) -> Vec<Edit> fails { EditError } {
-    fill_steps_on(project, pattern, channel, every, offset, velocity, .None)
+/// The notes of a channel's lane, none when it has no lane.
+priv fn lane_notes(pattern: Pattern, channel: ChannelId) -> Vec<Note> {
+    let .Some(lane) = pattern.lane(channel) else { return [] }
+    lane.notes.clone()
 }
 
-/// `fill_steps` on `key` when one is given: the new steps play it and only
-/// steps on it are replaced, so one drum kit channel can hold a kick lane on
-/// one key and a snare lane on another. `.None` is the lane's key.
-pub fn fill_steps_on(
-    project: mut Project,
-    pattern: PatternId,
-    channel: ChannelId,
-    every: FillEvery,
-    offset: u32,
-    velocity: f32,
-    key: Option<u8>,
-) -> Vec<Edit> fails { EditError } {
-    let root = channel_root_key(
-        project
-            .channel(channel)
-            .ok_or(EditError.ChannelNotFound(channel))?
-            .kind,
-    )
-    let found = project
-        .pattern(pattern)
-        .ok_or(EditError.PatternNotFound(pattern))?
-    let count = pattern_steps(found, project.time_signature)
-    let notes = found.lane(channel).map_or([][..], { lane => lane.notes })
-    let key = key.map_or_else({  => lane_key(notes, root) }, { key => key.min(MIDI_KEY_MAX) })
-    let removed = notes.filter({ note => step_index(note, key).is_some() }).map({ note => note.id })
-        
-    let added = (offset..count)
-        .step_by(every.get().to_u64()).map({ step => Note {
-            id: project.allocate_note_id(),
-            start: step_to_tick(step.to_u64()),
-            length: ticks_per_step(),
-            key,
-            velocity,
-            pan: 0.0,
-            muted: false,
-            expr: NoteExpression.default(),
-        } })
-        
-    let edits = []
-    if !removed.is_empty() {
-        edits.push(Edit.RemoveNotes {
-            pattern,
-            channel,
-            ids: removed,
-        })
+/// What a fill turns on.
+@derive(Copy)
+pub struct StepFill {
+    /// Every how many steps a step is on. Zero fills nothing.
+    pub every: u32
+    /// The first step that is on.
+    pub offset: u32 = 0
+    /// Velocity of the new steps.
+    pub velocity: f32
+    /// The key the new steps play; only steps on it are replaced, so one drum kit channel can hold
+    /// a kick lane on one key and a snare lane on another. `.None` is the lane's key.
+    pub key: Option<u8> = .None
+}
+
+/// Edits that replace the steps of one lane as FL's "Fill each N steps". Notes that are not plain
+/// steps stay.
+pub fn fill_steps(mut project: Project, pattern: PatternId, channel: ChannelId, fill: StepFill) -> Vec<Edit> fails { EditError } {
+    let lane = step_lane(project, pattern, channel, fill.key)?
+    let removed = [note.id for note in lane.notes if step_index(note, lane.key).is_some()]
+    let added: Vec<Note> = []
+    let step = fill.offset
+    while fill.every > 0 && step < lane.count {
+        added.push(step_note(mut project, step, lane.key, fill.velocity))
+        step += fill.every
     }
-    if !added.is_empty() {
-        edits.push(Edit.AddNotes {
-            pattern,
-            channel,
-            notes: added,
-        })
+    swap_notes(pattern, channel, removed, move added)
+}
+
+/// The notes of a lane and what its steps are.
+priv struct StepLane {
+    notes: Vec<Note>
+    /// The key steps play on.
+    key: u8
+    /// Steps in the pattern.
+    count: u32
+    /// Where the channel is in the rack.
+    channel: u64
+}
+
+priv fn step_lane(project: Project, pattern: PatternId, channel: ChannelId, key: Option<u8>) -> StepLane fails { EditError } {
+    let channel_index = channel_at(project, channel)?
+    let found = pattern_at(project, pattern)?
+    let notes = lane_notes(project.patterns[found], channel)
+    let key = match key {
+        .Some(key) => std.num.min(key, MIDI_KEY_MAX),
+        .None => lane_key(notes, channel_root_key(project.channels[channel_index].kind)),
     }
-    .Ok(edits)
+    let count = pattern_steps(project.patterns[found], project.time_signature)
+    StepLane { notes, key, count, channel: channel_index }
+}
+
+/// A new note on a step.
+priv fn step_note(mut project: Project, step: u32, key: u8, velocity: f32) -> Note {
+    Note {
+        id: project.allocate_note_id(),
+        start: step_to_tick(step.to_u64()),
+        length: ticks_per_step(),
+        key,
+        velocity,
+        pan: 0.0,
+        muted: false,
+    }
+}
+
+/// Edits that take notes out of a lane and put others in, leaving out an edit without notes.
+priv fn swap_notes(pattern: PatternId, channel: ChannelId, removed: Vec<NoteId>, move added: Vec<Note>) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    if !removed.is_empty() { edits.push(.RemoveNotes { pattern, channel, ids: removed.clone() }) }
+    if !added.is_empty() { edits.push(.AddNotes { pattern, channel, notes: added }) }
+    edits
 }
 
 /// Pairs each of `ids`, in rack order, with a mixer insert no channel feeds
 /// yet, lowest first, as FL's "Assign to free mixer track".
-pub fn free_track_routes(
-    project: Project,
-    ids: [ChannelId],
-) -> Vec<(ChannelId, MixerTrackIndex)> fails { EditError } {
-    if ids.find({ id => project.channel(**id).is_none() }) is .Some(missing) {
-        fail EditError.ChannelNotFound(missing)
+pub fn free_track_routes(project: Project, ids: [ChannelId]) -> Vec<(ChannelId, MixerTrackIndex)> fails { EditError } {
+    for id in ids { let _ = channel_at(project, id)? }
+    let routes: Vec<(ChannelId, MixerTrackIndex)> = []
+    let track = 1u64
+    let count = std.num.min(project.mixer.tracks.len(), MAX_MIXER_TRACKS)
+    for channel in project.channels {
+        if !ids.contains(channel.id) { continue }
+        while track < count && project.channels.any({ other => other.mixer_track.raw.to_u64() == track }) { track += 1 }
+        if track >= count { fail .NoFreeMixerTrack }
+        routes.push((channel.id, MixerTrackIndex { raw: track.to_u16() }))
+        track += 1
     }
-    let channels = project
-        .channels.filter({ channel => ids.contains(channel.id) }).map({ channel => channel.id })
-        
-    let used = [false; 33]
-    for channel in &project.channels {
-        if used.get_mut(channel.mixer_track.raw.to_u64()) is .Some(slot) {
-            slot = true
-        }
-    }
-    let free = (1..project.mixer.tracks.len().min(MAX_MIXER_TRACKS)).filter({ index => !used[index] })
-        .filter_map({ index => u16.try_from(index).ok().map(MixerTrackIndex) })
-        .take(channels.len())
-        
-    if free.len() < channels.len() {
-        fail EditError.NoFreeMixerTrack
-    }
-    .Ok(channels.zip(free))
+    routes
 }

@@ -12,10 +12,12 @@ pub enum SampleTarget {
 }
 
 /// The file a target is pointed at.
-@derive(Show, Copy)
+@derive(Show)
 pub struct SampleSource {
-    /// The audio file.
-    pub path: Path
+    /// The audio file as it is saved in the sample pool: its path.
+    pub path: str
+    /// The same file as an instrument saves it: `path`, or a `pack:/` reference when it is in a pack.
+    pub reference: str
     /// Frames per channel.
     pub frames: u64
     /// Frames per second.
@@ -24,180 +26,129 @@ pub struct SampleSource {
 
 /// The channel of an audio clip.
 priv fn clip_channel(project: Project, id: ClipId) -> ChannelId fails { EditError } {
-    match project.clip(id).ok_or(EditError.ClipNotFound(id))?.source {
-        ClipSource.Audio { channel, .. } => .Ok(channel),
-        _ => fail EditError.NotAudio(id),
-    }
+    let .Some(clip) = project.clip(id) else { fail .ClipNotFound(id) }
+    if clip.source is .Audio { channel, .. } { channel } else { fail .NotAudio(id) }
 }
 
-priv fn channel_of(project: Project, target: SampleTarget) -> Channel fails { EditError } {
+/// Where the channel that plays `target` is.
+priv fn target_channel(project: Project, target: SampleTarget) -> u64 fails { EditError } {
     let id = match target {
-        SampleTarget.Clip(clip) => clip_channel(project, clip)?,
-        SampleTarget.Channel(channel) => channel,
+        .Clip(clip) => clip_channel(project, clip)?,
+        .Channel(channel) => channel,
     }
-    project.channel(id).ok_or(EditError.ChannelNotFound(id))
+    channel_at(project, id)?
 }
 
-/// The audio file `target` plays now. A Sampler on its built-in sound has
-/// none.
-pub fn target_sample(project: Project, target: SampleTarget) -> PathBuf fails { EditError } {
-    let channel = channel_of(project, target)?
-    let path = match &channel.kind {
-        ChannelKind.Sampler {
-            sample: .Some(sample),
-            ..
+/// The audio file `target` plays now, as it is saved: a path, or a `pack:/` reference for an
+/// instrument. A Sampler on its built-in sound has none.
+pub fn target_sample(project: Project, target: SampleTarget) -> str fails { EditError } {
+    let at = target_channel(project, target)?
+    let id = project.channels[at].id
+    match project.channels[at].kind {
+        .Sampler { sample: .Some(sample), .. } | .AudioClip { sample } => {
+            let .Some(found) = project.sample(sample) else { fail .NoSample(id) }
+            found.path.clone()
         }
-        | ChannelKind.AudioClip { sample } => project
-            .sample(sample).map(|sample| plugin.StateBlob(sample.path.to_string_lossy().into_owned().into_bytes()))
-            .and_then({ blob => sample_file(blob) }),
-        ChannelKind.Instrument { processor } if plays_file(processor.processor) => {
-            sample_file(processor.state.blob)
-        }
-        _ => .None,
+        .Instrument { processor } if plays_file(processor) => processor.state.blob.reference() ?? fail EditError.NoSample(id),
+        _ => fail .NoSample(id),
     }
-    path.ok_or(EditError.NoSample(channel.id))
 }
 
-priv fn plays_file(processor: str) -> bool { [SAMPLER_ID, GRAIN_ID].contains(processor) }
+priv fn plays_file(config: plugin.ProcessorConfig) -> bool {
+    config.processor.text == plugin.SAMPLER_ID || config.processor.text == plugin.GRAIN_ID
+}
 
 /// Points `target` at `source`, keeping its other settings. A clip whose
 /// channel plays other clips too gets a copy of the channel, so they keep
 /// their sound. Clips that ran past the end of the new audio are cut to it.
 /// Only ids are allocated; apply the edits as one batch.
-pub fn replace_sample(
-    project: mut Project,
-    target: SampleTarget,
-    source: SampleSource,
-) -> Vec<Edit> fails { EditError } {
-    let channel = channel_of(project, target)?.clone()
-    let edits = []
-    match &channel.kind {
-        ChannelKind.Sampler { root_key, .. } => {
-            let kind = ChannelKind.Sampler {
-                sample: .Some(pool_id(project, source.path, mut edits)),
-                root_key: root_key,
-            }
-            edits.push(Edit.SetChannel {
-                id: channel.id,
-                field: ChannelField.Kind(kind),
-            })
+pub fn replace_sample(mut project: Project, target: SampleTarget, source: SampleSource) -> Vec<Edit> fails { EditError } {
+    let channel = project.channels[target_channel(project, target)?].clone()
+    let id = channel.id
+    let edits: Vec<Edit> = []
+    match channel.kind {
+        .Sampler { root_key, .. } => {
+            let sample = pool_id(mut project, source.path, mut edits)
+            edits.push(.SetChannel { id, field: .Kind(.Sampler { sample: .Some(sample), root_key }) })
         }
-        ChannelKind.Instrument { processor } if plays_file(processor.processor) => {
+        .Instrument { processor } if plays_file(processor) => {
             let config = processor.clone()
-            config.state.blob = sample_blob(source.path)
-            edits.push(Edit.SetProcessor {
-                target: ProcessorKey.Channel(channel.id),
-                config,
-            })
+            config.state.blob = plugin.StateBlob.of_reference(source.reference)
+            edits.push(.SetProcessor { target: .Channel(id), config })
         }
-        ChannelKind.AudioClip { .. } => {
-            let sample = pool_id(project, source.path, mut edits)
-            replace_clip_sample(project, target, channel, sample, source, mut edits)
+        .AudioClip { .. } => {
+            let sample = pool_id(mut project, source.path, mut edits)
+            replace_clip_sample(mut project, target, channel, sample, source, mut edits)
         }
-        _ => fail EditError.NoSample(channel.id),
+        _ => fail .NoSample(id),
     }
-    .Ok(edits)
+    edits
 }
 
 /// The pool id of `path`, adding an `AddSample` edit when the pool has none.
-priv fn pool_id(project: mut Project, path: Path, edits: mut Vec<Edit>) -> SampleId {
-    if project.samples.find({ sample => sample.path == path }) is .Some(known) {
-        return known.id
-    }
+priv fn pool_id(mut project: Project, path: str, mut edits: Vec<Edit>) -> SampleId {
+    if sample_at_path(project, path) is .Some(known) { return known }
     let id = project.allocate_sample_id()
-    edits.push(Edit.AddSample {
-        sample: SampleRef {
-            id,
-            path: path.to_path_buf(),
-            relative_path: .None,
-        },
-    })
+    edits.push(.AddSample { sample: SampleRef { id, path: path.clone(), relative_path: .None } })
     id
 }
 
+/// The sample of the pool with this file.
+priv fn sample_at_path(project: Project, path: str) -> Option<SampleId> {
+    let at = project.samples.find_index({ sample => sample.path == path })?
+    .Some(project.samples[at].id)
+}
+
 priv fn replace_clip_sample(
-    project: mut Project,
+    mut project: Project,
     target: SampleTarget,
     channel: Channel,
     sample: SampleId,
     source: SampleSource,
-    edits: mut Vec<Edit>,
+    mut edits: Vec<Edit>,
 ) {
-    let plays = { clip: Clip => clip.source is ClipSource.Audio { channel: id, .. } if id == channel.id }
-    let (changed, others): (Vec<Clip>, Vec<Clip>) = project
-        .playlist
-        .clips.filter(plays)
-        .partition({ clip => match target {
-            SampleTarget.Clip(id) => clip.id == id,
-            SampleTarget.Channel(_) => true,
-        } })
-    let kind = ChannelKind.AudioClip { sample }
-    let played_by = if others.is_empty() {
-        edits.push(Edit.SetChannel {
-            id: channel.id,
-            field: ChannelField.Kind(kind),
-        })
-        channel.id
+    let changed: Vec<Clip> = []
+    let others = 0u64
+    for clip in project.playlist.clips {
+        if !clip.source.plays_channel(channel.id) { continue }
+        let wanted = match target {
+            .Clip(id) => clip.id == id,
+            .Channel(_) => true,
+        }
+        if wanted { changed.push(clip) } else { others += 1 }
+    }
+    let played_by = channel.id
+    if others == 0 {
+        edits.push(.SetChannel { id: channel.id, field: .Kind(.AudioClip { sample }) })
     } else {
-        let id = project.allocate_channel_id()
-        let index = project
-            .channel_index(channel.id)
-            .map_or(project.channels.len(), { index => index + 1 })
-        let name = unique_name(
-            channel.name,
-            project.channels.map({ channel => channel.name }),
-        )
-        edits.push(Edit.AddChannel {
-            channel: Channel {
-                id,
-                name,
-                kind,
-                ..channel
-            },
-            index,
-        })
-        id
+        played_by = copy_for_clip(mut project, channel, sample, mut edits)
     }
-    let clips: Vec<Clip> = changed
-        .filter_map({ clip =>
-            let fitted = fit_clip(project, clip, played_by, source)
-            (fitted != clip).then_some(fitted)
-        })
-        
-    if !clips.is_empty() {
-        edits.push(Edit.ReplaceClips { clips })
+    let clips: Vec<Clip> = []
+    for clip in changed {
+        let fitted = fit_clip(project, clip, played_by, source)
+        if fitted != clip { clips.push(fitted) }
     }
+    if !clips.is_empty() { edits.push(.ReplaceClips { clips }) }
+}
+
+/// Whether this is audio played by `id`.
+priv fn ClipSource.plays_channel(source: ClipSource, id: ChannelId) -> bool { source is .Audio { channel, .. } && channel == id }
+
+/// Adds a copy of an audio clip channel that plays `sample`, right after the original.
+priv fn copy_for_clip(mut project: Project, channel: Channel, sample: SampleId, mut edits: Vec<Edit>) -> ChannelId {
+    let id = project.allocate_channel_id()
+    let index = project.channel_index(channel.id).map_or(project.channels.len(), { index => index + 1 })
+    let name = unique_name(channel.name, channel_names(project))
+    edits.push(.AddChannel { channel: Channel { id, name, kind: .AudioClip { sample }, ..channel.clone() }, index })
+    id
 }
 
 /// `clip` on `channel`, starting at 0 when its offset is past the end of
 /// the audio and no longer than the audio left.
-priv fn fit_clip(
-    project: Project,
-    mut clip: Clip,
-    channel: ChannelId,
-    source: SampleSource,
-) -> Clip {
-    let ClipSource.Audio {
-        offset_frames,
-        audio,
-        ..
-    } = clip.source
-    else {
-        return clip
-    }
-    let frames = source.frames.to_u64()
-    let offset_frames = if offset_frames < frames {
-        offset_frames
-    } else {
-        0
-    }
-    let left = (frames - offset_frames).to_f64() * audio.time_ratio(project.tempo)
-    let ticks = (left / frames_per_tick(source.sample_rate, project.tempo)).ceil()
-    clip.length = clip.length.min(Tick { raw: (ticks.to_u64()).max(1) })
-    clip.source = ClipSource.Audio {
-        channel,
-        offset_frames,
-        audio,
-    }
-    clip
+priv fn fit_clip(project: Project, clip: Clip, channel: ChannelId, source: SampleSource) -> Clip {
+    let .Audio { offset_frames, audio, .. } = clip.source else { return clip }
+    let offset_frames = if offset_frames < source.frames { offset_frames } else { 0 }
+    let left = (source.frames - offset_frames).to_f64() * audio.time_ratio(project.tempo)
+    let ticks = std.num.max((left / frames_per_tick(source.sample_rate, project.tempo)).ceil().to_u64(), 1)
+    Clip { length: std.num.min(clip.length, Tick { raw: ticks }), source: .Audio { channel, offset_frames, audio }, ..clip }
 }
