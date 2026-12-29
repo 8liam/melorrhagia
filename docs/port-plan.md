@@ -29,6 +29,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except the tests of chains and the layer that hosts plugins |
+| `io/flp` of `crates/project` | `daw/project/flp` | Done. No project saved by a real FL Studio was at hand, so parity runs on made-up ones |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders |
@@ -69,6 +70,16 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `host.defer_analysis`, `take_pending`, `analyze_resynthesis(path, ..)` | the same, and `keep_analysis` takes what `analyze_resynthesis` returns: the host owns the list of analyzed files |
 | `Registry` with hosted plugins | the service `project.processors.Plugins`. `NoPlugins` refuses them all |
 
+### What changed in the FL Studio import
+
+| Rust | Blood |
+|---|---|
+| `import_flp(path)`, which finds the packs by itself | `import_flp(path, packs)`: the caller names the folder of the packs |
+| `import_flp_with_library(path, library)` | the same, with `packs` before the library folders |
+| `FlpError` | `FlpError` for what is wrong inside the file. `FlpFileError` adds the path |
+| | `import_flp_bytes(bytes, folder, name, packs)` for a file that is in memory |
+| warnings as long as the file makes them | names above 1,000 characters are cut in warnings about parameters and in the names of envelopes, 32 refused settings are listed and the rest counted, and warnings end at 4 MiB. A damaged file could otherwise ask for far more text than it holds |
+
 ### What changed in media and library
 
 | Rust | Blood |
@@ -106,6 +117,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | C2 | `port/engine-driver` |
 | C3 | `port/project` |
 | B8, B5 | `port/synths-b` |
+| B18 | `port/flp` |
 
 ## Order
 
@@ -193,7 +205,7 @@ These need only `core`.
 | B15 | `media`: decode, encode, stretch, peaks, pitch, edit | 6,329 | 81 | A1 |
 | B16 | `compose` | 6,674 | 59 | A1 |
 | B17 | `ui`: blood kit, theme, controls, icons | 12,575 | 53 | A1 |
-| B18 | `project/io/flp`: FL Studio import | 5,543 | 40 | A2 |
+| B18, done | `project/io/flp`: FL Studio import | 5,543 | 29 | A2 |
 | B19 | `host-common`, `host-clap`, `host-vst3`, `host-au` | 7,515 | 27 | plugin |
 
 How a gpui view becomes a Blood view is in [porting-ui.md](porting-ui.md).
