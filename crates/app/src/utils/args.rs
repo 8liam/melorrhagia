@@ -7,7 +7,7 @@ use super::config::{FLAG_PREFIX, OVERLAY_FLAG, PLAY_FLAG, SONG_FLAG};
 use super::types::LaunchOptions;
 
 impl LaunchOptions {
-    /// Reads `featherdaw [project.osp] [--play] [--song] [--debug-overlay]`.
+    /// Reads `melorrhagia [project.osp] [--play] [--song] [--debug-overlay]`.
     pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Self> {
         let mut options = Self::default();
         for arg in args {

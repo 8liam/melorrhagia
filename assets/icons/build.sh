@@ -25,7 +25,7 @@ render() {
 # icns_source <pixels>
 icns_source() {
   case "$1" in
-    16 | 32) echo "$icons_dir/featherdaw-mac-$1.svg" ;;
+    16 | 32) echo "$icons_dir/melorrhagia-mac-$1.svg" ;;
     *) echo "$master" ;;
   esac
 }
@@ -33,27 +33,27 @@ icns_source() {
 # ico_source <pixels>
 ico_source() {
   case "$1" in
-    16) echo "$icons_dir/featherdaw-small.svg" ;;
-    32) echo "$icons_dir/featherdaw-small-32.svg" ;;
+    16) echo "$icons_dir/melorrhagia-small.svg" ;;
+    32) echo "$icons_dir/melorrhagia-small-32.svg" ;;
     *) echo "$master" ;;
   esac
 }
 
-iconset="$work/featherdaw.iconset"
+iconset="$work/melorrhagia.iconset"
 mkdir "$iconset"
 for size in "${ICNS_POINT_SIZES[@]}"; do
   retina=$((size * 2))
   render "$(icns_source "$size")" "$size" "$iconset/icon_${size}x${size}.png"
   render "$(icns_source "$retina")" "$retina" "$iconset/icon_${size}x${size}@2x.png"
 done
-iconutil --convert icns --output "$icons_dir/featherdaw.icns" "$iconset"
+iconutil --convert icns --output "$icons_dir/melorrhagia.icns" "$iconset"
 
 ico_pngs=()
 for size in "${ICO_SIZES[@]}"; do
   render "$(ico_source "$size")" "$size" "$work/ico-$size.png"
   ico_pngs+=("$work/ico-$size.png")
 done
-python3 - "$icons_dir/featherdaw.ico" "${ico_pngs[@]}" <<'PY'
+python3 - "$icons_dir/melorrhagia.ico" "${ico_pngs[@]}" <<'PY'
 """Pack PNG files into a Windows ICO container."""
 import struct
 import sys
@@ -72,5 +72,5 @@ with open(output, "wb") as ico:
 PY
 
 for size in "${PNG_SIZES[@]}"; do
-  render "$master" "$size" "$icons_dir/featherdaw-$size.png"
+  render "$master" "$size" "$icons_dir/melorrhagia-$size.png"
 done

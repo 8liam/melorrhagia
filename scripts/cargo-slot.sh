@@ -4,9 +4,10 @@
 #
 #   scripts/cargo-slot.sh test -p studio-engine
 #
-# FEATHERDAW_CARGO_SLOTS  Commands that may run at once. Defaults to 2. Use the
+# MELORRHAGIA_CARGO_SLOTS  Commands that may run at once. Defaults to 2. Use the
 #                         same value in every session.
-# FEATHERDAW_SLOT_DIR     Folder with the lock files, shared by every checkout.
+# MELORRHAGIA_SLOT_DIR     Folder with the lock files, shared by every checkout,
+#                         FeatherDAW's too, since they build on the same machine.
 set -euo pipefail
 
 if (($# == 0)); then
@@ -14,12 +15,12 @@ if (($# == 0)); then
     exit 2
 fi
 
-slots=${FEATHERDAW_CARGO_SLOTS:-2}
+slots=${MELORRHAGIA_CARGO_SLOTS:-2}
 if [[ ! $slots =~ ^[1-9][0-9]*$ ]]; then
-    echo "FEATHERDAW_CARGO_SLOTS must be a whole number above 0, not '$slots'" >&2
+    echo "MELORRHAGIA_CARGO_SLOTS must be a whole number above 0, not '$slots'" >&2
     exit 2
 fi
-directory=${FEATHERDAW_SLOT_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/featherdaw/cargo-slots}
+directory=${MELORRHAGIA_SLOT_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/featherdaw/cargo-slots}
 poll_seconds=2
 report_seconds=60
 

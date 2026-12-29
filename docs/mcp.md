@@ -1,6 +1,6 @@
-# FeatherDAW MCP design
+# Melorrhagia MCP design
 
-An MCP server lets an AI client edit FeatherDAW projects. The client composes music from primitives: it creates patterns, writes notes, adds channels with samples from the user's library, arranges clips, sets mixer levels, pan and effects, draws automation and renders WAV files. FeatherDAW has no built-in one-shot generator. Sounds come only from the user's local library. Nothing is fetched from the network and no API keys are involved.
+An MCP server lets an AI client edit Melorrhagia projects. The client composes music from primitives: it creates patterns, writes notes, adds channels with samples from the user's library, arranges clips, sets mixer levels, pan and effects, draws automation and renders WAV files. Melorrhagia has no built-in one-shot generator. Sounds come only from the user's local library. Nothing is fetched from the network and no API keys are involved.
 
 "Mix with AI" is offline work in two forms:
 
@@ -18,14 +18,14 @@ An MCP server lets an AI client edit FeatherDAW projects. The client composes mu
 7. Security
 8. Work for later delegates
 9. Known limits
-10. Using featherdaw-mcp (with "Reference songs")
+10. Using melorrhagia-mcp (with "Reference songs")
 
 ## 1. Crates
 
 ```
 crates/control  studio-control   commands, queries, apply, headless session, protocol types (done)
-crates/mcp      featherdaw-mcp   MCP server binary over stdio (later)
-crates/app      featherdaw       gains a control socket server (later)
+crates/mcp      melorrhagia-mcp   MCP server binary over stdio (later)
+crates/app      melorrhagia       gains a control socket server (later)
 crates/mixassist studio-mixassist mix assistant and set builder plans; also exports Recorder and Params
 crates/reference studio-reference reference song analysis, style profile, rebuild plan and comparison
 ```
@@ -79,7 +79,7 @@ Both modes run the same `apply` and `query` code, so a command behaves the same 
 
 1. On its first tool call, the MCP server calls `socket_path()`, connects and sends `hello`. If the reply is `hello` with the same `protocol_version`, the server is in live mode.
 2. If the socket file is missing or the connection is refused, the server is in headless mode with a new project from the default template (four channels, one pattern, 16 playlist tracks). A refused connection to an existing socket file means a stale socket from a crashed app; headless mode is allowed.
-3. A version mismatch is an error, not a fallback. The tool result tells the user to update FeatherDAW or the MCP server.
+3. A version mismatch is an error, not a fallback. The tool result tells the user to update Melorrhagia or the MCP server.
 4. The mode is fixed for the rest of the MCP session. If the app quits while the server is live, the next call fails with a clear error. The server then probes again, switches to headless, and requires the client to call `open_project` before it edits anything. Edits are never silently redirected to a different project.
 5. While the app runs, headless mode must not write a file the app has open, and must not switch to live mid-session. Before every headless edit, session command, `save_project` or `render_wav`, the server checks the socket again. If it accepts a connection, the server refuses the call and keeps the headless project in memory, unsaved. It stays headless: a retried `save_project` never goes to the app. Once the app quits, calls work again. After a lost live session (step 4), no headless work exists, so the refusal asks the client to retry and the retry goes to the app.
 
@@ -90,7 +90,7 @@ The server sends the shared conventions once, in the `instructions` of its `init
 - Time is in ticks: 96 per quarter note, 24 per step (a sixteenth), 384 per bar in 4/4. `project_info` returns `ppq`, `ticks_per_step` and `ticks_per_bar` for the current time signature.
 - Where a time counts from: note starts and `clear_notes` ranges from the pattern start, clip starts from the song start, automation point times from the envelope's clip start, or from the pattern start for a pattern envelope.
 - Every song position ends by tick 3 839 616, 9 999 bars of 4/4 (`MAX_SONG_TICKS` in `crates/control`): note and clip ends, automation points and clip placements, fixed pattern lengths, the loop region and render ranges. Past it a command fails with `invalid_argument` and the tick it would reach, so a mistyped tick never starts a render that runs for years. Renders, stems and bounces take a `sample_rate` from 8000 to 384000.
-- Ids of built-in processors start with `openstudio.`, the app's first name. Every saved project and preset holds them, so they did not change with the rename to FeatherDAW.
+- Ids of built-in processors start with `openstudio.`, the first name of FeatherDAW, which Melorrhagia is a fork of. Every saved project and preset holds them, so they stay.
 - Ids are never guessed. Every id field says where its value comes from: `project_snapshot` or the result of the tool that created the item. An unknown id fails with `not_found` and lists valid ids.
 - Volumes are linear gain. Channels go from 0 to 1.25, mixer tracks from 0 to 2 (about +6 dB). Pan goes from -1 (left) to 1 (right).
 - Mixer track 0 is master. Inserts are 1 to 32. New channels feed master unless the command names an insert. Master feeds the output only: `route_to` and `set_mixer_send` on track 0 fail with `invalid_argument`.
@@ -254,7 +254,7 @@ Kits save and load as processor presets in the app (the preset holds the sample 
 
 User presets live in `presets/<processor>/` inside the config folder, the same folder the plugin editor's preset browser saves to, and a saved preset keeps its tags in the file (`tags`, absent in older files). Favourites are a list of keys in `presets/favourites.json` beside them: `factory:<id>` for a factory preset and `user:<processor folder>/<name>` for a user one. A rename moves the star with the file and a delete drops it. Rename and delete refuse files outside the user folder, so factory presets stay read-only. In live mode `save_preset` asks a hosted plugin for its state first, as the editor's own save does.
 
-`set_plugin_sandbox` is saved in the project and is one undo step. A built-in processor fails with `invalid_argument`. The effect summary and the instrument channel source report the choice as `sandbox`; it is absent while the plugin follows the app default. It works in headless mode too: `featherdaw-mcp` starts itself again as the helper process for the render. Headless mode reads the app default from `settings.json`. Windows keeps the choice in the project but runs every plugin in the app. A render in which a sandboxed plugin crashes fails and leaves no file. See "Sandbox" in `docs/plugins.md`.
+`set_plugin_sandbox` is saved in the project and is one undo step. A built-in processor fails with `invalid_argument`. The effect summary and the instrument channel source report the choice as `sandbox`; it is absent while the plugin follows the app default. It works in headless mode too: `melorrhagia-mcp` starts itself again as the helper process for the render. Headless mode reads the app default from `settings.json`. Windows keeps the choice in the project but runs every plugin in the app. A render in which a sandboxed plugin crashes fails and leaves no file. See "Sandbox" in `docs/plugins.md`.
 
 `randomize_processor` needs a built-in's parameter ranges, so a hosted plugin fails with `invalid_argument`. `subtle` moves each continuous knob up to a tenth of its travel and now and then steps a stepped one; choices and switches stay. `wild` picks any value, but parameters named feedback, resonance or Q stay below 80% of their travel so they cannot run away. Both skip parameters whose name has the word gain, output, out, volume, vol, level, master, makeup, trim or ceiling, so a randomize never makes the sound much louder. The same seed gives the same result in live and headless mode.
 
@@ -541,7 +541,7 @@ These move the app's view the way the FL Studio gestures do. They change nothing
 
 ## 5. Wire protocol
 
-Live mode uses newline-delimited JSON over a Unix stream socket at `socket_path()`: `<config dir>/control.sock`. The config dir is `FEATHERDAW_CONFIG_DIR` when set, otherwise the platform config dir plus `featherdaw` (see `crates/utils/src/paths.rs`).
+Live mode uses newline-delimited JSON over a Unix stream socket at `socket_path()`: `<config dir>/control.sock`. The config dir is `MELORRHAGIA_CONFIG_DIR` when set, otherwise the platform config dir plus `melorrhagia` (see `crates/utils/src/paths.rs`).
 
 Rules:
 
@@ -623,7 +623,7 @@ In the app, one command becomes one undo step, labelled like "Undo: Add channel"
 
 ## 8. Work for later delegates
 
-### a. `crates/mcp` (binary `featherdaw-mcp`)
+### a. `crates/mcp` (binary `melorrhagia-mcp`)
 
 - New crate depending on `studio-control`. Add an MCP server library with stdio transport to the workspace, pinned like every other dependency.
 - One tool per row in section 4. Build input schemas from `command_schema()` and the other schema functions, one variant per tool. Descriptions repeat the conventions in section 3.
@@ -684,19 +684,19 @@ Set builder:
 - Live input, monitoring audio and knob-gesture automation recording need audio hardware and a person moving controls, so the MCP tools set up recording and manage takes but cannot record.
 - Audio clip lengths default to the whole file at the tempo when the clip is placed. Changing the tempo later does not resize the clip, as in the app.
 
-## 10. Using featherdaw-mcp
+## 10. Using melorrhagia-mcp
 
 ### Build and register
 
 ```sh
 cargo build --release -p studio-mcp
-# binary: target/release/featherdaw-mcp
+# binary: target/release/melorrhagia-mcp
 ```
 
 Claude Code:
 
 ```sh
-claude mcp add featherdaw -- /path/to/featherdaw/target/release/featherdaw-mcp
+claude mcp add melorrhagia -- /path/to/melorrhagia/target/release/melorrhagia-mcp
 ```
 
 Claude Desktop, in `claude_desktop_config.json`:
@@ -704,27 +704,27 @@ Claude Desktop, in `claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
-    "featherdaw": {
-      "command": "/path/to/featherdaw/target/release/featherdaw-mcp"
+    "melorrhagia": {
+      "command": "/path/to/melorrhagia/target/release/melorrhagia-mcp"
     }
   }
 }
 ```
 
-The server speaks MCP over stdio through the official Rust SDK (`rmcp`). Logs go to stderr only; set `FEATHERDAW_MCP_LOG=debug` for more. `FEATHERDAW_CONFIG_DIR` and `FEATHERDAW_CACHE_DIR` move the config dir (library folders, control socket) and the cache dir (analysis results), as they do for the app.
+The server speaks MCP over stdio through the official Rust SDK (`rmcp`). Logs go to stderr only; set `MELORRHAGIA_MCP_LOG=debug` for more. `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` move the config dir (library folders, control socket) and the cache dir (analysis results), as they do for the app.
 
-Before the first session, add at least one sample folder in the FeatherDAW browser. Sample paths outside the library folders are refused.
+Before the first session, add at least one sample folder in the Melorrhagia browser. Sample paths outside the library folders are refused.
 
 ### One tool from a shell
 
-`featherdaw-mcp call <tool> '<json>'` runs one tool and prints its result as one line of JSON on stdout, for shell scripts. It uses the same tool table, backend and path rules as the MCP server. The JSON argument is optional and defaults to `{}`.
+`melorrhagia-mcp call <tool> '<json>'` runs one tool and prints its result as one line of JSON on stdout, for shell scripts. It uses the same tool table, backend and path rules as the MCP server. The JSON argument is optional and defaults to `{}`.
 
 ```sh
-featherdaw-mcp call project_info '{}'
-featherdaw-mcp call set_tempo '{"bpm": 124}'
+melorrhagia-mcp call project_info '{}'
+melorrhagia-mcp call set_tempo '{"bpm": 124}'
 ```
 
-A failed tool prints its error on stderr and exits 1; wrong arguments to `call` itself exit 2. Logs go to stderr at `warn` unless `FEATHERDAW_MCP_LOG` says otherwise.
+A failed tool prints its error on stderr and exits 1; wrong arguments to `call` itself exit 2. Logs go to stderr at `warn` unless `MELORRHAGIA_MCP_LOG` says otherwise.
 
 Each `call` is its own process with its own mode probe. With the app running, every call goes to the app, so edits add up there. In headless mode nothing carries over between calls: each starts from a new template project, so a script that edits headless must chain the work inside one `apply_batch` call.
 
@@ -884,7 +884,7 @@ The listening tools live in `crates/mcp/src/tools/listen`; every threshold is in
 - `snap` moves every range end and position to the nearest zero crossing within 10 ms.
 - `replace` points an audio clip (`{"clip": id}`) or a sampler, Grain Cloud or audio clip channel (`{"channel": id}`) at the written file in one undo step. Without `source` the edit reads the file that target plays now. A clip that shares its channel with other clips gets its own channel, so the others keep their sound, and clips that run past the end of the new audio are cut to it. `replace` and `place` cannot be used together.
 - `replace_sample` does the same swap for a file that already exists. It has no tool of its own: send it through `apply_batch`.
-- With `replace` and no `output`, the file goes to a `Samples` folder beside the project as `<source stem> edit.wav`, so the project needs to be saved first. Without either, `edit_audio_file` writes `<source stem> edit.wav` (then `edit 2.wav` and so on) into a `Renders` folder in the cache directory (`FEATHERDAW_CACHE_DIR` or the platform cache). The server registers that folder in the library folder list on first use, so `add_sampler_channel` and the samplers accept the file and nothing is written into the user's kits. The running app reads the folder list at start, so its browser shows the folder after a restart; MCP tools read it fresh on every call.
+- With `replace` and no `output`, the file goes to a `Samples` folder beside the project as `<source stem> edit.wav`, so the project needs to be saved first. Without either, `edit_audio_file` writes `<source stem> edit.wav` (then `edit 2.wav` and so on) into a `Renders` folder in the cache directory (`MELORRHAGIA_CACHE_DIR` or the platform cache). The server registers that folder in the library folder list on first use, so `add_sampler_channel` and the samplers accept the file and nothing is written into the user's kits. The running app reads the folder list at start, so its browser shows the folder after a restart; MCP tools read it fresh on every call.
 - `output` must be an absolute `.wav` path. It may not be the source unless `overwrite` is true. With `place`, the new file goes on the playlist as an audio clip at `start` on `track`, one undo step; if placing fails, a file the call created is removed.
 - The app's audio editor panel does the same edits on background threads, with undo and redo. "Save to project" writes to the `Samples` folder and points the clip or channel the audio was opened from at the new file. "Save as" replaces the original only when the user picks it in the system dialog. It opens from the playlist clip menu ("Edit audio..."), a sampler's menu in the channel rack ("Edit sample") and the sampler's Edit button. `open_audio_editor` opens it on a library file with no target; `describe_ui` reports the open file as `audio_editor_file`. Unsaved panel edits are not visible over MCP, and neither is the panel's Record button, which records the audio input into the open file: an agent has nothing to play into it.
 - `openstudio.visualizer` and `openstudio.spectrum` pass audio through unchanged. They write into a lock-free ring that the effect editor reads every frame to draw the scope, spectrum, spectrogram and meters. `read_visualizer` reads the same ring in the app: peak and RMS in dBFS per channel and `bands` log-spaced spectrum bands (default 16, max 128). It is live only, since a headless session has no running engine; headless, the effects still render as pass-through.

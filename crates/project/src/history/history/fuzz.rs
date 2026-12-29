@@ -8,8 +8,8 @@
 //! which must give the end project back. Whenever the history says the
 //! project is clean, it must equal the project as last saved.
 //!
-//! `FEATHERDAW_FUZZ_CASES` raises the number of cases (default 64) and
-//! `FEATHERDAW_FUZZ_SEED` runs one seed, as printed by a failure.
+//! `MELORRHAGIA_FUZZ_CASES` raises the number of cases (default 64) and
+//! `MELORRHAGIA_FUZZ_SEED` runs one seed, as printed by a failure.
 
 #![allow(clippy::panic, reason = "test helpers report failures")]
 
@@ -23,7 +23,7 @@ use crate::processors::ProcessorSlots;
 use crate::{compile_song, load_project, save_project};
 use generate::Rng;
 
-/// Cases run when `FEATHERDAW_FUZZ_CASES` is not set.
+/// Cases run when `MELORRHAGIA_FUZZ_CASES` is not set.
 const DEFAULT_CASES: u64 = 64;
 /// Edits per case. Below `HISTORY_LIMIT`, so every edit can be undone.
 const STEPS: usize = 120;
@@ -33,8 +33,8 @@ const HISTORY_STEP_PERCENT: u64 = 10;
 const ROUND_TRIP_PERCENT: u64 = 4;
 /// Mixed into the case number to get its seed.
 const SEED_BASE: u64 = 0xFEA7_DA00;
-const CASES_VAR: &str = "FEATHERDAW_FUZZ_CASES";
-const SEED_VAR: &str = "FEATHERDAW_FUZZ_SEED";
+const CASES_VAR: &str = "MELORRHAGIA_FUZZ_CASES";
+const SEED_VAR: &str = "MELORRHAGIA_FUZZ_SEED";
 
 #[test]
 fn random_edits_undo_redo_and_round_trip() {

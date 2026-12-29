@@ -1,7 +1,7 @@
 //! Draws the whole main window to a PNG file without opening one, for
 //! looking over a layout change before and after.
 //!
-//! `WINDOW_SHOT=/tmp/window.png cargo test -p featherdaw window_shot --
+//! `WINDOW_SHOT=/tmp/window.png cargo test -p melorrhagia window_shot --
 //! --ignored --nocapture`
 //!
 //! | Variable | Sets |

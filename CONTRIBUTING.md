@@ -1,6 +1,6 @@
-# Contributing to FeatherDAW
+# Contributing to Melorrhagia
 
-Bug reports, plugin test results, docs fixes and code are all welcome. You do not need to know Rust to help: FeatherDAW has had little testing on Windows and Linux, so a clear bug report from either is worth a lot.
+Bug reports, plugin test results, docs fixes and code are all welcome. You do not need to know Rust to help: Melorrhagia has had little testing on Windows and Linux, so a clear bug report from either is worth a lot.
 
 By taking part you agree to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
@@ -8,12 +8,12 @@ By taking part you agree to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
 | You want to | Go to |
 | --- | --- |
-| Ask a question | [Discussions](https://github.com/8liam/featherdaw/discussions) |
-| Report a bug | [Bug report form](https://github.com/8liam/featherdaw/issues/new?template=bug_report.yml) |
-| Report a CLAP, VST3 or AU problem | [Plugin problem form](https://github.com/8liam/featherdaw/issues/new?template=plugin_problem.yml) |
-| Suggest a feature | [Feature request form](https://github.com/8liam/featherdaw/issues/new?template=feature_request.yml) |
+| Ask a question | [Discussions](https://github.com/8liam/melorrhagia/discussions) |
+| Report a bug | [Bug report form](https://github.com/8liam/melorrhagia/issues/new?template=bug_report.yml) |
+| Report a CLAP, VST3 or AU problem | [Plugin problem form](https://github.com/8liam/melorrhagia/issues/new?template=plugin_problem.yml) |
+| Suggest a feature | [Feature request form](https://github.com/8liam/melorrhagia/issues/new?template=feature_request.yml) |
 | Report a security hole | [SECURITY.md](SECURITY.md). Do not open a public issue |
-| Find something to work on | Issues labelled [good first issue](https://github.com/8liam/featherdaw/labels/good%20first%20issue) or [help wanted](https://github.com/8liam/featherdaw/labels/help%20wanted), and the [known limitations](README.md#known-limitations) |
+| Find something to work on | Issues labelled [good first issue](https://github.com/8liam/melorrhagia/labels/good%20first%20issue) or [help wanted](https://github.com/8liam/melorrhagia/labels/help%20wanted), and the [known limitations](README.md#known-limitations) |
 
 Small fixes can go straight to a pull request. For a new feature, a new dependency, a file format change or a large refactor, open an issue first and agree on the approach before you write code. That saves you from building something that cannot be merged.
 
@@ -43,15 +43,15 @@ You need [rustup](https://rustup.rs). It installs the toolchain pinned in `rust-
 Fork the repository, then:
 
 ```sh
-git clone https://github.com/<you>/featherdaw.git
-cd featherdaw
+git clone https://github.com/<you>/melorrhagia.git
+cd melorrhagia
 git switch -c fix/short-description
-cargo run -p featherdaw --release
+cargo run -p melorrhagia --release
 ```
 
 The first build takes a while and the `target` folder grows to several GB. While you work, build and test only the crate you are changing, for example `cargo test -p studio-engine`.
 
-To keep your own settings and recent files out of it, set `FEATHERDAW_CONFIG_DIR` and `FEATHERDAW_CACHE_DIR` to scratch folders. [docs/development.md](docs/development.md) covers launch flags, benchmarks and the standalone demos of single panels.
+To keep your own settings and recent files out of it, set `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` to scratch folders. [docs/development.md](docs/development.md) covers launch flags, benchmarks and the standalone demos of single panels.
 
 ## Find your way around
 
@@ -65,7 +65,7 @@ The app is a Cargo workspace. These are the crates most changes touch:
 | `crates/hosting`, `crates/host-*` | CLAP, VST3 and AU hosting |
 | `crates/project` | Undo, `.osp` files, settings, `.flp` import |
 | `crates/ui`, `crates/panels`, `crates/editors` | Widgets, then the browser, rack and mixer, then the piano roll and playlist |
-| `crates/app` | The `featherdaw` binary: menus, shortcuts, wiring |
+| `crates/app` | The `melorrhagia` binary: menus, shortcuts, wiring |
 | `crates/control`, `crates/mcp` | Control protocol and the MCP server |
 | `site` | The website, built with Astro |
 
@@ -89,7 +89,7 @@ A performance change needs numbers: measure before and after in the same way, an
 ## Assets and dependencies
 
 - Only add sounds, presets, icons and images you made or that are free to redistribute under MIT or CC0. Name the source in the pull request.
-- Do not add samples, artwork, presets or code from FL Studio or any other commercial product. FeatherDAW follows FL Studio's workflow with its own art and sound.
+- Do not add samples, artwork, presets or code from FL Studio or any other commercial product. Melorrhagia follows FL Studio's workflow with its own art and sound.
 - Do not commit audio files over 100 KB. Tests generate their audio.
 - Pin new crates to an exact version in the root `Cargo.toml`. `deny.toml` lists the licences CI accepts. GPL, LGPL and AGPL crates are refused.
 
@@ -120,4 +120,4 @@ You may use AI tools. You are the author of what you submit: read every line, ru
 
 ## Licence
 
-FeatherDAW is under the [MIT license](LICENSE), and the sample packs are under [CC0 1.0](assets/packs/LICENSE.txt). By contributing you agree that your work is released under the same terms, and you confirm that you have the right to submit it. There is no CLA to sign.
+Melorrhagia is under the [MIT license](LICENSE), and the sample packs are under [CC0 1.0](assets/packs/LICENSE.txt). By contributing you agree that your work is released under the same terms, and you confirm that you have the right to submit it. There is no CLA to sign.

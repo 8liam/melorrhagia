@@ -20,6 +20,6 @@ fix(mixer): keep solo state after undo
 - [ ] `cargo fmt`, clippy and the tests pass for the crates I changed
 - [ ] I added or updated tests, or explained above why not
 - [ ] Old projects still open and sound the same
-- [ ] A change to what users can do in a project has matching MCP support ([AGENTS.md](https://github.com/8liam/featherdaw/blob/main/AGENTS.md)), or I explained above why not
+- [ ] A change to what users can do in a project has matching MCP support ([AGENTS.md](https://github.com/8liam/melorrhagia/blob/main/AGENTS.md)), or I explained above why not
 - [ ] I made any new assets myself or they are free to redistribute under MIT or CC0
 - [ ] I have read and run everything in this pull request, including any AI-written parts

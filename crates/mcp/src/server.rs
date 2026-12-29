@@ -22,19 +22,19 @@ use crate::tools::{ToolRegistry, all_tools, image_paths};
 
 type Job = Box<dyn FnOnce(&mut Studio) + Send>;
 
-/// The FeatherDAW MCP server. Tool calls run one at a time on a worker thread
+/// The Melorrhagia MCP server. Tool calls run one at a time on a worker thread
 /// that owns the backend, so blocking work never stalls the stdio reader.
-pub struct FeatherDawServer {
+pub struct MelorrhagiaServer {
     tools: Arc<ToolRegistry>,
     jobs: Sender<Job>,
 }
 
-impl FeatherDawServer {
+impl MelorrhagiaServer {
     /// Builds the tool table and starts the worker thread.
     pub fn new() -> Result<Self, std::io::Error> {
         let (jobs, receiver) = channel::<Job>();
         std::thread::Builder::new()
-            .name("featherdaw-mcp-worker".into())
+            .name("melorrhagia-mcp-worker".into())
             .spawn(move || {
                 let mut studio = Studio::default();
                 while let Ok(job) = receiver.recv() {
@@ -71,7 +71,7 @@ impl FeatherDawServer {
     }
 }
 
-impl ServerHandler for FeatherDawServer {
+impl ServerHandler for MelorrhagiaServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(SERVER_NAME, SERVER_VERSION))
@@ -124,11 +124,11 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    use super::{FeatherDawServer, Job};
+    use super::{Job, MelorrhagiaServer};
 
     #[test]
     fn worker_survives_a_panicking_job() {
-        let server = FeatherDawServer::new().unwrap();
+        let server = MelorrhagiaServer::new().unwrap();
         let panics: Job = Box::new(|_| panic!("tool bug"));
         server.jobs.send(panics).unwrap();
         let (reply, answer) = channel();

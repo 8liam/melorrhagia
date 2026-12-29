@@ -1,20 +1,19 @@
-# Install FeatherDAW on Windows (x64).
+# Install Melorrhagia on Windows (x64).
 #
-#   irm https://raw.githubusercontent.com/8liam/featherdaw/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/8liam/melorrhagia/main/install.ps1 | iex
 #
 # Environment:
-#   FEATHERDAW_VERSION      Release to install, e.g. 0.1.0-alpha.8. Defaults to the newest.
-#   FEATHERDAW_INSTALL_DIR  Install folder. Defaults to %LOCALAPPDATA%\Programs\featherdaw.
+#   MELORRHAGIA_VERSION      Release to install, e.g. 0.1.0-alpha.8. Defaults to the newest.
+#   MELORRHAGIA_INSTALL_DIR  Install folder. Defaults to %LOCALAPPDATA%\Programs\melorrhagia.
 
-# FeatherDAW was called openstudio up to 0.1.0-alpha.7.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$Repo = '8liam/featherdaw'
+$Repo = '8liam/melorrhagia'
 $Platform = 'windows-x64'
 
 function Fail([string]$Message) {
-    Write-Host "FeatherDAW install: $Message" -ForegroundColor Red
+    Write-Host "Melorrhagia install: $Message" -ForegroundColor Red
     throw $Message
 }
 
@@ -26,9 +25,9 @@ if ($arch -ne 'AMD64') {
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-if ($env:FEATHERDAW_VERSION) {
-    $version = $env:FEATHERDAW_VERSION.TrimStart('v')
-    $url = "https://github.com/$Repo/releases/download/v$version/featherdaw-$version-$Platform.zip"
+if ($env:MELORRHAGIA_VERSION) {
+    $version = $env:MELORRHAGIA_VERSION.TrimStart('v')
+    $url = "https://github.com/$Repo/releases/download/v$version/melorrhagia-$version-$Platform.zip"
 } else {
     # Releases are listed newest first. Take the newest one that has a Windows build,
     # prereleases included.
@@ -36,20 +35,20 @@ if ($env:FEATHERDAW_VERSION) {
         -Uri "https://api.github.com/repos/$Repo/releases?per_page=30"
     $asset = $releases |
         ForEach-Object { $_.assets } |
-        Where-Object { $_.name -like "featherdaw-*-$Platform.zip" } |
+        Where-Object { $_.name -like "melorrhagia-*-$Platform.zip" } |
         Select-Object -First 1
     if (-not $asset) { Fail "could not find a $Platform release at https://github.com/$Repo/releases" }
     $url = $asset.browser_download_url
 }
 
 $archive = Split-Path -Leaf $url
-$version = $archive -replace '^featherdaw-', '' -replace "-$Platform\.zip$", ''
-$dest = if ($env:FEATHERDAW_INSTALL_DIR) { $env:FEATHERDAW_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\featherdaw' }
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("featherdaw-install-" + [Guid]::NewGuid().ToString('N'))
+$version = $archive -replace '^melorrhagia-', '' -replace "-$Platform\.zip$", ''
+$dest = if ($env:MELORRHAGIA_INSTALL_DIR) { $env:MELORRHAGIA_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\melorrhagia' }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("melorrhagia-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 
 try {
-    Write-Host "Downloading FeatherDAW $version for $Platform"
+    Write-Host "Downloading Melorrhagia $version for $Platform"
     $zip = Join-Path $tmp $archive
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
     Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile "$zip.sha256"
@@ -61,37 +60,33 @@ try {
 
     $unpacked = Join-Path $tmp 'unpacked'
     Expand-Archive -Path $zip -DestinationPath $unpacked
-    if (-not (Test-Path (Join-Path $unpacked 'featherdaw.exe'))) { Fail 'archive has no featherdaw.exe' }
+    if (-not (Test-Path (Join-Path $unpacked 'melorrhagia.exe'))) { Fail 'archive has no melorrhagia.exe' }
 
-    if (Get-Process -Name featherdaw -ErrorAction SilentlyContinue) {
-        Fail 'FeatherDAW is running. Close it and run the installer again.'
+    if (Get-Process -Name melorrhagia -ErrorAction SilentlyContinue) {
+        Fail 'Melorrhagia is running. Close it and run the installer again.'
     }
     if (Test-Path $dest) {
-        # Only replace a folder that holds an earlier FeatherDAW install.
-        $previous = Join-Path $dest 'featherdaw.exe'
+        # Only replace a folder that holds an earlier Melorrhagia install.
+        $previous = Join-Path $dest 'melorrhagia.exe'
         $empty = -not (Get-ChildItem -Force $dest | Select-Object -First 1)
         if (-not ((Test-Path $previous) -or $empty)) {
-            Fail "$dest exists and is not a FeatherDAW install. Set FEATHERDAW_INSTALL_DIR to another folder."
+            Fail "$dest exists and is not a Melorrhagia install. Set MELORRHAGIA_INSTALL_DIR to another folder."
         }
         Remove-Item -Recurse -Force $dest
     }
     New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
     Move-Item -Path $unpacked -Destination $dest
 
-    $exe = Join-Path $dest 'featherdaw.exe'
+    $exe = Join-Path $dest 'melorrhagia.exe'
     $programs = [Environment]::GetFolderPath('Programs')
     $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $programs 'FeatherDAW.lnk'))
+    $shortcut = $shell.CreateShortcut((Join-Path $programs 'Melorrhagia.lnk'))
     $shortcut.TargetPath = $exe
     $shortcut.WorkingDirectory = $dest
     $shortcut.Save()
 
     Write-Host "Installed $exe"
-    $old = Join-Path $env:LOCALAPPDATA 'Programs\openstudio'
-    if (Test-Path $old) {
-        Write-Host "The old openstudio is still at $old. FeatherDAW copies its settings on first launch; after that you can delete it."
-    }
-    Write-Host 'Start it from the Start menu: FeatherDAW'
+    Write-Host 'Start it from the Start menu: Melorrhagia'
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

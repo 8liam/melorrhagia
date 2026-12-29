@@ -1,4 +1,4 @@
-//! Building a FeatherDAW project from what was read.
+//! Building a Melorrhagia project from what was read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ struct Converter<'a> {
     /// Parameters of each built-in used so far.
     params: HashMap<ProcessorId, Vec<ParamDescriptor>>,
     missing: Vec<studio_core::SampleId>,
-    /// FeatherDAW mixer track of each FL insert; `None` when it has no room.
+    /// Melorrhagia mixer track of each FL insert; `None` when it has no room.
     inserts: Vec<Option<MixerTrackIndex>>,
     /// Automation clip channels by FL channel number.
     automation_clips: HashMap<u16, AutomationId>,
@@ -378,7 +378,7 @@ impl Converter<'_> {
                     self.settings(&mut config, shown, state);
                 } else {
                     self.warnings.push(format!(
-                        "{shown} has no FeatherDAW match; channel \"{name}\" keeps a silent \
+                        "{shown} has no Melorrhagia match; channel \"{name}\" keeps a silent \
                          placeholder."
                     ));
                 }
@@ -431,7 +431,7 @@ impl Converter<'_> {
             None => {
                 self.warnings.push(format!(
                     "Channel \"{name}\" played through insert {insert}, which had no room in \
-                     FeatherDAW's {} inserts, so it plays through master.",
+                     Melorrhagia's {} inserts, so it plays through master.",
                     MAX_MIXER_TRACKS - 1
                 ));
                 MixerTrackIndex::MASTER
@@ -439,13 +439,13 @@ impl Converter<'_> {
         }
     }
 
-    /// The FeatherDAW mixer track of FL insert `insert`.
+    /// The Melorrhagia mixer track of FL insert `insert`.
     fn track(&self, insert: u16) -> Option<MixerTrackIndex> {
         self.inserts.get(usize::from(insert)).copied().flatten()
     }
 
-    /// Gives each FL insert a FeatherDAW mixer track. Inserts up to the
-    /// last FeatherDAW one keep their number. Higher inserts that are used
+    /// Gives each FL insert a Melorrhagia mixer track. Inserts up to the
+    /// last Melorrhagia one keep their number. Higher inserts that are used
     /// (a channel plays through them, they hold effects or a name, or
     /// automation drives them) move to the lowest unused tracks while there
     /// is room.
@@ -507,14 +507,14 @@ impl Converter<'_> {
         }
         if !moved.is_empty() {
             self.warnings.push(format!(
-                "FeatherDAW has {} inserts; FL inserts were moved to unused ones: {}.",
+                "Melorrhagia has {} inserts; FL inserts were moved to unused ones: {}.",
                 count - 1,
                 moved.join(", ")
             ));
         }
         if !dropped.is_empty() {
             self.warnings.push(format!(
-                "FeatherDAW has {} inserts and none were free for FL inserts {}; what played \
+                "Melorrhagia has {} inserts and none were free for FL inserts {}; what played \
                  through them plays through master.",
                 count - 1,
                 dropped.join(", ")
@@ -539,12 +539,12 @@ impl Converter<'_> {
         });
         let Decoded::Read { values, skipped } = decoded else {
             let why = if decoded == Decoded::Unreadable {
-                "its saved settings are in a layout FeatherDAW does not read"
+                "its saved settings are in a layout Melorrhagia does not read"
             } else {
                 "its settings were not carried over"
             };
             self.warnings.push(format!(
-                "{shown} was replaced by FeatherDAW's {builtin}; {why}."
+                "{shown} was replaced by Melorrhagia's {builtin}; {why}."
             ));
             return;
         };
@@ -559,7 +559,7 @@ impl Converter<'_> {
                 None => unmatched.push(name),
             }
         }
-        let mut line = format!("{shown} was replaced by FeatherDAW's {builtin} with its settings");
+        let mut line = format!("{shown} was replaced by Melorrhagia's {builtin} with its settings");
         if let Some(skipped) = skipped {
             line.push_str(&format!(", except its {skipped}"));
         }
@@ -588,7 +588,7 @@ impl Converter<'_> {
                     preset: 0,
                 });
                 format!(
-                    "{shown} was replaced by FeatherDAW's Atlas playing {file}; it plays the \
+                    "{shown} was replaced by Melorrhagia's Atlas playing {file}; it plays the \
                      SoundFont's first preset, and its other settings were not carried over."
                 )
             }
@@ -603,12 +603,12 @@ impl Converter<'_> {
                     .as_ref()
                     .map_or_else(String::new, AtlasPatch::label);
                 format!(
-                    "{shown} was replaced by FeatherDAW's Atlas; its SoundFont was not found \
+                    "{shown} was replaced by Melorrhagia's Atlas; its SoundFont was not found \
                      ({raw}), so it plays Atlas's \"{label}\" patch."
                 )
             }
             (None, _) => format!(
-                "{shown} was replaced by FeatherDAW's Atlas; its SoundFont could not be read, \
+                "{shown} was replaced by Melorrhagia's Atlas; its SoundFont could not be read, \
                  so it plays Atlas's default patch."
             ),
         };
@@ -628,7 +628,7 @@ impl Converter<'_> {
     }
 
     /// Automation clip channels become envelopes driving their first
-    /// target FeatherDAW can automate.
+    /// target Melorrhagia can automate.
     fn automation_clips(&mut self) {
         let fl = self.fl;
         for channel in fl.channels.iter().filter(|c| c.kind == TYPE_AUTOMATION) {
@@ -657,7 +657,7 @@ impl Converter<'_> {
                 let why = unsupported
                     .first()
                     .map_or("it drives nothing".to_owned(), |what| {
-                        format!("FeatherDAW cannot automate {what}")
+                        format!("Melorrhagia cannot automate {what}")
                     });
                 self.warnings.push(format!(
                     "Automation clip \"{name}\" was not imported: {why}."
@@ -666,7 +666,7 @@ impl Converter<'_> {
             };
             if !unsupported.is_empty() {
                 self.warnings.push(format!(
-                    "Automation clip \"{name}\" also drives {}, which FeatherDAW cannot \
+                    "Automation clip \"{name}\" also drives {}, which Melorrhagia cannot \
                      automate; it keeps its first other target.",
                     unsupported.join(", ")
                 ));
@@ -685,8 +685,8 @@ impl Converter<'_> {
         }
     }
 
-    /// The FeatherDAW target of an FL one and how its values convert, or
-    /// what FeatherDAW cannot automate, for the warning.
+    /// The Melorrhagia target of an FL one and how its values convert, or
+    /// what Melorrhagia cannot automate, for the warning.
     fn automation_target(
         &mut self,
         target: FlTarget,
@@ -820,7 +820,7 @@ impl Converter<'_> {
         }
         if skipped > 0 {
             self.warnings.push(format!(
-                "{skipped} pattern control points were dropped: FeatherDAW automates only \
+                "{skipped} pattern control points were dropped: Melorrhagia automates only \
                  channel volume, pan and pitch of imported channels."
             ));
         }
@@ -1234,7 +1234,7 @@ impl Converter<'_> {
                 self.settings(&mut config, shown, state);
             } else {
                 self.warnings.push(format!(
-                    "{shown} has no FeatherDAW match; its mixer slot keeps a silent placeholder."
+                    "{shown} has no Melorrhagia match; its mixer slot keeps a silent placeholder."
                 ));
             }
             let id = self.project.allocate_effect_slot_id();

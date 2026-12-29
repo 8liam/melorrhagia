@@ -1,10 +1,10 @@
 //! App window and logging constants.
 
 /// Window title.
-pub(crate) const APP_TITLE: &str = "FeatherDAW";
-/// Window id on Linux. Matches `packaging/linux/featherdaw.desktop`.
+pub(crate) const APP_TITLE: &str = "Melorrhagia";
+/// Window id on Linux. Matches `packaging/linux/melorrhagia.desktop`.
 #[cfg(target_os = "linux")]
-pub(crate) const APP_ID: &str = "featherdaw";
+pub(crate) const APP_ID: &str = "melorrhagia";
 /// Used when `RUST_LOG` is not set.
 pub(crate) const DEFAULT_LOG_FILTER: &str = "info";
 /// Initial window width in pixels.

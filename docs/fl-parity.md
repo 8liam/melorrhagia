@@ -1,16 +1,16 @@
 # FL Studio parity matrix
 
-FL Studio UI and interaction behaviour compared with FeatherDAW, panel by panel. Every FL row cites the Image-Line online manual (fetched 2026-12-11). Each citation links its manual URL; [Sources](#sources) lists them all. A row marked "unverified" means the fetched manual text did not state the behaviour.
+FL Studio UI and interaction behaviour compared with Melorrhagia, panel by panel. Every FL row cites the Image-Line online manual (fetched 2026-12-11). Each citation links its manual URL; [Sources](#sources) lists them all. A row marked "unverified" means the fetched manual text did not state the behaviour.
 
 Columns:
 
 - FL: gesture -> result, as the manual states it.
 - Src: manual page and anchor.
-- FeatherDAW: current behaviour with `file:line`, or "missing" when no handler was found.
+- Melorrhagia: current behaviour with `file:line`, or "missing" when no handler was found.
 - Gap: none, partial or missing.
 - Pri: P0 (core FL workflow), P1 (frequent), P2 (nice to have).
 
-Keys are written Windows style (Ctrl, Alt). On macOS FeatherDAW maps Ctrl to Cmd through `studio_ui::primary_shortcut!`.
+Keys are written Windows style (Ctrl, Alt). On macOS Melorrhagia maps Ctrl to Cmd through `studio_ui::primary_shortcut!`.
 
 ## Manual conflict on clip double-click
 
@@ -23,7 +23,7 @@ This matrix treats [pl-editin](https://www.image-line.com/fl-studio-learning/fl-
 
 ## Playlist
 
-| # | FL | Src | FeatherDAW | Gap | Pri |
+| # | FL | Src | Melorrhagia | Gap | Pri |
 |---|---|---|---|---|---|
 | PL1 | Double-click Pattern Clip -> open its pattern in Piano roll (or Channel Rack / Event Editor per "Edit patterns in") | [pl-editin](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist.htm#EditIn) | Double-click opens the pattern per "Edit patterns in": `crates/editors/src/shared/types/editor/pointer.rs:30`, `crates/state/src/workspace_state/state.rs:250` | none | P0 |
 | PL2 | Alt+double-click Pattern Clip -> open the other editor (Channel Rack when Piano roll is default) | [pl-editin](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist.htm#EditIn) | Alt+double-click opens the other editor: `crates/editors/src/shared/types/editor/pointer.rs:30` (`alternate`) | none | P0 |
@@ -76,11 +76,11 @@ This matrix treats [pl-editin](https://www.image-line.com/fl-studio-learning/fl-
 
 FL title bar, left to right: Playlist menu arrow, Snap selector, tool icons (Draw, Paint, Delete, Mute, Slip, Slice, Select, Zoom, Play selected), Play/Pause, Arrangements dropdown, Clip Source menu. Below the title bar sits the Clip focus selector with three tabs (Audio, Automation, Pattern), each with option toggles under it (Show fades and Stretch for audio; Step and Slide for automation; Note / Chan / Pat color mode for patterns), plus a "+" icon to add instrument or audio tracks [pl-toolbar](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist.htm#Playlist_ToolbarIcons) [pl-focus](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist.htm#General_Clips). Each clip has a menu icon in its top-left corner and a title bar with its name [pl-clipmenu](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist.htm#ClipMenus) [pl-patterns](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist_patterns.htm). Track headers show a name, color square, optional icon, a mute/solo icon, and Track Mode icons for audio or instrument tracks [pl-tracks](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist.htm). The scroll bar can carry a mini playlist preview [pl-view](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/playlist.htm#Playlist_Menu).
 
-FeatherDAW title bar: menu triangle (snap submenu, time ruler toggle, show all), magnet snap menu, seven tool buttons, "Playlist" label, "Time" ruler button (`crates/editors/src/shared/header.rs:256`). Missing against FL: Slip and Play-selected tool icons, Play/Pause icon, Arrangements dropdown, Clip Source menu, Clip focus tabs and their option toggles, track color square and icon, track-mode icons, mini preview on the scroll bar.
+Melorrhagia title bar: menu triangle (snap submenu, time ruler toggle, show all), magnet snap menu, seven tool buttons, "Playlist" label, "Time" ruler button (`crates/editors/src/shared/header.rs:256`). Missing against FL: Slip and Play-selected tool icons, Play/Pause icon, Arrangements dropdown, Clip Source menu, Clip focus tabs and their option toggles, track color square and icon, track-mode icons, mini preview on the scroll bar.
 
 ## Channel rack and step sequencer
 
-| # | FL | Src | FeatherDAW | Gap | Pri |
+| # | FL | Src | Melorrhagia | Gap | Pri |
 |---|---|---|---|---|---|
 | CR1 | Left-click channel button -> open/close Channel Settings and plugin UI | [cr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/channelrack.htm) (section 9) | Click selects and opens Channel Settings or the plugin; the modal closes on a second click outside: `crates/panels/src/channel_rack/channel_row.rs:218` | none | P0 |
 | CR2 | Right-click channel button -> Channel Operations menu (Piano roll, Graph editor, Rename/recolor/icon, Clone, Delete, Fill each 2/4/8 steps, Cut/Copy/Paste, Burn MIDI) | [cr-rightclick](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/channelrack.htm#channel_rightclickmenu) | Channel menu incl. Random color and Change icon: `crates/panels/src/channel_rack/channel_menu.rs:166`, `:177`. Burn MIDI is not in the current manual's channel menu | none | P0 |
@@ -109,17 +109,17 @@ FeatherDAW title bar: menu triangle (snap submenu, time ruler toggle, show all),
 | CR28 | Channel settings Time > Shift: delay the channel's notes | [cs-misc](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/chansettings_misc.htm) | Shift in the channel settings Time section, 0 to 100% of a step; MCP `set_channel` `time_shift`. MIDI export applies it | done | P2 |
 | CR25 | Red channel button for missing sample/plugin | [cr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/channelrack.htm) (red buttons) | missing | missing | P2 |
 | CR26 | Drag sample onto channel -> load it | [br-using](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/browser.htm#UsingBrowserContent) | `channel_row.rs:197` | none | P1 |
-| CR27 | Right-click a step -> open it in the Piano roll | (FeatherDAW extra: FL's right-click erases) | Shift+right-click opens the piano roll at the step; plain right-click still erases: `crates/panels/src/channel_rack/step_grid.rs:153` | none | P2 |
+| CR27 | Right-click a step -> open it in the Piano roll | (Melorrhagia extra: FL's right-click erases) | Shift+right-click opens the piano roll at the step; plain right-click still erases: `crates/panels/src/channel_rack/step_grid.rs:153` | none | P2 |
 
 ### Channel rack visual
 
 FL title bar: Channel options menu arrow, display filter selector, global swing knob, pattern length, loop icon, Graph editor and Step/Piano roll view switches, Loop Starter icon [cr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/channelrack.htm). Each row, left to right: mute LED, pan knob, volume knob, mixer track selector, channel button (with instrument-track or audio-track icon on its left, lock icon when bound to a controller), channel selector LED with activity light, then steps or the mini piano-roll preview [cr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/channelrack.htm). A "+" button below the rows adds plugins (section 15).
 
-FeatherDAW title bar: options menu arrow, "All" filter dropdown, pattern length LCD (`header.rs:41`). Rows have mute LED, pan knob, volume knob, mixer track LCD, channel name button with an instrument/sample glyph, selector LED (`channel_row.rs`). Missing against FL: swing knob, loop icon, Graph editor and view switches, track-mode icons on channel buttons, lock icon, red missing-content state.
+Melorrhagia title bar: options menu arrow, "All" filter dropdown, pattern length LCD (`header.rs:41`). Rows have mute LED, pan knob, volume knob, mixer track LCD, channel name button with an instrument/sample glyph, selector LED (`channel_row.rs`). Missing against FL: swing knob, loop icon, Graph editor and view switches, track-mode icons on channel buttons, lock icon, red missing-content state.
 
 ## Piano roll
 
-| # | FL | Src | FeatherDAW | Gap | Pri |
+| # | FL | Src | Melorrhagia | Gap | Pri |
 |---|---|---|---|---|---|
 | PR1 | Draw (P): click adds note, drag repositions; right-click deletes | [pr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/pianoroll.htm) | `crates/editors/src/piano_roll/actions.rs:6`, `pointer.rs:205`, right delete `pointer.rs:171` | none | P0 |
 | PR2 | Paint (B), Delete (D), Mute (T), Slice (C), Select (E), Zoom (Z) | [pr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/pianoroll.htm) | `actions.rs:7`-`actions.rs:12` | none | P1 |
@@ -159,11 +159,11 @@ FeatherDAW title bar: options menu arrow, "All" filter dropdown, pattern length 
 
 FL title bar: Tools menu, Snap, Snap to scale (note icon), Chord stamp, Draw, Paint, Paint drum, Delete, Mute, Interpolate, Slice, Select, Zoom, Play selected, Play/Pause, target Channel dropdown, event editor target selector, Portamento toggle, Slide toggle, note color selector, ghost note menu icon [pr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/pianoroll.htm). Left edge has the preview keyboard; a draggable splitter separates the event editor; the ghost channel panel can sit at the upper right [pr](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/pianoroll.htm). Notes show slide triangles and portamento flags.
 
-FeatherDAW title bar: menu triangle (notes, scale, chord, snap submenus), wrench, magnet, scale note, chord stamp, tool buttons, ghost, Portamento and Slide toggles, "Piano roll - <channel>" caret menu (`crates/editors/src/shared/header.rs`). The color group selector sits over the keyboard and the event editor target selector beside the event lane (`crates/editors/src/piano_roll/side_controls.rs`); a splitter sets the lane's height. Missing against FL: Paint drum tool, Interpolate tool, Play-selected tool, Play/Pause, ghost channel panel, right-click reset of the splitter.
+Melorrhagia title bar: menu triangle (notes, scale, chord, snap submenus), wrench, magnet, scale note, chord stamp, tool buttons, ghost, Portamento and Slide toggles, "Piano roll - <channel>" caret menu (`crates/editors/src/shared/header.rs`). The color group selector sits over the keyboard and the event editor target selector beside the event lane (`crates/editors/src/piano_roll/side_controls.rs`); a splitter sets the lane's height. Missing against FL: Paint drum tool, Interpolate tool, Play-selected tool, Play/Pause, ghost channel panel, right-click reset of the splitter.
 
 ## Mixer
 
-| # | FL | Src | FeatherDAW | Gap | Pri |
+| # | FL | Src | Melorrhagia | Gap | Pri |
 |---|---|---|---|---|---|
 | MX1 | Mute switch: click mute, right-click solo | [mx-mute](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/mixer.htm#MuteSwitch) | `crates/panels/src/mixer/strip.rs:294`-`:299` | none | P0 |
 | MX2 | Ctrl+click or Alt+click solo; Ctrl+right-click unmute all; Shift+click lock; Alt+click solo with routed tracks | [mx-mute](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/mixer.htm#MuteSwitch) | missing | missing | P2 |
@@ -192,11 +192,11 @@ FeatherDAW title bar: menu triangle (notes, scale, chord, snap submenus), wrench
 
 FL header icons: Mixer menu, multi-touch toggle, meter-wave view, extra track properties, track inspector toggle, add insert track [mx](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/mixer.htm). Per track: phase invert and swap icons, FX master switch, track delay, record arm, peak meters, mute LED, pan, stereo separation, fader, send switch or send level, input/output selectors. The Current track (C) sits beside Master. Layout menu offers eight sizes from Compact to Extra large [mx](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/mixer.htm).
 
-FeatherDAW: single menu arrow in the header (`header.rs:42`). Strips have number cell, name, meter, pan knob, fader, mute LED, send switch, route control (`strip.rs:115`). Missing against FL: the multi-touch, meter-wave, extra-properties, inspector, add-track header icons; phase, swap, FX master, track delay, arm, stereo separation, input/output; the Current track; layout sizes.
+Melorrhagia: single menu arrow in the header (`header.rs:42`). Strips have number cell, name, meter, pan knob, fader, mute LED, send switch, route control (`strip.rs:115`). Missing against FL: the multi-touch, meter-wave, extra-properties, inspector, add-track header icons; phase, swap, FX master, track delay, arm, stereo separation, input/output; the Current track; layout sizes.
 
 ## Browser
 
-| # | FL | Src | FeatherDAW | Gap | Pri |
+| # | FL | Src | Melorrhagia | Gap | Pri |
 |---|---|---|---|---|---|
 | BR1 | Click audio file -> preview (5 s unless "Full sample preview") | [br-menu](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/browser.htm#Browser_Menu) | Click previews: `crates/panels/src/browser/tree_row.rs:128` | none | P1 |
 | BR2 | Shift+Up/Down step through items with preview, send to selected channel | [br-using](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/browser.htm#UsingBrowserContent) | `crates/panels/src/browser/actions.rs:27`-`:28` | none | P1 |
@@ -214,11 +214,11 @@ FeatherDAW: single menu arrow in the header (`header.rs:42`). Strips have number
 
 ### Browser visual
 
-FL top bar: Browser menu, collapse structure, refresh, search field; user-editable tabs with icon or text; inline waveform and preview player at the bottom; extra-search folders in green font [br](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/browser.htm). FeatherDAW: tab row and tree with glyph per row plus star toggle (`tree_row.rs`). Missing against FL: refresh icon, tab rename/icon menu, preview player panel, green extra-folder styling.
+FL top bar: Browser menu, collapse structure, refresh, search field; user-editable tabs with icon or text; inline waveform and preview player at the bottom; extra-search folders in green font [br](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/browser.htm). Melorrhagia: tab row and tree with glyph per row plus star toggle (`tree_row.rs`). Missing against FL: refresh icon, tab rename/icon menu, preview player panel, green extra-folder styling.
 
 ## Toolbar and main window
 
-| # | FL | Src | FeatherDAW | Gap | Pri |
+| # | FL | Src | Melorrhagia | Gap | Pri |
 |---|---|---|---|---|---|
 | TB1 | F5 Playlist, F6 Channel rack, F7 Piano roll, F9 Mixer, Alt+F8 Browser | [sc-windows](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/basics_shortcuts.htm#shortcuts_windows) [menu-view](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/menu_view.htm) | `crates/app/src/keymap/config.rs:64`-`:70`, browser key `keymap.rs:69` | none | P0 |
 | TB2 | F8 Plugin picker | [sc-windows](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/basics_shortcuts.htm#shortcuts_windows) | F8, the toolbar button and Add > Plugin picker open `crates/panels/src/plugin_picker/component.rs`: every instrument and effect, built-ins first; a click adds an instrument as a new selected channel or an effect to the selected channel's mixer track. Add > Manage plugins keeps the scan list. F8 stays the browser on Linux. MCP: `list_processors`, `add_instrument_channel` and `add_effect` do the same; the dialog itself has no MCP tool | none | P1 |
@@ -256,7 +256,7 @@ FL top bar: Browser menu, collapse structure, refresh, search field; user-editab
 
 FL toolbar panels: menu bar (File, Edit, Add, Patterns, View, Options, Tools, Help), title and hint bar with sync indicator, transport (Pat/Song, Play, Stop, Record), tempo with fine digits and tap, song position, monitor volume and master pitch, global snap, multilink, time panel, pattern panel, output oscilloscope with peak meter, CPU/memory panel, chord panel, shortcut icons (Arrange, Auto scroll, Grouping, Quick tweak, Edison, Plugin and Project picker, Metronome, Blend, Count-in, Loop record, One-click record, Render, Save as, Step edit, Typing keyboard) [tb](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/toolbar_panels.htm) [tb-transport](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/toolbar_panels.htm#transport) [tb-pattern](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/toolbar_panels.htm).
 
-FeatherDAW toolbar (`crates/panels/src/toolbar/component.rs:91`-`:152`): menu bar, metronome, wait-for-input (disabled), count-in, step edit (disabled), blend (disabled), typing keyboard, time panel, monitor, CPU, undo, save, render, hint, transport, tempo, time signature, snap selector, pattern selector, window buttons (Playlist, Channel rack, Piano roll, Browser, Mixer), plugin picker. Missing against FL: tap tempo, master pitch, multilink, output scope, chord panel, auto scroll, grouping, Edison, project picker, loop record icon, one-click record icon, toolbar edit mode.
+Melorrhagia toolbar (`crates/panels/src/toolbar/component.rs:91`-`:152`): menu bar, metronome, wait-for-input (disabled), count-in, step edit (disabled), blend (disabled), typing keyboard, time panel, monitor, CPU, undo, save, render, hint, transport, tempo, time signature, snap selector, pattern selector, window buttons (Playlist, Channel rack, Piano roll, Browser, Mixer), plugin picker. Missing against FL: tap tempo, master pitch, multilink, output scope, chord panel, auto scroll, grouping, Edison, project picker, loop record icon, one-click record icon, toolbar edit mode.
 
 ## Open P0/P1 gaps, ranked
 

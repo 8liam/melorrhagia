@@ -29,7 +29,7 @@ pub(crate) fn raised(button: impl IntoElement, cx: &App) -> impl IntoElement {
         .child(button)
 }
 
-/// A faded, inert button for a feature FeatherDAW lacks.
+/// A faded, inert button for a feature Melorrhagia lacks.
 pub(crate) fn unavailable(spec: ButtonSpec) -> ToolButton {
     let (id, icon, label) = spec;
     ToolButton::new(id, icon, false)

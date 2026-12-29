@@ -107,7 +107,7 @@ mod builtins {
 
     /// Prints every packed page when set, to review layouts without a
     /// screen.
-    const PRINT_ENV: &str = "FEATHERDAW_PRINT_PLANS";
+    const PRINT_ENV: &str = "MELORRHAGIA_PRINT_PLANS";
 
     fn rules(width: LayoutWidth) -> PackRules {
         PackRules {

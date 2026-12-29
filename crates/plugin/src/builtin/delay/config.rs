@@ -5,7 +5,7 @@ pub const DELAY_ID: &str = "openstudio.delay";
 /// Menu name.
 pub(super) const NAME: &str = "Delay";
 /// Maker shown for built-ins.
-pub(super) const VENDOR: &str = "FeatherDAW";
+pub(super) const VENDOR: &str = "Melorrhagia";
 
 /// Longest free delay time.
 pub(super) const MAX_TIME_MS: f64 = 2_000.0;

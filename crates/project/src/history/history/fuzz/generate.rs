@@ -33,7 +33,7 @@ const MISSING_ID_BASE: u64 = 1 << 30;
 /// Song positions stay below this many ticks.
 const TICK_SPAN: u64 = 7_680;
 /// Folder under the temp dir for sample paths that never exist.
-const MISSING_SAMPLE_DIR: &str = "featherdaw-fuzz-missing";
+const MISSING_SAMPLE_DIR: &str = "melorrhagia-fuzz-missing";
 /// Processor kinds the generator uses. None needs a plugin to compile.
 const PROCESSORS: [&str; 3] = ["studio.synth", "studio.eq", "studio.delay"];
 

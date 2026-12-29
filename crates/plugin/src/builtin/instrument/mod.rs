@@ -20,7 +20,7 @@ pub(super) fn info(id: &str, name: &str) -> ProcessorInfo {
     ProcessorInfo {
         id: ProcessorId::new(id),
         name: name.into(),
-        vendor: "FeatherDAW".into(),
+        vendor: "Melorrhagia".into(),
         kind: ProcessorKind::Instrument,
     }
 }

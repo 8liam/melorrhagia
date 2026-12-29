@@ -7,7 +7,7 @@ The Rust toolchain pinned in `rust-toolchain.toml` (1.100, with rustfmt and clip
 ## Build and run
 
 ```sh
-cargo run -p featherdaw --release
+cargo run -p melorrhagia --release
 ```
 
 A new git worktree starts without build output. Run this first to take the compiled dependencies from the worktree built last. It needs a file system that can clone files, such as APFS, and both worktrees on one volume:
@@ -19,7 +19,7 @@ scripts/seed-target.sh
 The binary takes an optional project and flags:
 
 ```sh
-featherdaw [project.osp] [--play] [--song] [--debug-overlay]
+melorrhagia [project.osp] [--play] [--song] [--debug-overlay]
 ```
 
 | Flag | Effect |
@@ -31,22 +31,22 @@ featherdaw [project.osp] [--play] [--song] [--debug-overlay]
 Through cargo, put them after `--`:
 
 ```sh
-cargo run -p featherdaw --release -- song.osp --play --song
+cargo run -p melorrhagia --release -- song.osp --play --song
 ```
 
 ## Environment variables
 
 | Variable | Effect |
 | --- | --- |
-| `FEATHERDAW_CONFIG_DIR` | Replaces the platform config directory, which holds settings and the sample folder list |
-| `FEATHERDAW_CACHE_DIR` | Replaces the platform cache directory, which holds waveform peaks |
+| `MELORRHAGIA_CONFIG_DIR` | Replaces the platform config directory, which holds settings and the sample folder list |
+| `MELORRHAGIA_CACHE_DIR` | Replaces the platform cache directory, which holds waveform peaks |
 | `RUST_LOG` | Log filter. Defaults to `info` |
 
 The audio device, sample rate and buffer size are in Options > Audio and MIDI settings. They are stored in `settings.json` in the config directory.
 
 ## Several checkouts on one computer
 
-If several checkouts build on one computer, put `scripts/cargo-slot.sh` in place of `cargo`. It queues commands so that two run at a time, each with half of the cores. Set `FEATHERDAW_CARGO_SLOTS` to change the number. It needs bash with `lockf` (part of macOS) or `flock` (part of util-linux).
+If several checkouts build on one computer, put `scripts/cargo-slot.sh` in place of `cargo`. It queues commands so that two run at a time, each with half of the cores. Set `MELORRHAGIA_CARGO_SLOTS` to change the number. It needs bash with `lockf` (part of macOS) or `flock` (part of util-linux).
 
 ```sh
 scripts/cargo-slot.sh test -p studio-engine
@@ -70,7 +70,7 @@ CI runs the tests with [cargo-nextest](https://nexte.st), which runs every crate
 
 CI also checks dependency licences and sources against `deny.toml`. If you add or upgrade a crate, install [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and run `cargo deny check`.
 
-Tests that save projects add temporary paths to the recent files of the active config directory. Point `FEATHERDAW_CONFIG_DIR` at a scratch folder to keep your own list clean.
+Tests that save projects add temporary paths to the recent files of the active config directory. Point `MELORRHAGIA_CONFIG_DIR` at a scratch folder to keep your own list clean.
 
 ### Old build output
 
@@ -85,10 +85,10 @@ scripts/prune-targets.sh
 Ignored by default. It needs a folder with `kick.wav`, `snare.wav` and `loop_130bpm_2bar.wav` (two bars at 130 BPM), an output folder and a config directory it may write to:
 
 ```sh
-FEATHERDAW_SCENARIO_ASSETS=/path/to/samples \
-FEATHERDAW_SCENARIO_OUT=/path/to/output \
-FEATHERDAW_CONFIG_DIR="$(mktemp -d)" \
-cargo test -p featherdaw end_to_end -- --ignored --nocapture
+MELORRHAGIA_SCENARIO_ASSETS=/path/to/samples \
+MELORRHAGIA_SCENARIO_OUT=/path/to/output \
+MELORRHAGIA_CONFIG_DIR="$(mktemp -d)" \
+cargo test -p melorrhagia end_to_end -- --ignored --nocapture
 ```
 
 ## Audio thread checks
@@ -96,7 +96,7 @@ cargo test -p featherdaw end_to_end -- --ignored --nocapture
 The `alloc-check` feature aborts the process if the audio callback allocates:
 
 ```sh
-cargo run -p featherdaw --release --features alloc-check
+cargo run -p melorrhagia --release --features alloc-check
 ```
 
 `play_test_song` plays a generated drum pattern on the default device. Its optional arguments are seconds to play, buffer frames and master gain:
@@ -115,7 +115,7 @@ cargo bench -p studio-media --bench media
 Whole-window frame timing on the dense demo song, headless, so it runs with the screen locked. It fakes 20 s of playback with the playlist, channel rack, piano roll and mixer open, then wheel scrolling and zooming over the playlist, then stops the engine and times ticks where nothing changes (`idle`) and where only the layer above the workspace does (`overlay`). It prints p50, p95, p99 and max per phase:
 
 ```sh
-cargo test -p featherdaw --release frame_bench -- --ignored --nocapture
+cargo test -p melorrhagia --release frame_bench -- --ignored --nocapture
 ```
 
 `frame_ms` is root render to the end of paint, the span `--debug-overlay` reports. `tick_ms` is all UI thread work of one 16 ms tick. Nothing is presented to a GPU. Set `FRAME_BENCH_PHASE=play` to run one phase, for example under `/usr/bin/time -l` to count its instructions.
@@ -133,7 +133,7 @@ Take the final numbers, and anything you quote in a pull request, with `--releas
 `window_shot` draws the whole main window to a PNG without opening one, so a layout change can be looked over before and after. It loads a demo song with the playlist, browser, channel rack and piano roll open:
 
 ```sh
-WINDOW_SHOT=/tmp/window.png cargo test -p featherdaw window_shot -- --ignored --nocapture
+WINDOW_SHOT=/tmp/window.png cargo test -p melorrhagia window_shot -- --ignored --nocapture
 ```
 
 | Variable | Sets |

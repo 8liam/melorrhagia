@@ -1,4 +1,4 @@
-//! FeatherDAW entry point.
+//! Melorrhagia entry point.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 

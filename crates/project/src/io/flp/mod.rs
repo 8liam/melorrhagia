@@ -1,5 +1,5 @@
 //! FL Studio project files (`.flp`): reading one into a new, untitled
-//! FeatherDAW project.
+//! Melorrhagia project.
 
 mod automation;
 pub mod config;

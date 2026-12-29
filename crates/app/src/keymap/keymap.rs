@@ -9,7 +9,7 @@ use studio_ui::control::{FocusNextControl, FocusPreviousControl};
 use super::config::*;
 use crate::menus::OpenCommandPalette;
 
-gpui::actions!(featherdaw, [Quit]);
+gpui::actions!(melorrhagia, [Quit]);
 
 /// Bindings that carry the primary modifier.
 fn command_bindings() -> Vec<KeyBinding> {

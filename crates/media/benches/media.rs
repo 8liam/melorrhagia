@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let buffer = stereo_buffer(PEAK_SECONDS);
     criterion.bench_function("peaks_5min_stereo", |b| b.iter(|| compute_peaks(&buffer)));
 
-    // Uses FEATHERDAW_CACHE_DIR; the key is the temp file, so each run adds one entry.
+    // Uses MELORRHAGIA_CACHE_DIR; the key is the temp file, so each run adds one entry.
     let cache = PeakCache::open()?;
     cache.get_or_compute(&wav, &buffer)?;
     criterion.bench_function("peaks_cached_load_5min", |b| {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use studio_core::{Project, SampleId};
 
-/// An FL Studio project converted to a FeatherDAW project.
+/// An FL Studio project converted to a Melorrhagia project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlpImport {
     /// The converted project. It has no file yet: save it as `.osp`.

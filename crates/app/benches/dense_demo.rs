@@ -1,6 +1,6 @@
 //! Dense demo benchmark: load, decode, compile and live render of Black Ice.
 //!
-//! Run with `cargo bench -p featherdaw --bench dense_demo`. Prints the
+//! Run with `cargo bench -p melorrhagia --bench dense_demo`. Prints the
 //! median of several runs for each setup step, then renders the whole song
 //! in 256-frame callbacks the way the audio thread does and prints the
 //! callback time at p50, p99 and max, the real-time factor, and a hash of the
