@@ -4,7 +4,8 @@
 #
 #   daw/parity.sh            every comparison
 #   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, compile,
-#                            project, edits, files, media, compose, analysis or flp
+#                            project, edits, files, media, compose, analysis, flp, presets or
+#                            preset-sound
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -101,7 +102,7 @@ fi
 
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio engine export compile project edits files media compose analysis flp
+    set -- maths kit audio engine export compile project edits files media compose analysis flp presets preset-sound
 fi
 "$rust" "$goldens" "$@"
 failed=0
