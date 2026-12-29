@@ -117,7 +117,7 @@ Three earlier runs on the same day lost audio, with 32, 40 and 51 gaps. `control
 
 The second row was tested with an index out of bounds and with an integer overflow. After each one a new stream opened and ran. The engine that trapped is lost, because its box stays claimed: the app has to build a new one from the project.
 
-So the app should ship as a dynamic library with a launcher of about 30 lines, like `examples/launcher/`. The behaviour is documented in Blood's `docs/guide/ffi.md`: "Native `staticlib`/`cdylib` (except `signal_safe`) return 0 on trap". The same line names `blood_last_trap_code()`, which would give the reason. This code does not use it yet.
+So the app ships as a dynamic library with a small launcher, [daw/app/launcher](../app/launcher/main.blood). The behaviour is documented in Blood's `docs/guide/ffi.md`: "Native `staticlib`/`cdylib` (except `signal_safe`) return 0 on trap". The same line names `blood_last_trap_code()`, which would give the reason. This code does not use it yet.
 
 ## Tested how
 

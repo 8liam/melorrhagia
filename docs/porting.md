@@ -77,6 +77,9 @@ daw/project/presets   presets on disk and the favourites among them
 daw/project/package   a project and its files in one zip
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
+daw/panels/*          one package for each panel: `toolbar`, `levels`
+daw/app               the window, the loop, the keys and the commands
+daw/app/launcher      the small program that opens the library of the app
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface
@@ -510,6 +513,8 @@ What brought the engine from 20% behind to this:
 | Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
 | `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
 
+The same command times an edit on its way to the engine in the project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback of 64 frames that takes the song. Rust needs 55 µs and Blood 48 µs, the fastest of three runs each. The Rust side leaves out what gpui adds in the app. The Blood side is all the app does, `Studio.change` and `Rig.serve`.
+
 The same command times presets and MIDI files, in ms:
 
 | Work | Rust | Blood |
@@ -934,6 +939,14 @@ The tests that touch files or devices run every time, which is most of the last 
 - A list of linear values starts with `Vec.new_linear<T>()` and ends with `Vec.drain_with(move xs, { move x => x.close() })`.
 - `std.hot.box_new_shared` wants a type that can be dropped. For a linear value take `try_box_new_shared` and `try_box_into_inner`.
 - A `match` pattern takes a constant only when its value is one literal. `const NAME: i32 = TEXT + 1` is refused there, so write the number out.
+- Every `Dep` on a package with `ffi`, or on one whose tests provide `ui.WindowHost` or a callback, needs `allow_ffi: true`. If one package of the workspace leaves it out, the tests of the package it names are refused with "package does not declare capability `.Ffi`".
+- An `extern service` is provided in the body of `main`, a `test` or an `@export` function, and nowhere else. Helpers take it with `needs`. One with `@indirect` functions goes into a second `provide` inside that of `std.Unsafe`.
+- A `fork` cannot reach `std.sys.Env` or `std.sys.Stdio`. Read what a worker needs before, and put it into the job.
+- A dynamic library sees no arguments of the process. The program that opens it hands them over. `ffi.symbols` lists the names of its `@export` functions too.
+- `std.sys.Host` holds the environment, files and clock. Next to `std.sys.MemFs` or `std.sys.Env.Empty` provide `std.sys.Clock.Live` alone. `std.sys.Env.Test.set(NAME, value)` sets a variable for one test.
+- `mut` is refused in a return type. Return an index, or take a closure that gets the value.
+- An arm for errors of several types cannot print them. Name the variants that carry a text.
+- A default on a field cannot call a function whose types have to be inferred.
 - `assert x is .P { b }` does not bind `b` for the lines after it. Write `let .P { b } = x else { fail .. }`.
 - `\x` in a text takes ASCII only.
 - The arms of a `catch` cover every case of an error. `_ => ?` passes the rest on and is not reported as a silent catch.
