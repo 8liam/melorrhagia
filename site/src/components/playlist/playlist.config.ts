@@ -10,12 +10,12 @@ export const playlist: Feature = {
 
 export const themes = {
   legend: "App theme",
-  text: "Four themes ship with the app. Pick one here.",
+  text: "Four themes, four surfaces to write on. Pick one here.",
   /** The first theme is selected by default. */
   options: [
-    { id: "light", label: "Light" },
-    { id: "dark", label: "Dark" },
-    { id: "classic", label: "Classic" },
-    { id: "lagoon", label: "Lagoon" },
+    { id: "dark", label: "Clot" },
+    { id: "light", label: "Gauze" },
+    { id: "classic", label: "Flesh" },
+    { id: "lagoon", label: "Vein" },
   ] satisfies Theme[],
 };

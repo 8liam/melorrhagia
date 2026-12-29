@@ -27,7 +27,7 @@ export const sounds = {
         "Sampler, Slicer and Drum Pads",
         "Atlas multisamples",
       ],
-      text: "Every built-in instrument has factory presets. Save your own as .ospreset files.",
+      text: "All 23 have factory presets. Save your own as .ospreset files.",
     },
     {
       name: "Effects",
@@ -54,7 +54,7 @@ export const sounds = {
         "De-esser",
         "Doubler",
       ],
-      text: "Ten slots on every mixer insert. The delay syncs to tempo and has a ping-pong mode.",
+      text: "48 of them, with ten slots on every mixer insert. The delay syncs to tempo and has a ping-pong mode.",
     },
     {
       name: "Packs",
@@ -67,14 +67,14 @@ export const sounds = {
         "Synth one-shots",
         "Three 140 BPM loops",
       ],
-      text: "Released under CC0 1.0. Add your own folders of WAV, AIFF, FLAC, MP3 and Ogg files next to them.",
+      text: "30 samples to start from, released under CC0 1.0. Add your own folders of WAV, AIFF, FLAC, MP3 and Ogg files next to them.",
     },
   ] satisfies SoundTrack[],
   limits: {
     title: "Plugin hosting is new",
     text: [
       "So far it is only tested on macOS, where plugin windows open. On Windows and Linux, only CLAP plugins with their own floating window open one. The rest get a generic knob editor.",
-      "Plugins get stereo audio with no sidechain, and one that crashes while playing takes Melorrhagia down with it.",
+      "Plugins get stereo audio with no sidechain. One that crashes while playing takes Melorrhagia down with it, unless you turn on \"Run sandboxed\" for it on macOS or Linux.",
     ],
   },
 };
