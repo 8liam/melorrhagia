@@ -3,60 +3,100 @@ namespace dsp
 
 /// `a`, or `b` when it is larger. A NaN in `b` loses. `f32.max` also orders NaNs and signed zeros,
 /// which takes three branches: too slow for every frame.
-@inline
+@inline(always)
 pub fn larger(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
 
 /// The louder of two samples, as a level. NaN counts as silence.
-@inline
+@inline(always)
 pub fn louder(left: f32, right: f32) -> f32 { larger(larger(0.0, left.abs()), right.abs()) }
 
+/// The level of the loudest sample, 0 when there is none. NaN counts as silence.
+pub fn loudest(samples: [f32]) -> f32 {
+    let held = std.simd.f32x4.splat(0.0)
+    let whole = samples.len() / 4
+    for n in 0..whole {
+        let next = std.simd.f32x4.abs(std.simd.f32x4.load_slice(samples, n * 4))
+        // `max` answers its second argument when one is NaN.
+        held = std.simd.f32x4.max(next, held)
+    }
+    let most = std.simd.f32x4.reduce_max(held)
+    for n in whole * 4..samples.len() { most = larger(most, samples[n].abs()) }
+    most
+}
+
 /// The gain of a level in decibels.
-@inline
+@inline(always)
 pub fn db_to_lin(db: f32) -> f32 {
-    let decades = db / DB_PER_DECADE
-    if decades.abs() < MAX_FAST_DECADES { pow10(decades.to_f64()).to_f32() } else { std.f32.pow(10.0, decades) }
+    // Beyond the bounds the result is 0 or infinity as an f32 anyway.
+    pow10((db / DB_PER_DECADE).clamp(-MAX_DECADES, MAX_DECADES).to_f64()).to_f32()
 }
 
 /// Decibels of a linear amplitude, floored at silence.
-@inline
+@inline(always)
 pub fn lin_to_db(lin: f32) -> f32 {
     let held = larger(SILENCE, lin)
     DB_PER_DECADE * (if held < std.f32.INFINITY { log10(held.to_f64()).to_f32() } else { held })
 }
 
-/// `10^x` for `x` within `MAX_FAST_DECADES` of 0, as `2^whole * e^rest`. The first term left out of
-/// the series is under 1e-12 of the result, far below an `f32`. `std.f32.pow` works out a
-/// logarithm of the 10 on every call.
-@inline
-@overflow(wrap)
-priv fn pow10(x: f64) -> f64 {
-    let octaves = x * LOG2_10
-    let whole = (octaves + 0.5).floor()
-    let t = (octaves - whole) * LN_2
-    let t2 = t * t
-    let t4 = t2 * t2
-    let a = 1.0 / 2.0 + 1.0 / 6.0 * t
-    let b = 1.0 / 24.0 + 1.0 / 120.0 * t
-    let c = 1.0 / 720.0 + 1.0 / 5040.0 * t
-    let d = 1.0 / 40_320.0 + 1.0 / 362_880.0 * t
-    let series = 1.0 + (t + t2 * (((a + b * t2) + (c + d * t2) * t4) + 1.0 / 3_628_800.0 * (t4 * t4)))
-    series * std.f64.from_bits(((whole.to_i64() + EXPONENT_BIAS) << MANTISSA_BITS).cast_unsigned())
+/// `2^(n / 32)` for every `n` below 32.
+priv const POWERS: [f64; 32] = powers()
+
+priv fn powers() -> [f64; 32] {
+    let values = [0.0f64; 32]
+    for n in 0..32 { values[n] = (n.to_f64() / POWER_STEPS).exp2() }
+    values
 }
 
-/// The base-10 logarithm of a normal, finite `x` above 0. It takes out the power of two that leaves
-/// a factor within a square root of 2 of 1, and sums the series of `ln((1 + s) / (1 - s))`.
-@inline
+/// `10^x` for `x` within `MAX_DECADES` of 0: a power of two times an entry of `POWERS` times
+/// the series of what is left. The first term left out is 1e-12 of the result, far below an `f32`.
+///
+/// A table and `fma` instead of a long series, because the processor starts four floating-point
+/// operations per cycle and a frame has room for few of them.
+@inline(always)
+@overflow(wrap)
+priv fn pow10(x: f64) -> f64 {
+    let steps = x * (POWER_STEPS * LOG2_10)
+    // Adding this number leaves the nearest whole step in the lowest bits.
+    let shifted = steps + ROUND_TO_WHOLE
+    let whole = shifted.to_bits()
+    let t = (steps - (shifted - ROUND_TO_WHOLE)) * (LN_2 / POWER_STEPS)
+    let t2 = t * t
+    let high = std.f64.fma(t2, 1.0 / 24.0, std.f64.fma(t, 1.0 / 6.0, 1.0 / 2.0))
+    let series = std.f64.fma(t2, high, 1.0 + t)
+    series * std.f64.from_bits(POWERS[whole & 31].to_bits() + ((whole >> 5) << MANTISSA_BITS))
+}
+
+/// The middle of each of the 64 parts `log10` cuts an octave into, as one over it.
+priv const PART_INVERSES: [f64; 64] = part_inverses()
+/// The base-10 logarithm of the middle of each part.
+priv const PART_LOGS: [f64; 64] = part_logs()
+
+priv fn part_inverses() -> [f64; 64] {
+    let values = [0.0f64; 64]
+    for n in 0..64 { values[n] = 1.0 / std.f64.from_bits(OCTAVE_START + (n << PART_SHIFT) + (1 << (PART_SHIFT - 1))) }
+    values
+}
+
+priv fn part_logs() -> [f64; 64] {
+    let values = part_inverses()
+    for n in 0..64 { values[n] = 0.0 - values[n].log10() }
+    values
+}
+
+/// The base-10 logarithm of a normal, finite `x` above 0. It takes out the power of two, then the
+/// middle of the part of the octave `x` is in, and sums the series of what is left. The octave
+/// starts so that 1 is the middle of a part, which keeps levels near 0 dB exact.
+@inline(always)
 @overflow(wrap)
 priv fn log10(x: f64) -> f64 {
-    let from_root = x.to_bits() - SQRT_HALF_BITS
-    let whole = from_root.cast_signed() >> MANTISSA_BITS
-    let factor = std.f64.from_bits(x.to_bits() - (whole << MANTISSA_BITS).cast_unsigned())
-    let s = (factor - 1.0) / (factor + 1.0)
-    let z = s * s
-    let z2 = z * z
-    let a = 1.0 / 3.0 + 1.0 / 5.0 * z
-    let b = 1.0 / 7.0 + 1.0 / 9.0 * z
-    let c = 1.0 / 11.0 + 1.0 / 13.0 * z
-    let series = 2.0 * s * (1.0 + z * ((a + b * z2) + (c + 1.0 / 15.0 * z2) * (z2 * z2)))
-    whole.to_f64() * LOG10_2 + series * LOG10_E
+    let from_start = x.to_bits() - OCTAVE_START
+    let octave = from_start & OCTAVE_BITS
+    let part = (from_start >> PART_SHIFT) & 63
+    let factor = std.f64.from_bits(x.to_bits() - octave)
+    let r = std.f64.fma(factor, PART_INVERSES[part], -1.0)
+    let r2 = r * r
+    let low = std.f64.fma(r, LOG10_E / 3.0, -LOG10_E / 2.0)
+    let high = std.f64.fma(r, LOG10_E / 5.0, -LOG10_E / 4.0)
+    let series = std.f64.fma(r2, std.f64.fma(r2, high, low), r * LOG10_E)
+    std.f64.fma(octave.cast_signed().to_f64(), LOG10_2 / MANTISSA_STEPS, PART_LOGS[part]) + series
 }
