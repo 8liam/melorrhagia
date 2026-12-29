@@ -1,0 +1,220 @@
+/// Tests of Bellwood.
+///
+/// `every_factory_preset_plays_a_clean_note_and_survives_saving` waits for the presets, task B14.
+/// `daw/parity.sh speed` stands in for the ignored timing test.
+namespace plugin.bellwood
+
+/// FFT length for the pitch checks.
+priv const FFT_SIZE: u64 = 32_768
+
+/// The extras off: no mallet noise, tube, motor or spread, an open tone and
+/// a quiet level so the output's soft limit stays linear.
+priv const PLAIN: [(u64, f64); 6] = [
+    (MALLET_NOISE, 0.0),
+    (RESONATOR, 0.0),
+    (MOTOR, 0.0),
+    (SPREAD, 0.0),
+    (TONE, 20_000.0),
+    (LEVEL, 0.2),
+]
+
+/// A fresh Bellwood with `values`.
+priv fn mallets(values: [(u64, f64)]) -> testkit.Rig<Bellwood<kit.Fast>> {
+    let rig = testkit.Rig.new(new(), params())
+    for (id, value) in values { rig.change(id.to_u32(), value) }
+    rig
+}
+
+/// What Bellwood with no extras but `values` plays.
+priv fn plain(values: [(u64, f64)], seconds: f64, events: [plugin.Event]) -> testkit.Audio {
+    let all = [value for value in PLAIN]
+    for value in values { all.push(value) }
+    let rig = mallets(all)
+    played(mut rig, seconds, events)
+}
+
+priv fn played(
+    mut rig: testkit.Rig<Bellwood<kit.Fast>>,
+    seconds: f64,
+    events: [plugin.Event],
+) -> testkit.Audio {
+    let audio = rig.play(testkit.frames(seconds), events)
+    assert testkit.is_clean(audio.left) && testkit.is_clean(audio.right)
+    audio
+}
+
+/// The strongest frequency between `low` and `high` Hz in the Hann-windowed spectrum of `FFT_SIZE`
+/// samples at `rate`, refined by parabolic interpolation on the log magnitudes.
+priv fn strongest_hz(samples: [f32], rate: f64, low: f64, high: f64) -> f64 {
+    let size = FFT_SIZE.to_f64()
+    let fft = dsp.Fft.new(FFT_SIZE)
+    let input: Vec<f64> = []
+    for n in 0..FFT_SIZE {
+        let hann = 0.5 - 0.5 * (std.f64.TAU * n.to_f64() / size).cos()
+        input.push(samples[n].to_f64() * hann)
+    }
+    let (re, im): (Vec<f64>, Vec<f64>) = ([0.0 for _ in 0..fft.bins()], [0.0 for _ in 0..fft.bins()])
+    fft.forward(input, mut re[..], mut im[..])
+    let levels = [(re[n] * re[n] + im[n] * im[n]).sqrt().max(1.0e-30).ln() for n in 0..fft.bins()]
+    let best = (low * size / rate).to_u64()
+    for n in best..(high * size / rate).to_u64() { if levels[n] > levels[best] { best = n } }
+    let (a, b, c) = (levels[best - 1], levels[best], levels[best + 1])
+    (best.to_f64() + 0.5 * (a - c) / (a - 2.0 * b + c)) * rate / size
+}
+
+test "notes sound at their pitch at every rate" {
+    for rate in [44_100u32, 48_000, 96_000] {
+        for key in [45u8, 69, 93] {
+            let rig = testkit.Rig.at(new(), params(), rate)
+            for (id, value) in PLAIN { rig.change(id.to_u32(), value) }
+            rig.change(DECAY.to_u32(), 20_000.0)
+            let expected = kit.hz(key.to_f64())
+            let start = rate.to_u64() / 10
+            let audio = rig.play(start + FFT_SIZE, [testkit.on(key, 0)])
+            let found = strongest_hz(audio.left[start..], rate.to_f64(), expected * 0.8, expected * 1.2)
+            assert testkit.cents(found, expected).abs() <= 2.0
+        }
+    }
+}
+
+test "every model sounds and the bars sit at pitch" {
+    for model in 0..MODELS.len() {
+        let audio = plain([(MODEL, model.to_f64())], 0.6, [testkit.on(69, 0)])
+        assert testkit.peak(audio.left) > 0.02
+        // The bell's hum and prime sit below its note.
+        if model == 3 { continue }
+        let found = testkit.pitch(testkit.window(audio.left, 0.2, 0.5), 440.0)
+        assert testkit.cents(found, 440.0).abs() <= 5.0
+    }
+}
+
+priv fn hardness_tone(hardness: f64) -> f64 {
+    let audio = plain([(HARDNESS, hardness), (VELOCITY_HARDNESS, 0.0)], 0.2, [testkit.on(57, 0)])
+    testkit.brightness(testkit.window(audio.left, 0.0, 0.1))
+}
+
+test "a harder mallet is brighter" { assert hardness_tone(1.0) > hardness_tone(0.0) * 2.0 }
+
+/// Level and brightness of a strike at `velocity`.
+priv fn strike_at(velocity: f32) -> (f32, f64) {
+    let values = [(VELOCITY, 1.0f64), (VELOCITY_HARDNESS, 1.0f64)]
+    let audio = plain(values, 0.2, [testkit.struck(57, velocity, 0)])
+    (testkit.peak(audio.left), testkit.brightness(testkit.window(audio.left, 0.0, 0.1)))
+}
+
+test "velocity sets the level and the brightness" {
+    let (soft_level, soft_tone) = strike_at(0.2)
+    let (hard_level, hard_tone) = strike_at(1.0)
+    assert hard_level > soft_level * 3.0
+    assert hard_tone > soft_tone * 1.3
+}
+
+test "the release tail ends in silence" {
+    let events = [testkit.on(60, 0), testkit.off(60, testkit.frames(0.3))]
+    let audio = plain([(RELEASE, 50.0), (DECAY, 20_000.0)], 1.5, events)
+    assert testkit.peak(testkit.window(audio.left, 0.1, 0.3)) > 0.05
+    assert testkit.peak(testkit.window(audio.left, 0.45, 0.5)) < 1.0e-3
+    assert testkit.peak(testkit.window(audio.left, 1.0, 1.5)) == 0.0
+}
+
+test "sustain holds the ring until it is lifted" {
+    let lift = plugin.Event {
+        offset: testkit.frames(0.8).to_u32(),
+        kind: .Param { id: plugin.ParamId { raw: SUSTAIN.to_u32() }, value: 0.0 },
+    }
+    let events = [testkit.on(60, 0), testkit.off(60, testkit.frames(0.2)), lift]
+    let audio = plain([(RELEASE, 50.0), (DECAY, 20_000.0), (SUSTAIN, 1.0)], 1.5, events)
+    assert testkit.peak(testkit.window(audio.left, 0.6, 0.8)) > 0.02
+    assert testkit.peak(testkit.window(audio.left, 1.2, 1.5)) == 0.0
+}
+
+test "striking a ringing bar again adds to it" {
+    let again = testkit.frames(0.3)
+    let audio = plain([], 0.6, [testkit.on(60, 0), testkit.on(60, again)])
+    let ring = testkit.peak(testkit.window(audio.left, 0.25, 0.3))
+    // No reset to zero: the samples after the strike stay near the ring.
+    assert (audio.left[again] - audio.left[again - 1]).abs() < ring
+    assert (audio.left[again + 1] - audio.left[again]).abs() < ring
+}
+
+test "pitch bend and fine move the note" {
+    let bend = plugin.Event { offset: 0, kind: .PitchBend { channel: 0, value: 1.0 } }
+    let audio = plain([(FINE, 0.5)], 0.6, [bend, testkit.on(57, 0)])
+    let expected = kit.hz(57.5 + plugin.PITCH_BEND_RANGE_SEMITONES)
+    let found = testkit.pitch(testkit.window(audio.left, 0.2, 0.55), expected)
+    assert testkit.cents(found, expected).abs() <= 5.0
+}
+
+/// How much louder the left side of `key` is than its right side.
+priv fn lean(key: u8) -> f32 {
+    let audio = plain([(SPREAD, 1.0)], 0.3, [testkit.on(key, 0)])
+    testkit.peak(audio.left) / testkit.peak(audio.right).max(1.0e-9)
+}
+
+test "spread pans low keys left and high keys right" {
+    assert lean(30) > 2.0
+    assert lean(90) < 0.5
+}
+
+test "sixty-four notes steal voices and stay bounded" {
+    let events: Vec<plugin.Event> = [testkit.on((30 + n).to_u8(), 0) for n in 0..64u64]
+    for n in 0..64u64 { events.push(testkit.on((30 + n * 7 % 64).to_u8(), testkit.frames(0.5) + n * 300)) }
+    let rig = mallets([(SUSTAIN, 1.0)])
+    let audio = played(mut rig, 1.5, events)
+    let loudest = testkit.peak(audio.left).max(testkit.peak(audio.right))
+    assert loudest >= 0.05 && loudest < 1.0
+}
+
+test "silence stays silent and extremes stay finite" {
+    let quiet = mallets([])
+    assert testkit.peak(played(mut quiet, 0.3, []).left) == 0.0
+    for high in [false, true] {
+        let values = [(param.id.raw.to_u64(), if high { param.max } else { param.min }) for param in params()]
+        values.push((RELEASE, 10.0))
+        values.push((SUSTAIN, 0.0))
+        let rig = mallets(values)
+        let events: Vec<plugin.Event> = [testkit.on((step * 7).to_u8(), 0) for step in 0..19]
+        events.push(plugin.Event { offset: testkit.frames(0.3).to_u32(), kind: .AllNotesOff })
+        let audio = played(mut rig, 2.0, events)
+        assert testkit.peak(audio.left[testkit.frames(1.8)..]) == 0.0
+    }
+}
+
+/// The defaults with one parameter set to `value`.
+priv fn settings(id: u64, value: f64) -> Vec<f64> {
+    let all = [param.default for param in params()]
+    all[id] = value
+    all
+}
+
+/// Height of the ring picture a quarter of the way in.
+priv fn ring_at(decay_ms: f64) -> f32 {
+    let (all, values) = (params(), settings(DECAY, decay_ms))
+    ring_picture(layout.Values { params: all, values })[CURVE_POINTS / 4][1]
+}
+
+test "the editor pictures stay in bounds and follow the settings" {
+    let all = params()
+    for model in 0..MODELS.len() {
+        let set = settings(MODEL, model.to_f64())
+        let values = layout.Values { params: all, values: set }
+        assert testkit.in_unit(modes_picture(values)) && testkit.in_unit(ring_picture(values))
+    }
+    assert ring_at(10_000.0) > ring_at(500.0)
+}
+
+/// Bellwood with its motor, tube and stretch at work, so every curve the fast path replaces is heard.
+priv fn driven<M: kit.Maths>() -> testkit.Audio {
+    let made: Bellwood<M> = made()
+    let rig = testkit.Rig.new(made, params())
+    for (id, value) in [(MOTOR, 0.9f64), (SPREAD, 1.0f64), (RESONATOR, 1.0f64), (STRETCH, 0.5f64)] {
+        rig.change(id.to_u32(), value)
+    }
+    rig.play(testkit.frames(2.0), [testkit.on((36 + n * 12).to_u8(), n * 9_000) for n in 0..5u64])
+}
+
+test "the fast curves sound as the libm ones did" {
+    let (old, fast) = (driven<kit.Libm>(), driven<kit.Fast>())
+    assert testkit.peak(old.left) > 0.01
+    assert testkit.difference_db(old, fast) < -100.0
+}

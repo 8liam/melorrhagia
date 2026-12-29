@@ -1,0 +1,299 @@
+/// The tonewheel bank and the keys that tap it. One phase accumulator per
+/// wheel is shared by every key, as on the real thing: a key adds its
+/// drawbar levels to the wheels it contacts, and the bank sums each wheel
+/// once. Two keys that share a wheel never beat against each other.
+///
+/// Each sounding wheel turns its sine and cosine by a fixed rotation per
+/// frame, started afresh from the wheel's phase every chunk, so rounding
+/// never builds up.
+namespace plugin.drawbar
+
+/// The level of a drawbar at `position` 0 to 8: off at 0, full at 8, and
+/// `DRAWBAR_STEP_DB` quieter for each step below.
+fn drawbar_level(position: f64) -> f64 {
+    if position <= 0.0 { return 0.0 }
+    std.f64.pow(10.0, -(DRAWBAR_MAX - position) * DRAWBAR_STEP_DB / 20.0)
+}
+
+/// The wheel a key contacts `semitones` above itself. Pitches past either
+/// end of the bank fold back by octaves, as the real wiring does.
+fn wheel(key: u64, semitones: i32) -> u64 {
+    let pitch = key.to_i32() + semitones
+    while pitch < LOWEST_WHEEL_KEY { pitch += 12 }
+    while pitch > HIGHEST_WHEEL_KEY { pitch -= 12 }
+    (pitch - LOWEST_WHEEL_KEY).to_u64()
+}
+
+/// One-pole low-pass coefficient for `cutoff`.
+fn lowpass(cutoff: f64, rate: f64) -> f64 { 1.0 - (-std.f64.TAU * cutoff.min(MAX_TONE * rate) / rate).exp() }
+
+/// `base` to a whole power, multiplied in the order of Rust's `powi`.
+priv fn whole_power(base: f64, exponent: u64) -> f64 {
+    let (result, square, left): (f64, f64, u64) = (1.0, base, exponent)
+    while true {
+        if left & 1 == 1 { result *= square }
+        left >>= 1
+        if left == 0 { break }
+        square *= square
+    }
+    result
+}
+
+/// Which of two choices parameter `id` picks.
+fn choice(params: [f64], id: u64) -> u64 { params[id].round().clamp(0.0, 1.0).to_u64() }
+
+/// Settings every key reads, worked out once per segment.
+@derive(Copy)
+struct Registration {
+    levels: [f64; 9]
+    percussion: bool
+    perc_semitones: i32
+    perc_level: f64
+    perc_decay: f64
+    attack_step: f64
+    release_step: f64
+    click_decay: f64
+    click_low: f64
+    click_high: f64
+    leak: f64
+}
+
+fn Registration.new(params: [f64], rate: f64) -> Registration {
+    let contact_ms = SOFT_CONTACT_MS + (CLICKING_CONTACT_MS - SOFT_CONTACT_MS) * params[KEY_CLICK]
+    let levels: [f64; 9] = [0.0; 9]
+    for bar in 0..DRAWBARS { levels[bar] = drawbar_level(params[DRAWBAR_FIRST + bar]) * BUS_GAIN }
+    Registration {
+        levels,
+        percussion: params[PERCUSSION] >= 0.5,
+        perc_semitones: PERC_SEMITONES[choice(params, PERC_HARMONIC)],
+        perc_level: PERC_LEVEL[choice(params, PERC_VOLUME)] * BUS_GAIN,
+        perc_decay: kit.decay(PERC_DECAY_MS[choice(params, PERC_DECAY)], rate),
+        attack_step: 1.0 / (contact_ms * 0.001 * rate).max(1.0),
+        release_step: 1.0 / (RELEASE_MS * 0.001 * rate).max(1.0),
+        click_decay: kit.decay(CLICK_MS, rate),
+        click_low: lowpass(CLICK_HIGH_HZ, rate),
+        click_high: lowpass(CLICK_LOW_HZ, rate),
+        leak: params[LEAKAGE] * LEAK_LEVEL,
+    }
+}
+
+@derive(Copy)
+struct Key {
+    held: bool = false
+    /// How far the key's contacts are closed, 0 to 1.
+    contact: f64 = 0.0
+}
+
+/// How the bank turns its wheels into samples.
+pub trait Wheels {
+    /// Adds every sounding wheel to `out`, ramping each from its gain to
+    /// its `target`, and moves every wheel's phase on by `out.len()`.
+    fn spin(mut manual: Manual, target: [f64; 91], mut out: [f64])
+}
+
+/// Rotating sines, a few wheels at a time.
+@derive(Copy)
+pub struct Rotating {}
+
+impl Wheels for Rotating {
+    fn spin(mut manual: Manual, target: [f64; 91], mut out: [f64]) {
+        let length = out.len().to_f64()
+        let sounding: [u64; 91] = [0; 91]
+        let count: u64 = 0
+        for wheel in 0..WHEELS {
+            if manual.gain[wheel] == 0.0 && target[wheel] == 0.0 { continue }
+            sounding[count] = wheel
+            count += 1
+        }
+        let first: u64 = 0
+        while first < count {
+            let last = std.num.min(first + LANES, count)
+            manual.spin_group(sounding[first..last], target, mut out)
+            first = last
+        }
+        for wheel in 0..WHEELS {
+            let moved = manual.phase[wheel] + manual.step[wheel] * length
+            manual.phase[wheel] = moved - moved.floor()
+        }
+        manual.gain = target
+    }
+}
+
+pub struct Manual {
+    priv keys: [Key; 128]
+    priv held: u64 = 0
+    phase: [f64; 91]
+    step: [f64; 91] = [0.0; 91]
+    /// Cosine and sine of each wheel's turn per frame.
+    priv turn_cos: [f64; 91] = [1.0; 91]
+    priv turn_sin: [f64; 91] = [0.0; 91]
+    /// How much of each wheel passes, fading out near the Nyquist limit.
+    priv keep: [f64; 91] = [0.0; 91]
+    gain: [f64; 91] = [0.0; 91]
+    /// The tuning and rate the steps are for, once there are any.
+    priv tuned: Option<(f64, f64)> = .None
+    /// The shared percussion envelope, triggered only from all keys up.
+    priv perc_env: f64 = 0.0
+    priv click_env: f64 = 0.0
+    priv click_low: f64 = 0.0
+    priv click_high: f64 = 0.0
+    priv noise: kit.Noise = kit.Noise.new()
+}
+
+fn Manual.new() -> Manual {
+    // Wheels spin from different angles, like a bank that was never stopped.
+    let phase: [f64; 91] = [0.0; 91]
+    for wheel in 0..WHEELS { phase[wheel] = (wheel.to_f64() * WHEEL_ANGLE).fract() }
+    Manual { keys: [Key {}; 128], phase }
+}
+
+/// Clears every key and envelope; the wheels keep spinning.
+fn Manual.reset(mut manual: Manual) {
+    manual.keys = [Key {}; 128]
+    manual.held = 0
+    manual.gain = [0.0; 91]
+    manual.perc_env = 0.0
+    manual.click_env = 0.0
+    manual.click_low = 0.0
+    manual.click_high = 0.0
+}
+
+/// Sets the wheel speeds for `tune` semitones (tuning and bend) at `rate`.
+fn Manual.retune(mut manual: Manual, tune: f64, rate: f64) {
+    if manual.tuned is .Some(now) && now.0 == tune && now.1 == rate { return }
+    manual.tuned = .Some((tune, rate))
+    for wheel in 0..WHEELS {
+        let step = kit.hz(LOWEST_WHEEL_KEY.to_f64() + wheel.to_f64() + tune) / rate
+        manual.step[wheel] = step
+        manual.keep[wheel] = ((WHEEL_LIMIT - step) / WHEEL_FADE).clamp(0.0, 1.0)
+        manual.turn_cos[wheel] = (std.f64.TAU * step).cos()
+        manual.turn_sin[wheel] = (std.f64.TAU * step).sin()
+    }
+}
+
+/// Presses `key`, whose contacts click at the level `click`.
+fn Manual.press(mut manual: Manual, key: u8, click: f64) {
+    let index = std.num.min(key.to_u64(), KEYS - 1)
+    if manual.keys[index].held { return }
+    // Single trigger: only a key pressed with every other key up strikes the percussion.
+    if manual.held == 0 { manual.perc_env = 1.0 }
+    manual.keys[index].held = true
+    manual.held += 1
+    manual.click_env = manual.click_env.max(click)
+}
+
+fn Manual.lift(mut manual: Manual, key: u8, click: f64) {
+    let index = std.num.min(key.to_u64(), KEYS - 1)
+    if !manual.keys[index].held { return }
+    manual.keys[index].held = false
+    manual.held -= 1
+    manual.click_env = manual.click_env.max(click * RELEASE_CLICK)
+}
+
+fn Manual.lift_all(mut manual: Manual) {
+    for index in 0..KEYS { manual.keys[index].held = false }
+    manual.held = 0
+}
+
+/// Adds `out.len()` frames, at most `MIX_FRAMES`, of the bank to `out`,
+/// with its wheels spun by `W`.
+fn Manual.render<W: Wheels>(mut manual: Manual, registration: Registration, mut out: [f64]) {
+    let target = manual.targets(registration, out.len())
+    W.spin(mut manual, target, mut out)
+    manual.click(registration, mut out)
+}
+
+/// The wheel levels at the end of the next `frames`, with the key
+/// contacts and percussion moved on by that much.
+priv fn Manual.targets(mut manual: Manual, registration: Registration, frames: u64) -> [f64; 91] {
+    let length = frames.to_f64()
+    manual.perc_env *= whole_power(registration.perc_decay, frames)
+    if manual.perc_env < SILENT { manual.perc_env = 0.0 }
+    let perc = registration.perc_level * manual.perc_env
+    let target: [f64; 91] = [0.0; 91]
+    for index in 0..KEYS {
+        let key = manual.keys[index]
+        if !key.held && key.contact <= 0.0 { continue }
+        let contact = if key.held {
+            (key.contact + registration.attack_step * length).min(1.0)
+        } else {
+            (key.contact - registration.release_step * length).max(0.0)
+        }
+        manual.keys[index].contact = contact
+        for bar in 0..DRAWBARS {
+            let level = registration.levels[bar]
+            if level > 0.0 { target[wheel(index, FOOTAGE_SEMITONES[bar])] += level * contact }
+        }
+        if registration.percussion && perc > 0.0 {
+            target[wheel(index, registration.perc_semitones)] += perc * contact
+        }
+    }
+    if registration.leak > 0.0 { leak_into(mut target, registration.leak) }
+    for index in 0..WHEELS { target[index] *= manual.keep[index] }
+    target
+}
+
+/// Lets `share` of each sounding wheel through on its neighbours and on
+/// the wheels of its compartment.
+priv fn leak_into(mut target: [f64; 91], share: f64) {
+    let clean = target
+    for index in 0..WHEELS {
+        if clean[index] <= 0.0 { continue }
+        let bleed = clean[index] * share
+        if index >= 1 { target[index - 1] += bleed }
+        if index + 1 < WHEELS { target[index + 1] += bleed }
+        if index >= COMPARTMENT_WHEELS { target[index - COMPARTMENT_WHEELS] += bleed }
+        if index + COMPARTMENT_WHEELS < WHEELS { target[index + COMPARTMENT_WHEELS] += bleed }
+    }
+}
+
+/// Adds the wheels of `group`, at most `LANES`, to `out`.
+priv fn Manual.spin_group(manual: Manual, group: [u64], target: [f64; 91], mut out: [f64]) {
+    // Lanes past the last wheel stay silent: a zero sine stays zero.
+    let (sine, cosine): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+    let (turn_cos, turn_sin): ([f64; 4], [f64; 4]) = ([1.0; 4], [0.0; 4])
+    let (gain, slope): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+    let length = out.len().to_f64()
+    for lane in 0..std.num.min(group.len(), LANES) {
+        let wheel = group[lane]
+        let (s, c) = dsp.sin_cos(std.f64.TAU * manual.phase[wheel])
+        sine[lane] = s
+        cosine[lane] = c
+        turn_cos[lane] = manual.turn_cos[wheel]
+        turn_sin[lane] = manual.turn_sin[wheel]
+        gain[lane] = manual.gain[wheel]
+        slope[lane] = (target[wheel] - gain[lane]) / length
+    }
+    for n in 0..out.len() {
+        let voices: [f64; 4] = [0.0; 4]
+        for lane in 0..4 {
+            gain[lane] += slope[lane]
+            voices[lane] = gain[lane] * sine[lane]
+            let last = sine[lane]
+            sine[lane] = last * turn_cos[lane] + cosine[lane] * turn_sin[lane]
+            cosine[lane] = cosine[lane] * turn_cos[lane] - last * turn_sin[lane]
+        }
+        out[n] += voices[0] + voices[1] + voices[2] + voices[3]
+    }
+}
+
+/// Adds the burst of the key contacts.
+priv fn Manual.click(mut manual: Manual, registration: Registration, mut out: [f64]) {
+    if manual.click_env <= SILENT {
+        manual.click_env = 0.0
+    } else {
+        let (low, high, env, noise) = (manual.click_low, manual.click_high, manual.click_env, manual.noise)
+        for n in 0..out.len() {
+            low += (noise.next() - low) * registration.click_low
+            high += (low - high) * registration.click_high
+            out[n] += (low - high) * env
+            env *= registration.click_decay
+        }
+        manual.click_low = low
+        manual.click_high = high
+        manual.click_env = env
+        manual.noise = noise
+    }
+    if manual.click_low.abs() < FLUSH { manual.click_low = 0.0 }
+    if manual.click_high.abs() < FLUSH { manual.click_high = 0.0 }
+}

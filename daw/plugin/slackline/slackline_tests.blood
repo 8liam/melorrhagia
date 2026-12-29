@@ -1,0 +1,336 @@
+/// Tests of Slackline's sound, its slots and its MIDI notes.
+///
+/// Left out: the CPU benchmark, which `daw/parity.sh speed` measures next to Rust.
+namespace plugin.slackline
+
+/// One 4/4 bar at the fallback 120 BPM.
+const BAR: u64 = 96_000
+/// Frames after a switch by which its fades have finished.
+const SETTLED: u64 = 400
+/// The tone of the click tests: a quarter cycle off every beat, so a hard
+/// cut lands on a peak.
+const CLICK_FREQ: f32 = 232.5
+const CLICK_LEVEL: f32 = 0.5
+
+priv fn place_of(names: [str], name: str) -> f64 {
+    for at in 0..names.len() { if names[at] == name { return at.to_f64() } }
+    assert false
+    0.0
+}
+
+/// The slot of a factory time curve, and of a volume curve.
+priv fn time_of(name: str) -> f64 { place_of(TIME_NAMES, name) }
+priv fn volume_of(name: str) -> f64 { place_of(VOLUME_NAMES, name) }
+
+/// The key that plays the time slot called `name`.
+priv fn time_key(name: str) -> u8 { (TIME_KEY_DEFAULT + time_of(name)).to_u8() }
+
+/// Slackline with `saved` parameters over `bank`.
+priv fn loaded(bank: SlacklineBank, saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Slackline>> {
+    testkit.Rig.with_state(new(bank), params(), saved)
+}
+
+priv fn fresh(saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Slackline>> {
+    loaded(SlacklineBank.factory(), saved)
+}
+
+/// The report of a processor names no slots.
+@derive(Copy)
+priv struct NoSlots {}
+
+/// The slots `rig` says it plays.
+priv fn plays(rig: testkit.Rig<kit.EffectProcessor<Slackline>>) -> plugin.SlotReadout fails { NoSlots } {
+    let live = rig.live()
+    let .Some(.Slots(slots)) = live.readout else { fail NoSlots {} }
+    slots
+}
+
+priv fn steady(level: f32, frames: u64) -> Vec<f32> { Vec.filled(frames, level) }
+
+priv fn click_tone(frames: u64) -> Vec<f32> { testkit.sine(CLICK_FREQ, CLICK_LEVEL, frames) }
+
+/// The most two neighbouring samples may differ by at a switch of the click
+/// tone: its own steepest step, doubled for the two heads of a crossfade and
+/// raised by the slope of the fade itself.
+priv fn step_bound() -> f32 {
+    let rate = testkit.SAMPLE_RATE.to_f32()
+    let natural = std.f32.TAU * CLICK_FREQ / rate * CLICK_LEVEL
+    2.0 * natural + 2.0 * CLICK_LEVEL / (SWITCH_FADE_MS.to_f32() / 1000.0 * rate)
+}
+
+test "zero offset is bit identical" {
+    let input = testkit.noise(0.5, BAR * 2, 7)
+    let other = testkit.sine(330.0, 0.4, BAR * 2)
+    let both = plugin.Stereo { left: input, right: other }
+    let rig = fresh([])
+    assert rig.latency() == 0
+    let out = rig.run(both, [])
+    assert out.left == input && out.right == other
+    // The live half of a slot that shifts time later on is untouched too.
+    let tail = fresh([(TIME_SLOT, time_of("Reverse tail"))])
+    let turned = tail.run(both, [])
+    assert turned.left[..BAR / 2] == input[..BAR / 2]
+    assert turned.left[BAR / 2 + SETTLED..BAR] != input[BAR / 2 + SETTLED..BAR]
+}
+
+/// How much of `tone` is in `body`.
+priv fn share_of(body: [f32], tone: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for n in 0..body.len() { sum += body[n] * tone[n] }
+    2.0 * sum / body.len().to_f32()
+}
+
+test "half time plays an octave down and clean" {
+    let input = testkit.sine(1000.0, 0.5, BAR * 4)
+    // Four bars is where a coarse read position would be heard as noise.
+    for (length, bars) in [(1.0f64, 1u64), (3.0, 4)] {
+        let rig = fresh([(TIME_SLOT, time_of("Half-time")), (LENGTH, length)])
+        let output = rig.mono(input)
+        let from = bars * BAR - BAR / 2
+        let body = output[from..from + BAR / 2 - SETTLED]
+        assert (testkit.peak_frequency(body, 500.0, 100) - 500.0).abs() < 0.1
+        let sines = testkit.sine(500.0, 1.0, body.len())
+        let turn = std.f32.TAU * 500.0
+        let cosines = [(turn * n.to_f32() / testkit.SAMPLE_RATE.to_f32()).cos() for n in 0..body.len()]
+        let (a, b) = (share_of(body, sines), share_of(body, cosines))
+        // Everything that is not the tone.
+        let rest = [body[n] - a * sines[n] - b * cosines[n] for n in 0..body.len()]
+        assert testkit.gain_db(body, rest) < -60.0
+    }
+}
+
+test "speeds follow the slope of the curve" {
+    for (name, ratio) in [("Two-thirds speed", 2.0f64 / 3.0), ("Quarter speed", 0.25), ("Double time", 2.0)] {
+        let rig = fresh([(TIME_SLOT, time_of(name))])
+        let output = rig.mono(testkit.sine(600.0, 0.5, BAR * 2))
+        let body = output[BAR + SETTLED..BAR + BAR / 2 - SETTLED]
+        assert (testkit.peak_frequency(body, 600.0 * ratio, 100) / 600.0 - ratio).abs() < 1.0e-3
+    }
+}
+
+test "reverse plays the same samples backwards" {
+    let input = testkit.noise(0.5, BAR, 3)
+    let rig = fresh([(TIME_SLOT, time_of("Reverse tail"))])
+    let output = rig.mono(input)
+    for ahead in [SETTLED, 10_000, BAR / 2 - 1] {
+        assert (output[BAR / 2 + ahead] - input[BAR / 2 - ahead]).abs() < 1.0e-3
+    }
+}
+
+test "a tape stop slows to a standstill" {
+    let rig = fresh([(TIME_SLOT, time_of("Tape stop"))])
+    // The volume slot stays full, so the last samples are the held one.
+    let output = rig.mono(testkit.sine(220.0, 0.5, BAR))
+    let (early, late) = (BAR / 10, BAR * 9 / 10)
+    assert testkit.largest_step(output[early..early + 500]) > 5.0 * testkit.largest_step(output[late..late + 500])
+    assert testkit.largest_step(output[BAR - 500..]) < 2.0e-4
+}
+
+test "repeats play the same slice again" {
+    let input = testkit.noise(0.5, BAR, 5)
+    let rig = fresh([(TIME_SLOT, time_of("Repeat quarters"))])
+    let output = rig.mono(input)
+    let beat = BAR / 4
+    for repeat in 1..4u64 {
+        assert output[repeat * beat + SETTLED..(repeat + 1) * beat] == input[SETTLED..beat]
+    }
+}
+
+test "four bars can be read back at slow tempos" {
+    // Quarter speed over four bars reads up to three bars back.
+    let rig = fresh([(TIME_SLOT, time_of("Quarter speed")), (LENGTH, 3.0)])
+    rig.transport.tempo = 60.0
+    assert (rig.mono(steady(0.5, BAR * 8))[BAR * 8 - 10] - 0.5).abs() < 1.0e-6
+}
+
+const SWITCHED_TO: [str; 4] = ["Half-time", "Tape stop", "Reverse beats", "Scratch"]
+/// Every smoothing control at 0.
+const HARD: [(u32, f64); 3] = [(CROSSFADE, 0.0), (ATTACK, 0.0), (RELEASE, 0.0)]
+
+test "switching slots by note never clicks" {
+    let input = click_tone(BAR * 2)
+    // Peaks of the sine, so a hard cut would jump by the full level.
+    let (at, back) = (BAR / 3 + 51, BAR + BAR / 3 + 51)
+    for name in SWITCHED_TO {
+        for hard in [false, true] {
+            let rig = if hard { fresh(HARD) } else { fresh([]) }
+            let output = rig.mono_events(input, [testkit.on(time_key(name), at), testkit.off(time_key(name), back)])
+            for from in [at, back] { assert testkit.largest_step(output[from - 2..from + SETTLED]) < step_bound() }
+        }
+    }
+}
+
+test "switching slots by parameter never clicks" {
+    let input = click_tone(BAR / 2)
+    let at = BAR / 3 + 51
+    for name in SWITCHED_TO {
+        for hard in [false, true] {
+            let rig = if hard { fresh(HARD) } else { fresh([]) }
+            let output = rig.mono(input[..at])
+            rig.change(TIME_SLOT, time_of(name))
+            rig.change(VOLUME_SLOT, volume_of("Cut second half"))
+            output.append_move(rig.mono(input[at..BAR / 2 - 100]))
+            assert testkit.largest_step(output[at - 2..]) < step_bound()
+        }
+    }
+}
+
+test "switches in the middle of a fade do not click" {
+    let keys = [time_key(name) for name in ["Half-time", "Reverse beats", "Quarter speed", "Straight"]]
+    // A new key every 40 frames, far inside the crossfade.
+    let events = [testkit.on(keys[step % 4], BAR / 3 + step * 40) for step in 0..40u64]
+    let rig = fresh([])
+    let output = rig.mono_events(click_tone(BAR), events)
+    assert testkit.is_finite(output)
+    // More than two heads overlap, each with its own slope and fade.
+    assert testkit.largest_step(output) < 3.0 * step_bound()
+}
+
+/// Checks the factory curves of `lane` whose slots are in `from..to`, and what they play.
+priv fn check_factory(lane: Lane, param: u32, from: u64, to: u64) {
+    let input = click_tone(BAR * 2)
+    let bank = SlacklineBank.factory()
+    assert bank.slots(lane).len() == SLOT_COUNT
+    for slot in from..to {
+        let points = bank.slots(lane)[slot]
+        assert curve_problem(points) is .None
+        assert points[0][0] == 0.0 && points[points.len() - 1][0] == 1.0
+        let rig = fresh([(param, slot.to_f64())])
+        let output = rig.mono(input)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) <= CLICK_LEVEL * 1.05
+        // The fastest scratch strokes play at about twice the speed.
+        assert testkit.largest_step(output) < 2.0 * step_bound()
+    }
+}
+
+test "the first factory time curves are valid and free of clicks" { check_factory(.Time, TIME_SLOT, 0, 18) }
+test "the other factory time curves are valid and free of clicks" { check_factory(.Time, TIME_SLOT, 18, SLOT_COUNT) }
+test "the first factory volume curves are valid and free of clicks" { check_factory(.Volume, VOLUME_SLOT, 0, 18) }
+test "the other factory volume curves are valid and free of clicks" {
+    check_factory(.Volume, VOLUME_SLOT, 18, SLOT_COUNT)
+}
+
+test "attack and release set how fast the gate moves" {
+    let rig = fresh([(VOLUME_SLOT, volume_of("Gate quarters")), (ATTACK, 10.0), (RELEASE, 50.0)])
+    let output = rig.mono(steady(1.0, BAR))
+    let (beat, ms) = (BAR / 4, testkit.SAMPLE_RATE.to_u64() / 1000)
+    let shut = beat / 2
+    while output[shut] > 0.0 { shut += 1 }
+    let open = beat
+    while output[open] < 1.0 { open += 1 }
+    let (fall, rise) = ((shut - beat / 2).to_i64(), (open - beat).to_i64())
+    assert (fall - (50 * ms).to_i64()).abs() <= 2
+    assert (rise - (10 * ms).to_i64()).abs() <= 2
+}
+
+test "the 808 pump ducks every beat and comes back" {
+    let rig = fresh([(VOLUME_SLOT, volume_of("808 pump"))])
+    let output = rig.mono(steady(1.0, BAR))
+    for beat in 0..4u64 {
+        assert output[beat * BAR / 4 + 300] < 0.05
+        assert output[(beat + 1) * BAR / 4 - 100] > 0.99
+    }
+}
+
+test "both envelopes switch on their own keys" {
+    let bank = SlacklineBank.factory()
+    assert bank.set(.Volume, SLOT_COUNT - 1, SILENT)
+    let mute = VOLUME_KEY_DEFAULT.to_u8() + SLOT_COUNT.to_u8() - 1
+    let rig = loaded(bank, [(RELEASE, 0.0)])
+    let events = [testkit.on(mute, 1000), testkit.on(time_key("Half-time"), 2000), testkit.off(mute, 20_000)]
+    let output = rig.mono_events(steady(0.5, 20_000 + SETTLED), events)
+    assert output[..1000].all({ sample => sample == 0.5 })
+    // Heard on the note's frame.
+    assert output[1000] < 0.5
+    // The later time key leaves the volume key in charge of the volume.
+    assert output[1000 + SETTLED..20_000].all({ sample => sample == 0.0 })
+    assert (output[20_000 + SETTLED - 1] - 0.5).abs() < 1.0e-6
+    let slots = plays(rig)?
+    assert slots.time.slot == time_of("Half-time").to_u64()
+    assert slots.volume.slot == 0
+    assert (slots.time.phase - (20_000 + SETTLED).to_f32() / BAR.to_f32()).abs() < 1.0e-4
+}
+
+test "restart leaves live playback on the frame of the note" {
+    let input = testkit.sine(1000.0, 0.5, BAR)
+    let rig = fresh([(HOLD, 1.0)])
+    let at = BAR / 3 + 17
+    let output = rig.mono_events(input, [testkit.on(time_key("Half-time"), at)])
+    let from = at + SETTLED * 2
+    assert (output[from] - input[from - SETTLED]).abs() < 0.01
+}
+
+/// A bank whose first volume slot is full and whose second is silent, and the key of the second.
+priv fn muting() -> (SlacklineBank, u8) {
+    let bank = SlacklineBank.factory()
+    assert bank.set(.Volume, 0, FLAT) && bank.set(.Volume, 1, SILENT)
+    (bank, VOLUME_KEY_DEFAULT.to_u8() + 1)
+}
+
+test "latch keeps the last key until all notes off" {
+    let (bank, mute) = muting()
+    let rig = loaded(bank, [(LATCH, 1.0)])
+    let events = [
+        testkit.on(mute, 1000),
+        testkit.off(mute, 2000),
+        plugin.Event { offset: 10_000, kind: .AllNotesOff },
+    ]
+    let output = rig.mono_events(steady(0.5, BAR / 4), events)
+    assert output[1000 + SETTLED..10_000].all({ sample => sample == 0.0 })
+    assert output[10_000 + SETTLED] == 0.5
+}
+
+test "velocity mix scales the envelope" {
+    let (bank, mute) = muting()
+    let rig = loaded(bank, [(VELOCITY, 1.0)])
+    let output = rig.mono_events(steady(0.5, BAR / 4), [testkit.struck(mute, 0.25, 1000)])
+    assert (output[1000 + SETTLED] - 0.375).abs() < 1.0e-6
+}
+
+test "a new curve reaches the running processor without a click" {
+    let input = click_tone(BAR * 2)
+    let (old, new) = (SlacklineBank.factory(), SlacklineBank.factory())
+    let rig = loaded(old, [])
+    let output = rig.mono(input[..BAR])
+    assert new.set(.Time, 0, [[0.0, 0.5, 0.0], [1.0, 0.5, 0.0]])
+    let changes = old.changes_to(new)
+    assert changes.len() == 1
+    let before = std.perf.heap_allocs()
+    for change in changes { rig.processor.effect.redraw(change) }
+    assert std.perf.heap_allocs() == before
+    output.append_move(rig.mono(input[BAR..]))
+    // Half a bar late, from a buffer that kept what came before the edit.
+    let at = BAR + SETTLED
+    assert output[at..at + 1000] == input[at - BAR / 2..at - BAR / 2 + 1000]
+    assert testkit.largest_step(output) < step_bound()
+}
+
+test "hostile transport and input stay finite" {
+    let rig = fresh([(TIME_SLOT, time_of("Scratch")), (LENGTH, 3.0)])
+    let input = testkit.sine(440.0, 0.5, testkit.BLOCK)
+    input[3] = std.f32.NAN
+    input[9] = std.f32.INFINITY
+    let tempos: [f64; 8] = [120.0, 30.0, 522.0, 1.0e9, std.f64.NAN, 0.0, -5.0, 10.0]
+    for block in 0..2000u64 {
+        rig.transport = plugin.TransportInfo {
+            playing: true,
+            tempo: tempos[block % 8],
+            position_beats: if block % 7 == 3 { std.f64.NAN } else { block.to_f64() * 0.05 },
+            beats_per_bar: (block % 9).to_u8(),
+        }
+        let output = rig.mono(input)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < 0.8
+    }
+}
+
+test "free trigger starts with playback and bar follows the song" {
+    for (trigger, expected) in [(TRIGGER_BAR, 0.5f32), (TRIGGER_FREE, 0.0)] {
+        let rig = fresh([(TRIGGER, trigger.to_f64())])
+        rig.transport = plugin.TransportInfo { playing: true, tempo: 120.0, position_beats: 2.0, beats_per_bar: 4 }
+        let _ = rig.mono(testkit.silence(testkit.BLOCK))
+        let block = testkit.BLOCK.to_f32() / BAR.to_f32()
+        assert (plays(rig)?.time.phase - expected - block).abs() < 1.0e-4
+    }
+}
