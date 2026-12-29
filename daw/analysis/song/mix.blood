@@ -1,0 +1,128 @@
+/// Levels, band balance, spectral tilt, stereo width and texture.
+namespace analysis.song
+
+/// Levels of a stereo span, both channels counted.
+fn loudness(left: [f32], right: [f32], sample_rate: u32) -> LoudnessInfo {
+    let peak = analysis.features.peak_dbfs(left).max(analysis.features.peak_dbfs(right))
+    let count = left.len() + right.len()
+    let rms = if count == 0 {
+        analysis.features.DB_FLOOR
+    } else {
+        analysis.features.to_db(stereo_rms(left, right))
+    }
+    LoudnessInfo {
+        integrated_lufs: media.signal.integrated_loudness_channels([left, right], sample_rate),
+        peak_dbfs: peak,
+        rms_dbfs: rms,
+        crest_db: peak - rms,
+    }
+}
+
+/// Root mean square of both channels, 0 for no audio.
+fn stereo_rms(left: [f32], right: [f32]) -> f32 {
+    let sum = 0.0f64
+    for sample in left { sum += sample.to_f64() * sample.to_f64() }
+    for sample in right { sum += sample.to_f64() * sample.to_f64() }
+    (sum / std.num.max(left.len() + right.len(), 1).to_f64()).sqrt().to_f32()
+}
+
+/// Band powers as dB under the loudest band; all `DB_FLOOR` for silence.
+fn band_levels(power: [f32; 6]) -> BandLevels {
+    let loudest = analysis.features.largest32(power)
+    BandLevels {
+        sub: db_under(power[0], loudest),
+        bass: db_under(power[1], loudest),
+        low_mid: db_under(power[2], loudest),
+        mid: db_under(power[3], loudest),
+        high_mid: db_under(power[4], loudest),
+        air: db_under(power[5], loudest),
+    }
+}
+
+priv fn db_under(power: f32, loudest: f32) -> f32 {
+    let floor = analysis.features.DB_FLOOR
+    if loudest <= analysis.features.EPSILON { return floor }
+    (power_db(power) - power_db(loudest)).max(floor)
+}
+
+/// Band power summed over long frames `range`.
+fn band_power(long: LongFrames, range: FrameRange) -> [f32; 6] {
+    let total = [0.0f32; 6]
+    for frame in range.start..range.end {
+        for band in 0..BAND_COUNT { total[band] += long.bands[frame][band] }
+    }
+    total
+}
+
+/// Slope in dB per octave of the mean power spectral density (per Hz) from `TILT_MIN_HZ` to
+/// `TILT_MAX_HZ`, by least squares over fractional-octave bands. White noise reads 0, pink noise -3.
+fn tilt(long: LongFrames) -> f32 {
+    let octaves = analysis.features.log2_32(TILT_MAX_HZ / TILT_MIN_HZ)
+    let half = 0.5 / TILT_BANDS_PER_OCTAVE
+    let (positions, levels): (Vec<f32>, Vec<f32>) = ([], [])
+    for band in 0..(octaves * TILT_BANDS_PER_OCTAVE).floor().to_u64() {
+        let position = (band.to_f32() + 0.5) / TILT_BANDS_PER_OCTAVE
+        let centre = TILT_MIN_HZ * analysis.features.pow32(2.0, position)
+        let low = (centre * analysis.features.pow32(2.0, -half) / long.bin_hz).ceil().to_u64()
+        let high = (centre * analysis.features.pow32(2.0, half) / long.bin_hz).floor().to_u64()
+        if low > high || high >= long.mean_power.len() { continue }
+        let bins = long.mean_power[low..high + 1]
+        let density = analysis.features.sum32(bins) / bins.len().to_f32()
+        if density <= analysis.features.EPSILON { continue }
+        positions.push(position)
+        levels.push(power_db(density))
+    }
+    if positions.len() < 2 { return 0.0 }
+    let (mean_x, mean_y) = (mean(positions), mean(levels))
+    let (covariance, variance) = (0.0f32, 0.0f32)
+    for i in 0..positions.len() {
+        let dx = positions[i] - mean_x
+        covariance += dx * (levels[i] - mean_y)
+        variance += dx * dx
+    }
+    if variance <= analysis.features.EPSILON { 0.0 } else { covariance / variance }
+}
+
+/// Side energy over mid energy, 0 for mono or silence.
+fn stereo_width(left: [f32], right: [f32]) -> f32 requires right.len() == left.len() {
+    let (mid, side) = (0.0f64, 0.0f64)
+    for i in 0..left.len() {
+        let sum = (left[i] + right[i]).to_f64()
+        let difference = (left[i] - right[i]).to_f64()
+        mid += sum * sum
+        side += difference * difference
+    }
+    if mid <= analysis.features.EPSILON.to_f64() { return 0.0 }
+    (side / mid).to_f32()
+}
+
+/// Centroid, sustain and onset rate.
+///
+/// The centroid is averaged over frames within `CENTROID_GATE_DB` of the loudest. Sustain is the
+/// energy under the running minimum over `SUSTAIN_WINDOW_SECS`, over all energy: steady pads near 1,
+/// dry drums near 0.
+fn texture(short: ShortFrames, onsets: u64, duration: f64) -> TextureInfo {
+    let frames = short.energy.len()
+    let gate = analysis.features.largest32(short.energy) * analysis.features.pow32(10.0, CENTROID_GATE_DB / 10.0)
+    let radius = (SUSTAIN_WINDOW_SECS / short.hop_secs.max(analysis.features.EPSILON)).round().to_u64()
+    let (centroids, kept) = (0.0f32, 0u64)
+    let (total, floor) = (0.0f64, 0.0f64)
+    for frame in 0..frames {
+        let energy = short.energy[frame]
+        if energy > gate && energy > analysis.features.EPSILON {
+            centroids += short.centroid[frame]
+            kept += 1
+        }
+        total += energy.to_f64()
+        let least = std.f32.MAX
+        for near in short.energy[frame.saturating_sub(radius)..std.num.min(frame + radius + 1, frames)] {
+            if near < least { least = near }
+        }
+        floor += least.to_f64()
+    }
+    TextureInfo {
+        centroid_hz: if kept == 0 { 0.0 } else { centroids / kept.to_f32() },
+        sustain: if total > 0.0 { unit((floor / total).to_f32()) } else { 0.0 },
+        onset_rate: if duration > 0.0 { (onsets.to_f64() / duration).to_f32() } else { 0.0 },
+    }
+}

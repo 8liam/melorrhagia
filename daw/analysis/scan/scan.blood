@@ -1,0 +1,250 @@
+/// Builds and reads the map.
+namespace analysis.scan
+
+/// Band powers per frame of the mid (left plus right) and side signals.
+@derive(Default)
+pub struct MixScan {
+    /// Seconds between frames.
+    pub hop_secs: f32
+    /// What both speakers share: the power in each of the `SCAN_BANDS` bands.
+    pub mid: Vec<[f32; 30]>
+    /// What differs between them.
+    pub side: Vec<[f32; 30]>
+}
+
+/// Frames of a map, `start` up to but not including `end`.
+@derive(Show, Copy, Eq)
+pub struct FrameSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn FrameSpan.len(span: FrameSpan) -> u64 { span.end.saturating_sub(span.start) }
+
+pub fn FrameSpan.is_empty(span: FrameSpan) -> bool { span.len() == 0 }
+
+/// How a part sits against everything else, over the frames it sounds in.
+@derive(Show, Copy, Eq)
+pub struct Presence {
+    /// Share of the part's energy, weighted like the ear hears it, that is not more than the given
+    /// margin under the rest in its band and moment.
+    pub heard: f32
+    /// The part's level against the rest, in dB, over the counted bands.
+    pub over_rest_db: f32
+    /// Share of the frames in which the part sounds.
+    pub playing: f32
+}
+
+/// Centre of `band` in Hz.
+pub fn band_centre_hz(band: u64) -> f32 {
+    SCAN_LOWEST_HZ * analysis.features.pow32(2.0, band.to_f32() / SCAN_BANDS_PER_OCTAVE)
+}
+
+/// Power weight of `hz` on the A curve, 1.0 at 1 kHz.
+pub fn ear_weight(hz: f32) -> f32 {
+    let share = ear_response(hz.to_f64() * hz.to_f64()) / ear_response(1_000.0 * 1_000.0)
+    (share * share).to_f32()
+}
+
+/// The A curve at the square root of `f`.
+priv fn ear_response(f: f64) -> f64 {
+    let (low, high) = (20.6f64 * 20.6, 12_194.0f64 * 12_194.0)
+    let middle = ((f + 107.7 * 107.7) * (f + 737.9 * 737.9)).sqrt()
+    high * f * f / ((f + low) * middle * (f + high))
+}
+
+/// The band `hz` falls into.
+priv fn band_of(hz: f32) -> Option<u64> {
+    let band = (analysis.features.log2_32(hz / SCAN_LOWEST_HZ) * SCAN_BANDS_PER_OCTAVE).round()
+    if band >= 0.0 && band < SCAN_BANDS.to_f32() { .Some(band.to_u64()) } else { .None }
+}
+
+/// Maps two channels of one length.
+pub fn scan(left: [f32], right: [f32], sample_rate: u32) -> MixScan {
+    let layout = analysis.features.FrameLayout.for_duration(sample_rate, FRAME_SECS, HOP_FRACTION)
+    let count = std.num.min(left.len(), right.len())
+    let mid = [(left[i] + right[i]) / 2.0 for i in 0..count]
+    let side = [(left[i] - right[i]) / 2.0 for i in 0..count]
+    MixScan {
+        hop_secs: layout.hop_secs(sample_rate),
+        mid: band_powers(mid, layout, sample_rate),
+        side: band_powers(side, layout, sample_rate),
+    }
+}
+
+/// The power in every band of every frame.
+priv fn band_powers(samples: [f32], layout: analysis.features.FrameLayout, sample_rate: u32) -> Vec<[f32; 30]> {
+    // The bins of a band are neighbours. A band too narrow to hold a bin stays empty.
+    let (starts, ends) = ([0u64; 30], [0u64; 30])
+    for bin in 0..layout.bins() {
+        let .Some(band) = band_of(layout.bin_hz(bin, sample_rate)) else { continue }
+        if ends[band] == 0 { starts[band] = bin }
+        ends[band] = bin + 1
+    }
+    let frames: Vec<[f32; 30]> = Vec.with_capacity(layout.frames(samples.len()))
+    analysis.features.for_each_frame(samples, layout, { magnitudes =>
+        let frame = [0.0f32; 30]
+        for band in 0..SCAN_BANDS {
+            frame[band] = analysis.features.square_sum(magnitudes[starts[band]..ends[band]])
+        }
+        frames.push(frame)
+    })
+    frames
+}
+
+/// Whether the centre of `band` lies between two frequencies.
+priv fn between(low_hz: f32, high_hz: f32, band: u64) -> bool {
+    let hz = band_centre_hz(band)
+    hz >= low_hz && hz < high_hz
+}
+
+/// Which bands lie between two frequencies.
+priv fn bands_between(low_hz: f32, high_hz: f32) -> [bool; 30] {
+    let chosen = [false; 30]
+    for band in 0..SCAN_BANDS { chosen[band] = between(low_hz, high_hz, band) }
+    chosen
+}
+
+priv fn decibels(power: f32) -> f32 { 10.0 * analysis.features.log10_32(power.max(POWER_FLOOR)) }
+
+/// Frames held.
+pub fn MixScan.len(map: MixScan) -> u64 { map.mid.len() }
+
+/// Whether there are no frames.
+pub fn MixScan.is_empty(map: MixScan) -> bool { map.mid.is_empty() }
+
+/// All frames.
+pub fn MixScan.all(map: MixScan) -> FrameSpan { FrameSpan { start: 0, end: map.len() } }
+
+/// The frames between two times, cut to what is there.
+pub fn MixScan.frames(map: MixScan, start_secs: f64, end_secs: f64) -> FrameSpan {
+    let hop = map.hop_secs.max(std.f32.MIN_POSITIVE).to_f64()
+    let start = std.num.min((start_secs / hop).max(0.0).to_u64(), map.len())
+    let end = std.num.min((end_secs / hop).max(0.0).to_u64(), map.len())
+    FrameSpan { start, end: std.num.max(end, start) }
+}
+
+/// Mid and side power of one frame, together.
+priv fn MixScan.power(map: MixScan, frame: u64) -> [f32; 30] {
+    let total = if frame < map.mid.len() { map.mid[frame] } else { [0.0f32; 30] }
+    if frame < map.side.len() {
+        let side = map.side[frame]
+        for band in 0..SCAN_BANDS { total[band] += side[band] }
+    }
+    total
+}
+
+/// Mean power between two frequencies over `frames`, in dB.
+pub fn MixScan.level_db(map: MixScan, frames: FrameSpan, low_hz: f32, high_hz: f32) -> f32 {
+    let chosen = bands_between(low_hz, high_hz)
+    let total = 0.0f32
+    for frame in frames.start..frames.end { total += sum_of(map.power(frame), chosen) }
+    decibels(total / std.num.max(frames.len(), 1).to_f32())
+}
+
+/// Side against mid power between two frequencies, in dB. Mono is far below zero, and 0 means as much
+/// differs as is shared.
+pub fn MixScan.width_db(map: MixScan, frames: FrameSpan, low_hz: f32, high_hz: f32) -> f32 {
+    let chosen = bands_between(low_hz, high_hz)
+    decibels(sum_of(sum_frames(map.side, frames), chosen)) - decibels(sum_of(sum_frames(map.mid, frames), chosen))
+}
+
+/// The sum of the chosen bands, from the lowest up.
+priv fn sum_of(bands: [f32; 30], chosen: [bool; 30]) -> f32 {
+    let sum = 0.0f32
+    for band in 0..SCAN_BANDS { if chosen[band] { sum += bands[band] } }
+    sum
+}
+
+/// The sum over `span`, which counts for nothing when the frames do not reach that far.
+priv fn sum_frames(frames: [[f32; 30]], span: FrameSpan) -> [f32; 30] {
+    let total = [0.0f32; 30]
+    if span.end > frames.len() { return total }
+    for frame in span.start..span.end {
+        let bands = frames[frame]
+        for band in 0..SCAN_BANDS { total[band] += bands[band] }
+    }
+    total
+}
+
+/// A copy that holds only the bands between two frequencies.
+pub fn MixScan.keep(map: MixScan, low_hz: f32, high_hz: f32) -> MixScan {
+    let chosen = bands_between(low_hz, high_hz)
+    let kept = map.clone()
+    clear_bands(mut kept.mid, chosen)
+    clear_bands(mut kept.side, chosen)
+    kept
+}
+
+/// Empties every band that is not in `kept`.
+priv fn clear_bands(mut frames: [[f32; 30]], kept: [bool; 30]) {
+    for i in 0..frames.len() { for band in 0..SCAN_BANDS { if !kept[band] { frames[i][band] = 0.0 } } }
+}
+
+/// Adds the power of `other`, frame by frame.
+pub fn MixScan.add(mut map: MixScan, other: MixScan) {
+    if map.is_empty() {
+        map = other.clone()
+        return
+    }
+    add_frames(mut map.mid, other.mid)
+    add_frames(mut map.side, other.side)
+}
+
+priv fn add_frames(mut frames: [[f32; 30]], more: [[f32; 30]]) {
+    for i in 0..std.num.min(frames.len(), more.len()) {
+        for band in 0..SCAN_BANDS { frames[i][band] += more[i][band] }
+    }
+}
+
+/// The weighted power of a part in one frame.
+struct WeightedFrame {
+    bands: [f32; 30]
+    sum: f32
+}
+
+priv fn weigh(map: MixScan, frame: u64, weights: [f32; 30]) -> WeightedFrame {
+    let bands = map.power(frame)
+    let sum = 0.0f32
+    for band in 0..SCAN_BANDS {
+        bands[band] *= weights[band]
+        sum += bands[band]
+    }
+    WeightedFrame { bands, sum }
+}
+
+/// How `part` is heard over `rest` in `frames` above `low_hz`. Energy that is up to `margin_db` under
+/// the rest still counts as heard. `None` when the part is silent there.
+pub fn presence(part: MixScan, rest: MixScan, frames: FrameSpan, low_hz: f32, margin_db: f32) -> Option<Presence> {
+    let weights = [0.0f32; 30]
+    for band in 0..SCAN_BANDS {
+        let hz = band_centre_hz(band)
+        if hz >= low_hz { weights[band] = ear_weight(hz) }
+    }
+    let loudest = 0.0f32
+    for frame in frames.start..frames.end {
+        loudest = analysis.features.larger(loudest, weigh(part, frame, weights).sum)
+    }
+    if loudest <= POWER_FLOOR { return .None }
+    let gate = loudest * analysis.features.pow32(10.0, -SOUNDING_DROP_DB / 10.0)
+    let margin = analysis.features.pow32(10.0, -margin_db / 10.0)
+    let (heard, energy, others, playing) = (0.0f32, 0.0f32, 0.0f32, 0u64)
+    for frame in frames.start..frames.end {
+        let own = weigh(part, frame, weights)
+        if !(own.sum >= gate) { continue }
+        let around = weigh(rest, frame, weights)
+        playing += 1
+        energy += own.sum
+        others += around.sum
+        let clear = 0.0f32
+        for band in 0..SCAN_BANDS {
+            if own.bands[band] >= around.bands[band] * margin { clear += own.bands[band] }
+        }
+        heard += clear
+    }
+    .Some(Presence {
+        heard: (heard / energy.max(POWER_FLOOR)).clamp(0.0, 1.0),
+        over_rest_db: decibels(energy) - decibels(others),
+        playing: playing.to_f32() / std.num.max(frames.len(), 1).to_f32(),
+    })
+}

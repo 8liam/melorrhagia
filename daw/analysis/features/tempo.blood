@@ -1,0 +1,115 @@
+/// Tempo from the autocorrelation of the onset envelope.
+namespace analysis.features
+
+/// Tempo guess from an onset envelope sampled every `hop_secs`.
+///
+/// Method: smooth the envelope with a short triangle so peaks between frames still overlap, remove
+/// its mean, autocorrelate only over the lags of `MIN_BPM..=MAX_BPM` and their double, then score
+/// every candidate on a 0.05 BPM grid as `acf(period) + 0.5 * acf(2 * period)` with linear
+/// interpolation between lags. The winner is refined by a parabolic fit of the peak near four
+/// periods, divided by four. A log-normal prior centred on 120 BPM (one octave wide) breaks the tie
+/// between a tempo and its half or double, so 70 BPM material may read as 140 and 190 BPM as 95.
+/// Confidence is `acf(period) / acf(0)`, clamped to 0..1. Swing, tempo changes and beatless audio
+/// give low confidence; below `TEMPO_MIN_CONFIDENCE` this returns `None`.
+pub fn estimate_tempo(envelope: [f32], hop_secs: f32) -> Option<TempoEstimate> {
+    if hop_secs <= 0.0 || envelope.len() < 2 { return .None }
+    let smoothed = smooth(envelope)
+    let mean = sum32(smoothed) / smoothed.len().to_f32()
+    let centred = [value - mean for value in smoothed]
+    let max_lag = (TEMPO_REFINE_PERIODS.to_f32() * lag_for(MIN_BPM, hop_secs)).ceil().to_u64()
+        + TEMPO_REFINE_SEARCH + 1
+    let acf = Autocorrelation.new(centred, max_lag)?
+
+    let steps = ((MAX_BPM - MIN_BPM) / BPM_STEP).round().to_u64()
+    let (coarse, best) = (MIN_BPM, std.f32.MIN)
+    for step in 0..=steps {
+        let bpm = MIN_BPM + step.to_f32() * BPM_STEP
+        let lag = lag_for(bpm, hop_secs)
+        let score = (acf.at(lag) + BPM_SECOND_PERIOD_WEIGHT * acf.at(2.0 * lag)) * prior(bpm)
+        if score > best {
+            coarse = bpm
+            best = score
+        }
+    }
+    let lag = acf.refine(lag_for(coarse, hop_secs))
+    let bpm = (SECS_PER_MINUTE / (lag * hop_secs)).clamp(MIN_BPM, MAX_BPM)
+    let confidence = acf.at(lag).clamp(0.0, 1.0)
+    if confidence >= TEMPO_MIN_CONFIDENCE { .Some(TempoEstimate { bpm, confidence }) } else { .None }
+}
+
+/// Envelope frames per beat at `bpm`.
+priv fn lag_for(bpm: f32, hop_secs: f32) -> f32 { SECS_PER_MINUTE / (bpm * hop_secs) }
+
+/// Triangle-weighted moving average, so interpolated lags see a smooth peak.
+priv fn smooth(envelope: [f32]) -> Vec<f32> {
+    let smoothed: Vec<f32> = Vec.with_capacity(envelope.len())
+    for centre in 0..envelope.len() {
+        let sum = 0.0f32
+        let end = std.num.min(centre + TEMPO_SMOOTH_RADIUS + 1, envelope.len())
+        for index in centre.saturating_sub(TEMPO_SMOOTH_RADIUS)..end {
+            let off = if index > centre { index - centre } else { centre - index }
+            sum += envelope[index] * (TEMPO_SMOOTH_RADIUS + 1 - off).to_f32()
+        }
+        smoothed.push(sum)
+    }
+    smoothed
+}
+
+priv fn prior(bpm: f32) -> f32 {
+    let octaves = log2_32(bpm / BPM_PRIOR_CENTER) / BPM_PRIOR_OCTAVES
+    exp32(-0.5 * octaves * octaves)
+}
+
+/// Autocorrelation normalized by lag zero, for the lags from 0 on.
+struct Autocorrelation { values: Vec<f32> }
+
+priv fn Autocorrelation.new(signal: [f32], max_lag: u64) -> Option<Autocorrelation> {
+    let energy = square_sum(signal)
+    if energy <= EPSILON { return .None }
+    let values: Vec<f32> = []
+    for lag in 0..=std.num.min(max_lag, signal.len() - 1) {
+        let delayed = signal[lag..]
+        values.push(product_sum(signal[..delayed.len()], delayed) / energy)
+    }
+    .Some(Autocorrelation { values })
+}
+
+priv fn product_sum(a: [f32], b: [f32]) -> f32 requires b.len() == a.len() {
+    let sum = 0.0f32
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+/// Sub-lag position of the peak near `lag`, using the highest multiple of it that fits. Returns
+/// `lag` unchanged when no peak is found.
+priv fn Autocorrelation.refine(acf: Autocorrelation, lag: f32) -> f32 {
+    let values = acf.values.view_of()
+    let periods = TEMPO_REFINE_PERIODS
+    while periods > 0 {
+        let expected = (lag * periods.to_f32()).round().to_u64()
+        let low = std.num.max(expected.saturating_sub(TEMPO_REFINE_SEARCH), 1)
+        let high = expected + TEMPO_REFINE_SEARCH
+        if high + 1 < values.len() {
+            let peak = low
+            // The last one of equals, as Rust's `max_by` picks.
+            for i in low..=high { if values[i] >= values[peak] { peak = i } }
+            let (left, centre, right) = (values[peak - 1], values[peak], values[peak + 1])
+            let curvature = left - 2.0 * centre + right
+            let offset = if curvature < 0.0 {
+                (0.5 * (left - right) / curvature).clamp(-0.5, 0.5)
+            } else { 0.0 }
+            return (peak.to_f32() + offset) / periods.to_f32()
+        }
+        periods -= 1
+    }
+    lag
+}
+
+/// Linearly interpolated value at a fractional lag; zero past the end.
+priv fn Autocorrelation.at(acf: Autocorrelation, lag: f32) -> f32 {
+    let below = lag.floor().to_u64()
+    let fraction = lag - lag.floor()
+    let low = if below < acf.values.len() { acf.values[below] } else { 0.0 }
+    let high = if below + 1 < acf.values.len() { acf.values[below + 1] } else { 0.0 }
+    low * (1.0 - fraction) + high * fraction
+}

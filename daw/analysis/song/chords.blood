@@ -1,0 +1,196 @@
+/// Pitch classes per beat and chords per half bar.
+namespace analysis.song
+
+/// Beats in a half bar of 4/4, the finest chord resolution.
+const HALF_BAR_BEATS: u64 = 2
+
+/// A chord: root pitch class and index into `CHORD_TEMPLATES`.
+@derive(Copy, Eq)
+struct ChordLabel {
+    root: u8
+    template: u64
+}
+
+/// The chord chosen for one half bar.
+@derive(Copy)
+struct HalfBarChord {
+    label: ChordLabel
+    /// Template match, 0 to 1.
+    score: f32
+}
+
+/// A label with its pitch classes as a unit vector and its prior.
+@derive(Copy)
+struct ChordShape {
+    label: ChordLabel
+    classes: [f32; 12]
+    prior: f32
+}
+
+/// Chroma summed over each beat, skipping the start where the long window still hears the previous
+/// beat.
+fn beat_chroma(frames: [[f32; 12]], hop_secs: f32, beats: [f64], period: f64) -> Vec<[f32; 12]> {
+    let sums: Vec<[f32; 12]> = Vec.with_capacity(beats.len())
+    for index in 0..beats.len() {
+        let (start, end) = (beats[index], beat_end(beats, index, period))
+        let range = frame_range(frames.len(), hop_secs, start + CHORD_SKIP_BEATS * (end - start), end)
+        if range.start == range.end && !frames.is_empty() {
+            let nearest = std.num.min((start / hop_secs.to_f64()).round().max(0.0).to_u64(), frames.len() - 1)
+            range = FrameRange { start: nearest, end: nearest + 1 }
+        }
+        sums.push(added(frames[range.start..range.end]))
+    }
+    sums
+}
+
+/// Sum of several beats' chroma; zeros for silence.
+fn total_chroma(beats: [[f32; 12]]) -> [f32; 12] {
+    let total = added(beats)
+    if analysis.features.sum32(total) <= analysis.features.EPSILON { return [0.0; 12] }
+    total
+}
+
+priv fn added(rows: [[f32; 12]]) -> [f32; 12] {
+    let sum = [0.0f32; 12]
+    for row in rows {
+        for class in 0..12u64 { sum[class] += row[class] }
+    }
+    sum
+}
+
+/// Chords per half bar by template matching and Viterbi smoothing.
+///
+/// Each tonal half bar scores every root and template of `CHORD_TEMPLATES` as cosine similarity times
+/// the template's prior (triads first), plus `BASS_ROOT_BONUS` when the bass plays the root. A Viterbi
+/// pass charges `CHORD_CHANGE_PENALTY` per change, so one stray half bar does not split a held chord.
+/// Half bars that are quiet or flat (drums only) get `None`.
+fn detect_chords(chroma: [[f32; 12]], bass: [Option<u8>]) -> Vec<Option<HalfBarChord>>
+    requires bass.len() == chroma.len() {
+    let shapes = chord_shapes()
+    let loudest = 0.0f32
+    for row in chroma { loudest = loudest.max(analysis.features.sum32(row)) }
+    let out: Vec<Option<HalfBarChord>> = Vec.with_capacity(chroma.len())
+    // The scores of the tonal half bars since the last one that was not.
+    let scores: Vec<Vec<f32>> = []
+    for index in 0..chroma.len() {
+        let row = chroma[index]
+        let tonal = analysis.features.sum32(row) > CHORD_MIN_ENERGY_SHARE * loudest
+            && analysis.features.chroma_peakiness(row) >= CHORD_MIN_PEAKINESS
+        if tonal {
+            scores.push(shape_scores(shapes, normalized(row), bass[index]))
+            continue
+        }
+        settle(shapes, scores, mut out)
+        scores.clear()
+        out.push(.None)
+    }
+    settle(shapes, scores, mut out)
+    out
+}
+
+/// Adds the chords of a stretch of tonal half bars to `out`.
+priv fn settle(shapes: [ChordShape], scores: Vec<Vec<f32>>, mut out: Vec<Option<HalfBarChord>>) {
+    if scores.is_empty() { return }
+    let path = viterbi(scores)
+    for step in 0..path.len() {
+        let state = path[step]
+        out.push(.Some(HalfBarChord { label: shapes[state].label, score: unit(scores[step][state]) }))
+    }
+}
+
+priv fn shape_scores(shapes: [ChordShape], classes: [f32; 12], bass: Option<u8>) -> Vec<f32> {
+    let scores: Vec<f32> = Vec.with_capacity(shapes.len())
+    for shape in shapes {
+        let similarity = 0.0f32
+        for class in 0..12u64 { similarity += classes[class] * shape.classes[class] }
+        let bonus = if bass == .Some(shape.label.root) { BASS_ROOT_BONUS } else { 0.0 }
+        scores.push(similarity * shape.prior + bonus)
+    }
+    scores
+}
+
+/// Every root and template.
+priv fn chord_shapes() -> Vec<ChordShape> {
+    let all: Vec<ChordShape> = []
+    for root in 0..12u8 {
+        for index in 0..CHORD_TEMPLATES.len() {
+            let template = CHORD_TEMPLATES[index]
+            let classes = [0.0f32; 12]
+            for note in 0..template.notes { classes[((root + template.intervals[note]) % 12).to_u64()] = 1.0 }
+            let label = ChordLabel { root, template: index }
+            all.push(ChordShape { label, classes: normalized(classes), prior: template.prior })
+        }
+    }
+    all
+}
+
+/// The best state of every row, when a change of state costs `CHORD_CHANGE_PENALTY`.
+priv fn viterbi(rows: Vec<Vec<f32>>) -> Vec<u64> requires !rows.is_empty() {
+    let score = rows[0].clone()
+    let back: Vec<Vec<u64>> = Vec.with_capacity(rows.len())
+    for index in 1..rows.len() {
+        let best = first_largest(score)
+        let changed = score[best] - CHORD_CHANGE_PENALTY
+        let from: Vec<u64> = Vec.with_capacity(score.len())
+        for state in 0..score.len() {
+            let stays = score[state] >= changed
+            from.push(if stays { state } else { best })
+            score[state] = (if stays { score[state] } else { changed }) + rows[index][state]
+        }
+        back.push(from)
+    }
+    let state = first_largest(score)
+    let path = [state].to_vec()
+    for step in 0..back.len() {
+        state = back[back.len() - 1 - step][state]
+        path.push(state)
+    }
+    path.reverse()
+    path
+}
+
+priv fn first_largest(values: [f32]) -> u64 {
+    let best = 0u64
+    for i in 0..values.len() {
+        if values[i] > values[best] { best = i }
+    }
+    best
+}
+
+/// Chord quality of a label.
+fn ChordLabel.quality(label: ChordLabel) -> ChordQuality { CHORD_TEMPLATES[label.template].quality }
+
+/// Merges equal neighbouring half bars into spans (numerals unset).
+fn chord_spans(halves: [Option<HalfBarChord>]) -> Vec<ChordSpan> {
+    let spans: Vec<ChordSpan> = []
+    let scores: Vec<f32> = []
+    let previous: Option<ChordLabel> = .None
+    for index in 0..halves.len() {
+        let .Some(chord) = halves[index] else {
+            previous = .None
+            continue
+        }
+        if previous != .Some(chord.label) {
+            close_span(mut spans, scores)
+            scores.clear()
+            spans.push(ChordSpan {
+                start_beat: (index * HALF_BAR_BEATS).to_u32(),
+                beats: 0,
+                root: chord.label.root,
+                quality: chord.label.quality(),
+                numeral: .None,
+                confidence: 0.0,
+            })
+            previous = .Some(chord.label)
+        }
+        spans[spans.len() - 1].beats += HALF_BAR_BEATS.to_u32()
+        scores.push(chord.score)
+    }
+    close_span(mut spans, scores)
+    spans
+}
+
+/// Gives the last span the mean of its `scores`.
+priv fn close_span(mut spans: Vec<ChordSpan>, scores: [f32]) {
+    if !spans.is_empty() { spans[spans.len() - 1].confidence = unit(mean(scores)) }
+}
