@@ -142,6 +142,8 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 
 An editor window counts on its own, because it is a window of its own.
 
+A message that holds typed text is not `Copy`, and `cmds.scope` refuses it. `pass_on` in [desk.blood](../daw/app/desk.blood) hands the commands of such a panel on instead. [daw/editors/README.md](../daw/editors/README.md) tells what an editor has beside the functions above.
+
 ### 3. One way to change the project
 
 `s.apply(edit)` is the only door, and `s.change(edit)` is the same for a panel that has nobody to tell about a refusal: it logs it and returns false. It changes the project, writes the inverse into the history, raises counts, lets go of a selection that is gone, asks for samples nobody has decoded, and marks the song stale. The rig compiles the song once at the end of the turn, for any number of edits, and sends it.
@@ -237,10 +239,10 @@ if touch.press(e) { s.ask(.PlayStop) }
 A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
 
 - **Keys.** The app puts the table into `v.key`. The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
-- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas.
+- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. `App.menu_view` draws the one open menu, which `touch.menu` keeps, and gives the pick to the panel that the hundred of its canvas names. `editors.Editor.menu` is an example with submenus.
 - **Dialogs.** The app draws a dialog last, over everything, and it is the only one that hears input. [unsaved.blood](../daw/app/unsaved.blood) is the example. A panel asks through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
-- **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app is to keep `carried: Option<state.Dragged>`, the payload, and the panel under the pointer gets it with the `Up`. The task that ports the browser adds the field.
+- **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app keeps `carried`, the payload and where the pointer is, and draws its name there. The panel under the pointer gets it with the `Up`: `Editor.drop(payload, at, s)`. A panel that starts a drag answers `carries()`. The playlist does that for its patterns, the browser is to do the same.
 - **Tooltips.** Each panel answers `tip(id, s)` for its canvases. The app draws the one tip.
 - **A second window** is another `Host` with its own app struct, for a plugin editor or the settings. All hosts share one `Studio` in the loop, see [Several windows](#several-windows).
 
@@ -261,6 +263,10 @@ for request in server.waiting() {
 ```
 
 It stands at the top of `turn` in `loop.blood`, before the first `a.settle()`, and nothing has to ask for a frame: the counts do. A command from outside is an undo step, raises the same counts and reaches the engine in the same turn. Nothing has a second path, so a feature that works by hand works over MCP once it has its line here.
+
+`control.apply.plan(mut model, command, files)` turns every command that edits the project into one labelled `core.Edit` and the answer to send. Give the edit to `s.apply`. `apply_batch` and `apply_recorded` change a project directly, for programs without a window.
+
+`files` is a `control.apply.Files`: the packs folder, and what is known of the files that commands name. Fill it off the main thread before the command runs, because a command that finds nothing there reads the file itself: `probe_audio_clips` for the length of audio clips, `pending_resynthesis` for the sounds that a Filament still has to analyze, which can take seconds.
 
 ### 8. A trap in the audio callback
 

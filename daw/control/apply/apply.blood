@@ -1,0 +1,117 @@
+/// Entry points: plan, apply, apply a batch, apply and record.
+namespace control.apply
+
+/// Validates `command` against `model` and turns it into one labelled `Edit.Batch` without applying
+/// it. Only the id counter changes.
+///
+/// The app applies the edit through its own store so the change is recorded and announced like any
+/// other edit.
+pub fn plan(mut model: core.Project, command: control.Command, files: Files) -> Planned
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let made = built(mut model, command, files)?
+    Planned {
+        edit: .Batch { label: core.EditLabel { raw: label_of(command) }, edits: made.edits.clone() },
+        response: made.response.clone(),
+    }
+}
+
+/// Plans and applies one command. On error the project is unchanged. Pass `Files` with what was read
+/// ahead to keep file work off the caller's thread.
+pub fn apply(mut model: core.Project, command: control.Command, files: Files) -> Applied
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let ids = model.id_counter()
+    let applied: Result<Applied, control.ControlError> = try planned_and_applied(mut model, command, files)
+    match move applied {
+        .Ok(done) => done,
+        .Err(error) => {
+            model.restore_id_counter(ids)
+            fail control.explain(model, error)
+        }
+    }
+}
+
+priv fn planned_and_applied(mut model: core.Project, command: control.Command, files: Files) -> Applied
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let planned = plan(mut model, command, files)?
+    let undo = apply_edit(mut model, planned.edit)?
+    Applied { response: planned.response, undo }
+}
+
+/// Applies commands in order as one undo step. Later commands see the changes of earlier ones. If any
+/// fails, the earlier ones are rolled back and the project is unchanged.
+pub fn apply_batch(mut model: core.Project, label: Option<str>, commands: [control.Command], files: Files) -> Applied
+    needs { std.Log, std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    if commands.len() > control.MAX_BATCH_COMMANDS {
+        fail .Invalid(.BatchTooLong(commands.len(), control.MAX_BATCH_COMMANDS))
+    }
+    let ids = model.id_counter()
+    let inverses: Vec<core.Edit> = []
+    let responses: Vec<control.Response> = []
+    for command in commands {
+        let applied = apply(mut model, command, files) catch {
+            error => {
+                roll_back(mut model, inverses)
+                model.restore_id_counter(ids)
+                fail error.clone()
+            }
+        }
+        if applied.undo is .Some(undo) { inverses.push(undo.inverse.clone()) }
+        responses.push(applied.response)
+    }
+    let response: control.Response = .Batch { responses }
+    if inverses.is_empty() { return Applied { response, undo: .None } }
+    inverses.reverse()
+    let name = core.EditLabel { raw: if label is .Some(given) { given.clone() } else { control.BATCH_LABEL.clone() } }
+    let inverse: core.Edit = .Batch { label: name.clone(), edits: inverses }
+    Applied { response, undo: .Some(UndoStep { label: name, inverse }) }
+}
+
+/// Applies one command and records it in `history` as one undo step.
+pub fn apply_recorded(
+    mut model: core.Project,
+    mut history: project.history.History,
+    command: control.Command,
+    files: Files,
+) -> control.Response needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let applied = apply(mut model, command, files)?
+    if applied.undo is .Some(undo) { history.record(undo.label.clone(), undo.inverse.clone()) }
+    applied.response
+}
+
+/// Applies one edit, unless it is an empty batch.
+pub fn apply_edit(mut model: core.Project, move edit: core.Edit) -> Option<UndoStep> fails { control.ControlError } {
+    if edit is .Batch { edits, .. } && edits.is_empty() { return .None }
+    let label = edit.label()
+    let inverse = core.apply(mut model, move edit) catch { error => fail .Edit(error.clone()) }
+    .Some(UndoStep { label, inverse })
+}
+
+/// Applies ready edits as one step labelled `label` and answers with `response`. On error the project
+/// is unchanged apart from its id counter.
+pub fn apply_edits(mut model: core.Project, label: str, move edits: Vec<core.Edit>, move response: control.Response)
+    -> Applied fails { control.ControlError } {
+    let undo = apply_edit(mut model, .Batch { label: core.EditLabel { raw: label.clone() }, edits })?
+    Applied { response, undo }
+}
+
+/// One undo step for two applied one after the other, named after the later.
+pub fn merge_undo(earlier: Option<UndoStep>, later: Option<UndoStep>) -> Option<UndoStep> {
+    let .Some(first) = earlier else { return later.clone() }
+    let .Some(second) = later else { return earlier.clone() }
+    let label = second.label.clone()
+    let edits: Vec<core.Edit> = [second.inverse.clone(), first.inverse.clone()]
+    .Some(UndoStep { label: label.clone(), inverse: .Batch { label, edits } })
+}
+
+/// Undoes the part of a batch that was applied.
+priv fn roll_back(mut model: core.Project, inverses: [core.Edit]) needs { std.Log } {
+    for i in 0..inverses.len() {
+        // The inverse of an edit that just succeeded applies to the same state.
+        let _ = core.apply(mut model, inverses[inverses.len() - 1 - i].clone()) catch {
+            error => {
+                std.Log.error("could not roll back part of a failed batch: $error")
+                return
+            }
+        }
+    }
+}

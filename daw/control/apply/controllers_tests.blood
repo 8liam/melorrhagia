@@ -1,0 +1,148 @@
+namespace control.apply
+
+priv fn point(time: u64, value: f32) -> control.PointSpec { control.PointSpec { time: tick(time), value } }
+
+test "automation with clip" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let channel = model.channels[0].id
+        let track = model.playlist.tracks[0].id
+        let volume: control.AutomationTargetSpec = .ChannelVolume { channel }
+        let too_few = refusal(mut model, .CreateAutomation { target: volume, points: [point(0, 0.5)] })
+        assert too_few is .Invalid(.TooFewPoints(_))
+        let place = control.ClipPlacement { track, start: tick(0) }
+        let created = run(mut model, .CreateAutomation {
+            name: .Some("Fade"),
+            target: volume,
+            points: [point(768, 0.0), point(0, 1.0)],
+            place: .Some(place),
+        })?
+        let .AutomationCreated { automation, clip: .Some(clip) } = created else { assert false; return }
+        let .Some(placed) = model.clip(clip) else { assert false; return }
+        assert placed.length == tick(768)
+        let .Some(made) = model.automation(automation) else { assert false; return }
+        assert made.points[0].time == tick(0)
+
+        let pattern = model.patterns[0].id
+        let pan: control.AutomationTargetSpec = .ChannelPan { channel }
+        let points: Vec<control.PointSpec> = [point(0, 0.0), point(96, 1.0)]
+        let both = refusal(mut model, .CreateAutomation {
+            target: pan,
+            points: points.clone(),
+            place: .Some(place),
+            pattern: .Some(pattern),
+        })
+        assert both is .Invalid(.PatternEnvelopeClip)
+        let owned = run(mut model, .CreateAutomation { target: pan, points, pattern: .Some(pattern) })?
+        let .AutomationCreated { automation: envelope, clip: .None } = owned else { assert false; return }
+        let .Some(kept) = model.automation(envelope) else { assert false; return }
+        assert kept.pattern == .Some(pattern)
+    }
+}
+
+test "peak controllers are created linked set and deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let volume: control.AutomationTargetSpec = .MixerVolume { track: strip(3) }
+        let made = run(mut model, .CreatePeakController { source: strip(1), targets: [volume, volume] })?
+        let .PeakControllerCreated { controller } = made else { assert false; return }
+        assert model.controllers[0].name == "Peak Controller 1"
+        assert model.controllers[0].targets.len() == 1
+        // Linking again changes nothing.
+        for _ in 0..2 { let _ = run(mut model, .LinkPeakController { controller, target: .Tempo })? }
+        assert model.controllers[0].targets.len() == 2
+        let _ = run(mut model, .SetPeakController { controller, setting: .Volume(-0.5) })?
+        let .Some(peak) = model.controllers[0].as_peak() else { assert false; return }
+        assert peak.volume == -0.5
+        let far = refusal(mut model, .SetPeakController { controller, setting: .Base(2.0) })
+        assert far is .Invalid(.PeakSetting { .. })
+        let gone: control.AutomationTargetSpec = .ChannelVolume { channel: core.ChannelId { raw: 999 } }
+        let _ = refusal(mut model, .LinkPeakController { controller, target: gone })
+        let _ = run(mut model, .UnlinkPeakController { controller, target: volume })?
+        assert [link.target for link in model.controllers[0].targets] == [core.AutomationTarget.Tempo]
+        let _ = run(mut model, .DeletePeakController { controller })?
+        assert model.controllers.is_empty()
+        assert refusal(mut model, .DeletePeakController { controller }) is .NotFound { .. }
+    }
+}
+
+priv fn create_internal(mut model: core.Project, kind: control.ControllerKindSpec) -> core.ControllerId
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError, std.NotFound } {
+    let made = run(mut model, .CreateInternalController { kind: kind.clone() })?
+    let .ControllerCreated { controller } = made else { fail std.NotFound {} }
+    controller
+}
+
+priv fn change(mut model: core.Project, controller: core.ControllerId, setting: control.ControllerSetting)
+    needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let _ = run(mut model, .SetInternalController { controller, setting: setting.clone() })?
+}
+
+priv fn change_refused(mut model: core.Project, controller: core.ControllerId, setting: control.ControllerSetting)
+    -> control.ControlError needs { std.sys.Clock, std.sys.Fs } {
+    refusal(mut model, .SetInternalController { controller, setting: setting.clone() })
+}
+
+test "an x-y controller is linked over a range and per output" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let xy = create_internal(mut model, .Xy)?
+        assert model.controllers[0].name == "X-Y Controller 1"
+        change(mut model, xy, .X(0.2))?
+        // Y links to master volume over half the knob range.
+        let master: control.AutomationTargetSpec = .MixerVolume { track: strip(0) }
+        let _ = run(mut model, .LinkInternalController {
+            controller: xy,
+            target: master,
+            output: 1,
+            min: .Some(0.25),
+            max: .Some(0.75),
+        })?
+        let link = model.controllers[0].targets[0]
+        assert link.output == 1 && link.min == 0.25 && link.max == 0.75
+        // Linking again changes the range in place.
+        let _ = run(mut model, .LinkInternalController {
+            controller: xy,
+            target: master,
+            max: .Some(0.5),
+            curve: .Some(0.5),
+        })?
+        let targets = model.controllers[0].targets.clone()
+        assert targets.len() == 1
+        assert targets[0].output == 0 && targets[0].max == 0.5 && targets[0].curve == 0.5
+        let no_output = refusal(mut model, .LinkInternalController { controller: xy, target: .Tempo, output: 2 })
+        assert no_output is .Invalid(.ControllerOutput { output: 2, outputs: 2 })
+        let wrong = change_refused(mut model, xy, .Expression("a"))
+        assert wrong is .Invalid(.ControllerSetting { setting: "expression", kind: "xy" })
+    }
+}
+
+test "internal controllers of every kind are created set and deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let channel = model.channels[0].id
+        let formula = create_internal(mut model, .Formula { expression: .Some("a * b") })?
+        change(mut model, formula, .B(0.5))?
+        assert change_refused(mut model, formula, .Expression("a +")) is .Invalid(.Formula(_))
+        let saw = control.LfoSpec { shape: .Saw, sync_beats: .Some(1.0), amount: 0.5 }
+        let _ = change_refused(mut model, formula, .Lfo(saw))
+
+        let envelope = create_internal(mut model, .Envelope { channel })?
+        change(mut model, envelope, .Points([point(96, 0.0), point(0, 1.0)]))?
+        let .Envelope(settings) = model.controllers[1].kind else { assert false; return }
+        // Points are sorted, and the old sustain index past the end is dropped.
+        assert settings.points[0].value == 1.0 && settings.sustain == .None
+        let _ = change_refused(mut model, envelope, .Sustain(.Some(5)))
+        let triangle = control.LfoSpec { shape: .Triangle, speed_hz: .Some(4.0), amount: 0.25 }
+        change(mut model, envelope, .Lfo(triangle))?
+        let .Some(lfo) = model.controllers[1].kind.lfo() else { assert false; return }
+        assert lfo.amount == 0.25 && lfo.speed_hz == 4.0
+
+        let keyboard = create_internal(mut model, .Keyboard { channel })?
+        change(mut model, keyboard, .KeyLow(48))?
+        assert change_refused(mut model, keyboard, .KeyHigh(40)) is .Invalid(.KeyRange { low: 48, high: 40 })
+        assert [kind_name(found.kind.tag()) for found in model.controllers] == ["formula", "envelope", "keyboard"]
+        let _ = run(mut model, .DeleteInternalController { controller: formula })?
+        assert model.controllers.len() == 2
+    }
+}
