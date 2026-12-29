@@ -1,0 +1,208 @@
+/// CoreMIDI: a C read procedure on CoreMIDI's own high-priority thread.
+///
+/// CoreMIDI tells a client about new ports through the run loop of the thread that opened it, so
+/// open the input on the thread that runs AppKit's loop.
+namespace midi_io
+
+extern service CoreMidi {
+    fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn string_bytes(string: u64, @ptr mut out: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    fn release(object: u64) = "CFRelease"
+    fn create_client(name: u64, notify: std.ffi.CFn<fn(std.ffi.Ptr<Notification>, u64)>, context: u64, mut out: u32) -> i32 = "MIDIClientCreate"
+    fn dispose_client(client: u32) -> i32 = "MIDIClientDispose"
+    fn create_port(client: u32, name: u64, read: std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64)>, context: u64, mut out: u32) -> i32 = "MIDIInputPortCreate"
+    fn connect(port: u32, source: u32, context: u64) -> i32 = "MIDIPortConnectSource"
+    fn disconnect(port: u32, source: u32) -> i32 = "MIDIPortDisconnectSource"
+    fn source_count() -> u64 = "MIDIGetNumberOfSources"
+    fn source(index: u64) -> u32 = "MIDIGetSource"
+    fn get_string(object: u32, property: u64, mut out: u64) -> i32 = "MIDIObjectGetStringProperty"
+    fn get_integer(object: u32, property: u64, mut out: i32) -> i32 = "MIDIObjectGetIntegerProperty"
+}
+
+/// Called from CoreMIDI's thread.
+extern service MidiThread {
+    fn nanos(host_time: u64) -> u64 = "AudioConvertHostTimeToNanos"
+}
+
+extern service MidiCallbacks {
+    @c_symbol("midi_io_mac_read")
+    fn read() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64)>
+    @c_symbol("midi_io_mac_notify")
+    fn notify() -> std.ffi.CFn<fn(std.ffi.Ptr<Notification>, u64)>
+}
+
+/// `MIDINotification`. More data may follow it; this driver asks for the port list instead.
+@repr(C)
+@derive(Copy)
+pub struct Notification { message: i32, size: u32 }
+
+/// The MIDI thread's state. A parser per connected port, by source number.
+priv linear struct Reader {
+    priv parsers: Vec<MidiParser>
+    priv events: std.sync.Shared<realtime.Spsc>
+    priv status: std.sync.Shared<InputStatus>
+}
+
+priv const MAX_PORTS: u64 = 256
+priv const UTF8: u32 = 0x0800_0100
+priv const NAME_BYTES: u64 = 512
+priv const PACKET_HEAD: u64 = 10
+/// `kMIDIMsgSetupChanged`: sent once after every group of changes.
+priv const SETUP_CHANGED: i32 = 1
+
+priv const CLIENT_NAME: std.ffi.CStr = std.ffi.cstr_static("Melorrhagia")
+/// The values of `kMIDIPropertyDisplayName` and `kMIDIPropertyUniqueID`.
+priv const DISPLAY_NAME: std.ffi.CStr = std.ffi.cstr_static("displayName")
+priv const UNIQUE_ID: std.ffi.CStr = std.ffi.cstr_static("uniqueID")
+
+priv fn check(call: str, status: i32) fails { MidiError } {
+    if status != 0 { fail MidiError.System { call: call.clone(), status: status.to_i64() } }
+}
+
+/// Reads a `MIDIPacketList`. Apple packs it to 4 bytes, so times are read as two words. Messages
+/// with the same time come joined in one packet, and the parser takes them apart.
+priv fn Reader.read(mut r: Reader, list: std.ffi.Ptr<u8>, source: u64) needs { MidiThread, std.Unsafe } {
+    if source >= r.parsers.len() { return }
+    let count = std.ffi.Ptr.from_raw<u32>(list.raw()).read()
+    let at = list.byte_add(4)
+    for _ in 0..count {
+        let words = std.ffi.Ptr.from_raw<u32>(at.raw())
+        let host_time = words.read().to_u64() | (words.read_at(1).to_u64() << 32)
+        let time_ns = if host_time == 0 { 0 } else { MidiThread.nanos(host_time) }
+        let length = std.ffi.Ptr.from_raw<u16>(at.byte_add(8).raw()).read().to_u64()
+        for i in 0..length {
+            if r.parsers[source].push(at.read_at(PACKET_HEAD + i)) is .Some(m) {
+                let words = MidiEvent { bytes: m.bytes, length: m.length, kind: m.kind, source, time_ns }.to_words()
+                let fits = r.events.with { q => q.push(words) }
+                if !fits { r.status.with { s => let _ = s.dropped.fetch_add(1, .Relaxed) } }
+            }
+        }
+        // Packets start on 4-byte boundaries on arm64.
+        at = at.byte_add((PACKET_HEAD + length + 3) & ~3)
+    }
+}
+
+priv const READER_KEY: std.hot.BoxKey<Reader> = std.hot.box_key<Reader>()
+
+/// `MIDIReadProc`. `context` is the handle of the `Reader` box.
+@c_fn("midi_io_mac_read")
+pub fn mac_read(list: std.ffi.Ptr<u8>, context: u64, source: u64) {
+    match std.hot.try_box_lease<Reader>(context, READER_KEY) {
+        .Claimed(pair) => {
+            let (lease, reader) = move pair
+            provide { std.Unsafe } { provide { MidiThread } { reader.read(list, source) } }
+            std.hot.box_restore(move lease, move reader)
+        }
+        .Busy | .Invalid => {}
+    }
+}
+
+/// `MIDINotifyProc`. `context` is the handle of a box with a `Shared<InputStatus>`.
+@c_fn("midi_io_mac_notify")
+pub fn mac_notify(notice: std.ffi.Ptr<Notification>, context: u64) {
+    let message = provide { std.Unsafe } { notice.read().message }
+    if message != SETUP_CHANGED { return }
+    let _ = std.hot.try_with_box<std.sync.Shared<InputStatus>, ()>(context) { status =>
+        status.with { s => s.ports_changed.store(true, .Release) }
+    }
+}
+
+priv fn drop_reader(move reader: Reader) {
+    let Reader { events, status, .. } = move reader
+    events.release()
+    status.release()
+}
+
+priv fn free_contexts(contexts: [u64; 2]) {
+    match std.hot.try_box_into_inner<Reader>(contexts[0]) { .Some(r) => drop_reader(move r), .None => {} }
+    match std.hot.try_box_into_inner<std.sync.Shared<InputStatus>>(contexts[1]) { .Some(s) => s.release(), .None => {} }
+}
+
+priv fn port_name(source: u32) -> str needs { CoreMidi } {
+    let property = CoreMidi.string(0, DISPLAY_NAME, UTF8)
+    defer CoreMidi.release(property)
+    let string: u64 = 0
+    if CoreMidi.get_string(source, property, mut string) != 0 || string == 0 { return "" }
+    defer CoreMidi.release(string)
+    let bytes: Vec<u8> = Vec.filled(NAME_BYTES, 0)
+    if CoreMidi.string_bytes(string, mut bytes, NAME_BYTES.to_i64(), UTF8) == 0 { return "" }
+    bytes.truncate(std.bytes.find_byte(bytes, 0, bytes.len(), 0))
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn port_id(source: u32) -> str needs { CoreMidi } {
+    let property = CoreMidi.string(0, UNIQUE_ID, UTF8)
+    defer CoreMidi.release(property)
+    let id: i32 = 0
+    if CoreMidi.get_integer(source, property, mut id) != 0 { return "" }
+    "$id"
+}
+
+priv fn mac_ports() -> Vec<MidiPort> needs { CoreMidi } {
+    let found: Vec<MidiPort> = []
+    for i in 0..CoreMidi.source_count() {
+        let source = CoreMidi.source(i)
+        if source != 0 { found.push(MidiPort { id: port_id(source), name: port_name(source) }) }
+    }
+    found
+}
+
+priv fn mac_open(capacity: u64) -> MidiInput needs { CoreMidi, MidiCallbacks } fails { MidiError } {
+    let events = std.sync.Shared.new(realtime.Spsc.new(capacity))
+    let status = std.sync.Shared.new(InputStatus { dropped: Atomic.new(0), ports_changed: Atomic.new(false) })
+    let reader = match std.hot.try_box_new_shared(Reader { parsers: Vec.filled(MAX_PORTS, MidiParser {}), events: events.share(), status: status.share() }) {
+        .Ok(handle) => handle
+        .Err(back) => { drop_reader(move back); 0 }
+    }
+    let notify = match std.hot.try_box_new_shared(status.share()) { .Ok(handle) => handle, .Err(back) => { back.release(); 0 } }
+    let name = CoreMidi.string(0, CLIENT_NAME, UTF8)
+    defer CoreMidi.release(name)
+    let client: u32 = 0
+    let port: u32 = 0
+    let opened = try {
+        check("MIDIClientCreate", CoreMidi.create_client(name, MidiCallbacks.notify(), notify, mut client))?
+        check("MIDIInputPortCreate", CoreMidi.create_port(client, name, MidiCallbacks.read(), reader, mut port))?
+    }
+    if opened is .Err(e) {
+        if client != 0 { let _ = CoreMidi.dispose_client(client) }
+        free_contexts([reader, notify])
+        events.release()
+        status.release()
+        fail e
+    }
+    MidiInput { client: client.to_u64(), port: port.to_u64(), contexts: [reader, notify], connected: [], events, status }
+}
+
+priv fn mac_connect(mut input: MidiInput, id: str) -> u64 needs { CoreMidi } fails { MidiError } {
+    let tag = input.connected.len()
+    if tag >= MAX_PORTS { fail MidiError.NoPort }
+    for i in 0..CoreMidi.source_count() {
+        let source = CoreMidi.source(i)
+        if source != 0 && port_id(source) == id {
+            check("MIDIPortConnectSource", CoreMidi.connect(input.port.to_u32(), source, tag))?
+            input.connected.push(source.to_u64())
+            return tag
+        }
+    }
+    fail MidiError.NoPort
+}
+
+priv fn mac_close(move input: MidiInput) needs { CoreMidi } {
+    let MidiInput { client, contexts, events, status, .. } = move input
+    // Disposing the client also disposes its port and ends its callbacks.
+    let _ = CoreMidi.dispose_client(client.to_u32())
+    free_contexts(contexts)
+    events.release()
+    status.release()
+}
+
+/// macOS MIDI.
+pub layer CoreMidiHost: MidiHost needs { CoreMidi, MidiCallbacks } {
+    fn ports() -> Vec<MidiPort> { mac_ports() }
+    fn open(capacity: u64) -> MidiInput fails { MidiError } { mac_open(capacity)? }
+    fn connect(mut input: MidiInput, id: str) -> u64 fails { MidiError } { mac_connect(mut input, id)? }
+    fn disconnect(mut input: MidiInput, source: u64) {
+        if source < input.connected.len() { let _ = CoreMidi.disconnect(input.port.to_u32(), input.connected[source].to_u32()) }
+    }
+    fn close(move input: MidiInput) { mac_close(move input) }
+}

@@ -1,0 +1,133 @@
+/// The code that runs on CoreAudio's threads.
+namespace audio_io
+
+/// What the audio thread owns. It lives in a shared `std.hot` box: CoreAudio carries the box's
+/// handle, and a handle that is stale or in use is refused instead of followed.
+priv linear struct MacStream {
+    priv unit: u64
+    priv callback: u64
+    priv state: u64
+    priv rate: f64
+    priv channels: u32
+    priv failed: bool
+    priv started: bool
+    priv next_sample: f64
+    priv status: std.sync.Shared<StreamStatus>
+}
+
+priv const STREAM_KEY: std.hot.BoxKey<MacStream> = std.hot.box_key<MacStream>()
+priv const CALLBACK_OK: u32 = 1
+
+priv fn box_stream(move stream: MacStream) -> u64 {
+    match std.hot.try_box_new_shared(move stream) {
+        .Ok(handle) => handle
+        // The table of 65,535 boxes is full. Handle 0 is never valid, so the stream is silent.
+        .Err(back) => { drop_mac_stream(move back); 0 }
+    }
+}
+
+priv fn drop_mac_stream(move stream: MacStream) {
+    let MacStream { status, .. } = move stream
+    status.release()
+}
+
+priv fn free_stream(handle: u64) {
+    match std.hot.try_box_into_inner<MacStream>(handle) { .Some(s) => drop_mac_stream(move s), .None => {} }
+}
+
+priv fn silence(list: BufferList) needs { std.Unsafe } {
+    let out = std.ffi.MutPtr.from_raw<f32>(list.data)
+    for i in 0..(list.bytes / 4).to_u64() { out.write_at(i, 0.0) }
+}
+
+/// Calls the app with `samples` at `data`. After a failure the app is never called again.
+priv fn MacStream.run(mut s: MacStream, data: u64, samples: u64, time: TimeStamp, frames: u32) needs { AudioThread, AppCallback, std.Unsafe } {
+    if s.failed { return }
+    let info = BlockInfo {
+        rate: s.rate, sample_time: time.sample_time, channels: s.channels
+        time_ns: if (time.flags & TIME_HAS_HOST) != 0 { AudioThread.nanos(time.host_time) } else { 0 }
+        gap: if s.started && time.sample_time != s.next_sample { 1 } else { 0 }
+    }
+    s.started = true
+    s.next_sample = time.sample_time + frames.to_f64()
+    s.failed = AppCallback.call(s.callback, s.state, data, std.ffi.CSize.from_u64(samples), info) != CALLBACK_OK
+    let failed = s.failed
+    s.status.with { x =>
+        if failed { let _ = x.flags.fetch_or(CALLBACK_FAILED, .Release) }
+        let _ = x.callbacks.fetch_add(1, .Relaxed)
+    }
+}
+
+/// `AURenderCallback`. The host's buffer is zeroed first, so whatever fails later is silent.
+@c_fn("audio_io_mac_render")
+pub fn mac_render(context: u64, _flags: Option<std.ffi.MutPtr<u32>>, time: TimeStamp, _bus: u32, frames: u32, buffers: Option<std.ffi.MutPtr<BufferList>>) -> i32 {
+    let .Some(list) = buffers else { return 0 }
+    provide { std.Unsafe } {
+        let buffer = list.read()
+        silence(buffer)
+        match std.hot.try_box_lease<MacStream>(context, STREAM_KEY) {
+            .Claimed(pair) => {
+                let (lease, stream) = move pair
+                provide { AudioThread, AppCallback } { stream.run(buffer.data, (buffer.bytes / 4).to_u64(), time, frames) }
+                if stream.failed { silence(buffer) }
+                std.hot.box_restore(move lease, move stream)
+            }
+            .Busy | .Invalid => {}
+        }
+    }
+    0
+}
+
+/// The input callback. CoreAudio says that samples are ready; `AudioUnitRender` with a null
+/// address lends the unit's own memory, so nothing is allocated or copied here.
+@c_fn("audio_io_mac_input")
+pub fn mac_input(context: u64, flags: Option<std.ffi.MutPtr<u32>>, time: TimeStamp, bus: u32, frames: u32, _list: Option<std.ffi.MutPtr<BufferList>>) -> i32 {
+    provide { std.Unsafe } {
+        match std.hot.try_box_lease<MacStream>(context, STREAM_KEY) {
+            .Claimed(pair) => {
+                let (lease, stream) = move pair
+                provide { AudioThread, AppCallback } {
+                    let list = BufferList { count: 1, channels: stream.channels, bytes: frames * stream.channels * 4, data: 0 }
+                    let status = AudioThread.pull(AudioUnit { raw: stream.unit }, flags, time, bus, frames, mut list)
+                    if status == 0 && list.data != 0 { stream.run(list.data, (list.bytes / 4).to_u64(), time, frames) }
+                }
+                std.hot.box_restore(move lease, move stream)
+            }
+            .Busy | .Invalid => {}
+        }
+    }
+    0
+}
+
+priv fn flag_of(selector: u32) -> u64 {
+    match selector {
+        0x6C69_766E => DEVICE_LOST
+        0x6E73_7274 | 0x6673_697A => FORMAT_CHANGED
+        0x644F_7574 | 0x6449_6E20 => DEFAULT_CHANGED
+        0x6465_7623 => DEVICES_CHANGED
+        _ => 0
+    }
+}
+
+/// `AudioObjectPropertyListenerProc`, on one of CoreAudio's own threads. `context` is the handle
+/// of a box with a `Shared<StreamStatus>`. CoreAudio may still call after the listener was
+/// removed; the handle is stale by then and the call does nothing.
+@c_fn("audio_io_mac_changed")
+pub fn mac_changed(_object: u32, count: u32, addresses: std.ffi.Ptr<PropertyAddress>, context: u64) -> i32 {
+    let flags: u64 = 0
+    let overloads: u64 = 0
+    provide { std.Unsafe } {
+        for i in 0..count.to_u64() {
+            let selector = addresses.read_at(i).selector
+            flags = flags | flag_of(selector)
+            if selector == HAL_OVERLOAD { overloads += 1 }
+        }
+    }
+    let _ = std.hot.try_with_box<std.sync.Shared<StreamStatus>, ()>(context) { status =>
+        status.with { x =>
+            let _ = x.flags.fetch_or(flags, .Release)
+            let _ = x.overloads.fetch_add(overloads, .Relaxed)
+        }
+    }
+    0
+}
