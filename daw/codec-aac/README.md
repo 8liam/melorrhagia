@@ -24,7 +24,7 @@ These are the limits of symphonia 0.6.1, which the app uses today.
 
 - **Encoder delay.** AAC encoders put about 2112 sample frames in front of the audio. symphonia keeps them, and so does this package. If the file has an edit list, `Reader.edit` says which part to play.
 - **HE-AAC.** A stream that announces spectral band replication in its settings is refused. If the replication is only in fill elements, the plain half of the band plays at the lower sample rate.
-- **Damage.** A damaged packet adds nothing. The rest plays, and `complete` is false.
+- **Damage.** A damaged packet adds nothing. The rest plays, and `fault` says why.
 - **Limits.** Packets may not overlap, so the memory a file asks for is bounded by its size, and `max_frames` bounds the output.
 
 Two places follow the standard where symphonia does not. symphonia scales pulse data without the band's factor, and applies it after the stereo tools. None of the files in the comparison shows a difference, so none of them seems to use pulses.
