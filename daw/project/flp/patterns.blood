@@ -1,0 +1,227 @@
+/// FL patterns: notes, steps and the envelopes of their control points.
+namespace project.flp
+
+/// The notes of one channel in the pattern being built.
+struct Lane {
+    /// The channel's place in the project.
+    channel: u64
+    notes: Vec<core.Note> = []
+    /// Which steps have a note at the root key, once steps are added.
+    steps: Vec<bool> = []
+}
+
+/// The lanes of one pattern, found by channel.
+struct Lanes {
+    lanes: Vec<Lane> = []
+    /// The lane of each channel in the project.
+    places: Vec<Option<u64>>
+}
+
+priv fn Lanes.place(mut lanes: Lanes, channel: u64) -> u64 {
+    if lanes.places[channel] is .Some(place) { return place }
+    let place = lanes.lanes.len()
+    lanes.places[channel] = .Some(place)
+    lanes.lanes.push(Lane { channel })
+    place
+}
+
+/// Notes that could not be taken as they are, over all patterns.
+@derive(Copy)
+struct NoteTally { detuned: u64 = 0, orphans: u64 = 0 }
+
+fn Converter.add_patterns(mut c: Converter, fl: FlProject) {
+    let tally = NoteTally {}
+    for source in fl.patterns {
+        let id = c.project.allocate_pattern_id()
+        let pattern = core.Pattern.numbered(id, source.number.to_u64())
+        if source.name is .Some(name) { pattern.name = name.clone() }
+        if source.color is .Some(value) { pattern.color = color_of(value) }
+        let lanes = Lanes { places: Vec.filled(c.project.channels.len(), .None) }
+        c.add_pattern_notes(fl, source, mut lanes, mut tally)
+        c.add_steps(source, mut lanes)
+        lanes.lanes.sort_by_key { lane => lane.channel }
+        for lane in move lanes.lanes {
+            let channel = c.project.channels[lane.channel].id
+            let notes = lane.notes
+            notes.sort_by { a, b => a.start.cmp(b.start).then(a.id.cmp(b.id)) }
+            pattern.lanes.push(core.PatternLane { channel, notes })
+        }
+        c.patterns.insert(source.number, id)
+        if !source.controls.is_empty() { c.add_controls(fl, id, pattern.name, source.controls) }
+        c.project.patterns.push(pattern)
+    }
+    if tally.detuned > 0 {
+        c.warnings.push(
+            "${tally.detuned} notes with fine pitch are on channels whose plugin is not built in; the fine pitch is kept, but those plugins play the note's key.",
+        )
+    }
+    if tally.orphans > 0 {
+        c.warnings.push("${tally.orphans} notes were dropped: their channel was not imported.")
+    }
+}
+
+priv fn Converter.add_pattern_notes(
+    mut c: Converter,
+    fl: FlProject,
+    source: FlPattern,
+    mut lanes: Lanes,
+    mut tally: NoteTally,
+) {
+    for note in source.notes {
+        let channel = c.channels.lookup(note.channel) ?? {
+            tally.orphans += 1
+            continue
+        }
+        if note.fine_pitch != NOTE_FINE_PITCH_CENTRE && !follows_fine_pitch(c.project.channels[channel]) {
+            tally.detuned += 1
+        }
+        if note.key > core.MIDI_KEY_MAX.to_u16() {
+            c.warnings.push("Notes above MIDI key 127 were moved to key 127.")
+        }
+        let id = c.project.allocate_note_id()
+        lanes.lanes[lanes.place(channel)].notes.push(note_of(note, id, fl.ppq))
+    }
+}
+
+/// Whether a channel plays a note's fine pitch: samplers and built-in
+/// instruments do, and layers pass it on to their children.
+priv fn follows_fine_pitch(channel: core.Channel) -> bool {
+    match channel.kind {
+        .Sampler { .. } | .Layer { .. } => true,
+        .Instrument { processor } => processor.processor.text.starts_with(plugin.BUILTIN_PREFIX),
+        .AudioClip { .. } => false,
+    }
+}
+
+priv fn note_of(note: FlNote, id: core.NoteId, ppq: u16) -> core.Note {
+    core.Note {
+        id,
+        start: ticks_of(note.position, ppq),
+        length: std.num.max(ticks_of(note.length, ppq), core.Tick { raw: 1 }),
+        key: std.num.min(note.key, core.MIDI_KEY_MAX.to_u16()).to_u8(),
+        velocity: (note.velocity.to_f32() / NOTE_LEVEL_FULL).clamp(0.0, 1.0),
+        pan: ((note.pan.to_f32() - NOTE_PAN_CENTRE) / NOTE_PAN_CENTRE).clamp(-1.0, 1.0),
+        muted: false,
+        expr: core.NoteExpression {
+            release: (note.release.to_f32() / NOTE_LEVEL_FULL).clamp(0.0, 1.0),
+            mod_x: centred_unit(note.mod_x),
+            mod_y: centred_unit(note.mod_y),
+            glide: if note.flags & NOTE_FLAG_SLIDE != 0 { .Slide } else { .Off },
+            color: core.NoteColor.new(note.color),
+            fine_pitch: (note.fine_pitch.to_f32() - NOTE_FINE_PITCH_CENTRE.to_f32()).clamp(
+                -core.NOTE_FINE_PITCH_MAX,
+                core.NOTE_FINE_PITCH_MAX,
+            ),
+            group: if note.group != 0 { .Some(note.group.to_u32()) } else { .None },
+        },
+    }
+}
+
+/// 0 to 255 with 128 in the middle, as 0.0 to 1.0 with 0.5 in the middle.
+priv fn centred_unit(raw: u8) -> f32 {
+    if raw <= NOTE_MOD_CENTRE { return 0.5 * raw.to_f32() / NOTE_MOD_CENTRE.to_f32() }
+    0.5 + 0.5 * (raw - NOTE_MOD_CENTRE).to_f32() / (NOTE_MOD_MAX - NOTE_MOD_CENTRE).to_f32()
+}
+
+/// Step-sequencer steps become one-step notes at the channel's root key.
+/// One that a note already plays is left out.
+priv fn Converter.add_steps(mut c: Converter, source: FlPattern, mut lanes: Lanes) {
+    let step = (core.PPQ / core.STEPS_PER_BEAT).to_u64()
+    for dot in source.steps {
+        let channel = c.channels.lookup(dot.channel) ?? continue
+        let key = c.root_keys[channel]
+        let place = lanes.place(channel)
+        if lanes.lanes[place].steps.is_empty() {
+            lanes.lanes[place].steps = steps_taken(lanes.lanes[place].notes, key, step)
+        }
+        let number = dot.number.to_u64()
+        if lanes.lanes[place].steps[number] { continue }
+        lanes.lanes[place].steps[number] = true
+        lanes.lanes[place].notes.push(core.Note {
+            id: c.project.allocate_note_id(),
+            start: core.Tick { raw: number * step },
+            length: core.Tick { raw: step },
+            key,
+            velocity: STEP_VELOCITY / NOTE_LEVEL_FULL,
+            pan: 0.0,
+            muted: false,
+        })
+    }
+}
+
+/// Which steps `notes` play already, at `key`.
+priv fn steps_taken(notes: [core.Note], key: u8, step: u64) -> Vec<bool> {
+    let taken = Vec.filled(STEP_MASK.to_u64() + 1, false)
+    for note in notes {
+        let number = note.start.raw / step
+        if note.key == key && note.start.raw % step == 0 && number < taken.len() { taken[number] = true }
+    }
+    taken
+}
+
+/// A pattern's control points become envelopes the pattern owns, one per
+/// channel setting, each value held until the next. They play wherever
+/// the pattern plays.
+priv fn Converter.add_controls(
+    mut c: Converter,
+    fl: FlProject,
+    owner: core.PatternId,
+    pattern: str,
+    controls: [FlControl],
+) {
+    let kept: Vec<FlControl> = []
+    for control in controls {
+        if control_param(control.param).is_some() && c.channels.contains(control.channel) { kept.push(control) }
+    }
+    if kept.len() < controls.len() {
+        c.warnings.push(
+            "${controls.len() - kept.len()} pattern control points were dropped: Melorrhagia automates only channel volume, pan and pitch of imported channels.",
+        )
+    }
+    kept.sort_by_key { control => (control.channel, control.param, control.position) }
+    let from = 0u64
+    while from < kept.len() {
+        let to = from + 1
+        while to < kept.len() && kept[to].channel == kept[from].channel && kept[to].param == kept[from].param { to += 1 }
+        c.add_control_envelope(fl, owner, pattern, kept[from..to])
+        from = to
+    }
+}
+
+/// The envelope of `points`, which all set one setting of one channel.
+priv fn Converter.add_control_envelope(
+    mut c: Converter,
+    fl: FlProject,
+    owner: core.PatternId,
+    pattern: str,
+    points: [FlControl],
+) {
+    let place = c.channels.lookup(points[0].channel) ?? return
+    let param = control_param(points[0].param) ?? return
+    let channel = c.project.channels[place].id
+    let target = core.AutomationTarget.Channel { channel, param }
+    let scale = project.compile.automation_scale(target, .None) ?? return
+    let setting = match param {
+        .Volume => "volume",
+        .Pan => "pan",
+        .Pitch => "pitch",
+    }
+    let name = "${shortened(pattern)} ${shortened(c.project.channels[place].name)} $setting"
+    let built: Vec<core.AutomationPoint> = Vec.with_capacity(points.len())
+    for point in points {
+        built.push(core.AutomationPoint {
+            time: ticks_of(point.position, fl.ppq),
+            value: scale.to_normalized(channel_plain(param, point.value.to_f64())).to_f32().clamp(0.0, 1.0),
+            shape: .Hold,
+            tension: 0.0,
+        })
+    }
+    c.project.automation.push(core.Automation {
+        id: c.project.allocate_automation_id(),
+        name,
+        color: core.DEFAULT_AUTOMATION_COLOR,
+        target,
+        points: built,
+        pattern: .Some(owner),
+    })
+}

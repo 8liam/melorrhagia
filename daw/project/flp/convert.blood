@@ -1,0 +1,167 @@
+/// Building a Melorrhagia project from what was read.
+namespace project.flp
+
+/// An effect that was made for an FL slot.
+struct MadeEffect {
+    /// FL's slot number.
+    slot: u64
+    id: core.EffectSlotId
+    /// The FL plugin it was made for, by its shown name.
+    plugin: str
+    /// Where it is: the mixer track, and the place in its effects.
+    track: u64
+    at: u64
+}
+
+/// A built-in's parameters.
+struct KnownParams { processor: str, params: Vec<plugin.ParamDescriptor> }
+
+/// The project being built, and by FL's numbers what was made so far.
+struct Converter {
+    project: core.Project
+    /// The project file's folder.
+    folder: str
+    /// FL installs on this computer, for factory samples and SoundFonts.
+    fl_roots: Vec<str>
+    warnings: Warnings = Warnings {}
+    /// Factory samples that were not found, for bundled stand-ins.
+    factory: Vec<FactorySample> = []
+    missing: Vec<core.SampleId> = []
+    /// The place of each FL channel in the project's channels.
+    channels: Map<u16, u64> = Map.new()
+    /// Root key of each channel in the project.
+    root_keys: Vec<u8> = []
+    /// FL channels that playlist items place as audio.
+    audio_channels: Set<u16>
+    /// The `path_key` of each sample in the project.
+    sample_keys: Vec<str> = []
+    patterns: Map<u16, core.PatternId> = Map.new()
+    /// The effects of each FL insert.
+    effects: Map<u16, Vec<MadeEffect>> = Map.new()
+    /// Built-ins, for their display names in warnings.
+    infos: Vec<plugin.ProcessorInfo>
+    /// Parameters of each built-in used so far.
+    params: Vec<KnownParams> = []
+    /// Melorrhagia mixer track of each FL insert; `.None` when it has no room.
+    inserts: Vec<Option<u16>> = []
+    /// Automation clip channels by FL channel number.
+    automation_clips: Map<u16, core.AutomationId> = Map.new()
+    /// Sample rate of each audio clip channel's sample, when it was read.
+    sample_rates: Map<u64, u32> = Map.new()
+}
+
+/// A converted project, and the factory samples that were not found.
+struct Converted { imported: FlpImport, factory: Vec<FactorySample> }
+
+/// Converts `fl` into a new untitled project. Sample paths are looked up
+/// relative to `folder`, the project file's folder, and factory paths in the
+/// FL installs at `fl_roots`.
+fn convert(fl: FlProject, folder: str, stem: str, fl_roots: [str]) -> Converted needs { std.sys.Fs } {
+    let project = core.Project.new_default()
+    project.channels.clear()
+    project.patterns.clear()
+    project.playlist.tracks.clear()
+    let c = Converter {
+        project,
+        folder: folder.clone(),
+        fl_roots: fl_roots.to_vec(),
+        audio_channels: audio_channels(fl),
+        infos: plugin.builtins.infos(),
+    }
+    for warning in fl.warnings { c.warnings.push(warning.clone()) }
+    c.add_song(fl, stem)
+    c.map_inserts(fl)
+    c.add_channels(fl)
+    // Effects come before automation clips, which may drive their
+    // parameters.
+    c.add_mixer(fl)
+    c.add_automation_clips(fl)
+    c.add_patterns(fl)
+    c.add_playlist(fl)
+    Converted {
+        imported: FlpImport { project: c.project, warnings: c.warnings.lines, missing_samples: c.missing },
+        factory: c.factory,
+    }
+}
+
+/// Channels that playlist items place as audio.
+priv fn audio_channels(fl: FlProject) -> Set<u16> {
+    let last = last_track(fl.version)
+    let channels: Set<u16> = Set.new()
+    for item in fl.items {
+        if item.track_rvidx <= last && item.item_index <= item.pattern_base { channels.insert(item.item_index) }
+    }
+    channels
+}
+
+/// The highest reversed track index of a playlist.
+fn last_track(version: FlVersion) -> u16 {
+    if version >= WIDE_PLAYLIST_VERSION { WIDE_PLAYLIST_LAST } else { NARROW_PLAYLIST_LAST }
+}
+
+/// FL colors are 0x00BBGGRR.
+fn color_of(value: u32) -> core.Rgb {
+    let red = value & 0xff
+    let green = (value >> 8) & 0xff
+    let blue = (value >> 16) & 0xff
+    core.Rgb { raw: (red << 16) | (green << 8) | blue }
+}
+
+/// File ticks as project ticks.
+fn ticks_of(value: u32, ppq: u16) -> core.Tick {
+    let from = std.num.max(ppq.to_u64(), 1)
+    core.Tick { raw: (value.to_u64() * core.PPQ.to_u64() + from / 2) / from }
+}
+
+/// FL beats as project ticks.
+fn beats_to_ticks(beats: f64) -> core.Tick {
+    if beats.is_finite() && beats > 0.0 { core.Tick { raw: std.f64.round(beats * core.PPQ.to_f64()).to_u64() } } else {
+        core.Tick.ZERO
+    }
+}
+
+/// The name FL shows for a channel.
+fn channel_name(channel: FlChannel) -> str {
+    if channel.name is .Some(name) { return name.clone() }
+    if channel.old_name is .Some(name) { return name.clone() }
+    if channel.plugin is .Some(name) { return name.clone() }
+    if channel.sample is .Some(path) { return file_stem(path) }
+    "Channel ${channel.iid.to_u32() + 1}"
+}
+
+priv fn Converter.add_song(mut c: Converter, fl: FlProject, stem: str) {
+    if fl.ppq == 0 { c.warnings.push("The file has no PPQ; it was read as 96.") }
+    let tempo: Option<f64> = match (fl.tempo, fl.tempo_coarse) {
+        (.Some(exact), _) => .Some(exact),
+        (.None, .Some(coarse)) => .Some(coarse.to_f64() + (fl.tempo_fine ?? 0).to_f64() / MILLI_PER_UNIT),
+        (.None, .None) => .None,
+    }
+    if tempo is .Some(bpm) {
+        c.project.tempo = core.Bpm { raw: bpm }.clamped()
+        if bpm < core.TEMPO_MIN || bpm > core.TEMPO_MAX {
+            let low = plain(core.TEMPO_MIN)
+            let high = plain(core.TEMPO_MAX)
+            c.warnings.push("Tempo ${plain(bpm)} BPM is outside $low to $high; it was clamped.")
+        }
+    }
+    if fl.numerator is .Some(numerator) && fl.beat is .Some(denominator) {
+        let signature = core.TimeSignature { numerator, denominator }
+        if signature.is_valid() { c.project.time_signature = signature }
+    }
+    c.project.meta = core.ProjectMeta {
+        name: fl.title.clone() ?? stem.clone(),
+        author: fl.artists.clone() ?? "",
+        created_unix_secs: created_seconds(fl.created_days),
+        info: core.ProjectInfo {
+            title: fl.title.clone() ?? "",
+            genre: fl.genre.clone() ?? "",
+            text: fl.comments.clone() ?? "",
+        },
+    }
+}
+
+/// A Delphi date as seconds since 1970, or zero for none.
+priv fn created_seconds(days: Option<f64>) -> u64 {
+    let seconds = ((days ?? 0.0) - DELPHI_UNIX_EPOCH_DAYS) * SECONDS_PER_DAY
+    if seconds.is_finite() && seconds > 0.0 && seconds < std.u64.MAX.to_f64() { seconds.to_u64() } else { 0 }
+}

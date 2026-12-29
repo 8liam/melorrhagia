@@ -1,0 +1,223 @@
+/// FL automation clips as envelopes.
+namespace project.flp
+
+/// How an automation clip's levels become envelope values.
+struct ClipMapping {
+    source: ClipSource
+    scale: core.AutomationScale
+}
+
+@derive(Copy)
+enum ClipSource {
+    /// A channel, mixer or song setting.
+    Setting(FlTarget),
+    /// A built-in's parameter standing in for an FL plugin's, by its place
+    /// in `AUTOMATED_PARAMS`.
+    PluginParam(u64),
+}
+
+/// A setting that Melorrhagia automates.
+struct Resolved { target: core.AutomationTarget, mapping: ClipMapping }
+
+/// What Melorrhagia cannot automate, for the warning.
+struct Refused { what: str }
+
+/// What the links of one automation clip drive.
+struct ClipTargets {
+    first: Option<Resolved> = .None
+    /// Whether another setting that could be automated was left out.
+    has_more: bool = false
+    /// What cannot be automated, the first `MAX_LISTED` of `refused_count`.
+    refused: Vec<str> = []
+    refused_count: u64 = 0
+}
+
+/// Automation clip channels become envelopes driving their first
+/// target Melorrhagia can automate.
+fn Converter.add_automation_clips(mut c: Converter, fl: FlProject) {
+    let links: Map<u16, Vec<u32>> = Map.new()
+    for link in fl.links { links.push_entry(link.clip, link.target) }
+    // A damaged file can use one number for many clips.
+    let resolved: Map<u16, ClipTargets> = Map.new()
+    for channel in fl.channels {
+        if channel.kind != TYPE_AUTOMATION { continue }
+        let name = channel_name(channel)
+        let points = match channel.automation {
+            .Some(points) => points.view_of(),
+            .None => {
+                c.warnings.push("Automation clip \"$name\" was not imported: its points could not be read.")
+                continue
+            }
+        }
+        if !resolved.contains(channel.iid) {
+            let targets = match links.get_view(channel.iid) {
+                .Some(found) => c.resolve_links(fl, found.view_of()),
+                .None => ClipTargets {},
+            }
+            resolved.insert(channel.iid, targets)
+        }
+        let targets = resolved.get_view(channel.iid) ?? continue
+        if targets.has_more {
+            c.warnings.push("Automation clip \"$name\" drives more than one setting; only the first was kept.")
+        }
+        let envelope = c.envelope(channel, name, points, targets) ?? continue
+        c.automation_clips.insert(channel.iid, envelope.id)
+        c.project.automation.push(envelope)
+    }
+}
+
+/// The envelope of one automation clip, `.None` when it drives nothing that can be automated.
+priv fn Converter.envelope(
+    mut c: Converter,
+    channel: FlChannel,
+    name: str,
+    points: [FlAutoPoint],
+    targets: ClipTargets,
+) -> Option<core.Automation> {
+    let first = match targets.first {
+        .Some(first) => first,
+        .None => {
+            let why = if targets.refused.is_empty() { "it drives nothing" } else {
+                "Melorrhagia cannot automate ${targets.refused[0]}"
+            }
+            c.warnings.push("Automation clip \"$name\" was not imported: $why.")
+            return .None
+        }
+    }
+    if targets.refused_count > 0 {
+        let more = targets.refused_count - targets.refused.len()
+        let list = std.text.join(targets.refused, ", ")
+        let what = if more > 0 { "$list and $more more" } else { list }
+        c.warnings.push(
+            "Automation clip \"$name\" also drives $what, which Melorrhagia cannot automate; it keeps its first other target.",
+        )
+    }
+    .Some(core.Automation {
+        id: c.project.allocate_automation_id(),
+        name: name.clone(),
+        color: match channel.color {
+            .Some(value) => color_of(value),
+            .None => core.DEFAULT_AUTOMATION_COLOR,
+        },
+        target: first.target,
+        points: clip_points(points, first.mapping),
+        pattern: .None,
+    })
+}
+
+priv fn Converter.resolve_links(mut c: Converter, fl: FlProject, links: [u32]) -> ClipTargets {
+    let targets = ClipTargets {}
+    for link in links {
+        try {
+            let resolved = c.resolve(fl, target_of(link))?
+            if targets.first.is_some() { targets.has_more = true } else { targets.first = .Some(resolved) }
+        } catch {
+            Refused { what } => {
+                targets.refused_count += 1
+                if targets.refused.len() < MAX_LISTED { targets.refused.push(what) }
+            }
+        }
+    }
+    targets
+}
+
+priv fn not_imported() -> Refused { Refused { what: "settings that were not imported" } }
+
+/// The Melorrhagia target of an FL one and how its values convert.
+priv fn Converter.resolve(mut c: Converter, fl: FlProject, target: FlTarget) -> Resolved fails { Refused } {
+    let found: core.AutomationTarget = match target {
+        .Channel { channel, param } => {
+            let place = c.channels.lookup(channel) ?? fail not_imported()
+            .Channel { channel: c.project.channels[place].id, param }
+        }
+        .Mixer { insert, param } => {
+            let track = c.track(insert) ?? fail not_imported()
+            .MixerTrack { track: core.MixerTrackIndex { raw: track }, param }
+        }
+        .Send { insert, to } => {
+            let track = c.track(insert) ?? fail not_imported()
+            let end = core.MixerTrackIndex { raw: c.track(to) ?? fail not_imported() }
+            // The main route became the output, not a send.
+            let sends = c.project.mixer.tracks[track.to_u64()].sends.view_of()
+            let _ = sends.find_index { send => send.to == end } ?? fail Refused {
+                what: "the level of an insert's main output route",
+            }
+            .SendLevel { track: core.MixerTrackIndex { raw: track }, to: end }
+        }
+        .Slot { insert, slot, param } => match c.effect(insert, slot) {
+            .Some(effect) => .EffectSlot { slot: effect.id, param },
+            .None => fail not_imported(),
+        },
+        .Tempo => .Tempo,
+        .Plugin { owner, index } => return c.resolve_plugin(fl, owner, index)?,
+        .Unsupported(what) => fail Refused { what: what.label() },
+    }
+    let scale = project.compile.automation_scale(found, .None) ?? fail not_imported()
+    Resolved { target: found, mapping: ClipMapping { source: .Setting(target), scale } }
+}
+
+/// What unmapped plugin parameters are called in warnings.
+priv fn plugin_params(name: str) -> Refused {
+    Refused { what: if name == "" { "plugin parameters" } else { "parameters of ${shortened(name)}" } }
+}
+
+/// What an unmapped plugin parameter is called in warnings.
+priv fn plugin_param(name: str, index: u16) -> Refused {
+    Refused { what: if name == "" { "plugin parameter $index" } else { "parameter $index of ${shortened(name)}" } }
+}
+
+/// A plugin parameter target, when its plugin became a built-in whose
+/// parameter is known.
+priv fn Converter.resolve_plugin(mut c: Converter, fl: FlProject, owner: FlPluginOwner, index: u16) -> Resolved
+    fails { Refused } {
+    let (key, name, processor): (core.ProcessorKey, str, plugin.ProcessorId) = match owner {
+        .Channel(number) => c.channel_plugin(fl, number)?,
+        .Slot { insert, slot } => match c.effect(insert, slot) {
+            .Some(effect) => {
+                let made = c.project.mixer.tracks[effect.track].effects[effect.at].processor.processor.clone()
+                (.Effect(effect.id), effect.plugin.clone(), made)
+            }
+            .None => fail plugin_params(""),
+        },
+    }
+    let link = automated(name, index) ?? fail plugin_param(name, index)
+    let known = c.known_params(processor)
+    let descriptors = c.params[known].params.view_of()
+    let at = descriptors.find_index { param => param.name == AUTOMATED_PARAMS[link].param } ?? fail plugin_param(name, index)
+    let target = core.AutomationTarget.Processor { owner: key, param: descriptors[at].id }
+    let scale = project.compile.automation_scale(target, .Some(descriptors[at].clone())) ?? fail plugin_params(name)
+    Resolved { target, mapping: ClipMapping { source: .PluginParam(link), scale } }
+}
+
+/// The instrument of FL channel `number`: its key, FL's plugin name and what stands in for it.
+priv fn Converter.channel_plugin(c: Converter, fl: FlProject, number: u16) -> (core.ProcessorKey, str, plugin.ProcessorId)
+    fails { Refused } {
+    // Of channels with one number the first is imported.
+    let at = fl.channels.find_index { channel => channel.iid == number } ?? fail plugin_params("")
+    let name = fl.channels[at].plugin.clone() ?? ""
+    let place = c.channels.lookup(number) ?? fail plugin_params(name)
+    let channel = c.project.channels[place]
+    match channel.processor() {
+        .Some(config) => (.Channel(channel.id), name, config.processor.clone()),
+        .None => fail plugin_params(name),
+    }
+}
+
+/// An FL automation clip's points as envelope points.
+priv fn clip_points(points: [FlAutoPoint], mapping: ClipMapping) -> Vec<core.AutomationPoint> {
+    let built: Vec<core.AutomationPoint> = Vec.with_capacity(points.len())
+    for point in points {
+        let level = match mapping.source {
+            .Setting(target) => clip_plain(target, point.value),
+            .PluginParam(link) => AUTOMATED_PARAMS[link].plain(point.value),
+        }
+        built.push(core.AutomationPoint {
+            time: beats_to_ticks(point.beats),
+            value: mapping.scale.to_normalized(level ?? continue).to_f32().clamp(0.0, 1.0),
+            shape: shape_of(point.mode),
+            tension: point.tension.clamp(-1.0, 1.0),
+        })
+    }
+    built.sort_by_key { point => point.time }
+    built
+}
