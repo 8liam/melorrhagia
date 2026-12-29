@@ -1,0 +1,241 @@
+/// Expression a note changes while it sounds: bend, pressure and timbre
+/// curves, recorded from an MPE controller or drawn in the piano roll.
+namespace core
+
+/// Every kind of expression a note has a curve for.
+priv const EXPRESSION_KINDS: [plugin.ExpressionKind; 3] = [.Bend, .Pressure, .Timbre]
+
+/// One point of a note curve.
+@derive(Show, Copy, Eq, serde.Json)
+pub struct CurvePoint {
+    /// Ticks after the note start.
+    pub at: Tick
+    /// Semitones for bend, 0.0 to 1.0 for pressure and timbre.
+    pub value: f32
+}
+
+/// The expression curves of one note. Values move in straight lines between
+/// points, and hold before the first and after the last. An empty curve
+/// sends nothing.
+@derive(Show, Default, Eq, serde.Json)
+pub struct NoteCurves {
+    /// Semitones, -`NOTE_BEND_MAX` to `NOTE_BEND_MAX`.
+    @serde.Json(omit: true)
+    pub bend: Vec<CurvePoint> = []
+    /// 0.0 to 1.0; 0.0 is none.
+    @serde.Json(omit: true)
+    pub pressure: Vec<CurvePoint> = []
+    /// MPE slide (CC74), 0.0 to 1.0; 0.5 is neutral.
+    @serde.Json(omit: true)
+    pub timbre: Vec<CurvePoint> = []
+}
+
+/// The value of `points` at `at` ticks, or `.None` for an empty curve.
+pub fn curve_value(points: [CurvePoint], at: f64) -> Option<f32> {
+    if points.is_empty() { return .None }
+    let next = points.partition_point { point => point.at.raw.to_f64() <= at }
+    if next == 0 { return .Some(points[0].value) }
+    let before = points[next - 1]
+    if next == points.len() { return .Some(before.value) }
+    let after = points[next]
+    let span = after.at.raw.saturating_sub(before.at.raw).to_f64()
+    let share = ((at - before.at.raw.to_f64()) / span).to_f32()
+    .Some(before.value + (after.value - before.value) * share)
+}
+
+/// The points of one curve.
+pub fn NoteCurves.points(curves: NoteCurves, kind: plugin.ExpressionKind) -> [CurvePoint] from { curves } {
+    match kind {
+        .Bend => curves.bend,
+        .Pressure => curves.pressure,
+        .Timbre => curves.timbre,
+    }
+}
+
+/// The points of one curve, to change.
+pub fn NoteCurves.set_points(mut curves: NoteCurves, kind: plugin.ExpressionKind, move points: Vec<CurvePoint>) {
+    match kind {
+        .Bend => curves.bend = points,
+        .Pressure => curves.pressure = points,
+        .Timbre => curves.timbre = points,
+    }
+}
+
+/// Whether no curve has a point.
+pub fn NoteCurves.is_empty(curves: NoteCurves) -> bool {
+    curves.bend.is_empty() && curves.pressure.is_empty() && curves.timbre.is_empty()
+}
+
+/// The curves to store in a note: `.None` when every one is empty.
+pub fn NoteCurves.some(move curves: NoteCurves) -> Option<Box<NoteCurves>> {
+    if curves.is_empty() { .None } else { .Some(Box.new(curves)) }
+}
+
+/// Whether every curve is in order, in range and within
+/// `NOTE_CURVE_POINTS_MAX`.
+pub fn NoteCurves.is_valid(curves: NoteCurves) -> bool {
+    for kind in EXPRESSION_KINDS {
+        let points = curves.points(kind)
+        if points.len() > NOTE_CURVE_POINTS_MAX { return false }
+        for i in 1..points.len() { if points[i - 1].at >= points[i].at { return false } }
+        let (low, high) = curve_range(kind)
+        if points.any({ point => !(point.value >= low && point.value <= high) }) { return false }
+    }
+    true
+}
+
+/// Curves with each kind's points replaced by `change`.
+priv fn NoteCurves.map(curves: NoteCurves, change: [CurvePoint] -> Vec<CurvePoint>) -> Option<Box<NoteCurves>> {
+    let changed = NoteCurves {
+        bend: change(curves.bend),
+        pressure: change(curves.pressure),
+        timbre: change(curves.timbre),
+    }
+    NoteCurves.some(move changed)
+}
+
+/// The part from `from` on, `length` ticks long, as a note cut out of
+/// this one plays it.
+pub fn NoteCurves.slice(curves: NoteCurves, from: Tick, length: Tick) -> Option<Box<NoteCurves>> {
+    curves.map({ points => cut(points, from, from.saturating_add(length)) })
+}
+
+/// The points between `from` and `end`, counted from `from`, with the values at both ends.
+priv fn cut(points: [CurvePoint], from: Tick, end: Tick) -> Vec<CurvePoint> {
+    let kept: Vec<CurvePoint> = []
+    if curve_value(points, from.raw.to_f64()) is .Some(first) { kept.push(CurvePoint { at: Tick.ZERO, value: first }) }
+    for point in points {
+        if point.at > from && point.at < end {
+            kept.push(CurvePoint { at: point.at.saturating_sub(from), value: point.value })
+        }
+    }
+    if last_of(points) is .Some(last) && last.at >= end && end > from {
+        if curve_value(points, end.raw.to_f64()) is .Some(value) {
+            kept.push(CurvePoint { at: end.saturating_sub(from), value })
+        }
+    }
+    kept.truncate(NOTE_CURVE_POINTS_MAX)
+    kept
+}
+
+/// The curves starting `by` ticks later.
+pub fn NoteCurves.delayed(curves: NoteCurves, by: Tick) -> Option<Box<NoteCurves>> {
+    curves.map({ points => [CurvePoint { at: point.at.saturating_add(by), value: point.value } for point in points] })
+}
+
+/// The curves played backwards over a note `length` ticks long.
+pub fn NoteCurves.reversed(curves: NoteCurves, length: Tick) -> Option<Box<NoteCurves>> {
+    let whole = curves.slice(Tick.ZERO, length)?
+    whole.view().map({ points =>
+        let turned = [CurvePoint { at: length.saturating_sub(point.at), value: point.value } for point in points]
+        turned.reverse()
+        turned
+    })
+}
+
+/// These curves up to `at`, then `next` from there on, for two notes
+/// merged into one. A side without a curve rests at its neutral value.
+pub fn NoteCurves.joined(curves: NoteCurves, at: Tick, next: NoteCurves) -> Option<Box<NoteCurves>> {
+    let joined = NoteCurves.default()
+    for kind in EXPRESSION_KINDS {
+        joined.set_points(kind, join(kind, curves.points(kind), next.points(kind), at))
+    }
+    NoteCurves.some(move joined)
+}
+
+/// `before` up to `at`, then `after`. An empty side stands for the neutral value.
+priv fn join(kind: plugin.ExpressionKind, before: [CurvePoint], after: [CurvePoint], at: Tick) -> Vec<CurvePoint> {
+    if before.is_empty() && after.is_empty() { return [] }
+    let neutral = [CurvePoint { at: Tick.ZERO, value: kind.neutral() }]
+    let left = if before.is_empty() { neutral[..] } else { before }
+    let right = if after.is_empty() { neutral[..] } else { after }
+    let points = [point for point in left if point.at < at]
+    // Hold up to the join, so the first curve does not ramp early.
+    let edge = at.saturating_sub(Tick { raw: 1 })
+    if !points.is_empty() && points[points.len() - 1].at < edge {
+        if curve_value(left, edge.raw.to_f64()) is .Some(value) { points.push(CurvePoint { at: edge, value }) }
+    }
+    if right[0].at > Tick.ZERO {
+        if curve_value(right, 0.0) is .Some(value) { points.push(CurvePoint { at, value }) }
+    }
+    for point in right { points.push(CurvePoint { at: at.saturating_add(point.at), value: point.value }) }
+    points.truncate(NOTE_CURVE_POINTS_MAX)
+    points
+}
+
+/// The values a curve can hold.
+pub fn curve_range(kind: plugin.ExpressionKind) -> (f32, f32) {
+    match kind {
+        .Bend => (-NOTE_BEND_MAX, NOTE_BEND_MAX),
+        .Pressure | .Timbre => (0.0, 1.0),
+    }
+}
+
+/// Turns recorded controller values, in time order, into a curve with few
+/// points. A controller sends nothing while it rests, so a gap holds its
+/// value instead of ramping across.
+pub fn curve_from_samples(kind: plugin.ExpressionKind, samples: [CurvePoint]) -> Vec<CurvePoint> {
+    let (low, high) = curve_range(kind)
+    let points: Vec<CurvePoint> = Vec.with_capacity(samples.len())
+    for sample in samples {
+        if !sample.value.is_finite() { continue }
+        let value = sample.value.clamp(low, high)
+        let count = points.len()
+        if count > 0 {
+            let last = points[count - 1]
+            if last.at >= sample.at {
+                points[count - 1].value = value
+                continue
+            }
+            if sample.at.raw - last.at.raw > CURVE_HOLD_TICKS {
+                points.push(CurvePoint { at: Tick { raw: sample.at.raw - 1 }, value: last.value })
+            }
+        }
+        points.push(CurvePoint { at: sample.at, value })
+    }
+    let tolerance = match kind {
+        .Bend => CURVE_TOLERANCE_BEND,
+        .Pressure | .Timbre => CURVE_TOLERANCE_UNIT,
+    }
+    let thinned = thin(points, tolerance)
+    // A tolerance as wide as the range leaves two points, so this ends.
+    while thinned.len() > NOTE_CURVE_POINTS_MAX {
+        tolerance *= 2.0
+        thinned = thin(points, tolerance)
+    }
+    if thinned.all({ point => point.value == kind.neutral() }) { return [] }
+    let first = thinned[0].value
+    if thinned.all({ point => point.value == first }) { thinned.truncate(1) }
+    thinned
+}
+
+/// Drops points a straight line passes within `tolerance` of
+/// (Ramer-Douglas-Peucker, measured in value only).
+priv fn thin(points: [CurvePoint], tolerance: f32) -> Vec<CurvePoint> {
+    if points.len() < 3 { return points.to_vec() }
+    let keep = Vec.filled(points.len(), false)
+    keep[0] = true
+    keep[points.len() - 1] = true
+    let spans: Vec<(u64, u64)> = [(0u64, points.len() - 1)]
+    while !spans.is_empty() {
+        let (from, to) = spans[spans.len() - 1]
+        spans.truncate(spans.len() - 1)
+        let ends = [points[from], points[to]]
+        let worst = 0u64
+        let worst_error: f32 = -1.0
+        for index in from + 1..to {
+            let line = curve_value(ends, points[index].at.raw.to_f64()) ?? 0.0
+            let error = (points[index].value - line).abs()
+            if error >= worst_error {
+                worst = index
+                worst_error = error
+            }
+        }
+        if worst_error > tolerance {
+            keep[worst] = true
+            spans.push((from, worst))
+            spans.push((worst, to))
+        }
+    }
+    [points[i] for i in 0..points.len() if keep[i]]
+}
