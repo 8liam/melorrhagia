@@ -31,7 +31,7 @@ The Rust app has about 20 gpui entities that watch each other. Here there is one
 One turn of the loop in `app/main.blood`:
 
 1. The window hands over events. Each becomes a message, `on` runs, and panels change the `Studio`. What they want from the world is written down in it as an `Order`.
-2. `rig.serve` takes the orders, sends the song if an edit made it stale, collects what workers finished, and copies the state of the engine into the `Studio`.
+2. `rig.serve(mut s, lanes, now)` takes the orders, sends the song if an edit made it stale, collects what workers finished, and copies the state of the engine into the `Studio`. It returns how long the window may sleep.
 3. The app takes the `News`, such as "another project is open", and hands them to the panels.
 4. The window draws if a message came or a live value moved, and sleeps if not.
 
@@ -90,7 +90,7 @@ pub enum Msg { Toolbar(toolbar.Msg), Levels(levels.Msg) }          // one varian
 pub struct Panels { toolbar: toolbar.Toolbar, levels: levels.Levels }  // one field
 
 // in `view`
-v.scope({ move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v, s, touch) }
+v.scope("toolbar", { move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v, s, touch) }
 // in `on`
 .Toolbar(m) => cmds.scope({ move m => Msg.Toolbar(m) }) { mut c => p.toolbar.on(m, mut s, mut touch, mut c) }
 // in `paint`
@@ -147,11 +147,19 @@ p.waiting = .Some((s.load_sample(path), track, tick))
 .Finished { ticket, failure: .Some(why) } => ..
 ```
 
-There are two lanes. Files go through one worker in the order they were asked for: save, open, settings. An older save can therefore never overwrite a newer one. Decoding, peaks, stretching, scans, analysis and export go to a pool of the other cores.
+There are two lanes. Projects go through one worker in the order they were asked for, both saved and opened. An older save can therefore never overwrite a newer one. Decoding, peaks, stretching, scans and analysis go to a pool on the other cores. The settings and the list of folders are a few kilobytes and are written at once.
 
 Stale answers are the state's business and not the caller's: a file opened after an edit is dropped with `Superseded`, a sample of a project that is gone is thrown away, and a slow preview does not play over a later one.
 
-A panel with work of its own, such as the pitch editor, makes a `state.rig.Crew<Job, Done>`: a queue of jobs, a queue of results, and one plain function that turns the first into the second. In a test nothing runs beside: `crew.pump()` does the waiting jobs at once.
+A panel with work of its own, such as the pitch editor, makes a `state.rig.Crew<Job, Done>`: a queue of jobs and a queue of results. The worker is a loop in the package of the panel, because a `fork` cannot call a function it was handed:
+
+```blood
+pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) {
+    while state.rig.next(jobs) is .Some(job) { let _ = done.send(track(job)) }
+}
+```
+
+`app/main.blood` starts it with one `fork` next to the others. The panel calls `crew.give(job)` and later `crew.collect()`. In a test nothing runs beside: `lanes.pump()` does the waiting jobs of the rig at once, and `crew.waiting()` hands out those of a crew.
 
 ### 5. Values 60 times a second
 
@@ -160,13 +168,13 @@ The engine publishes a small state after each block. `rig.serve` copies the newe
 `advance` of the app returns true while one of the three moved. Then only the canvases marked `live` are painted again:
 
 ```blood
-v.painted_live("playhead", size, id(PLAYHEAD))
-v.painted_live("meter", size, id(METER, at))
+v.painted("playhead", size, id(PLAYHEAD), live: true)
+v.painted("meter", size, id(METER, at), live: true)
 ```
 
 So a grid with 2,000 clips is one canvas with a `rev`, and the playhead over it is another one that is live. When everything is silent the counts stand still, `advance` returns false, and the loop looks at the engine only 20 times a second without drawing.
 
-Text that follows a live value, such as the position in the toolbar, is painted on a live canvas too. A panel that must rebuild its boxes when playback starts puts `revs.transport` into the news it wants, or asks for `cmds` like any other change.
+Text that follows a live value, such as the position in the toolbar, is painted on a live canvas too. A panel that looks different while the song plays, such as the lit Play button, puts `s.revs.transport` into the `rev` of that canvas. The app runs the view again when that count moved, which is a few times in a song and not 60 times a second.
 
 ### 6. Keys, menus, dialogs, drags, tooltips and windows
 
@@ -213,17 +221,17 @@ A command from outside is an undo step, raises the same counts and reaches the e
 A trap ends a Blood program, and there is no unwinding to catch it with. In a dynamic library it does not: the call into the library returns with a status, and the process goes on. So the app ships as a dynamic library with a small program that opens it ([daw/audio-io](../daw/audio-io/README.md)).
 
 1. The callback of the device calls the engine through such a door. When it gives a bad status, the device gets silence from then on.
-2. `rig.serve` finds that the stream says `RendererFailed`. It drops the engine and keeps the project, the `Studio` and the decoded audio, which the callback never owned.
-3. It starts a new engine, unless the last three were lost within a minute, and sends the song again.
-4. `s.resume_at(point)` puts the playhead back and plays on when it played. The hint bar says that the sound was restarted.
-5. When engines keep dying the app runs silently and offers "Restart audio".
+2. `rig.serve` finds that the stream says `RendererFailed` and puts `News.Device` into the news.
+3. The app calls `rig.recover`. It drops the engine and keeps the project, the `Studio` and the decoded audio, which the callback never owned. It opens another stream and sends the song again, unless three were opened within the last 30 seconds.
+4. The playhead goes back to where it was. After a trap playback stays paused, because the same bar would likely trap again. After a device that was unplugged it plays on.
+5. The hint bar says what happened. When engines keep dying the app runs silently and offers "Restart audio".
 
 ```blood
-.RendererFailed => {
-    let point = s.detached()
-    rig.restart(mut s, now)   // the engine is new, the project is not
-    s.resume_at(point)
-}
+.Device(event) => s.set_hint(match rig.recover(mut s, event, now) {
+    .Restarted => RESTARTED,
+    .NoDevice => NO_DEVICE,
+    .GaveUp => GAVE_UP,
+})
 ```
 
 A trap on the UI thread ends the app. The autosave and the crash report are for that.

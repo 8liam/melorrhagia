@@ -69,6 +69,7 @@ daw/project/compile   a project as the song that the engine plays
 daw/project/history   undo and redo
 daw/project/processors  keeps processors and sounds of the engine in step with a project
 daw/state             everything the interface reads, and every way to change it
+daw/state/rig         the engine, device, files and workers behind `state`
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface
@@ -851,6 +852,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - Read which signal a loop over filter states takes. `for state in split { state += (x - state) * c }` in Rust runs two filters beside each other on the same `x`. Two poles in a row write `x = state` as well. The rotary speaker of the Drawbar was off by -24 dBFS over this.
 - A default case can hide a processor. Slackline's first slots change nothing, so its goldens `drawn` and `keys` in `players.rs` give it curves and keys of their own.
 - LLVM works out a function of a constant while it compiles, so a library that answers for `tanh` never sees `BIAS.tanh()`.
+- A callback cannot be called in code that a `fork` runs. The compiler says `cannot_mutate_immutable_borrow`. Give out the queue, and let each owner write its own loop, as `daw/state/rig/crew.blood` does.
+- A `fork` shares `std.sync.Channel` and `std.sync.Atomic`, and no `linear` type of ours that holds them. Bind them to locals first: `let (jobs, done) = (crew.jobs(), crew.done())`.
+- `?` with a linear value at hand is refused as `linear_not_consumed`, because nobody lets the value go on the way out. Write `defer b.close()` right after you make it. The value stays usable.
+- A list of linear values starts with `Vec.new_linear<T>()` and ends with `Vec.drain_with(move xs, { move x => x.close() })`.
+- `std.hot.box_new_shared` wants a type that can be dropped. For a linear value take `try_box_new_shared` and `try_box_into_inner`.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate
