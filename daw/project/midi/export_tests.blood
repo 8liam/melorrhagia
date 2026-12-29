@@ -1,0 +1,154 @@
+/// Tests of what a project exports.
+namespace project.midi
+
+test "export then import keeps every note" {
+    let first = [note(1, 0, 96, 60, 0.8), note(2, 96, 48, 64, 0.5), note(3, 96, 200, 67, 1.0)]
+    let second = [note(4, 24, 24, 36, 0.25), note(5, 384, 1, 38, 0.01)]
+    let model = project_with(first.to_vec(), second.to_vec())
+    model.tempo = core.Bpm { raw: 93.5 }
+    model.time_signature = core.TimeSignature { numerator: 7, denominator: 8 }
+    let song = song_of(model, .Pattern(model.patterns[0].id))
+    let file = parse_midi(write_midi(file_from_song(song)))?
+    assert file.format == .Multi
+    assert file.ppq == EXPORT_PPQ
+    // The tempo track and one per channel.
+    assert file.tracks.len() == 3
+    let back = song_from_file(file)
+    assert (back.tempo().raw - 93.5).abs() < 0.01
+    assert back.time_signature == .Some(model.time_signature)
+    assert back.parts.len() == 2
+    let lanes: Vec<Vec<core.Note>> = [first.to_vec(), second.to_vec()]
+    for index in 0..lanes.len() {
+        let wanted = lanes[index]
+        let got = back.parts[index].notes
+        assert got.len() == wanted.len()
+        for at in 0..wanted.len() {
+            let want = wanted[at]
+            assert got[at].start == want.start && got[at].length == want.length && got[at].key == want.key
+            assert is_close(got[at].velocity, want.velocity)
+        }
+    }
+    assert back.parts[0].name == model.channels[0].name
+}
+
+test "export skips muted notes" {
+    let muted = note(2, 0, 96, 62, 0.5)
+    muted.muted = true
+    let model = project_with([note(1, 0, 96, 60, 0.5), muted], [])
+    assert song_of(model, .Pattern(model.patterns[0].id)).note_count() == 1
+    assert midi_song(model, .Pattern(core.PatternId { raw: 9999 })).is_none()
+}
+
+test "song export loops patterns and honours offset and mute" {
+    let model = project_with([note(1, 0, 96, 60, 0.5)], [])
+    model.patterns[0].length = .Steps(16)
+    let bar = 384u64
+    let silent = pattern_clip(model, 902, 8 * bar, bar, 0)
+    silent.muted = true
+    model.playlist.clips = [
+        // Two bars of a one bar pattern: the note plays twice.
+        pattern_clip(model, 900, 0, 2 * bar, 0),
+        // Offset past the note: the window starts mid-bar, so only the next pass's note plays, cut by
+        // the clip end.
+        pattern_clip(model, 901, 4 * bar, bar / 2 + 48, bar / 2),
+        silent,
+    ]
+    let song = song_of(model, .Song)
+    assert spans_of(song.parts[0]) == [(0, 96), (bar, 96), (4 * bar + bar / 2, 48)]
+}
+
+// A looped channel exports the notes playback plays, in a pattern and through clips with an offset.
+test "export expands channel loops as playback does" {
+    provide { std.Log.Null } {
+        let notes = [note(1, 0, 24, 60, 0.5), note(2, 96, 24, 62, 0.5)]
+        let model = project_with(notes.to_vec(), [note(3, 96, 24, 40, 0.5)])
+        model.patterns[0].length = .Steps(8)
+        model.channels[0].loop_steps = .Some(3)
+        let song = song_of(model, .Pattern(model.patterns[0].id))
+        let sounds = project.compile.Sounds.new()
+        let rendered = project.compile.compile_song(model, sounds, project.compile.ProcessorSlots.new())
+        let played: Vec<u64> = []
+        for heard in rendered.patterns[0].notes { if heard.channel == 0 { played.push(heard.start.raw) } }
+        assert starts(song.parts[0]) == [0, 72, 144]
+        assert starts(song.parts[0]) == played
+        // A channel with no loop is as written.
+        assert starts(song.parts[1]) == [96]
+
+        model.playlist.clips = [pattern_clip(model, 900, 1000, 192, 100)]
+        // 144 of the first pass, then 0 and 72 of the second, less the offset.
+        assert starts(song_of(model, .Song).parts[0]) == [1044, 1092, 1164]
+    }
+}
+
+priv const RATE: u32 = 48_000
+/// Frames in a tick at 120 BPM and `RATE`.
+priv const FRAMES_PER_TICK: u64 = 250
+
+/// The ticks at which the engine starts notes of channel `solo` in the first `ticks` ticks of the
+/// song, heard as clicks of a one-frame sample.
+priv fn engine_onsets(source: core.Project, solo: u64, ticks: u64) -> Vec<u64> needs { std.Log } {
+    let model = source.clone()
+    let sample = core.SampleId { raw: 1 }
+    for index in 0..model.channels.len() {
+        model.channels[index].muted = index != solo
+        model.channels[index].kind = .Sampler { sample: .Some(sample), root_key: 60 }
+    }
+    let click = core.SampleBuffer { sample_rate: RATE, channels: 1, frames: 1, data: [1.0] }
+    let facts = core.SampleFacts.of(click)
+    let sounds = project.compile.Sounds.new()
+    let onsets: Vec<u64> = []
+    provide { engine.NoGuests } {
+        let (renderer, handle) = engine.Renderer.new(RATE, engine.MAX_BLOCK_FRAMES)
+        let slot = handle.load_sample(std.sync.Shared.new(click))
+        assert slot.is_some()
+        sounds.put_sample(sample, facts, slot ?? core.SampleSlot { raw: 0 })
+        assert handle.swap_song(project.compile.compile_song(model, sounds, project.compile.ProcessorSlots.new()))
+        assert handle.send(.SetPlayMode(.Song))
+        assert handle.send(.Play)
+        // Each block is one tick, stereo.
+        let block: Vec<f32> = [0.0 for _ in 0..FRAMES_PER_TICK * 2]
+        for tick in 0..ticks {
+            renderer.render(mut block)
+            if block.any({ level => level != 0.0 }) { onsets.push(tick) }
+        }
+        renderer.close()
+        handle.close()
+    }
+    onsets
+}
+
+/// Notes on and off the grid; the one at 204 lies past the end of an eight step pattern.
+priv fn loose_notes(first: u64) -> Vec<core.Note> {
+    let grid = [0u64, 24, 72, 96, 168, 204]
+    [note(first + index, grid[index], 6, 60, 1.0) for index in 0..grid.len()]
+}
+
+// Exported notes start on the ticks the engine plays them at, with swing, time shift, a loop, a clip
+// offset and a clip that ends mid-pattern.
+test "exported ticks equal the positions the engine plays" {
+    provide { std.Log.Null } {
+        let model = project_with(loose_notes(1), loose_notes(11))
+        model.tempo = core.Bpm { raw: 120.0 }
+        model.swing = 0.6
+        model.patterns[0].length = .Steps(8)
+        model.channels[0].voice.time_shift = 0.7
+        model.channels[0].voice.swing_mix = 0.5
+        model.channels[1].loop_steps = .Some(3)
+        model.playlist.clips = [pattern_clip(model, 900, 0, 480, 0), pattern_clip(model, 901, 600, 300, 30)]
+        let song = song_of(model, .Song)
+        for index in 0..song.parts.len() {
+            let exported = starts(song.parts[index])
+            assert exported.len() > 10
+            assert exported == engine_onsets(model, index, 1000)
+        }
+        // 0.7 of a 24-tick step.
+        assert song.parts[0].notes[0].start.raw == 17
+    }
+}
+
+test "a layer exports with its first childs timing" {
+    let model = project_with([note(1, 0, 24, 60, 0.5)], [])
+    model.channels[1].voice.time_shift = 0.5
+    model.channels[0].kind = .Layer { children: [model.channels[1].id] }
+    assert song_of(model, .Pattern(model.patterns[0].id)).parts[0].notes[0].start.raw == 12
+}
