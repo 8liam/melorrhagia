@@ -1,0 +1,272 @@
+/// Fade gain curves, crossfades and stretch factors.
+namespace core
+
+/// Gain of a rising fade at `t`, from 0.0 (start) to 1.0 (end). A falling
+/// fade uses the time left: `fade_gain(curve, 1.0 - t)`.
+pub fn fade_gain(curve: FadeCurve, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0)
+    match curve {
+        FadeCurve.Linear => t,
+        FadeCurve.EqualPower => (t * std.f32.FRAC_PI_2).sin(),
+        FadeCurve.Exponential => t * t,
+        FadeCurve.Logarithmic => 1.0 - (1.0 - t) * (1.0 - t),
+        FadeCurve.SCurve => t * t * (3.0 - 2.0 * t),
+    }
+}
+
+/// Linear gain of a clip gain in millibels, limited to the allowed range.
+pub fn clip_gain(millibels: i16) -> f32 {
+    let millibels = std.num.clamp(millibels, CLIP_GAIN_MILLIBELS_MIN, CLIP_GAIN_MILLIBELS_MAX)
+    std.f32.pow(10.0, millibels.to_f32() / MILLIBELS_PER_DB / DB_PER_DECADE)
+}
+
+/// Gain of a clip `at` ticks after its start under `fades`, for a clip
+/// `length` ticks long.
+pub fn fades_gain(fades: ClipFades, at: f64, length: f64) -> f32 {
+    let gain: f32 = 1.0
+    let fade_in = fades.fade_in.raw.to_f64()
+    if fade_in > 0.0 && at < fade_in {
+        gain *= fade_gain(fades.fade_in_curve, (at / fade_in).to_f32())
+    }
+    let fade_out = fades.fade_out.raw.to_f64()
+    let left = length - at
+    if fade_out > 0.0 && left < fade_out {
+        gain *= fade_gain(fades.fade_out_curve, (left / fade_out).to_f32())
+    }
+    gain
+}
+
+/// Whether the clip stretches to follow the project tempo.
+pub fn AudioClipParams.follows_tempo(params: AudioClipParams) -> bool {
+    params.stretch is ClipStretch.Tempo { .. }
+}
+
+/// The tempo the sample was recorded at, if known.
+pub fn AudioClipParams.source_bpm(params: AudioClipParams) -> Option<Bpm> {
+    let milli = match params.stretch {
+        ClipStretch.Tempo { source_bpm_milli } => source_bpm_milli,
+        ClipStretch.Off | ClipStretch.Ratio { .. } => params.source_bpm_milli,
+    }
+    if milli > 0 { .Some(Bpm { raw: milli.to_f64() / SOURCE_BPM_SCALE }) } else { .None }
+}
+
+/// Declares the tempo the sample was recorded at. A clip that follows
+/// the project tempo restretches from it.
+pub fn AudioClipParams.set_source_bpm(mut params: AudioClipParams, source: Bpm) {
+    params.source_bpm_milli = bpm_milli(source)
+    if params.follows_tempo() {
+        params.stretch = ClipStretch.from_source_tempo(source)
+    }
+}
+
+/// Changes the stretch and keeps the source tempo known.
+pub fn AudioClipParams.set_stretch(mut params: AudioClipParams, stretch: ClipStretch) {
+    if params.stretch is ClipStretch.Tempo { source_bpm_milli } {
+        params.source_bpm_milli = source_bpm_milli
+    }
+    if stretch is ClipStretch.Tempo { source_bpm_milli } {
+        params.source_bpm_milli = source_bpm_milli
+    }
+    params.stretch = stretch
+}
+
+/// Switches following the project tempo on or off. Returns false, with
+/// nothing changed, when switching on without a known source tempo.
+pub fn AudioClipParams.set_follow_tempo(mut params: AudioClipParams, follow: bool) -> bool {
+    if follow == params.follows_tempo() {
+        return true
+    }
+    if !follow {
+        params.set_stretch(ClipStretch.Off)
+        return true
+    }
+    let .Some(source) = params.source_bpm() else {
+        return false
+    }
+    params.set_stretch(ClipStretch.from_source_tempo(source))
+    true
+}
+
+/// Whether every setting is at its default.
+pub fn AudioClipParams.is_default(params: AudioClipParams) -> bool { params == AudioClipParams.default() }
+
+/// Speed factor of the pitch shift: 2.0 is an octave up.
+pub fn AudioClipParams.pitch_factor(params: AudioClipParams) -> f64 {
+    let cents = std.num.clamp(params.pitch_cents, CLIP_PITCH_CENTS_MIN, CLIP_PITCH_CENTS_MAX)
+    std.f64.pow(2.0, cents.to_f64() / CENTS_PER_OCTAVE)
+}
+
+/// New length over original length from the stretch alone, at the
+/// project `tempo`.
+pub fn AudioClipParams.stretch_ratio(params: AudioClipParams, tempo: Bpm) -> f64 {
+    let ratio = match params.stretch {
+        ClipStretch.Off => return 1.0,
+        ClipStretch.Ratio { ppm } => ppm.to_f64() / STRETCH_UNITY_PPM.to_f64(),
+        ClipStretch.Tempo { source_bpm_milli } => {
+            source_bpm_milli.to_f64() / SOURCE_BPM_SCALE / tempo.clamped().raw
+        }
+    }
+    ratio.clamp(STRETCH_RATIO_MIN, STRETCH_RATIO_MAX)
+}
+
+/// Linear gain of `gain_millibels`, limited to the allowed range.
+pub fn AudioClipParams.gain(params: AudioClipParams) -> f32 { clip_gain(params.gain_millibels) }
+
+/// Speed the prepared audio plays at: the pitch factor, divided by the
+/// stretch ratio when the stretch resamples.
+pub fn AudioClipParams.speed(params: AudioClipParams, tempo: Bpm) -> f64 {
+    match params.stretch_mode {
+        StretchMode.KeepPitch => params.pitch_factor(),
+        StretchMode.Resample => params.pitch_factor() / params.stretch_ratio(tempo),
+    }
+}
+
+/// New length over original length at the project `tempo`: the stretch
+/// ratio, divided by the pitch factor under varispeed.
+pub fn AudioClipParams.time_ratio(params: AudioClipParams, tempo: Bpm) -> f64 {
+    let ratio = params.stretch_ratio(tempo)
+    if params.varispeed {
+        ratio / params.pitch_factor()
+    } else {
+        ratio
+    }
+}
+
+/// Length of the prepared audio over the sample length: the time
+/// ratio times the playback speed. Playback then runs `speed` times
+/// faster, so the clip keeps `time_ratio` and shifts the pitch. Under
+/// varispeed this is the stretch ratio alone, and 1.0 when the stretch
+/// also resamples.
+pub fn AudioClipParams.buffer_ratio(params: AudioClipParams, tempo: Bpm) -> f64 { params.time_ratio(tempo) * params.speed(tempo) }
+
+/// Whether the clip plays its sample untouched.
+pub fn AudioClipParams.is_unprocessed(params: AudioClipParams, tempo: Bpm) -> bool {
+    !params.reverse && (params.buffer_ratio(tempo) - 1.0).abs() < STRETCH_EPSILON
+}
+
+/// A fixed stretch of `ratio`, limited to the allowed range. A ratio of
+/// 1.0 turns stretching off.
+pub fn ClipStretch.from_ratio(ratio: f64) -> ClipStretch {
+    let ratio = ratio.clamp(STRETCH_RATIO_MIN, STRETCH_RATIO_MAX)
+    if (ratio - 1.0).abs() < STRETCH_EPSILON {
+        .Off
+    } else {
+        .Ratio {
+            ppm: (ratio * STRETCH_UNITY_PPM.to_f64()).round().to_u32(),
+        }
+    }
+}
+
+/// Fits a sample recorded at `source` to the project tempo.
+pub fn ClipStretch.from_source_tempo(source: Bpm) -> ClipStretch {
+    .Tempo {
+        source_bpm_milli: bpm_milli(source),
+    }
+}
+
+priv fn bpm_milli(bpm: Bpm) -> u32 { (bpm.clamped().raw * SOURCE_BPM_SCALE).round().to_u32() }
+
+/// The fades `clip` plays with: its own, widened to cover overlaps with
+/// other audio clips on its track. Where an earlier clip runs into a later
+/// one, the earlier fades out and the later fades in over the overlap with
+/// a constant power curve. Muted clips do not crossfade. `.None` for clips
+/// that are not audio.
+pub fn clip_fades(clip: Clip, clips: [Clip]) -> Option<ClipFades> { fades_among(clip, clips) }
+
+/// `clip_fades` for every clip of a song. Comparing each clip with every
+/// other grows with the square of the clip count; this sorts each track's
+/// audio clips by start and looks only at the clips near each one.
+@derive(Show, Default)
+pub struct ClipNeighbors {
+    /// Where the clips of a track are in `lists`.
+    priv tracks: std.Map<PlaylistTrackId, u64>
+    priv lists: Vec<TrackClips>
+}
+
+/// The unmuted audio clips of one track, sorted by start.
+@derive(Show, Default)
+struct TrackClips {
+    clips: Vec<Clip>
+    longest: Tick
+}
+
+/// Indexes the clips that can crossfade with others.
+pub fn ClipNeighbors.new(clips: [Clip]) -> ClipNeighbors {
+    let tracks: std.Map<PlaylistTrackId, u64> = std.Map.new()
+    let lists: Vec<TrackClips> = []
+    for clip in clips {
+        if clip.muted || !clip.source.is_audio() { continue }
+        let at = match tracks.lookup(clip.track) {
+            .Some(at) => at,
+            .None => {
+                lists.push(TrackClips {})
+                tracks.insert(clip.track, lists.len() - 1)
+                lists.len() - 1
+            }
+        }
+        lists[at].longest = std.num.max(lists[at].longest, clip.length)
+        lists[at].clips.push(clip)
+    }
+    for at in 0..lists.len() { lists[at].clips.sort_by_key({ clip => clip.start }) }
+    ClipNeighbors { tracks, lists }
+}
+
+/// The same as `clip_fades(clip, clips)` for the `clips` this was built
+/// from.
+pub fn ClipNeighbors.fades(neighbors: ClipNeighbors, clip: Clip) -> Option<ClipFades> {
+    match neighbors.tracks.lookup(clip.track) {
+        .Some(at) => fades_among(clip, neighbors.lists[at].near(clip)),
+        .None => fades_among(clip, []),
+    }
+}
+
+/// Every clip that can overlap `clip`: one that starts before it reaches
+/// it only if it starts less than the longest clip earlier.
+priv fn TrackClips.near(track: TrackClips, clip: Clip) -> [Clip] from { track } {
+    let from = clip.start.saturating_sub(track.longest)
+    let end = clip.start.saturating_add(clip.length)
+    let first = track.clips.partition_point { other => other.start < from }
+    let last = track.clips.partition_point { other => other.start < end }
+    track.clips[first..last]
+}
+
+priv fn fades_among(clip: Clip, clips: [Clip]) -> Option<ClipFades> {
+    let .Audio { audio, .. } = clip.source else { return .None }
+    let fades = ClipFades {
+        fade_in: audio.fade_in,
+        fade_out: audio.fade_out,
+        fade_in_curve: audio.fade_in_curve,
+        fade_out_curve: audio.fade_out_curve,
+    }
+    if !clip.muted {
+        let end = clip.start.saturating_add(clip.length)
+        for other in clips {
+            let near = other.id != clip.id && other.track == clip.track && !other.muted
+            if !near || !other.source.is_audio() { continue }
+            let other_end = other.start.saturating_add(other.length)
+            // `other` runs into the start of `clip`.
+            if other.start < clip.start && other_end > clip.start && other_end <= end {
+                let overlap = other_end.saturating_sub(clip.start)
+                if overlap > fades.fade_in {
+                    fades.fade_in = overlap
+                    fades.fade_in_curve = FadeCurve.EqualPower
+                }
+            }
+            // `clip` runs into the start of `other`.
+            if clip.start < other.start && end > other.start && end <= other_end {
+                let overlap = end.saturating_sub(other.start)
+                if overlap > fades.fade_out {
+                    fades.fade_out = overlap
+                    fades.fade_out_curve = FadeCurve.EqualPower
+                }
+            }
+        }
+    }
+    fades.fade_in = std.num.min(fades.fade_in, clip.length)
+    fades.fade_out = std.num.min(fades.fade_out, clip.length)
+    .Some(fades)
+}
+
+/// Ticks of the clip length that one sample frame covers, scaled by the
+/// stretch: for slip edits, slicing and waveform drawing.
+pub fn stretched_frames(ticks: Tick, frames_per_tick: f64, time_ratio: f64) -> f64 { ticks.raw.to_f64() * frames_per_tick / time_ratio }
