@@ -19,6 +19,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B3 |
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
+| `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. B11 uses the shape too |
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
@@ -155,7 +156,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
 | B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
-| B13 | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
+| B13, done | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
 | B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
 
 B14 is mostly tables. Convert them with a script, and compare the count and a hash of every preset with the Rust code. It needs the parameters of all families, so it starts last.

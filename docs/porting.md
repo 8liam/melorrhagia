@@ -321,7 +321,13 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Delay | 5.2 | 2.8 | 0.54 | 1.04, low |
 | Distortion | 28.0 | 24.5 | 0.87 | 1.08, mixed |
 | Doubler | 11.3 | 10.5 | 0.94 | 0.93, low |
+| Ducker | 6.5 | 2.9 | 0.45 | 1.06, high |
+| Dust Deck | 40.8 | 39.2 | 0.96 | 1.02, mixed |
+| Equalizer | 24.1 | 10.0 | 0.42 | 0.91, high |
+| Filament | 121.1 | 85.2 | 0.70 | 0.83, low |
+| Filter | 8.7 | 5.6 | 0.64 | 0.79, mixed |
 | Flanger | 7.2 | 7.3 | 1.02 | 1.13, low |
+| Floorline | 37.9 | 35.2 | 0.93 | 0.88, low |
 | Gate | 3.1 | 2.9 | 0.92 | 0.87, low |
 | Grit | 22.1 | 20.2 | 0.91 | 0.87, mixed |
 | Limiter | 5.8 | 5.7 | 0.98 | 1.02, mixed |
@@ -329,9 +335,12 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Multiband | 47.0 | 41.8 | 0.89 | 1.08, mixed |
 | Phaser | 23.2 | 21.2 | 0.91 | 1.10, low |
 | Plate | 31.6 | 26.1 | 0.83 | 0.86, high |
+| Reelcut | 14.9 | 10.4 | 0.70 | 0.74, high |
 | Reverb | 25.7 | 20.6 | 0.80 | 1.11, mixed |
+| Rotary | 28.6 | 19.6 | 0.68 | 0.79, low |
 | Shimmer | 66.8 | 66.4 | 0.99 | 0.92, high |
 | Soft Clipper | 18.8 | 16.2 | 0.86 | 1.15, mixed |
+| Spectrum, Visualizer | 3.1 | 2.0 | 0.63 | 0.63, high |
 | Spring | 154.4 | 155.4 | 1.01 | 1.01, low |
 | Stereo | 1.7 | 0.9 | 0.51 | 0.75, high |
 | Synth, four notes | 12.5 | 11.9 | 0.96 | 0.96, low |
@@ -340,6 +349,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Tremolo | 7.3 | 5.2 | 0.70 | 0.88, low |
 | Trisquash | 32.1 | 32.6 | 1.02 | 1.00, low |
 | Undertow | 36.5 | 33.8 | 0.92 | 1.07, mixed |
+| Vocal Rider | 4.9 | 5.6 | 1.13 | 1.13, low |
 | Waveshaper | 23.8 | 23.8 | 1.00 | 1.02, low |
 
 Only the convolver is more than 15 % behind in one of these cases, with its shortest space. With an empty kernel, where little runs but the transforms, it was 3.2 ns behind, which is most of the 5.5 ns. The likely reason is that `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. That is not proven.
@@ -467,10 +477,13 @@ Results so far:
 | Delay | bit equal, except one old project at -93.7 dBFS |
 | Distortion | -121.6 dBFS, from `tanh` |
 | Doubler | -96.4 dBFS, from `sinf` in the low-frequency oscillators |
+| Ducker | -162.6 dBFS, from `powf` in the curve |
+| Dust Deck | -98.2 dBFS at a peak of 3.6, from `sinf` in the wow, which moves the read position, and `tanhf` |
 | Equalizer | bit equal |
 | Filament | -138.5 dBFS, from the `f32` transform of `realfft`; `dsp.Fft` counts in `f64` |
 | Filter | -138.2 dBFS, from `sinf`, `exp2f`, `powf` and `tanhf` |
 | Flanger | -86.5 dBFS, from `sinf`, repeated by the feedback |
+| Floorline | -120.4 dBFS, from `tanhf` |
 | Gate | bit equal |
 | Grit | -115.6 dBFS, from `tanh` |
 | Limiter | bit equal |
@@ -478,9 +491,12 @@ Results so far:
 | Multiband | -138.5 dBFS, from `pow(10, x)` |
 | Phaser | -102.5 dBFS, from `sinf`, repeated by the feedback |
 | Plate | bit equal |
+| Reelcut | bit equal |
 | Reverb | -134.3 dBFS, from `sin_cos` and `tanh` |
+| Rotary | -126.4 dBFS, from `tanhf` and `powf` |
 | Shimmer | -124.8 dBFS, from `tanh` |
 | Soft Clipper | -126.4 dBFS, from `tanh` |
+| Spectrum, Visualizer | bit equal |
 | Spring | bit equal |
 | Stereo | -114.4 dBFS at a peak of 24.3, one step of an `f32` there, from `sinf` and `pow(10, x)` |
 | Synth | bit equal |
@@ -489,6 +505,7 @@ Results so far:
 | Tremolo | bit equal |
 | Trisquash | -72.2 dBFS at a peak of 3266, one step of an `f32` there, from `log10` and `pow(10, x)` |
 | Undertow | bit equal at rest, -105.3 dBFS with everything moving, from `sin` and `tanh` |
+| Vocal Rider | -126.4 dBFS, from `log10f` and `powf` |
 | Waveshaper | bit equal |
 
 All five project files come out byte for byte equal, and all 4,500 edits agree. Of the damaged copies 20 differ on purpose: a number too large for an `f32` field, such as a panel 1e300 wide. Rust reads it as infinity and saves `null`. The Blood code refuses the file. The report counts them apart.
@@ -497,15 +514,16 @@ Five kinds of edit are not in the random list: the three of take groups, the pan
 
 Aim for bit equality. When a case is not equal, find the first frame that differs and the function behind it before you accept it. Accepted reasons are the maths functions above. A wrong order of operations, a missed `f32` rounding or an event one frame late are not.
 
-With `realfft` planned in `f64` in the Rust code Filament is bit equal, and so is the filter with its four functions rounded from 64 bits.
+With `realfft` planned in `f64` in the Rust code Filament is bit equal, and so is the filter with its four functions rounded from 64 bits. The seven families of B13 are bit equal in every case with `sinf`, `cosf`, `tanhf`, `powf`, `exp2f` and `log10f` rounded that way.
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Twenty-five cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
+Twenty-seven cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - Ten cases of the chorus, the flanger and the phaser follow the sine of `dsp.Lfo`. Apple's `sinf` does not return the nearest `f32` for one input in 75, and is up to 0.56 ULP off. Blood's stays within 0.51. The sine moves the read position or the notches by a step, and feedback repeats it. With Blood's sine written into Rust's `Lfo::sine`, all 15 cases of the three are bit equal.
 - Nine cases of the doubler, grit, stereo, tape and trisquash miss it through `sinf`, `cosf`, `tanhf`, `powf` and `log10f`. With each of them worked out in 64 bits and rounded to `f32` in the Rust code, every case of the nine effects of B12 is bit equal. Several of these cases are loud besides: the limit is absolute, and one step of an `f32` at 3266 is already -72 dBFS.
+- The Dust Deck with everything high (-98.2 dBFS) and moving (-119.4 dBFS) reads its tape at an `f32` position that `sinf` moves, and `tanhf` follows. With both rounded from 64 bits in the Rust code the two cases are bit equal.
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
 
@@ -517,9 +535,9 @@ The songs of the `engine` part:
 | clips, latency, routing | -150.5 dBFS | `sinf` and `cosf` in the fades, `tanhf` and `powf` in the effects |
 | transport | -144.5 dBFS | the 64-bit sine of the metronome |
 | night-drive, with and without swing | -117.8 dBFS | the effects |
-| black-ice | -114.4 dBFS | the effects |
+| black-ice | -119.6 dBFS | the effects |
 
-The demos are exceptions, in `SONG_EXCEPTIONS` of `engine_report.blood`. The proof is a small library that was loaded into the Rust program and answers `sinf`, `cosf`, `tanhf`, `expf`, `powf` and the `f32` logarithms with the 64-bit result, rounded. With it black-ice is at -122.4 dBFS and night-drive at -120.5 and -120.3. Latency and routing become bit equal. macOS loads such a library through `DYLD_INSERT_LIBRARIES` and an `__interpose` section, and the Rust code needs no change for it.
+The demos are exceptions, in `SONG_EXCEPTIONS` of `engine_report.blood`. The proof is a small library that was loaded into the Rust program and answers `sinf`, `cosf`, `tanhf`, `expf`, `powf` and the `f32` logarithms with the 64-bit result, rounded. With it black-ice was at -122.4 dBFS and night-drive at -120.5 and -120.3, measured before the effects of B2 and B13 joined the songs. Latency and routing become bit equal. macOS loads such a library through `DYLD_INSERT_LIBRARIES` and an `__interpose` section, and the Rust code needs no change for it.
 
 In the demos, an instrument that is not ported plays as the synth and an effect that is not ported is left out. When you port a processor, add its id to `PORTED` in `crates/project/examples/goldens/engine.rs`. Compiled songs have no freezing: a frozen channel is an audio clip, which `clips` covers.
 
@@ -705,6 +723,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - A service with a default layer still has to be in `needs`, and `main` or the test still has to provide it.
 - Names of test helpers, their methods and the tests themselves are unique in the whole package.
 - A test that counts heap allocations also counts its own mock. A mock that logs events needs a fixed capacity.
+- Blood's `rem_euclid(1.0)` gives 0.0 just under a whole turn where Rust's gives 1.0. `x - x.floor()` agrees with Rust and is faster. `dsp.part_of_turn` does it.
+- Text of a whole float differs: Blood prints `1.0` where Rust's `Display` prints `1`. Compare messages that hold numbers.
+- `blood test` prints `refused .. superseded before execution` when a source changes while it runs. Those tests did not run: start it again.
+- An index into a `Vec` in a loop checks the length and the sharing at every frame. Copy small state structs into locals before the loop, and write a ring in runs with `slice_mut`: the visualizer went from 7.4 to 2.7 ns, Reelcut from 18 to 14.
+- Biquads in series that run one after the other over a block wait for their own last sample. Run two of them in one loop: the equaliser with everything high went from 65.7 to 47.5 ns.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate
