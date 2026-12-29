@@ -1,0 +1,185 @@
+/// Large values that never change, shared between instances: wavetables, kernels and decoded files.
+///
+/// Rust hands an `Arc` to every instance. A `Shared` in Blood is linear, and so would be every
+/// processor that holds one. Here an instance holds the handle of a box with its own `Shared` instead.
+/// Reading through it takes no lock that another instance could hold and allocates nothing, so the
+/// audio thread may do it. Lending, `close` and `sweep` allocate or free: call them on the UI thread.
+namespace kit
+
+/// A value an instance reads: its own, or one it shares. A shared one has to be closed, or the value
+/// stays in memory until the program ends.
+pub struct Lent<T> {
+    /// One item when the instance owns the value.
+    priv own: Vec<T> = []
+    /// The box with this instance's `Shared`, 0 without one.
+    priv handle: u64 = 0
+}
+
+/// A value that this instance alone holds.
+pub fn Lent.own<T>(move value: T) -> Lent<T> { Lent { own: [value] } }
+
+/// A value that others may read too, through `again`.
+pub fn Lent.share<T: std.Portable + std.Shareable>(move value: T) -> Lent<T> {
+    let shared = Shared.new(value)
+    if lent_of(shared.share()) is .Some(mine) {
+        shared.release()
+        return mine
+    }
+    // Nobody else holds it yet, so it comes back whole.
+    match shared.try_unwrap() {
+        .Ok(value) => Lent.own(value),
+        .Err(held) => {
+            held.release()
+            Lent.away()
+        }
+    }
+}
+
+/// What takes the place of a value for as long as somebody reads it. It holds nothing and may not be read.
+pub fn Lent.away<T>() -> Lent<T> { Lent {} }
+
+/// Reads the value in place.
+@inline
+pub fn Lent.with<T: std.Portable + std.Shareable, R: ?Discard>(lent: Lent<T>, act: |T| -> R from { act }) -> R {
+    if lent.handle == 0 { return act(lent.own[0]) }
+    std.hot.with_box<Shared<T>, R>(lent.handle, { shared => shared.with(act) })
+}
+
+/// Whether other instances may read the same value.
+pub fn Lent.is_shared<T>(lent: Lent<T>) -> bool { lent.handle != 0 }
+
+/// Lets go of a shared value. The last one to do so frees it. A value of its own goes with the instance.
+pub fn Lent.close<T: std.Portable + std.Shareable>(mut lent: Lent<T>) {
+    let handle = std.mem.replace(mut lent.handle, 0)
+    if handle == 0 { return }
+    if std.hot.try_box_into_inner<Shared<T>>(handle) is .Some(shared) { shared.release() }
+}
+
+/// Another reader of the same value. `.None` for a value of its own, which the caller has to copy, and
+/// when the program has no box left.
+pub fn Lent.again<T: std.Portable + std.Shareable>(lent: Lent<T>) -> Option<Lent<T>> {
+    if lent.handle == 0 { return .None }
+    lent_of(std.hot.with_box<Shared<T>, Shared<T>>(lent.handle, { shared => shared.share() }))
+}
+
+/// Puts `shared` in a box of its own, `.None` when the program has none left.
+priv fn lent_of<T: std.Portable + std.Shareable>(move shared: Shared<T>) -> Option<Lent<T>> {
+    match std.hot.try_box_new_shared<Shared<T>>(shared) {
+        .Ok(handle) => .Some(Lent { handle }),
+        .Err(back) => {
+            back.release()
+            .None
+        }
+    }
+}
+
+/// A value on a shelf, with the shelf's own hold on it.
+linear struct Kept<K, T> {
+    key: K
+    value: Shared<T>
+}
+
+linear struct Rack<K, T> { kept: Vec<Kept<K, T>> }
+
+/// The shared values of one kind, each under a key. A copy is the same shelf. Without `open` it keeps
+/// nothing, and every instance gets a value of its own.
+@derive(Copy)
+pub struct Shelf<K, T> { priv handle: u64 = 0 }
+
+/// A shelf that keeps nothing.
+pub fn Shelf.none<K, T>() -> Shelf<K, T> { Shelf {} }
+
+/// An empty shelf, to be closed.
+pub fn Shelf.open<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>() -> Shelf<K, T> {
+    match std.hot.try_box_new_shared<Rack<K, T>>(Rack { kept: Vec.new_linear() }) {
+        .Ok(handle) => Shelf { handle },
+        .Err(rack) => {
+            clear(rack)
+            Shelf {}
+        }
+    }
+}
+
+/// The value under `key`, `.None` when the shelf has none or somebody else uses the shelf.
+pub fn Shelf.find<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(shelf: Shelf<K, T>, key: K)
+    -> Option<Lent<T>> {
+    if shelf.handle == 0 { return .None }
+    let found = std.hot.try_with_box<Rack<K, T>, Option<Shared<T>>>(shelf.handle, { rack =>
+        for i in 0..rack.kept.len() {
+            if rack.kept[i].key == key { return .Some(rack.kept[i].value.share()) }
+        }
+        .None
+    })
+    match move found {
+        .Some(.Some(shared)) => lent_of(shared),
+        .Some(.None) | .None => .None,
+    }
+}
+
+/// Keeps `value` under `key` and lends it.
+pub fn Shelf.put<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(
+    shelf: Shelf<K, T>,
+    move key: K,
+    move value: T,
+) -> Lent<T> {
+    if shelf.handle == 0 { return Lent.own(value) }
+    let mine = Lent.share(value)
+    if mine.handle == 0 { return mine }
+    let place = Vec.new_linear()
+    place.push_linear(Kept {
+        key,
+        value: std.hot.with_box<Shared<T>, Shared<T>>(mine.handle, { shared => shared.share() }),
+    })
+    let _ = std.hot.try_with_box_mut<Rack<K, T>, ()>(shelf.handle, { mut rack =>
+        Vec.drain_with(std.mem.replace(mut place, Vec.new_linear()), { move each => rack.kept.push_linear(each) })
+    })
+    // Nobody finds it on a shelf that is closed or in use. The instance has it all the same.
+    clear(Rack { kept: place })
+    mine
+}
+
+/// The value under `key`, made now when the shelf has none.
+pub fn Shelf.lend<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(
+    shelf: Shelf<K, T>,
+    move key: K,
+    make: || -> T from { make } fails E,
+) -> Lent<T> fails E {
+    if shelf.find(key) is .Some(lent) { return lent }
+    let value = make()?
+    shelf.put(key, value)
+}
+
+/// Frees what no instance reads any more.
+pub fn Shelf.sweep<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(shelf: Shelf<K, T>) {
+    if shelf.handle == 0 { return }
+    let _ = std.hot.try_with_box_mut<Rack<K, T>, ()>(shelf.handle, { mut rack =>
+        let idle = false
+        for i in 0..rack.kept.len() { if rack.kept[i].value.strong_count() == 1 { idle = true } }
+        if !idle { return }
+        Vec.drain_with(std.mem.replace(mut rack.kept, Vec.new_linear()), { move each =>
+            if each.value.strong_count() > 1 { rack.kept.push_linear(each) } else { each.drop() }
+        })
+    })
+}
+
+/// How many values the shelf keeps.
+pub fn Shelf.len<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(shelf: Shelf<K, T>) -> u64 {
+    if shelf.handle == 0 { return 0 }
+    std.hot.try_with_box<Rack<K, T>, u64>(shelf.handle, { rack => rack.kept.len() }) ?? 0
+}
+
+/// Lets go of every value. Instances that read one keep it until they are closed.
+pub fn Shelf.close<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(shelf: Shelf<K, T>) {
+    if shelf.handle == 0 { return }
+    if std.hot.try_box_into_inner<Rack<K, T>>(shelf.handle) is .Some(rack) { clear(rack) }
+}
+
+priv fn clear<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(move rack: Rack<K, T>) {
+    let Rack { kept } = move rack
+    Vec.drain_with(move kept, { move each => each.drop() })
+}
+
+priv fn Kept.drop<K: std.Eq + std.Portable + std.Storable, T: std.Portable + std.Shareable>(move each: Kept<K, T>) {
+    let Kept { value, .. } = move each
+    value.release()
+}

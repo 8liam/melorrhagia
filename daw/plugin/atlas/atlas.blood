@@ -7,7 +7,7 @@ namespace plugin.atlas
 
 pub struct Atlas {
     /// One per layer.
-    priv patches: Vec<Option<Patch>>
+    priv patches: Vec<Option<kit.Lent<Patch>>>
     /// One value per entry of `SPECS`.
     priv params: Vec<f64>
     priv rate: f64 = kit.DEFAULT_RATE
@@ -27,12 +27,16 @@ pub struct Atlas {
 
 /// A new Atlas: the default patch on the first layer.
 pub fn new() -> Atlas {
-    let patches: Vec<Option<Patch>> = [builtin_patch(DEFAULT_PATCH), .None, .None, .None]
-    with_patches(move patches)
+    let patch: Option<kit.Lent<Patch>> = if builtin_patch(DEFAULT_PATCH) is .Some(made) {
+        .Some(kit.Lent.own(made))
+    } else {
+        .None
+    }
+    with_patches([patch, .None, .None, .None])
 }
 
 /// An Atlas that plays `patches`, one per layer.
-priv fn with_patches(move patches: Vec<Option<Patch>>) -> Atlas {
+priv fn with_patches(move patches: Vec<Option<kit.Lent<Patch>>>) -> Atlas {
     Atlas {
         patches,
         params: kit.defaults(SPECS),
@@ -41,28 +45,59 @@ priv fn with_patches(move patches: Vec<Option<Patch>>) -> Atlas {
     }
 }
 
-/// The Atlas a project saved in `blob`, with the patches of its files taken from `files`. Fails for a patch
-/// that is missing: the project would play without it, and nobody would know why.
-pub fn restored(blob: plugin.StateBlob, move files: Vec<PatchFile>) -> Atlas fails { plugin.PluginError } {
-    let patches: Vec<Option<Patch>> = []
+/// The Atlas a project saved in `blob`, with the patches of its files taken from `files` and the built-in
+/// ones from `shelf`. Fails for a patch that is missing: the project would play without it, and nobody
+/// would know why.
+pub fn restored(blob: plugin.StateBlob, move files: Vec<PatchFile>, shelf: kit.Shelf<str, Patch>) -> Atlas
+    fails { plugin.PluginError } {
+    let patches: Vec<Option<kit.Lent<Patch>>> = []
+    let done = try fill_layers(blob, files, shelf, mut patches)
+    for file in move files { if move file.patch is .Ok(patch) { patch.close() } }
+    let atlas = with_patches(move patches)
+    if done is .Err(error) {
+        atlas.close()
+        fail error
+    }
+    atlas
+}
+
+/// Adds the patch of every layer that `blob` saves.
+priv fn fill_layers(
+    blob: plugin.StateBlob,
+    files: [PatchFile],
+    shelf: kit.Shelf<str, Patch>,
+    mut patches: Vec<Option<kit.Lent<Patch>>>,
+) fails { plugin.PluginError } {
     for layer in state_of(blob)?.layers {
         patches.push(match layer {
             .None => .None,
-            .Some(.Builtin { name }) => .Some(builtin_patch(name) ?? fail unknown_builtin(name)),
-            .Some(.File { path, preset }) => .Some(taken(mut files, path, preset)?),
+            .Some(.Builtin { name }) => .Some(builtin(name, shelf)?),
+            .Some(.File { path, preset }) => .Some(taken(files, path, preset)?),
         })
     }
-    with_patches(move patches)
+}
+
+priv fn builtin(name: str, shelf: kit.Shelf<str, Patch>) -> kit.Lent<Patch> fails { plugin.PluginError } {
+    let key = name.lower()
+    if shelf.find(key) is .Some(patch) { return patch }
+    shelf.put(key, builtin_patch(name) ?? fail unknown_builtin(name))
 }
 
 /// The patch of the file at `path`. Layers may name the same one, so it stays in `files`.
-priv fn taken(mut files: Vec<PatchFile>, path: str, preset: u16) -> Patch fails { plugin.PluginError } {
+priv fn taken(files: [PatchFile], path: str, preset: u16) -> kit.Lent<Patch> fails { plugin.PluginError } {
     let at = files.find_index({ file => file.path == path && file.preset == preset }) ?? fail refused(
         "$path: the patch file is not loaded",
     )
     match files[at].patch {
-        .Ok(patch) => patch.clone(),
+        .Ok(patch) => patch.again() ?? kit.Lent.own(patch.with({ own => own.clone() })),
         .Err(reason) => fail refused(reason),
+    }
+}
+
+/// Lets go of the patches. UI thread.
+pub fn Atlas.close(mut p: Atlas) {
+    for layer in 0..p.patches.len() {
+        if std.mem.replace(mut p.patches[layer], .None) is .Some(patch) { patch.close() }
     }
 }
 
@@ -154,36 +189,39 @@ priv fn Atlas.start(mut p: Atlas, note: plugin.NoteEvent) {
     let count = p.round_robin[key.to_u64()]
     p.round_robin[key.to_u64()] = count.wrapping_add(1)
     for layer in 0..ATLAS_LAYERS {
-        let regions = if p.patches[layer] is .Some(patch) { patch.regions.len() } else { continue }
+        if p.patches[layer] is .None { continue }
         let (low, high) = (p.layer(layer, L_KEY_LOW).to_u8(), p.layer(layer, L_KEY_HIGH).to_u8())
         if key < low || key > high || p.layer(layer, L_VOLUME) <= 0.0 { continue }
         let transpose = p.layer(layer, L_TRANSPOSE)
         let lookup = (key.to_f64() + transpose).clamp(0.0, MAX_KEY.to_f64()).to_u8()
         let target = played + transpose
         let pitch = if glide_from is .Some(from) && p.params[GLIDE] > 0.0 { from + transpose } else { target }
-        for index in 0..regions {
-            let (voice, group) = p.voice_for(layer, index, lookup, velocity, count) ?? continue
-            p.choke(layer, group)
-            p.age = p.age + 1
-            voice.note = .Some(note)
-            voice.pitch = pitch
-            voice.target = target
-            voice.gain *= strength.to_f64()
-            voice.age = p.age
-            p.voices[p.slot()] = voice
-        }
+        let .Some(held) = std.mem.replace(mut p.patches[layer], .None) else { continue }
+        held.with({ patch =>
+            for zone in 0..patch.regions.len() {
+                let started = p.voice_for(patch.regions[zone], layer, zone, lookup, velocity, count) ?? continue
+                p.choke(layer, patch.regions[zone].group)
+                p.age = p.age + 1
+                started.note = .Some(note)
+                started.pitch = pitch
+                started.target = target
+                started.gain *= strength.to_f64()
+                started.age = p.age
+                p.voices[p.slot()] = started
+            }
+        })
+        p.patches[layer] = .Some(held)
     }
     p.last_key = .Some(played)
 }
 
-/// The voice of region `index` and the group it chokes, if it plays `key` at `velocity` on note `count` of the
+/// The voice of `zone`, region `index` of its patch, if it plays `key` at `velocity` on note `count` of the
 /// key.
-priv fn Atlas.voice_for(p: Atlas, layer: u64, index: u64, key: u8, velocity: u8, count: u32) -> Option<(Voice, u32)> {
-    let .Some(patch) = p.patches[layer] else { return .None }
-    let zone = patch.regions[index]
+priv fn Atlas.voice_for(p: Atlas, zone: Region, layer: u64, index: u64, key: u8, velocity: u8, count: u32)
+    -> Option<Voice> {
     let turn = count % std.num.max(zone.seq_length, 1) + 1
     if !zone.matches(key, velocity) || turn != zone.seq_position { return .None }
-    let voice = Voice {
+    .Some(Voice {
         layer,
         zone: index,
         off_by: zone.off_by,
@@ -191,8 +229,7 @@ priv fn Atlas.voice_for(p: Atlas, layer: u64, index: u64, key: u8, velocity: u8,
         position: zone.offset.to_f64(),
         env: Envelope.start(p.envelope(layer, zone.env), p.rate),
         gain: zone.gain,
-    }
-    .Some((voice, zone.group))
+    })
 }
 
 /// Releases what a region of `group` ends in its layer.
@@ -300,8 +337,9 @@ impl kit.Segmented for Atlas {
         for at in 0..MAX_VOICES {
             if !p.voices[at].active() { continue }
             let layer = p.voices[at].layer
-            let .Some(patch) = p.patches[layer] else { continue }
-            p.voices[at].render(patch, sounds[layer], mut left, mut right)
+            let .Some(held) = std.mem.replace(mut p.patches[layer], .None) else { continue }
+            held.with({ patch => p.voices[at].render(patch, sounds[layer], mut left, mut right) })
+            p.patches[layer] = .Some(held)
         }
     }
 }
