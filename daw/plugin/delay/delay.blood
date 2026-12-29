@@ -1,0 +1,258 @@
+/// The delay processor.
+namespace plugin.delay
+
+/// What one channel remembers.
+struct Channel {
+    line: Vec<f32> = []
+    /// Delay in frames, below the line length.
+    delay: u64 = 0
+    filter: FeedbackFilter = FeedbackFilter {}
+    diffuser: Diffuser = Diffuser {}
+    smearer: Diffuser = Diffuser {}
+}
+
+/// Processing on the feedback path after the filters, each part skipped when off.
+@derive(Copy)
+struct Color {
+    diffusion: f32
+    smear: f32
+    drive_db: f32
+    /// `drive_db` as a gain.
+    drive: f32 = 1.0
+}
+
+pub struct Delay {
+    priv sample_rate: f64 = 0.0
+    priv time_ms: f64 = TIME_DEFAULT
+    priv feedback: f32
+    priv mix: dsp.SmoothedParam
+    /// Index into `SYNC_BEATS`.
+    priv sync: u64 = SYNC_DEFAULT
+    priv ping_pong: bool = false
+    /// Tempo of the current block, 0 when the host gives none.
+    priv tempo: f64 = 0.0
+    priv low_pass_hz: f64 = FEEDBACK_LOW_PASS_DEFAULT
+    priv high_pass_hz: f64 = FEEDBACK_HIGH_PASS_DEFAULT
+    priv filters: FilterSettings = FilterSettings {}
+    priv spread: f64 = SPREAD_DEFAULT
+    priv resonance: f64 = FEEDBACK_RESONANCE_DEFAULT
+    priv mod_rate: f64 = MOD_RATE_DEFAULT
+    priv mod_depth_ms: f64 = MOD_DEPTH_DEFAULT
+    /// Modulation swing in frames, zero when off.
+    priv mod_depth: f32 = 0.0
+    priv lfo: dsp.Lfo
+    priv color: Color
+    priv ducking: f32
+    priv duck: dsp.Follower
+    priv left: Channel = Channel {}
+    priv right: Channel = Channel {}
+    priv write: u64 = 0
+}
+
+pub fn new() -> Delay {
+    let delay = Delay {
+        feedback: FEEDBACK_DEFAULT.to_f32(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        lfo: dsp.Lfo.default(),
+        color: Color { diffusion: DIFFUSION_DEFAULT.to_f32(), smear: SMEAR_DEFAULT.to_f32(), drive_db: DRIVE_DEFAULT.to_f32() },
+        ducking: DUCKING_DEFAULT.to_f32(),
+        duck: dsp.Follower.default(),
+    }
+    delay.update()
+    delay
+}
+
+/// Delay time in milliseconds: the synced length when the host has a
+/// tempo, else the free time.
+priv fn Delay.time(p: Delay) -> f64 {
+    let beats = SYNC_BEATS[p.sync]
+    if beats > 0.0 && p.tempo > 0.0 { beats * SECONDS_PER_MINUTE / p.tempo * MS_PER_SECOND } else { p.time_ms }
+}
+
+/// Recomputes what depends on the settings, the tempo and the sample rate.
+priv fn Delay.update(mut p: Delay) {
+    let longest = std.num.max(p.left.line.len().saturating_sub(1), 1)
+    let time = p.time()
+    let frames = (time / MS_PER_SECOND * p.sample_rate).round().to_u64()
+    p.left.delay = std.num.clamp(frames, 1, longest)
+    let right = (time * (1.0 + p.spread) / MS_PER_SECOND * p.sample_rate).round().to_u64()
+    p.right.delay = std.num.clamp(right, 1, longest)
+    let rate = p.sample_rate.max(1.0)
+    // Keep room for the modulation swing and the interpolation frame.
+    let room = longest.saturating_sub(std.num.max(p.left.delay, p.right.delay) + 1).to_f32()
+    p.mod_depth = (p.mod_depth_ms / MS_PER_SECOND * rate).to_f32().min(room)
+    p.color.drive = dsp.db_to_lin(p.color.drive_db)
+    // Unprepared (no rate yet) or one-pole mode: no biquads to set.
+    if p.resonance > 0.0 && p.sample_rate > 0.0 {
+        let q = RESONANCE_Q_MIN + (RESONANCE_Q_MAX - RESONANCE_Q_MIN) * p.resonance
+        let low = dsp.Coeffs.low_pass(p.low_pass_hz, q, rate)
+        let high = dsp.Coeffs.high_pass(p.high_pass_hz, q, rate)
+        p.left.filter.low_biquad.set(low)
+        p.left.filter.high_biquad.set(high)
+        p.right.filter.low_biquad.set(low)
+        p.right.filter.high_biquad.set(high)
+    }
+    p.filters = FilterSettings {
+        low_on: p.low_pass_hz < FEEDBACK_LOW_PASS_DEFAULT,
+        high_on: p.high_pass_hz > FEEDBACK_HIGH_PASS_DEFAULT,
+        resonant: p.resonance > 0.0,
+        low_coef: dsp.one_pole_coef(p.low_pass_hz, rate),
+        high_coef: dsp.one_pole_coef(p.high_pass_hz, rate),
+    }
+}
+
+/// Diffusion, smear and drive on the feedback path. Smear also soft-clips, so a dense loop
+/// cannot build up.
+priv fn Channel.color(mut channel: Channel, color: Color, input: f32) -> f32 {
+    let signal = input
+    if color.diffusion > 0.0 { signal = channel.diffuser.process(signal, color.diffusion * DIFFUSION_MAX_GAIN) }
+    if color.smear > 0.0 { signal = channel.smearer.process(signal, color.smear * SMEAR_MAX_GAIN).tanh() }
+    if color.drive_db > 0.0 { signal = dsp.saturate(signal, color.drive, color.drive_db / DRIVE_FADE_DB) }
+    signal
+}
+
+/// The echo `swing` frames before the channel's delay, with linear interpolation.
+priv fn Channel.read_frac(channel: Channel, write: u64, swing: f32) -> f32 {
+    let length = channel.line.len()
+    let delay = channel.delay.to_f32() + swing
+    let whole = delay.to_u64()
+    let near = channel.line[(write + length - whole) % length]
+    let far = channel.line[(write + length - whole - 1) % length]
+    near + (far - near) * (delay - whole.to_f32())
+}
+
+/// The echo at the channel's delay.
+priv fn Channel.read(channel: Channel, write: u64) -> f32 {
+    let length = channel.line.len()
+    channel.line[(write + length - channel.delay) % length]
+}
+
+/// Sizes the buffers for `sample_rate`. Allocates.
+priv fn Channel.allocate(mut channel: Channel, diffuser_ms: [f64], smear_ms: [f64], sample_rate: f64) {
+    let length = (BUFFER_MS / MS_PER_SECOND * sample_rate).ceil().to_u64() + 1
+    channel.line = Vec.filled(length, 0.0)
+    channel.diffuser.allocate(diffuser_ms, sample_rate)
+    channel.smearer.allocate(smear_ms, sample_rate)
+}
+
+/// Clears everything the channel remembers.
+priv fn Channel.clear(mut channel: Channel) {
+    dsp.zero(mut channel.line)
+    channel.filter = FeedbackFilter {}
+    channel.diffuser.clear()
+    channel.smearer.clear()
+}
+
+impl kit.Segmented for Delay {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        if kind is .Param { id, value } { plugin.Processor.set_param(mut p, id, value) }
+    }
+
+    fn render(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let length = p.left.line.len()
+        // Not prepared yet: pass the signal through.
+        if length <= p.left.delay {
+            kit.pass_through(block.input, mut left, mut right)
+            return
+        }
+        let write = p.write
+        let mod_step = (p.mod_rate / p.sample_rate).to_f32()
+        for frame in 0..block.frames {
+            let in_left = block.input.left[frame]
+            let in_right = block.input.right[frame]
+            let (echo_left, echo_right) = if p.mod_depth > 0.0 {
+                let left_swing = p.mod_depth * 0.5 * (1.0 + p.lfo.sine(0.0))
+                let right_swing = p.mod_depth * 0.5 * (1.0 + p.lfo.sine(MOD_STEREO_PHASE))
+                p.lfo.advance(mod_step)
+                (p.left.read_frac(write, left_swing), p.right.read_frac(write, right_swing))
+            } else {
+                (p.left.read(write), p.right.read(write))
+            }
+            let filtered_left = p.left.filter.process(p.filters, echo_left)
+            let filtered_right = p.right.filter.process(p.filters, echo_right)
+            let fed_left = p.left.color(p.color, filtered_left)
+            let fed_right = p.right.color(p.color, filtered_right)
+            let wet: f32 = 1.0
+            if p.ducking > 0.0 {
+                let level = p.duck.follow(in_left.abs().max(in_right.abs()))
+                wet = 1.0 - p.ducking * (level / DUCK_FULL_LEVEL).min(1.0)
+            }
+            if p.ping_pong {
+                // The input enters on the left; each side feeds the other.
+                p.left.line[write] = (in_left + in_right) * 0.5 + fed_right * p.feedback
+                p.right.line[write] = fed_left * p.feedback
+            } else {
+                p.left.line[write] = in_left + fed_left * p.feedback
+                p.right.line[write] = in_right + fed_right * p.feedback
+            }
+            let mix = p.mix.peek(frame)
+            left[frame] = in_left * (1.0 - mix) + echo_left * wet * mix
+            right[frame] = in_right * (1.0 - mix) + echo_right * wet * mix
+            write = (write + 1) % length
+        }
+        p.write = write
+        p.mix.advance(block.frames)
+    }
+}
+
+impl plugin.Processor for Delay {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.sample_rate = std.num.max(setup.sample_rate, 1).to_f64()
+        p.mix.set_rate(p.sample_rate)
+        p.mix.snap()
+        p.left.allocate(LEFT_DIFFUSER_MS, LEFT_SMEAR_MS, p.sample_rate)
+        p.right.allocate(RIGHT_DIFFUSER_MS, RIGHT_SMEAR_MS, p.sample_rate)
+        p.write = 0
+        p.duck.set(DUCK_ATTACK_MS, DUCK_RELEASE_MS, p.sample_rate)
+        plugin.Processor.reset(mut p)
+    }
+
+    fn reset(mut p: Self) {
+        p.left.clear()
+        p.right.clear()
+        p.update()
+        p.duck.reset()
+        p.lfo.reset()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        if block.transport.tempo != p.tempo {
+            p.tempo = block.transport.tempo
+            p.update()
+        }
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        // NaN passes every clamp below and would poison the delay line.
+        if value.is_nan() { return }
+        match id.raw {
+            TIME => p.time_ms = kit.within(value, TIME_RANGE),
+            FEEDBACK => p.feedback = kit.within(value, FEEDBACK_RANGE).to_f32(),
+            MIX => p.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            SYNC => p.sync = kit.choice_of(value, SYNC_BEATS.len()),
+            PING_PONG => p.ping_pong = kit.is_on(value),
+            FEEDBACK_LOW_PASS => p.low_pass_hz = kit.within(value, FEEDBACK_LOW_PASS_RANGE),
+            FEEDBACK_HIGH_PASS => p.high_pass_hz = kit.within(value, FEEDBACK_HIGH_PASS_RANGE),
+            SPREAD => p.spread = kit.within(value, SPREAD_RANGE),
+            FEEDBACK_RESONANCE => p.resonance = kit.within(value, FEEDBACK_RESONANCE_RANGE),
+            MOD_RATE => p.mod_rate = kit.within(value, MOD_RATE_RANGE),
+            MOD_DEPTH => p.mod_depth_ms = kit.within(value, MOD_DEPTH_RANGE),
+            DIFFUSION => p.color.diffusion = kit.within(value, DIFFUSION_RANGE).to_f32(),
+            DRIVE => p.color.drive_db = kit.within(value, DRIVE_RANGE).to_f32(),
+            DUCKING => p.ducking = kit.within(value, DUCKING_RANGE).to_f32(),
+            SMEAR => p.set_smear(kit.within(value, SMEAR_RANGE).to_f32()),
+            _ => return,
+        }
+        p.update()
+    }
+}
+
+/// Sets the smear amount, and clears the chain first when it was off.
+priv fn Delay.set_smear(mut p: Delay, smear: f32) {
+    if smear > 0.0 && p.color.smear <= 0.0 {
+        p.left.smearer.clear()
+        p.right.smearer.clear()
+    }
+    p.color.smear = smear
+}
