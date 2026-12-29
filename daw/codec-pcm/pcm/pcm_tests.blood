@@ -1,0 +1,101 @@
+namespace pcm
+
+priv fn read(coding: Coding, channels: u64, block: u64, bytes: [u8]) -> codec.Audio fails { codec.Error } {
+    let s = Stream.new(coding, 8000, channels, block)?
+    s.add(bytes, 0, bytes.len())
+    decode(move s, bytes, 100000)?
+}
+
+priv fn plain(bits: u8, is_float: bool, is_signed: bool, big_endian: bool) -> Coding {
+    .Plain(codec.Layout { bits, is_float, is_signed, big_endian })
+}
+
+test "whole numbers of every width and byte order reach full scale" {
+    let ends: [f32] = [-1.0, 0.5]
+    assert std.slice.eq(read(plain(8, false, true, false), 1, 0, [0x80, 0x40])?.samples, ends)
+    assert std.slice.eq(read(plain(8, false, false, false), 1, 0, [0, 0xc0])?.samples, ends)
+    assert std.slice.eq(read(plain(16, false, true, false), 1, 0, [0, 0x80, 0, 0x40])?.samples, ends)
+    assert std.slice.eq(read(plain(16, false, true, true), 1, 0, [0x80, 0, 0x40, 0])?.samples, ends)
+    assert std.slice.eq(read(plain(24, false, true, false), 1, 0, [0, 0, 0x80, 0, 0, 0x40])?.samples, ends)
+    assert std.slice.eq(read(plain(24, false, true, true), 1, 0, [0x80, 0, 0, 0x40, 0, 0])?.samples, ends)
+    assert std.slice.eq(read(plain(32, false, true, false), 1, 0, [0, 0, 0, 0x80, 0, 0, 0, 0x40])?.samples, ends)
+    assert std.slice.eq(read(plain(32, false, true, true), 1, 0, [0x80, 0, 0, 0, 0x40, 0, 0, 0])?.samples, ends)
+}
+
+test "floats of both widths and byte orders come through" {
+    assert read(plain(32, true, true, false), 1, 0, [0, 0, 0xc0, 0x3f])?.samples[0] == 1.5
+    assert read(plain(32, true, true, true), 1, 0, [0x3f, 0xc0, 0, 0])?.samples[0] == 1.5
+    assert read(plain(64, true, true, false), 1, 0, [0, 0, 0, 0, 0, 0, 0xf8, 0x3f])?.samples[0] == 1.5
+    assert read(plain(64, true, true, true), 1, 0, [0x3f, 0xf8, 0, 0, 0, 0, 0, 0])?.samples[0] == 1.5
+}
+
+test "the curves of G.711 have their known ends" {
+    assert from_mulaw(0xff) == 0 && from_mulaw(0x80) == 32124 && from_mulaw(0) == -32124
+    assert from_alaw(0xd5) == 8 && from_alaw(0xaa) == 32256 && from_alaw(0x2a) == -32256
+}
+
+test "a Microsoft ADPCM block starts with its two samples" {
+    // Set 0, step 16, last sample 100, the one before 50, then two codes.
+    let audio = read(.MsAdpcm, 1, 8, [0, 16, 0, 100, 0, 50, 0, 0x1f])?
+    let expected: [i32] = [50, 100, 116, 100]
+    assert audio.samples.len() == 4
+    for i in 0..4u64 { assert audio.samples[i] == expected[i].to_f32() * SCALE_16 }
+}
+
+test "an IMA ADPCM block reads the low half of a byte first" {
+    let audio = read(.ImaWav, 1, 8, [100, 0, 0, 0, 0x80, 0, 0, 0])?
+    let expected: [i32] = [100, 100, 100, 100, 100, 100, 100, 100, 100]
+    assert audio.samples.len() == 9
+    for i in 0..9u64 { assert audio.samples[i] == expected[i].to_f32() * SCALE_16 }
+    // Code 7 at step 7 moves by 13.
+    assert read(.ImaWav, 1, 8, [100, 0, 0, 0, 7, 0, 0, 0])?.samples[1] == 113.0 * SCALE_16
+}
+
+test "a block with a bad start is skipped and reported" {
+    let audio = read(.MsAdpcm, 1, 8, [9, 16, 0, 100, 0, 50, 0, 0, 0, 16, 0, 100, 0, 50, 0, 0])?
+    assert audio.samples.len() == 4
+    assert audio.fault is .Some(.Malformed)
+}
+
+test "odd settings are refused" {
+    assert refusal(.Alaw, 0, 0) is .Some(.Malformed)
+    assert refusal(.Alaw, 256, 0) is .Some(.Unsupported)
+    assert refusal(.MsAdpcm, 3, 64) is .Some(.Unsupported)
+    assert refusal(.MsAdpcm, 2, 13) is .Some(.Malformed)
+    assert refusal(.ImaWav, 2, 7) is .Some(.Malformed)
+    assert refusal(plain(12, false, true, false), 1, 0) is .Some(.Unsupported)
+    assert refusal(plain(16, true, true, false), 1, 0) is .Some(.Unsupported)
+}
+
+priv fn refusal(coding: Coding, channels: u64, block: u64) -> Option<codec.Error> {
+    try {
+        let s = Stream.new(coding, 8000, channels, block)?
+        s.fault()
+    } catch { e => .Some(e) }
+}
+
+test "a stream in pieces is the whole stream" {
+    let bytes = Vec.from_fn<u8>(4000) { i => (i * 37 % 251).to_u8() }
+    let s = Stream.new(plain(16, false, true, false), 8000, 2, 0)?
+    s.add(bytes, 0, 1000)
+    s.add(bytes, 1000, 3000)
+    let whole = read(plain(16, false, true, false), 2, 0, bytes)?
+    let out: Vec<f32> = []
+    while s.next(bytes, 7, mut out) {}
+    assert std.slice.eq(out, whole.samples)
+    assert s.frames() == 1000 && s.fault() is .None
+}
+
+test "more frames than allowed are refused" {
+    let s = Stream.new(.Alaw, 8000, 1, 0)?
+    s.add([1, 2, 3], 0, 3)
+    assert (try { decode(move s, [1, 2, 3], 2)?.fault } catch { e => .Some(e) }) is .Some(.OutputTooLarge)
+}
+
+test "plain samples in the packets of an MP4 file" {
+    let track = mp4.Track.new(.Pcm(codec.Layout { bits: 16, is_float: false, is_signed: true, big_endian: true }), 8000, 1)
+    track.packets = [mp4.Packet { at: 2, size: 2 }, mp4.Packet { at: 6, size: 2 }]
+    let data: [u8] = [9, 9, 0x40, 0, 9, 9, 0x80, 0]
+    let audio = decode(move read_track(data, track)?, data, 100)?
+    assert std.slice.eq(audio.samples, [0.5, -1.0])
+}

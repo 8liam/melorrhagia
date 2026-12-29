@@ -1,0 +1,153 @@
+/// Apple Lossless packets to samples. Follows Apple's description of the
+/// format and its reference decoder (Apache-2.0).
+namespace alac
+
+/// The decoder settings a file stores, the "magic cookie".
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Most sample frames in a packet.
+    pub frame_length: u32
+    pub bit_depth: u8
+    pub channels: u8
+    pub sample_rate: u32
+    history_mult: u8
+    first_history: u8
+    rice_limit: u8
+}
+
+priv const COOKIE_BYTES: u64 = 24
+/// With a channel layout after the settings.
+priv const LONG_COOKIE_BYTES: u64 = 48
+/// Size and type of an atom, its version and flags.
+priv const ATOM_HEAD: u64 = 12
+/// Sixteen times the usual packet, so that a cookie cannot ask for gigabytes.
+priv const MOST_FRAMES: u32 = 65536
+priv const MOST_CHANNELS: u8 = 8
+
+/// Reads a cookie, with or without the `frma` and `alac` atoms that may stand
+/// before it.
+pub fn read_config(cookie: [u8]) -> Config fails { codec.Error } {
+    let from: u64 = 0
+    for kind in [b"frma", b"alac"] {
+        if cookie.len() < from + COOKIE_BYTES { fail .Truncated }
+        if std.bytes.eq(cookie[from + 4..from + 8], kind) { from += ATOM_HEAD }
+    }
+    let data = cookie[std.num.min(from, cookie.len())..]
+    if data.len() < COOKIE_BYTES { fail .Truncated }
+    if data.len() != COOKIE_BYTES && data.len() != LONG_COOKIE_BYTES { fail .Malformed }
+    let c = Config {
+        frame_length: std.bytes.load_u32_be(data, 0)
+        bit_depth: data[5]
+        channels: data[9]
+        sample_rate: std.bytes.load_u32_be(data, 20)
+        history_mult: data[6]
+        first_history: data[7]
+        rice_limit: data[8]
+    }
+    if data[4] != 0 || c.frame_length > MOST_FRAMES { fail .Unsupported }
+    if c.frame_length == 0 || c.sample_rate == 0 || c.channels == 0 || c.channels > MOST_CHANNELS { fail .Malformed }
+    if c.bit_depth != 16 && c.bit_depth != 20 && c.bit_depth != 24 && c.bit_depth != 32 { fail .Malformed }
+    c
+}
+
+/// Kinds of element in a packet.
+priv const SINGLE: u64 = 0
+priv const PAIR: u64 = 1
+priv const BASS: u64 = 3
+priv const DATA: u64 = 4
+priv const FILL: u64 = 6
+priv const END: u64 = 7
+
+/// For each channel count, the place in WAVE order of each coded channel.
+priv const PLACES: [[u64; 8]; 9] = [
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, 0, 0],
+    [2, 0, 1, 0, 0, 0, 0, 0],
+    [2, 0, 1, 3, 0, 0, 0, 0],
+    [2, 0, 1, 3, 4, 0, 0, 0],
+    [2, 0, 1, 4, 5, 3, 0, 0],
+    [2, 0, 1, 5, 6, 4, 3, 0],
+    [2, 4, 5, 0, 1, 6, 7, 3],
+]
+
+/// Decodes the packets of one stream. No packet depends on another.
+pub struct Decoder {
+    config: Config
+    /// The two channels of an element.
+    left: Vec<i32>
+    right: Vec<i32>
+    /// Low bits that are sent apart from the rest, interleaved.
+    low_bits: Vec<i32>
+}
+
+pub fn Decoder.new(config: Config) -> Decoder {
+    let length = config.frame_length.to_u64()
+    Decoder {
+        config
+        left: Vec.filled(length, 0)
+        right: Vec.filled(length, 0)
+        low_bits: Vec.filled(2 * length, 0)
+    }
+}
+
+/// Decodes one packet, appends its interleaved sample frames to `out` and
+/// returns how many there are. A packet that fails adds nothing.
+pub fn Decoder.decode(mut d: Decoder, packet: [u8], mut out: Vec<f32>) -> u64 fails { codec.Error } {
+    let from = out.len()
+    try { read_packet(mut d, packet, mut out)? } catch {
+        e => {
+            out.truncate(from)
+            fail e
+        }
+    }
+}
+
+priv fn read_packet(mut d: Decoder, packet: [u8], mut out: Vec<f32>) -> u64 fails { codec.Error } {
+    let r = bits.BitReader.new(packet)
+    let from = out.len()
+    let channels = d.config.channels.to_u64()
+    let frames: u64 = 0
+    let done: u64 = 0
+    while done < channels {
+        let kind = r.read(3)
+        if r.is_overrun() { fail .Truncated }
+        if kind == SINGLE || kind == BASS || kind == PAIR {
+            let count: u64 = if kind == PAIR { 2 } else { 1 }
+            if done + count > channels { fail .Malformed }
+            let length = read_element(mut d, mut r, count == 2)?
+            if done == 0 {
+                frames = length
+                for _ in 0..frames * channels { out.push(0.0) }
+            }
+            if length != frames { fail .Malformed }
+            let depth = d.config.bit_depth
+            deal(d.left[..frames], depth, PLACES[channels][done], channels, mut out[from..])
+            if count == 2 { deal(d.right[..frames], depth, PLACES[channels][done + 1], channels, mut out[from..]) }
+            done += count
+        } else if kind == DATA {
+            r.skip(4)
+            let aligned = r.flag()
+            let size = r.read(8)
+            if size == 255 { size += r.read(8) }
+            if aligned { r.align() }
+            r.skip(8 * size)
+        } else if kind == FILL {
+            let size = r.read(4)
+            if size == 15 { size += r.read(8) - 1 }
+            r.skip(8 * size)
+        } else if kind == END {
+            break
+        } else {
+            fail .Unsupported
+        }
+    }
+    frames
+}
+
+@overflow(wrap)
+priv fn deal(from: [i32], depth: u8, first: u64, stride: u64, mut out: [f32]) {
+    let scale = (1.0 / (1u64 << (depth - 1).to_u64()).to_f64()).to_f32()
+    assert out.len() == from.len() * stride && first < stride
+    for i in 0..from.len() { out[i * stride + first] = from[i].to_f32() * scale }
+}

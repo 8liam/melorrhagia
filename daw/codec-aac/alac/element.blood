@@ -1,0 +1,207 @@
+namespace alac
+
+priv const MOST_TAPS: u64 = 32
+/// How a channel's differences were made: once, or twice.
+priv const PLAIN_MODE: u64 = 0
+priv const DOUBLE_MODE: u64 = 15
+/// A filter of this length also means differences made twice.
+priv const DOUBLE_TAPS: u64 = 31
+
+/// The predictor of one channel.
+@derive(Copy)
+priv struct Predictor {
+    mode: u64
+    /// Bits the filter's sum is shifted down by.
+    shift: u32
+    /// History multiplier of the Rice coder.
+    history_mult: u32
+    count: u64
+    taps: [i32; 32]
+}
+
+priv fn read_predictor(c: Config, mut r: bits.BitReader) -> Predictor fails { codec.Error } {
+    let p = Predictor {
+        mode: r.read(4)
+        shift: r.read(4).to_u32()
+        history_mult: (r.read(3) * c.history_mult.to_u64() / 4).to_u32()
+        count: r.read(5)
+        taps: [0; 32]
+    }
+    if p.mode != PLAIN_MODE && p.mode != DOUBLE_MODE { fail .Malformed }
+    for i in 0..p.count { p.taps[i] = r.signed(16).to_i32() }
+    p
+}
+
+/// Reads one or two channels into `left` and `right` and returns their length.
+priv fn read_element(mut d: Decoder, mut r: bits.BitReader, pair: bool) -> u64 fails { codec.Error } {
+    let c = d.config
+    r.skip(4)
+    if r.read(12) != 0 { fail .Malformed }
+    let has_length = r.flag()
+    let low_width = 8 * r.read(2)
+    let raw = r.flag()
+    let depth = c.bit_depth.to_u64()
+    if low_width >= 24 || low_width >= depth { fail .Malformed }
+    let length = if has_length { r.read(32) } else { c.frame_length.to_u64() }
+    if length > c.frame_length.to_u64() { fail .Malformed }
+    if raw {
+        // Refused early, so that a short packet cannot ask for long work.
+        if length * depth > r.left() { fail .Truncated }
+        for i in 0..length {
+            d.left[i] = r.signed(depth).to_i32()
+            if pair { d.right[i] = r.signed(depth).to_i32() }
+        }
+        if r.is_overrun() { fail .Truncated }
+        return length
+    }
+    // The difference of two channels needs one more bit.
+    let width = depth - low_width + if pair { 1u64 } else { 0u64 }
+    if width > 32 { fail .Malformed }
+    let mix_shift = r.read(8)
+    let mix_weight = r.signed(8).to_i32()
+    if mix_shift > 31 || !pair && (mix_shift != 0 || mix_weight != 0) { fail .Malformed }
+    let first = read_predictor(c, mut r)?
+    let second = first
+    if pair { second = read_predictor(c, mut r)? }
+    let lows = if low_width == 0 { 0u64 } else if pair { 2 * length } else { length }
+    if lows * low_width > r.left() { fail .Truncated }
+    for i in 0..lows { d.low_bits[i] = r.read(low_width).to_i32() }
+    read_differences(c, first.history_mult, width, mut r, mut d.left[..length])?
+    run_predictor(first, width, mut d.left[..length])
+    if pair {
+        read_differences(c, second.history_mult, width, mut r, mut d.right[..length])?
+        run_predictor(second, width, mut d.right[..length])
+        if mix_weight != 0 { unmix(mix_weight, mix_shift.to_i32(), mut d.left[..length], mut d.right[..length]) }
+    }
+    if low_width > 0 {
+        let stride: u64 = if pair { 2 } else { 1 }
+        join_low_bits(d.low_bits, 0, stride, low_width.to_i32(), mut d.left[..length])
+        if pair { join_low_bits(d.low_bits, 1, stride, low_width.to_i32(), mut d.right[..length]) }
+    }
+    length
+}
+
+@overflow(wrap)
+priv fn unmix(weight: i32, shift: i32, mut left: [i32], mut right: [i32]) {
+    assert left.len() == right.len()
+    for i in 0..left.len() {
+        let a = left[i] + right[i] - (right[i] * weight >> shift)
+        right[i] = a - right[i]
+        left[i] = a
+    }
+}
+
+@overflow(wrap)
+priv fn join_low_bits(low: [i32], first: u64, stride: u64, width: i32, mut out: [i32]) {
+    for i in 0..out.len() { out[i] = out[i] << width | low[i * stride + first] }
+}
+
+/// Greatest value a history can hold.
+priv const MOST_HISTORY: u32 = 0xffff
+/// A history below this is followed by the length of a run of zeros.
+priv const QUIET_HISTORY: u32 = 128
+priv const MOST_ONES: u64 = 9
+
+/// Reads the adaptive Rice codes of one channel.
+@overflow(wrap)
+priv fn read_differences(c: Config, mult: u32, width: u64, mut r: bits.BitReader, mut out: [i32]) fails { codec.Error } {
+    let history = c.first_history.to_u32()
+    let limit = c.rice_limit.to_u64()
+    // After a run of zeros the next value cannot be zero, so it is sent less 1.
+    let raised: u32 = 0
+    let i: u64 = 0
+    while i < out.len() {
+        let k = 31 - ((history >> 9) + 3).leading_zeros().to_u64()
+        let value = read_rice(mut r, std.num.min(k, limit), width) + raised
+        out[i] = (value >> 1).to_i32() ^ -((value & 1).to_i32())
+        i += 1
+        raised = 0
+        history = if value > MOST_HISTORY { MOST_HISTORY } else { history + mult * value - (mult * history >> 9) }
+        if history < QUIET_HISTORY && i < out.len() {
+            let k = history.leading_zeros().to_u64() - 24 + ((history + 16) >> 6).to_u64()
+            let zeros = read_rice(mut r, std.num.min(k, limit), 16)
+            let run = std.num.min(zeros.to_u64(), out.len() - i)
+            std.slice.fill(mut out[i..i + run], 0)
+            i += run
+            if zeros < MOST_HISTORY { raised = 1 }
+            history = 0
+        }
+        if r.is_overrun() { fail .Truncated }
+    }
+}
+
+/// Reads up to nine ones, then `k` bits, of which the last is left out when
+/// the others are zero. Nine ones are followed by the plain value.
+@inline(always)
+@overflow(wrap)
+priv fn read_rice(mut r: bits.BitReader, k: u64, width: u64) -> u32 {
+    let ahead = r.peek()
+    let ones = (~ahead).leading_zeros()
+    if ones >= MOST_ONES {
+        r.skip(MOST_ONES)
+        return r.read(width).to_u32()
+    }
+    r.skip(ones + 1)
+    if k == 0 { return 0 }
+    if k == 1 { return ones.to_u32() }
+    let rest = ahead << (ones + 1) >> (64 - k)
+    let base = (ones << k) - ones
+    if rest < 2 {
+        r.skip(k - 1)
+        return base.to_u32()
+    }
+    r.skip(k)
+    (base + rest - 1).to_u32()
+}
+
+/// Turns differences into samples of `width` bits.
+priv fn run_predictor(p: Predictor, width: u64, mut x: [i32]) {
+    if p.count == 0 || x.is_empty() { return }
+    let spare = 32 - width.to_i32()
+    if p.count == DOUBLE_TAPS || p.mode == DOUBLE_MODE { add_up(spare, mut x) }
+    let start = std.num.min(p.count + 1, x.len())
+    add_up(spare, mut x[..start])
+    if start == x.len() { return }
+    match p.count {
+        4 => run_filter(p, 4, spare, mut x),
+        8 => run_filter(p, 8, spare, mut x),
+        n => run_filter(p, n, spare, mut x),
+    }
+}
+
+@overflow(wrap)
+priv fn add_up(spare: i32, mut x: [i32]) {
+    for i in 1..x.len() { x[i] = (x[i] + x[i - 1]) << spare >> spare }
+}
+
+/// Predicts each sample from the `count` before it and moves the taps by the
+/// sign of the error.
+@inline(always)
+@overflow(wrap)
+priv fn run_filter(p: Predictor, count: u64, spare: i32, mut x: [i32]) {
+    let taps = p.taps
+    let shift = p.shift.to_i32()
+    let half: i32 = 1 << shift >> 1
+    assert count < MOST_TAPS
+    for i in count + 1..x.len() {
+        let base = x[i - count - 1]
+        let sum: i32 = 0
+        for j in 0..count { sum += taps[j] * (x[i - 1 - j] - base) }
+        let error = x[i]
+        x[i] = (error + base + (sum + half >> shift)) << spare >> spare
+        if error == 0 { continue }
+        let sign: i32 = if error > 0 { 1 } else { -1 }
+        let left = error * sign
+        // The oldest sample moves its tap first, until the error is used up.
+        for j in 0..count {
+            let tap = count - 1 - j
+            let gap = base - x[i - 1 - tap]
+            let turn: i32 = if gap > 0 { sign } else if gap < 0 { -sign } else { 0 }
+            taps[tap] -= turn
+            // The shift rounds down, so the side of zero matters.
+            let step = (gap * turn) >> shift
+            left -= (j.to_i32() + 1) * step * sign
+            if left <= 0 { break }
+        }
+    }
+}

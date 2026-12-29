@@ -1,0 +1,219 @@
+namespace flac_file
+
+/// Two sine-like waves with noise and a silent middle, from a fixed seed.
+priv fn sound(frames: u64, channels: u64) -> Vec<f32> {
+    let state: u32 = 12345
+    let out: Vec<f32> = []
+    for n in 0..frames {
+        for c in 0..channels {
+            state = next_noise(state)
+            let noise = (state >> 16).to_f64() / 32768.0 - 0.5
+            let wave = (n.to_f64() * 0.05 * (c + 1).to_f64()).sin() * 0.6
+            let quiet = n / 1000 % 5 == 3
+            out.push(if quiet { 0.0 } else { (wave + noise * 0.1).to_f32() })
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn next_noise(state: u32) -> u32 { state * 1103515245 + 12345 & 0x7fff_ffff }
+
+priv fn outcome(data: [u8]) -> Option<codec.Error> { try { decode(data, 1000000)?.fault } catch { e => .Some(e) } }
+
+/// What `encode` makes of a sample and `decode` of that.
+priv fn stored(x: f32, bits: u8) -> f32 {
+    let full = (1u64 << (bits - 1).to_u64()).to_f64()
+    ((x.max(-1.0).min(1.0) * (full - 1.0).to_f32()).round().to_f64() / full).to_f32()
+}
+
+test "every depth and channel count comes back exactly" {
+    for bits in [8u8, 12, 16, 20, 24] {
+        for channels in 1..9u64 {
+            let samples = sound(4500, channels)
+            let file = encode(samples, Format { sample_rate: 44100, channels: channels.to_u8(), bits })?
+            let audio = decode(file, 4500)?
+            assert audio.sample_rate == 44100 && audio.channels == channels && audio.fault is .None
+            assert audio.samples.len() == samples.len()
+            for i in 0..samples.len() { assert audio.samples[i] == stored(samples[i], bits) }
+        }
+    }
+}
+
+test "short, silent, loud and random audio comes back exactly" {
+    let state: u32 = 7
+    let noise = Vec.from_fn<f32>(5000) { _ =>
+        state = next_noise(state)
+        (state >> 7).to_f32() / 8388608.0 - 1.0
+    }
+    let square = Vec.from_fn<f32>(5000) { i => if i / 9 % 2 == 0 { 2.0 } else { -2.0 } }
+    let silence: Vec<f32> = Vec.filled(9000, 0.0)
+    for samples in [noise[..], square, silence, sound(1, 1), sound(3, 1), sound(4097, 1), sound(8192, 1), []] {
+        let audio = decode(encode(samples, Format { sample_rate: 12345, channels: 1, bits: 24 })?, 10000)?
+        assert audio.sample_rate == 12345 && audio.samples.len() == samples.len() && audio.fault is .None
+        for i in 0..samples.len() { assert audio.samples[i] == stored(samples[i], 24) }
+    }
+}
+
+test "what cannot be written is refused" {
+    let samples: [f32] = [0.0, 0.0, 0.0]
+    for format in [
+        Format { sample_rate: 44100, channels: 2, bits: 16 }
+        Format { sample_rate: 44100, channels: 0, bits: 16 }
+        Format { sample_rate: 44100, channels: 9, bits: 16 }
+        Format { sample_rate: 0, channels: 1, bits: 16 }
+        Format { sample_rate: 1048576, channels: 1, bits: 16 }
+        Format { sample_rate: 44100, channels: 1, bits: 32 }
+        Format { sample_rate: 44100, channels: 1, bits: 7 }
+    ] {
+        assert (try {
+            let made = encode(samples, format)?
+            Option.Some(made.len())
+        } catch { e => if e == .InvalidInput { .None } else { .Some(0) } }) is .None
+    }
+}
+
+/// The first example of RFC 9639, appendix D.1: one stereo frame of one sample.
+priv const EXAMPLE_1: [u8; 57] = [
+    0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x0f, 0x0a,
+    0xc4, 0x42, 0xf0, 0x00, 0x00, 0x00, 0x01, 0x3e, 0x84, 0xb4, 0x18, 0x07, 0xdc, 0x69, 0x03, 0x07, 0x58, 0x6a, 0x3d,
+    0xad, 0x1a, 0x2e, 0x0f, 0xff, 0xf8, 0x69, 0x18, 0x00, 0x00, 0xbf, 0x03, 0x58, 0xfd, 0x03, 0x12, 0x8b, 0xaa, 0x9a,
+]
+
+test "the example in the standard" {
+    let audio = decode(EXAMPLE_1, 10)?
+    assert audio.sample_rate == 44100 && audio.channels == 2 && audio.fault is .None
+    // The checksum in the file agrees.
+    assert std.crypto.md5([0xf4, 0x63, 0xb0, 0x28]) == EXAMPLE_1[26..42]
+    assert std.slice.eq(audio.samples, [25588.0 / 32768.0, 10416.0 / 32768.0])
+}
+
+test "a file with a tag in front and one behind" {
+    let samples = sound(5000, 2)
+    let file = encode(samples, Format { sample_rate: 44100, channels: 2, bits: 16 })?
+    let tagged: Vec<u8> = [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 3, 1, 2, 3]
+    tagged.push_bytes(file)
+    tagged.push_bytes(b"TAG")
+    for i in 0..125u64 { tagged.push((i * 2 & 0xff).to_u8()) }
+    let audio = decode(tagged, 5000)?
+    assert audio.fault is .None
+    assert audio.samples.len() == samples.len()
+}
+
+test "a damaged frame is left out and the rest plays" {
+    let samples = sound(20000, 2)
+    let file = encode(samples, Format { sample_rate: 44100, channels: 2, bits: 16 })?
+    file[file.len() / 2] ^= 0x10
+    let audio = decode(file, 20000)?
+    assert audio.samples.len() == (20000 - 4096) * 2
+    assert audio.fault is .Some(.Malformed)
+}
+
+test "a file cut short plays to the cut" {
+    let samples = sound(20000, 1)
+    let file = encode(samples, Format { sample_rate: 44100, channels: 1, bits: 16 })?
+    let audio = decode(file[..file.len() / 2], 20000)?
+    assert audio.samples.len() == 2 * 4096
+    assert !(audio.fault is .None)
+}
+
+test "more frames than allowed are refused" {
+    let file = encode(sound(5000, 1), Format { sample_rate: 44100, channels: 1, bits: 16 })?
+    assert (try { decode(file, 4999)?.fault } catch { e => .Some(e) }) is .Some(.OutputTooLarge)
+}
+
+test "other formats are told apart" {
+    assert outcome([]) is .Some(_)
+    assert outcome(b"fLaC") is .Some(.Truncated)
+    assert outcome(b"RIFF1234WAVEfmt ") is .Some(_)
+}
+
+/// Puts the frames of a file into Ogg pages.
+priv fn into_ogg(file: [u8], starts: [u64]) -> Vec<u8> {
+    let first: Vec<u8> = []
+    first.push_bytes(b"\x7fFLAC")
+    first.push_bytes([1, 0, 0, 0])
+    first.push_bytes(file[..42])
+    let out: Vec<u8> = []
+    let w = ogg.PageWriter.new(1)
+    w.put(first, 0, .Close, mut out)
+    w.put([0x84, 0, 0, 0], 0, .Close, mut out)
+    for i in 0..starts.len() - 1 {
+        let end: ogg.PageEnd = if i + 2 == starts.len() { .CloseStream } else { .Close }
+        w.put(file[starts[i]..starts[i + 1]], ((i + 1) * BLOCK).to_i64(), end, mut out)
+    }
+    out
+}
+
+test "frames in Ogg and in MP4 packets are the ones of the file" {
+    let file = encode(sound(9000, 2), Format { sample_rate: 44100, channels: 2, bits: 16 })?
+    let whole = decode(file, 9000)?
+    let reader = open(file)?
+    let starts: Vec<u64> = [reader.at]
+    let out: Vec<f32> = []
+    while reader.next(file, mut out) { starts.push(reader.at) }
+    let audio = decode(into_ogg(file, starts), 9000)?
+    assert std.slice.eq(audio.samples, whole.samples) && audio.fault is .None
+
+    let config: Vec<u8> = [0, 0, 0, 0]
+    config.push_bytes(file[4..42])
+    let packets = Vec.from_fn<mp4.Packet>(starts.len() - 1) { i => mp4.Packet { at: starts[i], size: starts[i + 1] - starts[i] } }
+    let r = make_reader(read_dfla(config)?, .Packets(move packets), 0, true)
+    let again: Vec<f32> = []
+    while r.next(file, mut again) {}
+    assert std.slice.eq(again, whole.samples) && r.fault() is .None
+}
+
+test "the checksums are the ones of the standard" {
+    assert crc8(b"123456789") == 0xf4
+    assert crc16(b"123456789") == 0xfee8
+    assert crc16(EXAMPLE_1[..]) == crc16_slowly(EXAMPLE_1)
+}
+
+priv fn crc16_slowly(data: [u8]) -> u16 {
+    let crc: u16 = 0
+    for byte in data {
+        crc ^= byte.to_u16() << 8
+        for _ in 0..8 { crc = if crc & 0x8000 != 0 { crc << 1 ^ POLYNOMIAL_16 } else { crc << 1 } }
+    }
+    crc
+}
+
+test "frame numbers are written like characters" {
+    let w = BitWriter { out: [], word: 0, used: 0 }
+    write_number(mut w, 0x7f)
+    write_number(mut w, 0x80)
+    write_number(mut w, 0x20ac)
+    write_number(mut w, 0xfffffffff)
+    flush(mut w)
+    assert std.slice.eq(w.out, [0x7f, 0xc2, 0x80, 0xe2, 0x82, 0xac, 0xfe, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf])
+}
+
+/// Damages `data` and puts the checksums right again, so that the damage gets
+/// past them.
+priv fn repair(mut data: Vec<u8>, start: u64) {
+    let n = data.len()
+    data[start + 5] = crc8(data[start..start + 5])
+    let sum = crc16(data[start..n - 2])
+    data[n - 2] = (sum >> 8).to_u8()
+    data[n - 1] = (sum & 0xff).to_u8()
+}
+
+test "no cut and no damage traps" {
+    let file = encode(sound(4096, 2)[..8192], Format { sample_rate: 44100, channels: 2, bits: 24 })?
+    let state: u32 = 1
+    for n in 0..200u64 { let _ = outcome(file[..n * file.len() / 200]) }
+    for round in 0..600 {
+        let copy = file.clone()
+        for _ in 0..4 {
+            state = next_noise(state)
+            // Most of the damage goes where the fields are.
+            let place = (state >> 8).to_u64()
+            let at = if round % 2 == 0 { place % 120 } else { place % copy.len() }
+            state = next_noise(state)
+            copy[at] = (state >> 16 & 0xff).to_u8()
+        }
+        if round % 3 != 0 { repair(mut copy, 42) }
+        let _ = outcome(copy)
+    }
+}
