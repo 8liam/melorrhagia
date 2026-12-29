@@ -48,7 +48,7 @@ fn Options.of(args: [str]) -> Option<Options> {
 /// came back. Returns how long the window may wait, and whether its view has to be built again.
 fn turn(mut a: App, mut rig: state.rig.Rig, lanes: state.rig.Lanes) -> (u64, bool)
     needs {
-        audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
+        audio_io.AudioHost, engine.Guests, midi_io.MidiHost, project.processors.Plugins, ui.desktop.Host,
         std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
     } {
     let before = a.settle()
@@ -59,18 +59,38 @@ fn turn(mut a: App, mut rig: state.rig.Rig, lanes: state.rig.Lanes) -> (u64, boo
         a.fulfil(wish, mut rig)
         changed = true
     }
-    (if a.studio.has_orders() { NO_WAIT_MS } else { wait }, changed)
+    let now = std.perf.now_ns()
+    a.back_up(mut rig, now)
+    let next = std.num.min(a.panels.dialogs.rest_ns(now), a.backup_rest_ns(now)) / NS_PER_MS + 1
+    (if a.studio.has_orders() { NO_WAIT_MS } else { std.num.min(wait, next) }, changed)
 }
 
 /// Does what needs the system or the rig. A dialog of the system holds the window up, and the engine
 /// plays on.
 fn App.fulfil(mut a: App, wish: Wish, mut rig: state.rig.Rig)
-    needs { audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host, std.Log, std.sys.Clock, std.sys.Fs } {
+    needs { audio_io.AudioHost, engine.Guests, midi_io.MidiHost, project.processors.Plugins, ui.desktop.Host, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     match wish {
+        .OpenSettings(tab) => a.show_settings(tab)
+        .KeepAutosave(minutes) => {
+            let folder = config_folder() ?? return a.panels.dialogs.error("$AUTOSAVE_FAILED $NO_FOLDER")
+            keep_autosave_minutes(folder, minutes) catch { why => a.panels.dialogs.error("$AUTOSAVE_FAILED $why") }
+        }
+        .UseTemplate => a.use_template()
+        .SaveTemplate => a.save_template(mut rig)
+        .OpenPackage => a.open_package()
+        .ExportPackage => a.export_package(mut rig)
+        .ExportMidi => a.export_midi()
+        .PickMidi { piano_roll } => a.pick_midi(piano_roll)
+        .ImportMidi(path) => a.import_midi(path, false)
+        .ImportFlp(path) => a.import_flp(path)
+        .SaveNewVersion => {
+            let path = a.studio.path() ?? return
+            a.save_as(next_version(path, { other => (try std.sys.Fs.stat(other)).is_ok() }), .None)
+        }
         .PickProject => {
             let options = ui.desktop.OpenFileOptions { prompt: .Some(OPEN_PROMPT), allowed_extensions: [PROJECT_EXTENSION] }
             let picked = ui.desktop.open_files(options) catch { why => {
-                a.studio.set_hint("$DIALOG_FAILED: $why")
+                a.panels.dialogs.error("$DIALOG_FAILED: $why")
                 return
             } }
             if picked is .Some(paths) && !paths.is_empty() { a.open(paths[0]) }
@@ -79,7 +99,7 @@ fn App.fulfil(mut a: App, wish: Wish, mut rig: state.rig.Rig)
             let name = "${stem(a.studio.path() ?? a.studio.project().meta.name)}.$PROJECT_EXTENSION"
             let options = ui.desktop.SaveFileOptions { default_name: .Some(name), allowed_extensions: [PROJECT_EXTENSION] }
             let picked = ui.desktop.save_file(options) catch { why => {
-                a.studio.set_hint("$DIALOG_FAILED: $why")
+                a.panels.dialogs.error("$DIALOG_FAILED: $why")
                 return
             } }
             if picked is .Some(path) { a.save_as(path, next.clone()) }
@@ -94,7 +114,7 @@ fn App.fulfil(mut a: App, wish: Wish, mut rig: state.rig.Rig)
                 title: .Some(PICK_FOLDERS), prompt: .Some(PICK_FOLDERS), can_choose_files: false, can_choose_directories: true, allows_multiple: true
             }
             let picked = ui.desktop.open_files(options) catch { why => {
-                a.studio.set_hint("$DIALOG_FAILED: $why")
+                a.panels.dialogs.error("$DIALOG_FAILED: $why")
                 return
             } }
             if picked is .Some(paths) && !paths.is_empty() { a.panels.browser.add_folders(paths, mut a.studio) }
@@ -106,26 +126,81 @@ fn App.fulfil(mut a: App, wish: Wish, mut rig: state.rig.Rig)
         }
         .Reveal(path) => ui.desktop.reveal_file(path) catch { why => a.studio.set_hint("$why") }
         .RestartAudio => {
+            rig.take_device(a.studio)
             let running = rig.restart(mut a.studio)
-            a.studio.set_hint(if running { restarted(a.studio) } else { AUDIO_FAILED })
+            if running { a.studio.set_hint(restarted(a.studio)) } else { a.audio_failed(AUDIO_FAILED) }
         }
         .Recover(event) => {
             let outcome = rig.recover(mut a.studio, event, std.perf.now_ns())
-            a.studio.set_hint(match outcome {
-                .Restarted => if event == .RendererFailed { AUDIO_CRASHED } else { restarted(a.studio) }
-                .NoDevice => NO_AUDIO
-                .GaveUp => AUDIO_GAVE_UP
-            })
+            match outcome {
+                .Restarted => if event == .RendererFailed { a.panels.dialogs.error(AUDIO_CRASHED) } else { a.studio.set_hint(restarted(a.studio)) }
+                .NoDevice => a.audio_failed(NO_AUDIO)
+                .GaveUp => a.audio_failed(AUDIO_GAVE_UP)
+            }
         }
     }
 }
 
 fn restarted(s: state.Studio) -> str { "$AUDIO_RESTARTED ${s.engine.device ?? DEFAULT_DEVICE}." }
 
+/// An error with a button that tries again.
+fn App.audio_failed(mut a: App, text: str) {
+    a.panels.dialogs.notices.say(dialogs.Notice { mood: .Error, text: text.clone(), action: .Some((RESTART_AUDIO, .RestartAudio)) })
+}
+
+/// The folder of the settings.
+fn config_folder() -> Option<str> needs { std.Log, std.sys.Env, std.sys.Fs } {
+    try { .Some(utils.paths.config_dir()?) } catch { utils.paths.PathsError.NoBaseDir { .. } | utils.paths.PathsError.Create { .. } => .None }
+}
+
+/// Opens the settings with the devices that are there now.
+fn App.show_settings(mut a: App, tab: state.SettingsTab)
+    needs { audio_io.AudioHost, midi_io.MidiHost, std.Log, std.sys.Env, std.sys.Fs } {
+    if a.panels.dialogs.is_open() { return }
+    if a.machine.clone() is .Some(made_up) { return a.panels.dialogs.open_settings(tab, made_up, a.studio) }
+    let machine = dialogs.Machine {}
+    for device in audio_io.AudioHost.devices() ?? [] {
+        if device.output_channels > 0 { machine.outputs.push(device.name.clone()) }
+        if device.input_channels > 0 { machine.inputs.push(device.name.clone()) }
+        if device.default_output { machine.output = .Some(device.name.clone()) }
+        if device.default_input { machine.input = .Some(device.name.clone()) }
+    }
+    for port in midi_io.MidiHost.inputs() ?? [] { machine.ports.push(dialogs.Port { id: port.id.clone(), name: port.name.clone() }) }
+    if config_folder() is .Some(folder) {
+        machine.backups = .Some(autosave_folder(folder))
+        machine.autosave = autosave_minutes(folder) catch { why => {
+            std.Log.warn("no autosave interval: $why")
+            dialogs.AUTOSAVE_USUAL
+        } }
+    }
+    a.panels.dialogs.open_settings(tab, machine, a.studio)
+}
+
+/// Gives a new dialog the keyboard, and copies and pastes for it. True when the view changed.
+fn serve_dialogs(mut host: bloodkit.Host<Msg, App>) -> bool needs { ui.WindowHost } {
+    let changed = false
+    if host.app.panels.dialogs.take_first(ui.Id.root().child(ROOT_KEY).child(DIALOGS_KEY)) is .Some(first) {
+        // The control has to be there first.
+        host.scene.invalidate()
+        let _ = host.frame()
+        host.input(.Focus { id: first })
+        changed = true
+    }
+    for ask in std.mem.replace(mut host.app.clipboard, []) {
+        let handle = host.window.host_handle()
+        if ask is .Copy(text) { let _ = ui.engine.host_clipboard_write(handle, text) }
+        else if ui.engine.host_clipboard_read(handle) is .Some(text) {
+            host.app.panels.dialogs.paste(text)
+            changed = true
+        }
+    }
+    changed
+}
+
 /// Turns the window until the user closes it.
 fn run_window(move host: bloodkit.Host<Msg, App>, mut rig: state.rig.Rig, lanes: state.rig.Lanes)
     needs {
-        ui.WindowHost, ui.NativeHost, Live, audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
+        ui.WindowHost, ui.NativeHost, Live, audio_io.AudioHost, engine.Guests, midi_io.MidiHost, project.processors.Plugins, ui.desktop.Host,
         std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
     } {
     let title = ""
@@ -138,7 +213,8 @@ fn run_window(move host: bloodkit.Host<Msg, App>, mut rig: state.rig.Rig, lanes:
         }
         let other = held[0].app.resized(held[0].size())
         let (wait, changed) = turn(mut held[0].app, mut rig, lanes)
-        if changed || other { held[0].scene.invalidate() }
+        let pasted = serve_dialogs(mut held[0])
+        if changed || other || pasted { held[0].scene.invalidate() }
         let name = held[0].app.title()
         if name != title {
             held[0].window.set_title(name)
