@@ -1,9 +1,10 @@
 import type { HeroCopy } from "./hero.types";
 
 export const hero: HeroCopy = {
-  headline: "From patterns to songs.",
+  headline: "Write songs in",
+  marked: "blood.",
   description:
-    "A free, open-source music workstation for making beats, arranging tracks and mixing on your desktop.",
+    "A free, open-source music workstation. Build patterns, arrange them into a song and mix it on your desktop.",
   platforms: ["macOS Apple Silicon", "Windows x64", "Linux x64"],
   status: "Alpha",
   alt: "The Melorrhagia playlist with layered melody, chord, drum and bass patterns and automation clips.",
