@@ -85,12 +85,11 @@ A release build takes 19.5 s with an empty cache and 2.6 s after a changed const
 
 ## What differs from the Rust kit
 
-- Accented steps are blood. In Rust they are candy pink (`step_on_alt`), and so are the channel buttons, whose colors `channel_row.rs` lifts. Use `Theme.project_color` without a lift.
 - The stains of Flesh are a little darker, or muted text on the lightest spot of one would fall to 3.8:1.
-- What is wet keeps its blood, as [docs/blood.md](../../docs/blood.md) asks: lit steps, the fill of faders, meters and level bars, and the line around a control with the keyboard. The Rust app draws these plain.
+- The line around a control with the keyboard is drawn by hand. The Rust app draws it straight, two points inside the edge.
 - The glow of a button with the keyboard lies inside its edge, because a canvas ends there. The one of a text field lies outside, as in Rust.
 
-Everything else that is plain in the Rust app is plain here: buttons, menus, tooltips, panels, number displays, steps that are off, keys, caps, dots, the dials of knobs, and curves with their handles. `Brush.path`, `Brush.bow` and `Brush.rule` draw such smooth lines, and `Brush.trace` and `Brush.arc` the wet ones.
+Everything else that is plain in the Rust app is plain here: buttons, menus, tooltips, panels, number displays, steps, faders, meters, level bars, keys, caps, dots, the dials of knobs, and curves with their handles. `Brush.path`, `Brush.bow` and `Brush.rule` draw such smooth lines, and `Brush.trace` and `Brush.arc` the wet ones.
 
 ## Plain boxes, dots and signs
 
@@ -98,7 +97,9 @@ Everything else that is plain in the Rust app is plain here: buttons, menus, too
 
 A menu item with a glyph before its label sets `m.picture(bloodkit.picture_of(glyph))` right after `m.item(..)`.
 
-Number displays use `FACE_DIGITS`: Menlo, Consolas or DejaVu Sans Mono, as in the Rust app. `upload_atlas` registers it.
+Number displays use `FACE_DISPLAY`: Menlo, Consolas or DejaVu Sans Mono, as in the Rust app. Empty slots of the mixer use `FACE_ITALIC`, the slanted face of the system. `upload_atlas` registers both.
+
+A channel button shows its project color as a light tint with dark text: `theme.project_color(stored).lifted(0.73)`.
 
 ## Limits
 
