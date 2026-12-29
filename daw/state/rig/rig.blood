@@ -1,0 +1,151 @@
+/// The engine, the audio and the files behind a [[state.Studio]].
+namespace state.rig
+
+/// Where the installation keeps its sounds.
+@derive(Default)
+pub struct Places {
+    /// The folder of the installed packs.
+    pub packs: Option<str> = .None
+    /// Folders the browser shows without being told to.
+    pub builtin: Vec<state.BuiltinRoot> = []
+    /// The peaks of files that were seen before. Without it they are computed each time.
+    pub peaks: Option<media.PeakCache> = .None
+}
+
+/// Looks for the folders that ship with the program at `program`, and for the presets of the user.
+pub fn Places.find(program: str) -> Places needs { std.Log, std.sys.Env, std.sys.Fs } {
+    let packs = library.packs.root(program)
+    let builtin: Vec<state.BuiltinRoot> = []
+    if packs is .Some(path) { builtin.push(state.BuiltinRoot { name: state.PACKS_ROOT, path: path.clone() }) }
+    if library.presets.root(program) is .Some(path) {
+        builtin.push(state.BuiltinRoot { name: state.PRESETS_ROOT, path })
+    }
+    if library.presets.user_root() is .Some(path) {
+        if (try std.sys.Fs.stat(path)).is_ok() {
+            builtin.push(state.BuiltinRoot { name: state.USER_PRESETS_ROOT, path })
+        }
+    }
+    let peaks: Option<media.PeakCache> = try { .Some(media.PeakCache.open()?) } catch { e => {
+        std.Log.warn("peak cache unavailable: $e")
+        .None
+    } }
+    Places { packs, builtin, peaks }
+}
+
+/// Everything that outlives a turn of the window and is no plain value. It belongs to the thread of the
+/// window.
+pub linear struct Rig {
+    /// How the output is opened. Changing it takes effect with the next `restart`.
+    pub config: engine.driver.EngineConfig = engine.driver.EngineConfig {}
+    /// The callback a device gets: `engine.driver.Callbacks.render()`, or one that adds plugins.
+    render: std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>
+    places: Places
+    /// The engine, or nothing while the app runs silently. A list, because a linear value in an `Option`
+    /// cannot be changed where it is.
+    handle: Vec<engine.EngineHandle>
+    /// The device behind it, or nothing for an engine that a test renders itself.
+    output: Vec<engine.driver.AudioEngine>
+    processors: project.processors.ProcessorHost
+    /// What the engine holds of `pool` and `stretches`.
+    bank: project.processors.SoundBank = project.processors.SoundBank.new()
+    /// Decoded samples of the project.
+    pool: core.SamplePool
+    settings: project.settings.SettingsGate = project.settings.SettingsGate.new()
+    /// The project that `pool` belongs to, as `state` counts them.
+    pool_of: u64 = 0
+    stretches: project.compile.StretchCache
+    /// Buffers being stretched. The song waits for them.
+    stretching: u64 = 0
+    previews: Previews
+    sent_mode: Option<core.PlayMode> = .None
+    sent_pattern: Option<u32> = .None
+    sent_routes: core.MonitorRoutes = core.MonitorRoutes.NONE
+    /// Songs the engine took since the rig was made.
+    pub songs: u64 = 0
+    last_drop_warning: Option<u64> = .None
+    /// The scan whose results count.
+    scan: u64 = 0
+    /// Results of the scan that wait for their turn.
+    scanned: Vec<Done> = []
+    restarts: engine.driver.Restarts = engine.driver.Restarts.new()
+}
+
+/// A rig without an engine. `start` opens the device, which gets `render` as its callback:
+/// `engine.driver.Callbacks.render()`, or one of a package that adds plugins.
+pub fn Rig.new(places: Places, render: std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>) -> Rig {
+    let setup = plugin.ProcessSetup {
+        sample_rate: state.FIRST_SAMPLE_RATE,
+        max_block_frames: engine.MAX_BLOCK_FRAMES,
+    }
+    let processors = project.processors.ProcessorHost.new(setup, places.packs)
+    processors.defer_analysis()
+    Rig {
+        render,
+        places: places.clone(),
+        handle: Vec.new_linear<engine.EngineHandle>(),
+        output: Vec.new_linear<engine.driver.AudioEngine>(),
+        processors,
+        pool: core.SamplePool.new(),
+        stretches: project.compile.StretchCache.new(),
+        previews: Previews.new(),
+    }
+}
+
+/// Closes the device and frees everything.
+pub fn Rig.close(move rig: Rig) needs { audio_io.AudioHost, engine.Guests, project.processors.Plugins } {
+    let Rig { handle, output, processors, pool, stretches, previews, .. } = move rig
+    // The stream goes first: it plays what the others hold.
+    Vec.drain_with(move output, { move running => running.close() })
+    Vec.drain_with(move handle, { move held => held.close() })
+    processors.close()
+    stretches.release()
+    pool.release()
+    previews.release()
+}
+
+/// The instances of the processors, for the windows of plugins and for presets.
+pub fn Rig.processors(rig: Rig) -> view project.processors.ProcessorHost from { rig } { rig.processors }
+
+/// The audio of a sample of the project, for editors that draw or cut it. Whoever takes it releases it.
+pub fn Rig.audio(rig: Rig, id: core.SampleId) -> Option<std.sync.Shared<core.SampleBuffer>> { rig.pool.share(id) }
+
+/// One turn, before the window draws. Takes in what the workers finished, carries out the orders of `s`,
+/// brings the engine up to date and copies its state into `s`. `now` is `std.perf.now_ns`. Returns how
+/// many milliseconds the window may wait for events before the next turn.
+pub fn Rig.serve(mut rig: Rig, mut s: state.Studio, lanes: Lanes, now: u64) -> u64
+    needs {
+        engine.Guests, project.processors.Plugins,
+        std.Log, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    rig.collect(mut s, lanes)
+    rig.obey(mut s, lanes, now)
+    rig.sync(mut s, lanes, now)
+    // Making the processors can ask for an analysis.
+    rig.obey(mut s, lanes, now)
+    rig.watch(mut s, now)
+    let busy = s.engine.is_song_stale() || s.engine.is_sounding() || !rig.scanned.is_empty()
+    if busy { ACTIVE_WAIT_MS } else { IDLE_WAIT_MS }
+}
+
+/// Reads what the engine and its device have to say.
+priv fn Rig.watch(mut rig: Rig, mut s: state.Studio, now: u64)
+    needs { engine.Guests, project.processors.Plugins } {
+    s.set_crashes(rig.processors.crashes())
+    if rig.handle.is_empty() { return }
+    let _ = rig.handle[0].collect_garbage()
+    rig.previews.drop_spent(mut rig.handle[0])
+    s.follow(rig.handle[0].latest_state(), now)
+    if rig.output.is_empty() { return }
+    let news = rig.output[0].poll(mut rig.handle[0], now)
+    if news.default_moved { s.device_event(.Rerouted) }
+    if news.fault is .Some(fault) { s.device_event(event_of(fault)) }
+}
+
+priv fn event_of(fault: engine.driver.StreamFault) -> state.DeviceEvent {
+    match fault {
+        .FormatChanged => .FormatChanged,
+        .Stalled => .Stalled,
+        .DeviceLost => .DeviceLost,
+        .RendererFailed => .RendererFailed,
+    }
+}

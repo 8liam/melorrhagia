@@ -1,0 +1,67 @@
+# The app
+
+The window of Melorrhagia in Blood. So far it has a toolbar and a list of the channels with faders and meters. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+
+| File | What is in it |
+| --- | --- |
+| `panels.blood` | the panels, and the one file a new panel is added to |
+| `app.blood` | the state of the window, its messages, opening and saving |
+| `run.blood` | what each command does |
+| `keys.blood` | which key makes which command |
+| `loop.blood` | a turn: commands, engine, files, dialogs |
+| `unsaved.blood` | the question about unsaved changes |
+| `measure.blood` | pictures and measurements without a window |
+| `main.blood` | services, workers, the way in for the launcher |
+| `launcher/` | the program. It opens the library beside it |
+
+## Build and run
+
+From `daw/`, with the settings in a folder of your own so that a trial does not touch the real ones:
+
+```sh
+mkdir -p ../target/blood
+blood build app --release --emit cdylib -o ../target/blood/libmelorrhagia.dylib
+blood build app.launcher.main --release -o ../target/blood/melorrhagia
+
+export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
+../target/blood/melorrhagia song.osp
+```
+
+The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
+
+| Argument | What it does |
+| --- | --- |
+| `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
+| `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
+| `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
+
+`--capture` and `--bench` still need a graphics card and an output device.
+
+The status is 1 when the app could not start, 2 for wrong arguments, 127 when the launcher finds no library, and 134 after a crash.
+
+## Measured
+
+A release build on an Apple Silicon Mac that other programs were using, `night-drive` with 13 channels, a window of 1280 x 800 points at two pixels each, without a screen. Playing means 900 frames through the real CoreAudio device with silence going out. The times of a turn and a frame are what the thread of the window spent on a core.
+
+| What | Time |
+| --- | ---: |
+| Start of the process to the first frame, five runs | 32 to 77 ms |
+| The same, first run after a build | 375 ms |
+| First frame to the project in the engine | 13 to 20 ms |
+| Turn and frame while playing, median of two runs | 0.21 and 0.24 ms |
+| The same, 95th percentile | 0.30 and 0.29 ms |
+| Of that the turn alone, median | 7 to 8 us |
+| The same frame on the clock, with the graphics card, median and 95th percentile | 2.7 and 5.4 ms |
+| Frames drawn in 3 s at rest | 0 |
+| Processor time in these 3 s | 0 to 1 ms |
+
+The two longest frames on the clock were 12.6 and 65 ms. The window counts as at rest when the tail of the reverb is over, about 6 s after Stop in this song.
+
+[docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
+
+## Limits
+
+- Commands whose panel is not ported say "Not available yet". There is no menu bar, no recording and no MIDI input, and no autosave.
+- The theme "System" is dark, because nothing tells the app yet whether the system is light.
+- It was run on macOS only.
+- Nothing is exposed over MCP: the control server is not ported.

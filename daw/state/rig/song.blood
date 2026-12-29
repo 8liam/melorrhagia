@@ -1,0 +1,126 @@
+/// Bringing the engine up to date with the project and the workspace.
+namespace state.rig
+
+/// Sends what changed since the last turn. A burst of edits compiles once.
+fn Rig.sync(mut rig: Rig, mut s: state.Studio, lanes: Lanes, now: u64)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    if rig.handle.is_empty() { return rig.sync_without_engine(mut s) }
+    if rig.send_all(mut s, .Some(lanes), now) { rig.resume(mut s, now) }
+}
+
+/// Makes the instances all the same, so that their parameters can be shown and set.
+priv fn Rig.sync_without_engine(mut rig: Rig, mut s: state.Studio)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs } {
+    if !s.engine.is_song_stale() { return }
+    project.processors.discard(rig.processors.sync(s.project()))
+    rig.processors.confirm_delivered()
+    rig.analyze_pending(mut s)
+    s.set_processors(rig.processors.slots())
+    s.song_sent()
+}
+
+/// The song, then the play mode and the pattern. True when the engine has all of them. Without `lanes`
+/// clips are stretched here and now, for a command that has to come after the song.
+fn Rig.send_all(
+    mut rig: Rig, mut s: state.Studio, lanes: Option<view Lanes>, now: u64,
+) -> bool needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    if s.engine.is_song_stale() { rig.send_song(mut s, lanes, now) }
+    // A song that is still to come may renumber patterns, so it goes first.
+    !s.engine.is_song_stale() && rig.send_transport(mut s, now)
+}
+
+priv fn Rig.send_song(
+    mut rig: Rig, mut s: state.Studio, lanes: Option<view Lanes>, now: u64,
+) needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    match lanes {
+        .Some(behind) => if rig.waits_for_stretches(s, behind) { return }
+        .None => { let _ = project.processors.run_stretches(s.project(), rig.pool, mut rig.stretches) }
+    }
+    let commands = rig.processors.sync(s.project())
+    rig.analyze_pending(mut s)
+    let changed = !commands.is_empty()
+    if !project.processors.deliver(mut rig.handle[0], commands) {
+        // The engine may lack an instance the song needs: send all again.
+        rig.processors.reinstall_all()
+        rig.lost(mut s, now)
+        return
+    }
+    rig.processors.confirm_delivered()
+    if changed { s.set_processors(rig.processors.slots()) }
+
+    let sounds = rig.bank.load(s.project(), rig.pool, mut rig.stretches, mut rig.handle[0])
+    if !rig.bank.is_complete() || !rig.handle[0].swap_song(
+        project.compile.compile_song(s.project(), sounds, rig.processors.slots())
+    ) {
+        rig.lost(mut s, now)
+        return
+    }
+    s.song_sent()
+    rig.songs += 1
+    rig.bank.drop_unused(mut rig.handle[0])
+    rig.stretches.trim()
+    let routes = s.project().mixer.monitor_routes()
+    if routes != rig.sent_routes && rig.handle[0].set_monitor_routes(routes) { rig.sent_routes = routes }
+}
+
+/// Files that a processor should play and that nobody analyzed yet.
+priv fn Rig.analyze_pending(mut rig: Rig, mut s: state.Studio) {
+    for path in rig.processors.take_pending() { s.analyze_pending(path) }
+}
+
+/// Starts to stretch, on the pool, the clips the next song lacks. True while the song has to wait. It is
+/// compiled from the project as it is then, so edits made meanwhile are in it.
+priv fn Rig.waits_for_stretches(mut rig: Rig, s: state.Studio, lanes: Lanes) -> bool {
+    if rig.stretching > 0 { return true }
+    let pending = project.compile.pending_stretches(s.project(), rig.pool, rig.stretches)
+    Vec.drain_with(move pending, { move each =>
+        if pack(each) is .Some(job) {
+            lanes.pool.give(job)
+            rig.stretching += 1
+        }
+    })
+    rig.stretching > 0
+}
+
+/// The play mode and the current pattern, when the engine has others.
+priv fn Rig.send_transport(mut rig: Rig, mut s: state.Studio, now: u64) -> bool
+    needs { std.Log } {
+    let mode = s.workspace.play_mode
+    if rig.sent_mode != .Some(mode) {
+        if !rig.send(mut s, .SetPlayMode(mode), now) { return false }
+        rig.sent_mode = .Some(mode)
+    }
+    let .Some(at) = s.project().pattern_index(s.workspace.current_pattern) else { return true }
+    let index = at.to_u32()
+    if rig.sent_pattern != .Some(index) {
+        if !rig.send(mut s, .SetCurrentPattern(index), now) { return false }
+        rig.sent_pattern = .Some(index)
+    }
+    true
+}
+
+/// Goes on where the engine before this one was, once this one has the song.
+priv fn Rig.resume(mut rig: Rig, mut s: state.Studio, now: u64)
+    needs { std.Log } {
+    let .Some(point) = s.engine.resume_due() else { return }
+    let callbacks = rig.handle[0].latest_state().callbacks
+    let moved = rig.send(mut s, .SetPosition(point.position), now)
+    if moved && (!point.playing || rig.send(mut s, .Play, now)) { s.resume_sent(callbacks) }
+}
+
+/// Queues a command and counts one that is lost.
+fn Rig.send(
+    mut rig: Rig, mut s: state.Studio, command: engine.EngineCommand, now: u64,
+) -> bool needs { std.Log } {
+    if rig.handle[0].send(command) { return true }
+    rig.lost(mut s, now)
+    false
+}
+
+/// The queue to the engine was full.
+fn Rig.lost(mut rig: Rig, mut s: state.Studio, now: u64) needs { std.Log } {
+    s.engine.dropped += 1
+    if rig.last_drop_warning is .Some(last) { if now.saturating_sub(last) < DROP_WARNING_NS { return } }
+    rig.last_drop_warning = .Some(now)
+    std.Log.warn("engine command dropped, ${s.engine.dropped} so far")
+}

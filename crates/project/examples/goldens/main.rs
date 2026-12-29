@@ -50,9 +50,9 @@ const PARTS: [(&str, Part); 17] = [
     ("compile", compile::write),
     ("compose", compose::write),
     ("analysis", analysis::write),
-    ("control", control::write),
     ("presets", presets::write),
     ("preset-sound", presets::write_sounds),
+    ("control", control::write),
     ("flp", flp::write),
     ("instances", instances::write),
 ];
