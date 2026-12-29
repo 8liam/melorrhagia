@@ -1,0 +1,135 @@
+/// The session requests: files, renders, audio and undo.
+namespace control.session
+
+/// Handles a session command.
+fn Session.run(mut session: Session, command: control.SessionCommand) -> control.Response
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError } {
+    if session.dirty { check_unsaved(command)? }
+    match command {
+        .New { name, .. } => session.replaced(new_project(name)),
+        .Open { path } => session.open(path)?,
+        .ExportPackage { path } => export_package(session.model, path)?,
+        .OpenPackage { path, dir } => session.open(unpack_package(path, dir)?)?,
+        .ImportFlp { path, .. } => {
+            let imported = import_flp(path, session.files.packs)?
+            session.replace(imported.project.clone(), .None)
+            imported.response.clone()
+        }
+        .NewFromTemplate { template, .. } => {
+            let folder = session.templates_dir()?
+            session.replaced(template_project(template, folder, session.files.packs)?)
+        }
+        .SaveTemplate { name } => save_template(session.model, session.templates_dir()?, name, session.files.packs)?,
+        .ListTemplates => list_templates(session.templates_dir()?),
+        .SavePreset { owner, name, tags } => {
+            let .Some(config) = session.model.processor(owner.key()) else {
+                fail control.explain(session.model, .Edit(.NoProcessor(owner.key())))
+            }
+            save_user_preset(config, name, tags)?
+        }
+        .EditPreset { preset, change } => edit_preset(preset, change, session.files.packs)?,
+        .Save { path } => session.save(path)?,
+        .Render(spec) => {
+            let settings = render_settings(spec, DEFAULT_RENDER_SAMPLE_RATE)?
+            .Rendered(control.render.render_wav(session.model, settings, session.files)?)
+        }
+        .ExportMidi { path, pattern } => export_midi(session.model, path, pattern)?,
+        .RenderStems(spec) => {
+            let settings = stem_settings(spec, session.model.meta.name, DEFAULT_RENDER_SAMPLE_RATE)
+            .StemsRendered(control.render.render_stems(session.model, settings, session.files)?)
+        }
+        .Consolidate(spec) => session.consolidate(spec)?,
+        .BouncePattern(spec) => session.bounce_pattern(spec)?,
+        .Resample(spec) => session.resample(spec)?,
+        .AnalyzeAudio(spec) => .AudioAnalyzed(control.chop.analyze_audio(session.model, spec, session.files) catch {
+            error => fail control.explain(session.model, error)
+        }),
+        .ChopAudio(spec) => session.chop(spec)?,
+        .AudioToMidi(spec) => session.audio_to_midi(spec)?,
+        .EditAudioFile(spec) => session.edit_audio(spec)?,
+        .EditPitch { spec } => session.edit_pitch(spec)?,
+        .Undo => {
+            let label = session.history.undo(mut session.model) catch { error => fail broken_step(error) }
+            session.stepped(label)
+        }
+        .Redo => {
+            let label = session.history.redo(mut session.model) catch { error => fail broken_step(error) }
+            session.stepped(label)
+        }
+    }
+}
+
+/// Refuses what would drop unsaved changes.
+priv fn check_unsaved(command: control.SessionCommand) fails { control.ControlError } {
+    match command {
+        .Open { .. } | .OpenPackage { .. } => fail .Unsaved,
+        .New { discard_unsaved, .. }
+        | .NewFromTemplate { discard_unsaved, .. }
+        | .ImportFlp { discard_unsaved, .. } => { if !discard_unsaved { fail .UnsavedNew } }
+        _ => {}
+    }
+}
+
+priv fn Session.templates_dir(session: Session) -> str
+    needs { std.Log, std.sys.Env, std.sys.Fs } fails { control.ControlError } {
+    if session.templates is .Some(dir) { return dir.clone() }
+    project.templates.user_templates_dir() catch {
+        utils.paths.PathsError.NoBaseDir { variable } =>
+            fail control.outside.of_paths(.NoBaseDir { variable: variable.clone() }),
+        utils.paths.PathsError.Create { path, reason } =>
+            fail control.outside.of_paths(.Create { path: path.clone(), reason: reason.clone() }),
+        error => fail control.outside.of_project(error),
+    }
+}
+
+priv fn Session.replace(mut session: Session, move model: core.Project, move path: Option<str>) {
+    session.model = model
+    session.file = path
+    session.history = project.history.History.new()
+    session.dirty = false
+}
+
+/// Opens an untitled project.
+priv fn Session.replaced(mut session: Session, move model: core.Project) -> control.Response {
+    session.replace(model, .None)
+    .Done
+}
+
+priv fn Session.open(mut session: Session, path: str) -> control.Response
+    needs { std.Log, std.sys.Fs } fails { control.ControlError } {
+    let loaded = project.load_project(path, session.files.packs) catch { error => fail control.outside.of_project(error) }
+    session.replace(loaded.project.clone(), .Some(path.clone()))
+    .Opened { path: path.clone(), missing_samples: loaded.missing_samples.clone() }
+}
+
+priv fn Session.save(mut session: Session, path: Option<str>) -> control.Response
+    needs { std.sys.Fs } fails { control.ControlError } {
+    let chosen = if path.is_some() { path.clone() } else { session.file.clone() }
+    let .Some(target) = chosen else { fail .NoPath }
+    project.save_project(session.model, target, session.files.packs) catch {
+        error => fail control.outside.of_project(error)
+    }
+    session.file = .Some(target.clone())
+    session.dirty = false
+    session.history.mark_clean()
+    .Saved { path: target.clone() }
+}
+
+/// An undo step that no longer fits the project, which should not happen.
+priv fn broken_step(error: core.EditError) -> control.ControlError {
+    .Outside(control.WireError { code: .InvalidProject, message: "$error" })
+}
+
+priv fn Session.stepped(mut session: Session, label: Option<core.EditLabel>) -> control.Response {
+    let .Some(name) = label else { return .History { label: .None } }
+    session.dirty = !session.history.is_clean()
+    .History { label: .Some(name.raw.clone()) }
+}

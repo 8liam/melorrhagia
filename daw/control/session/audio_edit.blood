@@ -1,0 +1,156 @@
+/// Offline audio file edits, which the headless session and the app share.
+namespace control.session
+
+/// An edit with both files known, ready to run away from the project.
+@derive(Eq)
+pub struct AudioEditJob {
+    priv source: str
+    priv output: str
+    priv ops: Vec<control.AudioEditOpSpec>
+    priv overwrite: bool
+    priv snap: bool
+    priv follow_up: Option<control.Command>
+}
+
+/// A written file, and the command that puts it to use when the request asks for one.
+@derive(Eq)
+pub struct AudioEdit {
+    /// File written.
+    pub path: str
+    /// What it holds.
+    pub report: media.edit.EditReport
+    /// Whether the file is new, so a failed placement may remove it.
+    pub created: bool
+    /// Places the file in the playlist or points a clip or channel at it. Apply it after writing.
+    pub follow_up: Option<control.Command>
+}
+
+/// Finds the files that `spec` leaves out: the source is what `replace` plays now, and the output is a new
+/// file in the `Samples` folder beside the project file.
+pub fn AudioEditJob.plan(model: core.Project, project_path: Option<str>, spec: control.AudioEditSpec) -> AudioEditJob
+    needs { std.sys.Fs } fails { control.ControlError } {
+    if spec.place.is_some() && spec.replace.is_some() { fail .Invalid(.PlaceAndReplace) }
+    let source = edit_source(model, spec)?
+    let output = edit_output(project_path, spec, source)?
+    let follow_up: Option<control.Command> = .None
+    if spec.place is .Some(place) {
+        follow_up = .Some(.PlaceAudioClip {
+            track: place.track,
+            sample: output.clone(),
+            start: place.start,
+            mixer_track: place.mixer_track,
+        })
+    } else if spec.replace is .Some(target) {
+        follow_up = .Some(.ReplaceSample { target, sample: output.clone() })
+    }
+    AudioEditJob { source, output, ops: spec.ops.clone(), overwrite: spec.overwrite, snap: spec.snap, follow_up }
+}
+
+priv fn edit_source(model: core.Project, spec: control.AudioEditSpec) -> str fails { control.ControlError } {
+    if spec.source is .Some(source) { return source.clone() }
+    let .Some(target) = spec.replace else { fail .Invalid(.NoEditSource) }
+    core.target_sample(model, target.model()) catch { error => fail .Edit(error.clone()) }
+}
+
+priv fn edit_output(project_path: Option<str>, spec: control.AudioEditSpec, source: str) -> str
+    needs { std.sys.Fs } fails { control.ControlError } {
+    if spec.output is .Some(output) { return output.clone() }
+    if spec.replace.is_none() { fail .Invalid(.NoEditOutput) }
+    let .Some(folder) = folder_of(project_path) else { fail .NoPath }
+    media.unused_output(std.path.join(folder, media.SAMPLES_DIR), source) catch {
+        error => fail control.outside.of_audio_file(error)
+    }
+}
+
+/// Decodes the source, applies the ops and writes the output. Nothing is written when a check or an op
+/// fails.
+pub fn edit_audio_file(job: AudioEditJob) -> AudioEdit needs { std.sys.Fs } fails { control.ControlError } {
+    if !utils.is_absolute(job.source) { fail .Invalid(.SamplePath(job.source.clone())) }
+    media.check_output(.Some(job.source.clone()), job.output, job.overwrite) catch {
+        error => fail control.outside.of_audio_file(error)
+    }
+    let doc = media.load_audio(job.source) catch { error => fail control.outside.of_audio_file(error) }
+    let memory = media.edit.EditMemory {}
+    for spec in job.ops {
+        let op = op_of(doc, spec)?
+        if job.snap { op = op.snapped(doc) }
+        media.edit.apply_op(mut doc, mut memory, op) catch { error => fail control.outside.of_edit(error) }
+    }
+    if folder_of(.Some(job.output.clone())) is .Some(folder) {
+        std.sys.Fs.make_dir_all(folder) catch { error => fail control.outside.of_media(.Io(error)) }
+    }
+    let created = !(std.sys.Fs.exists(job.output) ?? false)
+    media.save_wav(doc, job.output) catch { error => fail control.outside.of_audio_file(error) }
+    AudioEdit { path: job.output.clone(), report: doc.report(), created, follow_up: job.follow_up.clone() }
+}
+
+/// The answer, with the clip from the answer of the placement when there was one.
+pub fn AudioEdit.response(edit: AudioEdit, placed: Option<control.Response>) -> control.Response {
+    let clip: Option<core.ClipId> = .None
+    let channel: Option<core.ChannelId> = .None
+    let length: Option<core.Tick> = .None
+    if placed is .Some(answer) {
+        if answer.placed_clip() is .Some((new_clip, new_channel, ticks)) {
+            clip = .Some(new_clip)
+            channel = .Some(new_channel)
+            length = .Some(ticks)
+        }
+    }
+    .AudioFileEdited {
+        path: edit.path.clone(),
+        frames: edit.report.frames,
+        sample_rate: edit.report.sample_rate,
+        channels: edit.report.channels,
+        peak: edit.report.peak,
+        clip,
+        channel,
+        length,
+    }
+}
+
+/// Removes the written file after a failed follow-up, unless it replaced a file that was there before.
+pub fn AudioEdit.discard(edit: AudioEdit) needs { std.sys.Fs } {
+    if edit.created { control.render.remove_quietly(edit.path) }
+}
+
+priv fn stretch(spec: control.FrameRangeSpec) -> media.edit.FrameRange {
+    media.edit.FrameRange.new(spec.start, spec.end)
+}
+
+priv fn or_all(doc: media.edit.AudioDoc, spec: Option<control.FrameRangeSpec>) -> media.edit.FrameRange {
+    if spec is .Some(chosen) { stretch(chosen) } else { doc.all() }
+}
+
+/// The edit for `spec`. Ranges it leaves out cover `doc` as it is now.
+priv fn op_of(doc: media.edit.AudioDoc, spec: control.AudioEditOpSpec) -> media.edit.EditOp
+    fails { control.ControlError } {
+    match spec {
+        .Cut { range } => .Cut { range: stretch(range) },
+        .Copy { range } => .Copy { range: stretch(range) },
+        .Paste { at } => .Paste { at },
+        .Delete { range } => .Delete { range: stretch(range) },
+        .Trim { range } => .Trim { range: stretch(range) },
+        .Silence { range } => .Silence { range: or_all(doc, range) },
+        .Normalize { range, peak_db, lufs } => {
+            let over = or_all(doc, range)
+            if peak_db.is_some() && lufs.is_some() { fail .Invalid(.NormalizeTargets) }
+            if lufs is .Some(loudness) { return .NormalizeLoudness { range: over, lufs: loudness } }
+            .Normalize { range: over, peak_db }
+        }
+        .RemoveDc { range } => .RemoveDc { range: or_all(doc, range) },
+        .CrossfadeLoop { range, fade } => .CrossfadeLoop { range: or_all(doc, range), fade },
+        .LearnNoise { range } => .LearnNoise { range: stretch(range) },
+        .ReduceNoise { range, amount } =>
+            .ReduceNoise { range: or_all(doc, range), amount: amount ?? media.edit.DEFAULT_NOISE_AMOUNT },
+        .Reverse { range } => .Reverse { range: or_all(doc, range) },
+        .FadeIn { range, curve } => .FadeIn { range: stretch(range), curve: curve.model() },
+        .FadeOut { range, curve } => .FadeOut { range: stretch(range), curve: curve.model() },
+        .Gain { range, db } => .Gain { range: or_all(doc, range), db },
+        .InsertSilence { at, frames } => .InsertSilence { at, frames },
+        .Isolate { range, part } => .Isolate { range: or_all(doc, range), part: part_of(part) },
+    }
+}
+
+priv fn part_of(part: control.IsolatePartSpec) -> media.edit.IsolatePart {
+    match part { .Harmonic => .Harmonic, .Percussive => .Percussive, .Mid => .Mid, .Side => .Side }
+}
