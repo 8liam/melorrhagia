@@ -48,6 +48,7 @@ struct Packet {
     len: usize,
 }
 
+#[cfg_attr(test, expect(dead_code, reason = "tests list made-up devices"))]
 pub(crate) fn input_devices() -> Result<Vec<String>> {
     Ok(cpal::default_host()
         .input_devices()?
