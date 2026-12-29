@@ -1,0 +1,164 @@
+/// Joins a window, the view of an app and its canvases. `ui` draws its own nodes after a message;
+/// the host adds the canvases to that frame before it goes out.
+namespace bloodkit
+
+/// What a screen with canvases does besides `ui.App`.
+pub trait Painter {
+    /// Paints the canvas `spot.id`. It must look the same whenever `spot.rev` is the same.
+    fn paint(s: Self, mut b: Brush, spot: ui.CanvasSpot)
+    /// Moves on what moves by itself: the playhead, meters, drips. True while the live canvases need
+    /// another frame. The window sleeps when it is false.
+    fn advance(mut s: Self, _now_ns: u64) -> bool { false }
+    fn look(s: Self) -> Look
+    /// Hears about the menu bar and dropped files. True when the view changed.
+    fn told(mut s: Self, _note: ui.NativeNote, _window: ui.Window) -> bool { false }
+}
+
+/// How the window looks as a whole.
+@derive(Copy, Eq)
+pub struct Look {
+    cursor: ui.PointerCursor = .Default
+    /// Changes with everything no `rev` tells of: the theme, and the accent of the user.
+    paper: u64 = 0
+    light: bool = false
+}
+
+/// The cost of one frame on this thread, in nanoseconds of the clock on the wall.
+@derive(Copy)
+pub struct Cost { layout: u64 = 0, paint: u64 = 0, present: u64 = 0 }
+
+pub struct Host<Msg, A> {
+    pub window: ui.Window
+    pub scene: ui.Scene<Msg>
+    pub stage: Stage
+    pub app: A
+    pub cost: Cost = Cost {}
+    priv offscreen: bool
+    /// The last present asked for more frames.
+    priv awake: bool = false
+    priv moving: bool = false
+    priv paper: u64 = 0
+}
+
+/// Opens a window for `app` with the atlas in it. For a picture without a window take the mode
+/// `.Headless { scale: .Retina2x }`.
+pub fn Host.open<Msg, A: ui.App<Msg> + Painter>(title: str, w: f32, h: f32, mode: ui.SurfaceMode, move app: A) -> Host<Msg, A>
+    needs { ui.WindowHost } fails { KitError } {
+    let look = Painter.look(app)
+    let window = ui.Window.open(w, h, title, window_theme(look), mode)
+    if !window.is_open() { fail .Window }
+    let atlas = upload_atlas(mut window)?
+    Host {
+        window: move window, scene: ui.Scene.open<Msg>(SCENE_NODES, w, h), stage: Stage.new(atlas), app: move app
+        offscreen: mode is .Headless { .. }, paper: look.paper
+    }
+}
+
+priv fn window_theme(look: Look) -> ui.tokens.Theme { if look.light { .Light } else { .Dark } }
+
+/// Draws a frame when the view changed or something moves. False when there was nothing to draw.
+pub fn Host.frame<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>) -> bool needs { ui.WindowHost } {
+    let began = std.perf.now_ns()
+    h.moving = Painter.advance(mut h.app, began)
+    let look = Painter.look(h.app)
+    if look.paper != h.paper {
+        h.paper = look.paper
+        h.stage.forget()
+        h.scene.invalidate()
+        let _ = h.window.set_theme(window_theme(look))
+    }
+    let kind = h.scene.step_host(h.app, mut h.window)
+    let laid_out = std.perf.now_ns()
+    let idle = kind is .Idle
+    if idle && !h.moving {
+        h.rest()
+        return false
+    }
+    if idle {
+        h.stage.again(h.app)
+        kind = .Paint
+    } else { h.stage.open(mut h.window, h.scene, h.app) }
+    let painted = std.perf.now_ns()
+    let active = h.moving || h.scene.wants_frame()
+    h.present(kind, active)
+    let _ = h.window.set_cursor(look.cursor)
+    h.cost = Cost { layout: laid_out - began, paint: painted - laid_out, present: std.perf.now_ns() - painted }
+    true
+}
+
+priv fn Host.present<Msg, A>(mut h: Host<Msg, A>, kind: ui.engine.FrameKind, active: bool) needs { ui.WindowHost } {
+    h.stage.lend(mut h.window)
+    let _ = if h.offscreen { h.window.present_offscreen(mut h.scene, kind, active) } else { h.window.present(mut h.scene, kind, active) }
+    h.stage.take_back(mut h.window)
+    h.awake = active
+}
+
+/// Lets the screen sleep after the last moving frame. `ui` asks for one more present to stop its
+/// clock, and that needs our lists like any other.
+priv fn Host.rest<Msg, A>(mut h: Host<Msg, A>) needs { ui.WindowHost } {
+    if h.offscreen || !h.awake || h.scene.wants_frame() { return }
+    h.present(.Idle, false)
+}
+
+/// Sends one input to the view, as the window would.
+pub fn Host.input<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>, input: ui.Input) { h.scene.input(mut h.app, input) }
+
+/// Hands one event of the window to the view. False when the window closes.
+pub fn Host.route<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>, event: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if ui.NativeNote.of(event) is .Some(note) {
+        if Painter.told(mut h.app, note, h.window) { h.scene.invalidate() }
+        return true
+    }
+    h.window.route_event(event, mut h.scene, mut h.app) && !h.scene.quit
+}
+
+/// Draws the first frame into a picture. For a host in the mode `.Headless`.
+pub fn Host.capture<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>, path: str) -> bool needs { ui.WindowHost } {
+    h.scene.invalidate()
+    h.frame() && h.window.screenshot(path)
+}
+
+/// Draws one frame of `app` without a window and writes it to `path` as a PNG with two pixels for
+/// each point.
+pub fn capture<Msg: std.Clone, A: ui.App<Msg> + Painter>(move app: A, w: f32, h: f32, path: str) -> bool needs { ui.WindowHost } fails { KitError } {
+    let host = Host.open<Msg, A>("capture", w, h, .Headless { scale: .Retina2x }, move app)?
+    defer host.window.close()
+    host.capture(path)
+}
+
+/// Runs a window until it closes. `on_live` is a C callback of the program that calls `live_frame`;
+/// README.md shows the four lines. Without it the canvases stand still while the user resizes the
+/// window on macOS.
+pub fn run<Msg: std.Clone + std.Storable, A: ui.App<Msg> + Painter + std.Storable>(
+    move host: Host<Msg, A>, on_live: std.ffi.CFn<ui.LiveEventCAbi>,
+) needs { ui.WindowHost } {
+    let handle = host.window.host_handle()
+    let list: Vec<Host<Msg, A>> = []
+    list.push(move host)
+    // The system calls back while `poll_live` waits, so the host lies where the callback finds it.
+    let state = std.hot.box_new<Vec<Host<Msg, A>>>(move list)
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let open = true
+    while open {
+        let hosts = std.hot.box_take<Vec<Host<Msg, A>>>(state)
+        let _ = hosts[0].frame()
+        std.hot.box_put<Vec<Host<Msg, A>>>(state, move hosts)
+        let count = ui.poll_live(handle, REST_MS, mut events, on_live, state)
+        let woken = std.hot.box_take<Vec<Host<Msg, A>>>(state)
+        for i in 0..count { open = open && woken[0].route(events[i]) }
+        std.hot.box_put<Vec<Host<Msg, A>>>(state, move woken)
+    }
+    let last = std.hot.box_take<Vec<Host<Msg, A>>>(state)
+    last[0].window.close()
+}
+
+/// Draws a frame while a hand holds the edge of the window and the loop of `run` stands still. Gives
+/// 1 when it drew.
+pub fn live_frame<Msg: std.Clone + std.Storable, A: ui.App<Msg> + Painter + std.Storable>(event: ui.engine.HostEvent, state: u64) -> u64 needs { ui.WindowHost } {
+    if state == 0 || (event.kind != ui.engine.EV_RESIZE && event.kind != ui.engine.EV_TICK) { return 0 }
+    let hosts = std.hot.box_take<Vec<Host<Msg, A>>>(state)
+    let _ = hosts[0].route(event)
+    let _ = hosts[0].frame()
+    std.hot.box_put<Vec<Host<Msg, A>>>(state, move hosts)
+    1
+}
