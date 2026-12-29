@@ -6,7 +6,7 @@ export const faq: FaqProps = {
     {
       question: "What is Melorrhagia?",
       answer:
-        "A digital audio workstation (DAW): a desktop app for making beats and songs from patterns. It runs on macOS, Windows and Linux. It was called openstudio until December 2026.",
+        "A digital audio workstation (DAW): a desktop app for making beats and songs from patterns. It runs on macOS, Windows and Linux.",
     },
     {
       question: "Is it free?",

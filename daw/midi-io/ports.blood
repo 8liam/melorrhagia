@@ -1,0 +1,139 @@
+/// MIDI ports, and the service that lists and opens them.
+namespace midi_io
+
+@derive(Eq, Show)
+pub struct MidiPort {
+    /// Stays the same across restarts and replugging, as far as the system allows.
+    pub id: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub enum MidiError {
+    /// No port of that id, or too many connected.
+    NoPort
+    /// The system refused `call`. `status` is its own code.
+    System { call: str, status: i64 }
+}
+
+priv fn system_error(call: str, status: i64) -> MidiError { .System { call: call.clone(), status } }
+
+/// Written by the system's MIDI thread, read by the app.
+pub struct InputStatus {
+    priv dropped: Atomic<u64>
+    priv ports_changed: Atomic<bool>
+}
+
+priv fn new_input_status() -> InputStatus { InputStatus { dropped: Atomic.new(0), ports_changed: Atomic.new(false) } }
+
+/// Whether ports came or went since the last call, on systems that say so.
+pub fn InputStatus.take_change(s: InputStatus) -> bool { s.ports_changed.swap(false, .AcqRel) }
+
+/// Ports that can be connected at one time.
+priv const MAX_PORTS: u64 = 128
+
+/// A connected port. `tag` is its number in `MidiEvent.source`, and is not used again.
+@derive(Copy)
+priv struct Connection { tag: u64, native: u64, extra: u64 = 0, context: u64 = 0 }
+
+/// The number for the next connection. Numbers that are [[MAX_PORTS]] apart share a parser, so
+/// two of those are never connected together.
+priv fn next_tag(connected: [Connection], last: u64) -> u64 fails { MidiError } {
+    for tag in last + 1..last + 1 + MAX_PORTS {
+        let free = true
+        for c in connected { if c.tag % MAX_PORTS == tag % MAX_PORTS { free = false } }
+        if free { return tag }
+    }
+    fail MidiError.NoPort
+}
+
+/// Takes the connection `tag` out of the list.
+priv fn take_connection(mut connected: Vec<Connection>, tag: u64) -> Option<Connection> {
+    for i in 0..connected.len() {
+        let c = connected[i]
+        if c.tag == tag {
+            connected.retain { x => x.tag != tag }
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// A place where every connected port's events arrive, in one queue. End it with
+/// `MidiHost.close`.
+pub linear struct MidiInput {
+    /// The words below belong to the host that opened it.
+    priv client: u64
+    priv port: u64
+    priv contexts: [u64; 2]
+    priv connected: Vec<Connection>
+    priv last_tag: u64
+    priv events: std.sync.Shared<realtime.Spsc>
+    priv status: std.sync.Shared<InputStatus>
+}
+
+/// A second handle to the queue, for the one thread that will read it: usually the audio thread.
+/// Read either through this or through `MidiInput.next`, not both.
+pub fn MidiInput.events(m: MidiInput) -> std.sync.Shared<realtime.Spsc> { m.events.share() }
+
+pub fn MidiInput.next(m: MidiInput) -> Option<MidiEvent> {
+    let .Some(words) = (m.events.with { q => q.pop() }) else { return .None }
+    .Some(MidiEvent.from_words(words))
+}
+
+/// Events lost because the queue was full, since the input opened. After a loss, release every
+/// held note: its end may have been among them.
+pub fn MidiInput.dropped(m: MidiInput) -> u64 { m.status.with { s => s.dropped.load(.Relaxed) } }
+
+/// An open output port. End it with `MidiHost.close_output`.
+pub linear struct MidiOutput {
+    /// The words below belong to the host that opened it.
+    priv client: u64
+    priv port: u64
+    priv target: u64
+    priv coder: u64
+}
+
+/// One operating system's MIDI. Provide `midi_io.SystemMidi` for the one the program runs on.
+pub service MidiHost {
+    /// Ports that send to us.
+    fn inputs() -> Vec<MidiPort> fails { MidiError }
+    /// Ports that we can send to.
+    fn outputs() -> Vec<MidiPort> fails { MidiError }
+    /// `capacity` events fit in the queue; it must be a power of two.
+    fn open(capacity: u64) -> MidiInput fails { MidiError }
+    /// Returns the number that events from this port carry in `source`. No later connection of
+    /// this `MidiInput` gets the same one.
+    fn connect(mut input: MidiInput, id: str) -> u64 fails { MidiError }
+    fn disconnect(mut input: MidiInput, source: u64)
+    /// Whether ports came or went since the last call. Ask for the lists again then.
+    fn ports_changed(mut input: MidiInput) -> bool
+    fn close(move input: MidiInput)
+    fn open_output(id: str) -> MidiOutput fails { MidiError }
+    /// Sends one or more whole messages, system-exclusive ones too. `false` when the system did
+    /// not take them. It can wait for a long system-exclusive message, so never call it from the
+    /// audio thread.
+    fn send(mut output: MidiOutput, bytes: [u8]) -> bool
+    fn close_output(move output: MidiOutput)
+}
+
+/// Feeds one byte from port `source` to its parser, and queues the event it completes. For the
+/// system's MIDI thread: no allocation and no wait.
+priv fn take_byte(mut parser: MidiParser, byte: u8, source: u64, time_ns: u64, events: std.sync.Shared<realtime.Spsc>, status: std.sync.Shared<InputStatus>) {
+    let .Some(m) = parser.push(byte) else { return }
+    let words = MidiEvent { bytes: m.bytes, length: m.length, kind: m.kind, source, time_ns }.to_words()
+    if !(events.with { q => q.push(words) }) { count_lost(status) }
+}
+
+priv fn count_lost(status: std.sync.Shared<InputStatus>) { status.with { s => let _ = s.dropped.fetch_add(1, .Relaxed) } }
+
+/// Gives later ports with the same id a number, so that every id is of one port. The order is the
+/// system's.
+priv fn number_ids(mut ports: Vec<MidiPort>) {
+    let plain: Vec<str> = [p.id.clone() for p in ports]
+    for i in 0..ports.len() {
+        let same: u64 = 1
+        for j in 0..i { if plain[j] == plain[i] { same += 1 } }
+        if same > 1 { ports[i].id = "${plain[i]} #$same" }
+    }
+}

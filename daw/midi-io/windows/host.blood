@@ -1,0 +1,281 @@
+/// Windows MIDI through winmm, whose callback runs on a thread of its own per open port.
+namespace midi_io
+
+/// The state of one connected port, for its callback.
+pub linear struct WinReader {
+    priv tag: u64
+    priv parser: MidiParser
+    priv events: std.sync.Shared<realtime.Spsc>
+    priv status: std.sync.Shared<InputStatus>
+}
+
+/// Buffers for long messages. Windows fills one while the callback reads another.
+priv const LONG_BUFFERS: u64 = 4
+priv const LONG_BYTES: u64 = 1024
+/// All buffers lie in one block: first the headers, 128 bytes apart, then the data.
+priv const HEADER_STEP: u64 = 128
+
+priv const WIN_READER_KEY: std.hot.BoxKey<WinReader> = std.hot.box_key<WinReader>()
+
+priv fn drop_win_reader(move reader: WinReader) {
+    let WinReader { events, status, .. } = move reader
+    events.release()
+    status.release()
+}
+
+pub fn WinReader.take(mut r: WinReader, byte: u8, time_ns: u64) { take_byte(mut r.parser, byte, r.tag, time_ns, r.events, r.status) }
+
+/// Feeds a short message, which Windows packs into a word, first byte lowest.
+pub fn WinReader.short(mut r: WinReader, message: u64, time_ns: u64) {
+    let length = message_length((message & 0xFF).to_u8())
+    for i in 0..length { r.take((message >> (i * 8)).to_u8(), time_ns) }
+}
+
+/// `MidiInProc`. `context` is the handle of the `WinReader` box. Windows' own times count
+/// milliseconds, so the event gets the time of the call.
+@target(os: "windows")
+@c_fn("midi_io_win_input")
+pub fn win_input(input: u64, message: u32, context: u64, data: u64, _time: u64) {
+    if message != GOT_SHORT && message != GOT_LONG && message != GOT_BAD_LONG { return }
+    let time_ns = std.perf.now_ns()
+    provide { std.Unsafe } {
+        // A buffer comes back empty when the port is being closed.
+        let recorded = if message == GOT_SHORT { 0 } else { std.ffi.Ptr.from_raw<u32>(data + RECORDED_AT).read().to_u64() }
+        match std.hot.try_box_lease<WinReader>(context, WIN_READER_KEY) {
+            .Claimed(pair) => {
+                let (lease, reader) = move pair
+                if message == GOT_SHORT { reader.short(data, time_ns) } else if recorded > 0 {
+                    let bytes = std.ffi.Ptr.from_raw<u8>(std.ffi.Ptr.from_raw<u64>(data).read())
+                    for i in 0..recorded { reader.take(bytes.read_at(i), time_ns) }
+                }
+                std.hot.box_restore(move lease, move reader)
+            }
+            .Busy | .Invalid => {}
+        }
+        if recorded > 0 { provide { WinMidiThread } { let _ = WinMidiThread.add(input, data, HEADER_BYTES) } }
+    }
+}
+
+/// UTF-16 text in `bytes` from `at`, up to a zero.
+priv fn wide_name(bytes: [u8], at: u64, units: u64) -> str {
+    let text: Vec<u16> = []
+    for i in 0..units {
+        if at + i * 2 + 1 >= bytes.len() { break }
+        let unit = bytes[at + i * 2].to_u16() | (bytes[at + i * 2 + 1].to_u16() << 8)
+        if unit == 0 { break }
+        text.push(unit)
+    }
+    std.utf16.utf16_to_utf8_lossy(text)
+}
+
+/// The address of the device in Windows' device tree, which stays the same while it is plugged
+/// into the same place, or nothing.
+priv fn device_path(output: bool, device: u64) -> str needs { WinMidi } {
+    let block = WinMidi.allocate(FIXED_ZEROED, LONG_BYTES)
+    if block == 0 { return "" }
+    defer { let _ = WinMidi.free(block) }
+    let sized = if output { WinMidi.output_message(device, ASK_INTERFACE_SIZE, block, 0) } else { WinMidi.input_message(device, ASK_INTERFACE_SIZE, block, 0) }
+    if sized != 0 { return "" }
+    let word: [u8; 4] = [0; 4]
+    WinMidi.load(mut word, block, 4)
+    let size = word[0].to_u64() | (word[1].to_u64() << 8) | (word[2].to_u64() << 16)
+    if size == 0 || size > LONG_BYTES { return "" }
+    let asked = if output { WinMidi.output_message(device, ASK_INTERFACE, block, size) } else { WinMidi.input_message(device, ASK_INTERFACE, block, size) }
+    if asked != 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    WinMidi.load(mut bytes, block, size)
+    wide_name(bytes, 0, size / 2)
+}
+
+/// Every port, in Windows' order: the place in the list is the number that opens it.
+priv fn win_ports(output: bool) -> Vec<MidiPort> needs { WinMidi } {
+    let found: Vec<MidiPort> = []
+    let count = if output { WinMidi.output_count() } else { WinMidi.input_count() }
+    for i in 0..count.to_u64() {
+        let caps: Vec<u8> = Vec.filled(OUTPUT_CAPS_BYTES.to_u64(), 0)
+        let status = if output { WinMidi.output_caps(i, mut caps, OUTPUT_CAPS_BYTES) } else { WinMidi.input_caps(i, mut caps, INPUT_CAPS_BYTES) }
+        let name = if status == 0 { wide_name(caps, NAME_AT, NAME_UNITS) } else { "" }
+        let path = device_path(output, i)
+        found.push(MidiPort { id: if path == "" { name.clone() } else { path }, name })
+    }
+    number_ids(mut found)
+    found
+}
+
+/// The number of the port with the id.
+priv fn find_win_port(output: bool, id: str) -> u32 needs { WinMidi } fails { MidiError } {
+    let ports = win_ports(output)
+    for i in 0..ports.len() { if ports[i].id == id { return i.to_u32() } }
+    fail MidiError.NoPort
+}
+
+priv fn win_input_open(capacity: u64) -> MidiInput needs { WinMidi } {
+    let input = MidiInput {
+        client: 0, port: 0, contexts: [0, 0], connected: [], last_tag: 0
+        events: std.sync.Shared.new(realtime.Spsc.new(capacity)), status: std.sync.Shared.new(new_input_status())
+    }
+    input.client = port_mark()
+    input
+}
+
+/// Changes when a port comes, goes or is replaced. winmm sends no notice, so the app's question
+/// makes the comparison.
+priv fn port_mark() -> u64 needs { WinMidi } {
+    let mark: u64 = 14_695_981_039_346_656_037
+    for output in [false, true] {
+        for p in win_ports(output) { mark = mix_text(mark, p.id) }
+        mark = mix_text(mark, "|")
+    }
+    mark
+}
+
+/// FNV-1a.
+priv fn mix_text(mark: u64, text: str) -> u64 {
+    let out = mark
+    for i in 0..text.len() { out = (out ^ text.byte(i).to_u64()).wrapping_mul(1_099_511_628_211) }
+    (out ^ 0xFF).wrapping_mul(1_099_511_628_211)
+}
+
+priv fn win_ports_changed(mut input: MidiInput) -> bool needs { WinMidi } {
+    let mark = port_mark()
+    let changed = mark != input.client
+    input.client = mark
+    changed
+}
+
+priv fn put_word(mut bytes: [u8], at: u64, value: u64, count: u64) { for i in 0..count { bytes[at + i] = (value >> (i * 8)).to_u8() } }
+
+/// A `MIDIHDR` for `length` bytes at `data`.
+priv fn midi_header(data: u64, length: u64) -> [u8; 112] {
+    let header: [u8; 112] = [0; 112]
+    put_word(mut header, 0, data, 8)
+    put_word(mut header, 8, length, 4)
+    header
+}
+
+/// Gives the port its buffers for long messages. Returns their block, or 0: short messages arrive
+/// without it.
+priv fn add_buffers(port: u64) -> u64 needs { WinMidi } {
+    let block = WinMidi.allocate(FIXED_ZEROED, LONG_BUFFERS * (HEADER_STEP + LONG_BYTES))
+    if block == 0 { return 0 }
+    for i in 0..LONG_BUFFERS {
+        let header = block + i * HEADER_STEP
+        WinMidi.store(header, midi_header(block + LONG_BUFFERS * HEADER_STEP + i * LONG_BYTES, LONG_BYTES), HEADER_BYTES.to_u64())
+        if WinMidi.input_prepare(port, header, HEADER_BYTES) == 0 { let _ = WinMidi.input_add(port, header, HEADER_BYTES) }
+    }
+    block
+}
+
+/// Closes a port. After `midiInClose` no callback runs, so its box can go.
+priv fn close_win_port(port: u64, block: u64, context: u64) needs { WinMidi } {
+    // Hands every buffer back to the callback, with nothing in it.
+    let _ = WinMidi.input_reset(port)
+    if block != 0 {
+        for i in 0..LONG_BUFFERS { let _ = WinMidi.input_unprepare(port, block + i * HEADER_STEP, HEADER_BYTES) }
+    }
+    let _ = WinMidi.input_close(port)
+    if block != 0 { let _ = WinMidi.free(block) }
+    if std.hot.try_box_into_inner<WinReader>(context) is .Some(reader) { drop_win_reader(move reader) }
+}
+
+priv fn win_connect(mut input: MidiInput, id: str) -> u64 needs { WinMidi, WinMidiCallbacks } fails { MidiError } {
+    let device = find_win_port(false, id)?
+    let tag = next_tag(input.connected, input.last_tag)?
+    let reader = WinReader { tag, parser: MidiParser {}, events: input.events.share(), status: input.status.share() }
+    let context = match std.hot.try_box_new_shared(move reader) { .Ok(handle) => handle, .Err(back) => { drop_win_reader(move back); 0 } }
+    if context == 0 { fail system_error("midiInOpen", NO_MEMORY.to_i64()) }
+    let port: u64 = 0
+    let opened = WinMidi.input_open(mut port, device, WinMidiCallbacks.input(), context, CALLBACK_FUNCTION)
+    if opened != 0 {
+        if std.hot.try_box_into_inner<WinReader>(context) is .Some(back) { drop_win_reader(move back) }
+        fail system_error("midiInOpen", opened.to_i64())
+    }
+    let block = add_buffers(port)
+    let started = WinMidi.input_start(port)
+    if started != 0 {
+        close_win_port(port, block, context)
+        fail system_error("midiInStart", started.to_i64())
+    }
+    input.connected.push(Connection { tag, native: port, extra: block, context })
+    input.last_tag = tag
+    tag
+}
+
+priv fn win_disconnect(mut input: MidiInput, source: u64) needs { WinMidi } {
+    if take_connection(mut input.connected, source) is .Some(c) { close_win_port(c.native, c.extra, c.context) }
+}
+
+priv fn win_midi_close(move input: MidiInput) needs { WinMidi } {
+    let MidiInput { connected, events, status, .. } = move input
+    for c in connected { close_win_port(c.native, c.extra, c.context) }
+    events.release()
+    status.release()
+}
+
+priv fn win_output_open(id: str) -> MidiOutput needs { WinMidi } fails { MidiError } {
+    let device = find_win_port(true, id)?
+    let output: u64 = 0
+    win_check("midiOutOpen", WinMidi.output_open(mut output, device, 0, 0, 0))?
+    MidiOutput { client: 0, port: output, target: 0, coder: 0 }
+}
+
+/// How long a system-exclusive message may take. At MIDI's 3,125 bytes a second, 5 s is 15 KB.
+priv const LONG_MS: u32 = 5000
+
+/// Sends bytes as they are, and waits until the driver is done with them.
+priv fn send_long(output: MidiOutput, bytes: [u8]) -> bool needs { WinMidi } {
+    let block = WinMidi.allocate(FIXED_ZEROED, HEADER_STEP + bytes.len())
+    if block == 0 { return false }
+    WinMidi.store(block, midi_header(block + HEADER_STEP, bytes.len()), HEADER_BYTES.to_u64())
+    WinMidi.store(block + HEADER_STEP, bytes, bytes.len())
+    let sent = WinMidi.output_prepare(output.port, block, HEADER_BYTES) == 0
+    if sent {
+        sent = WinMidi.output_long(output.port, block, HEADER_BYTES) == 0
+        let waited: u32 = 0
+        while WinMidi.output_unprepare(output.port, block, HEADER_BYTES) == STILL_PLAYING {
+            // The driver still reads the block, so it is freed only after it lets go.
+            if waited == LONG_MS { let _ = WinMidi.output_reset(output.port); sent = false }
+            if waited == 2 * LONG_MS { return false }
+            WinMidi.sleep(1)
+            waited += 1
+        }
+    }
+    let _ = WinMidi.free(block)
+    sent
+}
+
+/// winmm takes one message at a time, and long ones another way.
+priv fn win_send(output: MidiOutput, bytes: [u8]) -> bool needs { WinMidi } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let length = whole_message(bytes[at..bytes.len()])
+        if length == 0 { return false }
+        let sent = if bytes[at] == 0xF0 { send_long(output, bytes[at..at + length]) } else {
+            let word: u32 = 0
+            for i in 0..length { word = word | (bytes[at + i].to_u32() << (i.to_u32() * 8)) }
+            WinMidi.output_short(output.port, word) == 0
+        }
+        if !sent { return false }
+        at += length
+    }
+    true
+}
+
+priv fn win_close_output(move output: MidiOutput) needs { WinMidi } {
+    let MidiOutput { port, .. } = move output
+    let _ = WinMidi.output_close(port)
+}
+
+/// Windows MIDI.
+pub layer WinMidiHost: MidiHost needs { WinMidi, WinMidiCallbacks } {
+    fn inputs() -> Vec<MidiPort> { win_ports(false) }
+    fn outputs() -> Vec<MidiPort> { win_ports(true) }
+    fn open(capacity: u64) -> MidiInput { win_input_open(capacity) }
+    fn connect(mut input: MidiInput, id: str) -> u64 fails { MidiError } { win_connect(mut input, id)? }
+    fn disconnect(mut input: MidiInput, source: u64) { win_disconnect(mut input, source) }
+    fn ports_changed(mut input: MidiInput) -> bool { win_ports_changed(mut input) }
+    fn close(move input: MidiInput) { win_midi_close(move input) }
+    fn open_output(id: str) -> MidiOutput fails { MidiError } { win_output_open(id)? }
+    fn send(mut output: MidiOutput, bytes: [u8]) -> bool { win_send(output, bytes) }
+    fn close_output(move output: MidiOutput) { win_close_output(move output) }
+}

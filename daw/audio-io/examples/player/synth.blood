@@ -1,0 +1,122 @@
+/// 64 voices of a saw through a state variable filter, then a reverb. All buffers are made in
+/// `Synth.new`; `Synth.render` allocates nothing.
+namespace rtaudio
+
+pub const VOICES: u64 = 64
+/// Table length for the `SwapTable` command. The audible path only reads one entry per block.
+pub const TABLE_LEN: u64 = 48_000
+/// Smoothing time of cutoff, gain and send.
+priv const SMOOTH_MS: f32 = 20.0
+priv const VOICE_GAIN: f32 = 0.05
+
+@derive(Copy)
+priv struct Voice {
+    osc: audio.PolyBlepOsc
+    filter: audio.CytomicSvf
+    hz: f32 = 0.0
+    level: f32 = 0.0
+    target: f32 = 0.0
+}
+
+/// One pole towards `target`.
+@derive(Copy)
+priv struct Smooth { now: f32, target: f32, coeff: f32 }
+
+priv fn Smooth.new(value: f32, sample_rate: f32) -> Smooth {
+    Smooth { now: value, target: value, coeff: audio.tau_ms_coeff(SMOOTH_MS, sample_rate) }
+}
+
+@inline(always)
+priv fn Smooth.step(mut s: Smooth) -> f32 {
+    s.now = s.target + (s.now - s.target) * s.coeff
+    s.now
+}
+
+pub struct Synth {
+    priv voices: Vec<Voice>
+    priv reverb: audio.HouseholderFdnReverb
+    priv cutoff: Smooth
+    priv gain: Smooth
+    priv send: Smooth
+    priv sample_rate: f32
+    pub table: Vec<f32>
+}
+
+pub fn Synth.new(sample_rate: f32) -> Synth {
+    let voices: Vec<Voice> = Vec.with_capacity(VOICES)
+    for i in 0..VOICES {
+        voices.push(Voice {
+            osc: audio.PolyBlepOsc.new(i.to_f32() / VOICES.to_f32())
+            filter: audio.CytomicSvf.new_at_sr(1000.0, 1.0, sample_rate)
+        })
+    }
+    Synth {
+        voices
+        reverb: audio.HouseholderFdnReverb.new(2.0, 20.0, 0.4)
+        cutoff: Smooth.new(1000.0, sample_rate)
+        gain: Smooth.new(0.0, sample_rate)
+        send: Smooth.new(0.2, sample_rate)
+        sample_rate
+        table: Vec.filled(TABLE_LEN, 0.0)
+    }
+}
+
+/// Out-of-range voices are ignored: a bad command must not trap the audio thread.
+pub fn Synth.note_on(mut s: Synth, voice: u64, hz: f32) {
+    if voice >= s.voices.len() { return }
+    s.voices[voice].hz = hz
+    s.voices[voice].target = VOICE_GAIN
+}
+
+pub fn Synth.note_off(mut s: Synth, voice: u64) {
+    if voice >= s.voices.len() { return }
+    s.voices[voice].target = 0.0
+}
+
+pub fn Synth.set_cutoff(mut s: Synth, hz: f32) { s.cutoff.target = std.num.clamp(hz, 20.0, 18_000.0) }
+pub fn Synth.set_gain(mut s: Synth, linear: f32) { s.gain.target = std.num.clamp(linear, 0.0, 1.0) }
+pub fn Synth.set_send(mut s: Synth, linear: f32) { s.send.target = std.num.clamp(linear, 0.0, 1.0) }
+
+pub fn Synth.active_voices(s: Synth) -> u64 {
+    let n: u64 = 0
+    for v in s.voices { if v.target > 0.0 { n += 1 } }
+    n
+}
+
+/// Adds nothing to `out`: overwrites it with interleaved stereo. Returns the peak before the
+/// master gain, so a silent run still proves that the synth made sound.
+pub fn Synth.render(mut s: Synth, mut out: [f32]) -> f32 {
+    let frames = out.len() / 2
+    for x in mut out { x = 0.0 }
+    // One filter coefficient step per block of at most 64 frames, as the Rust engine does.
+    for _ in 0..frames { let _ = s.cutoff.step() }
+    let cutoff = s.cutoff.now
+    let voices = s.voices.len()
+    for index in 0..voices {
+        let v = s.voices[index]
+        v.filter.set_params_at_sr(cutoff, 2.0, s.sample_rate)
+        let pan = index.to_f32() / voices.to_f32()
+        for i in 0..frames {
+            v.level += (v.target - v.level) * 0.002
+            let x = v.filter.step(.LowPass, v.osc.step(.Saw, v.hz, 0.5)) * v.level
+            out[i * 2] += x * (1.0 - pan)
+            out[i * 2 + 1] += x * pan
+        }
+        v.filter.flush_denorm()
+        s.voices[index] = v
+    }
+    let peak: f32 = 0.0
+    for i in 0..frames {
+        let send = s.send.step()
+        let gain = s.gain.step()
+        let l = out[i * 2]
+        let r = out[i * 2 + 1]
+        let (wet_l, wet_r) = s.reverb.step(l * send, r * send, i == 0)
+        let mix_l = l + wet_l
+        let mix_r = r + wet_r
+        peak = std.num.max(peak, std.num.max(mix_l.abs(), mix_r.abs()))
+        out[i * 2] = mix_l * gain
+        out[i * 2 + 1] = mix_r * gain
+    }
+    peak
+}

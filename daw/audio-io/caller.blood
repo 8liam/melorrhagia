@@ -1,0 +1,91 @@
+/// Calling the app from an audio thread, the same on every platform.
+namespace audio_io
+
+/// The app's callback, by the address in a `CFn`. The slice crosses as a pointer and a length:
+/// `call` takes the system's buffer, `call_slice` one of ours.
+extern service AppCallback {
+    @indirect fn call(at: u64, state: u64, samples: u64, length: std.ffi.CSize, info: BlockInfo) -> u32
+    @indirect fn call_slice(at: u64, state: u64, mut samples: [f32], info: BlockInfo) -> u32
+}
+
+priv const CALLBACK_OK: u32 = 1
+
+/// What an audio thread knows about the app.
+pub linear struct Caller {
+    priv callback: u64
+    priv state: u64
+    priv rate: f64
+    priv channels: u32
+    priv failed: bool
+    priv started: bool
+    /// Frames were lost since the last block. Set by hosts that hear about it.
+    priv lost: bool
+    priv next_sample: f64
+    priv status: std.sync.Shared<StreamStatus>
+}
+
+pub fn Caller.new(callback: u64, state: u64, rate: f64, channels: u32, status: std.sync.Shared<StreamStatus>) -> Caller {
+    Caller { callback, state, rate, channels, failed: false, started: false, lost: false, next_sample: 0.0, status: status.share() }
+}
+
+pub fn Caller.drop(move c: Caller) {
+    let Caller { status, .. } = move c
+    status.release()
+}
+
+pub fn Caller.raise(c: Caller, flags: u64) { c.status.with { x => x.raise(flags) } }
+pub fn Caller.stopping(c: Caller) -> bool { c.status.with { x => x.stop.load(.Acquire) } }
+
+/// Counts a late buffer and marks the next block.
+pub fn Caller.overload(mut c: Caller) {
+    c.lost = true
+    c.status.with { x => let _ = x.overloads.fetch_add(1, .Relaxed) }
+}
+
+pub fn Caller.next(mut c: Caller, sample_time: f64, time_ns: u64, frames: u64) -> BlockInfo {
+    let gap = c.lost || (c.started && sample_time != c.next_sample)
+    c.started = true
+    c.lost = false
+    c.next_sample = sample_time + frames.to_f64()
+    BlockInfo { rate: c.rate, sample_time, time_ns, channels: c.channels, gap: if gap { 1 } else { 0 } }
+}
+
+pub fn Caller.done(mut c: Caller, answer: u32) {
+    c.failed = answer != CALLBACK_OK
+    let failed = c.failed
+    c.status.with { x =>
+        if failed { x.raise(CALLBACK_FAILED) }
+        let _ = x.callbacks.fetch_add(1, .Relaxed)
+    }
+}
+
+priv fn write_silence(data: u64, samples: u64) needs { std.Unsafe } {
+    let out = std.ffi.MutPtr.from_raw<f32>(data)
+    for i in 0..samples { out.write_at(i, 0.0) }
+}
+
+/// Calls the app with `samples` samples at `data`. After a failure the app is never called again.
+pub fn Caller.run(mut c: Caller, data: u64, samples: u64, sample_time: f64, time_ns: u64) needs { AppCallback, std.Unsafe } {
+    if c.failed { return }
+    let info = c.next(sample_time, time_ns, samples / std.num.max(c.channels, 1).to_u64())
+    c.done(AppCallback.call(c.callback, c.state, data, std.ffi.CSize.from_u64(samples), info))
+}
+
+/// `Caller.run` for a buffer of our own.
+pub fn Caller.run_slice(mut c: Caller, mut samples: [f32], sample_time: f64, time_ns: u64) needs { AppCallback, std.Unsafe } {
+    if c.failed { return }
+    let info = c.next(sample_time, time_ns, samples.len() / std.num.max(c.channels, 1).to_u64())
+    c.done(AppCallback.call_slice(c.callback, c.state, mut samples, info))
+}
+
+/// Boxes a status for a notification callback, which gets the handle.
+priv fn box_status(status: std.sync.Shared<StreamStatus>) -> u64 {
+    match std.hot.try_box_new_shared(status.share()) {
+        .Ok(handle) => handle
+        .Err(back) => { back.release(); 0 }
+    }
+}
+
+priv fn free_status(handle: u64) {
+    match std.hot.try_box_into_inner<std.sync.Shared<StreamStatus>>(handle) { .Some(s) => s.release(), .None => {} }
+}
