@@ -1,0 +1,301 @@
+/// The engine follows the project and the workspace.
+namespace state.rig
+
+test "the first turn sends the song, the mode and the pattern" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        assert b.turn() == IDLE_WAIT_MS && b.rig.songs == 1 && !b.s.engine.is_song_stale()
+        assert b.rig.sent_mode == .Some(.Pattern) && b.rig.sent_pattern == .Some(0)
+        // Nothing changed, so nothing is sent.
+        let _ = b.hear()
+        let _ = b.turn()
+        assert b.rig.songs == 1 && b.s.engine.state.callbacks == 1
+    }
+    host.free()
+}
+
+test "a burst of edits compiles once" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        b.settle()
+        for bpm in [90.0f64, 100.0, 110.0] { b.s.apply(tempo(bpm))? }
+        b.settle()
+        assert b.rig.songs == 2 && b.s.engine.state.tempo.raw == 110.0
+    }
+    host.free()
+}
+
+test "a full queue is counted and tried again" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        b.fill_queue()
+        assert b.turn() == ACTIVE_WAIT_MS
+        b.s.send(.Play)
+        let _ = b.turn()
+        assert b.s.engine.dropped > 0 && b.rig.songs == 0 && b.s.engine.is_song_stale()
+        b.settle()
+        assert b.rig.songs == 1 && !b.s.engine.state.playing
+    }
+    host.free()
+}
+
+test "the play mode reaches the engine without a new song" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        b.settle()
+        b.s.set_mode({ mut w => w.play_mode = .Song })
+        b.settle()
+        assert b.s.engine.state.mode == .Song && b.rig.songs == 1
+    }
+    host.free()
+}
+
+test "playback goes on where it was after another engine came" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        b.s.play()
+        let _ = b.turn()
+        let _ = b.hear(20)
+        assert b.turn() == ACTIVE_WAIT_MS && b.s.engine.state.playing
+        let before = b.s.engine.state.playhead
+        let point = b.rig.detach(mut b.s)
+        assert point == state.ResumePoint { position: before, playing: true } && before > tick(0)
+        // Without an engine the playhead stays and nothing plays.
+        let _ = b.turn()
+        assert !b.s.engine.state.playing && b.s.engine.state.playhead == before && !b.s.engine.attached
+        assert !b.s.engine.health(b.now).attached
+
+        b.give_engine()
+        b.s.resume_at(point)
+        let _ = b.turn()
+        assert b.rig.songs == 2 && b.rig.sent_mode == .Some(.Pattern) && b.rig.sent_pattern == .Some(0)
+        // Until the engine has run, a second loss still knows the place.
+        assert b.s.engine.state.playhead == before
+        for _ in 0..3u64 {
+            let _ = b.hear()
+            let _ = b.turn()
+        }
+        assert b.s.engine.state.playing && b.s.engine.state.playhead > before
+    }
+    host.free()
+}
+
+test "stopping cancels a resume" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        b.fill_queue()
+        b.s.resume_at(state.ResumePoint { position: tick(500), playing: true })
+        let _ = b.turn()
+        b.s.send(.Stop)
+        b.settle()
+        assert b.rig.songs == 1 && !b.s.engine.state.playing && b.s.engine.state.playhead == tick(0)
+    }
+    host.free()
+}
+
+test "instruments are installed before the song and follow undo" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        b.settle()
+        let key = b.add_instrument(plugin.ProcessorConfig.new(plugin.SYNTH_ID))?
+        let channel = (b.s.project().channels.len() - 1).to_u32()
+        b.settle()
+        assert b.rig.processors().runs(key) && b.s.engine.slots.get(key) == .Some(0)
+        b.s.send(.NoteOn { channel, key: 60, velocity: 1.0 })
+        let _ = b.turn()
+        assert b.hear(20) > 0.01
+
+        // The value goes to the instance that runs, and so does the old one after an undo.
+        let cutoff = plugin.ParamId { raw: 5 }
+        b.s.apply(.SetProcessorParam { target: key, param: cutoff, value: .Some(500.0) })?
+        let songs = b.rig.songs
+        b.settle()
+        let _ = b.s.undo()
+        b.settle()
+        assert b.rig.songs == songs + 2 && b.rig.processors().runs(key)
+
+        let _ = b.s.undo()
+        b.settle()
+        assert !b.rig.processors().runs(key) && b.s.engine.slots.get(key) is .None
+        assert b.hear(20) == 0.0
+    }
+    host.free()
+}
+
+test "a removal lost to a full queue is sent again" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let key = b.add_instrument(plugin.ProcessorConfig.new(plugin.SYNTH_ID))?
+        b.settle()
+        b.s.send(.NoteOn { channel: (b.s.project().channels.len() - 1).to_u32(), key: 60, velocity: 1.0 })
+        let _ = b.turn()
+        assert b.hear(4) > 0.0
+        b.fill_queue()
+        let _ = b.s.undo()
+        let _ = b.turn()
+        assert b.s.engine.is_song_stale()
+        b.settle()
+        assert !b.s.engine.is_song_stale() && b.s.engine.slots.get(key) is .None && b.hear(20) == 0.0
+    }
+    host.free()
+}
+
+test "instruments are made without an engine too" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.silent()
+        defer b.close()
+        let key = b.add_instrument(plugin.ProcessorConfig.new(plugin.SYNTH_ID))?
+        assert b.turn() == IDLE_WAIT_MS
+        assert b.rig.processors().runs(key) && b.s.engine.slots.get(key) is .Some(_) && b.rig.songs == 0
+        b.give_engine()
+        b.settle()
+        assert b.rig.songs == 1 && b.rig.processors().runs(key)
+    }
+    host.free()
+}
+
+test "launches reach the engine after the grid and only while it is on" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        assert !b.s.launch(.Scene(0), .None)
+        let track = b.s.project().playlist.tracks[0].id
+        let source = core.ClipSource.Pattern { pattern: b.s.project().patterns[0].id, offset: core.Tick.ZERO }
+        let content = core.LaunchContent.Clip { source, length: .None }
+        let slot = core.LaunchSlot { track, scene: 0, content, mode: .Trigger, key: .None }
+        b.s.apply(.SetLaunchSlot { track, scene: 0, slot: .Some(slot) })?
+        b.s.apply(.SetPerformance { enabled: true, quantize: .Bar })?
+        assert b.s.launch(.Scene(0), .None)
+        // The song with the grid goes first, so the engine knows the scene.
+        let _ = b.turn()
+        let _ = b.hear(2)
+        let _ = b.turn()
+        assert b.rig.songs == 1 && b.s.engine.state.playing && b.s.engine.state.launch.lanes[0] is .Some(_)
+    }
+    host.free()
+}
+
+test "many stretched clips are ready before the song is sent" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        // More than the cache keeps when no song plays them.
+        let count: u64 = 40
+        let b = Bench.new()
+        defer b.close()
+        write_tone("/loops/loop.wav", 9_600)?
+        let ticket = b.s.load_sample("/loops/loop.wav")
+        b.settle()
+        let ready = [id for each in b.s.take_news() if each is .SampleReady { ticket: asked, id } && asked == ticket]
+        let sample = ready[0]
+        let channel = b.s.allocate({ mut model => model.allocate_channel_id() })
+        let audio_channel = core.Channel.sampler(channel, "Loop")
+        audio_channel.kind = .AudioClip { sample }
+        b.s.apply(.AddChannel { channel: audio_channel, index: 0 })?
+        let track = b.s.project().playlist.tracks[0].id
+        let clips: Vec<core.Clip> = []
+        for i in 0..count {
+            let audio = core.AudioClipParams.default()
+            audio.stretch = .Ratio { ppm: 1_100_000 + i.to_u32() * 1_000 }
+            clips.push(core.Clip {
+                id: core.ClipId { raw: 10_000 + i },
+                track,
+                start: tick(i * 100),
+                length: tick(50),
+                source: .Audio { channel, offset_frames: 0, audio },
+                muted: false,
+            })
+        }
+        b.s.apply(.AddClips { clips })?
+        let sent = b.rig.songs
+        let _ = b.turn()
+        assert b.rig.stretching == count && b.rig.songs == sent && b.s.engine.is_song_stale()
+        assert b.lanes.pump() == count
+        let _ = b.turn()
+        assert b.rig.stretching == 0 && b.rig.songs == sent + 1 && b.rig.bank.len() == count + 1
+
+        // The next edit uses them again and does not wait.
+        b.s.apply(tempo(90.0))?
+        let _ = b.turn()
+        assert b.rig.stretching == 0 && b.rig.songs == sent + 2 && b.rig.bank.len() == count + 1
+    }
+    host.free()
+}
+
+test "a file is analyzed in the background and the last one asked for wins" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        for path in ["/sounds/first.wav", "/sounds/second.wav"] { write_tone(path, 9_600)? }
+        // An edit that names a file nobody analyzed, as opening a project does.
+        let config = plugin.ProcessorConfig.new(plugin.FILAMENT_ID)
+        plugin.filament.set_resynthesis(mut config.state, "/sounds/first.wav")
+        let key = b.add_instrument(config)?
+        let _ = b.turn()
+        assert b.s.engine.analysis_progress("/sounds/first.wav") == .Some(0.0f32)
+        assert !b.rig.processors().runs(key)
+        b.settle()
+        assert !b.s.engine.analyzing() && b.rig.processors().runs(key)
+
+        let _ = b.s.take_news()
+        let _ = b.s.analyze_for(key, "/sounds/first.wav")
+        let second = b.s.analyze_for(key, "/sounds/second.wav")
+        b.settle()
+        assert b.s.take_news() == [.Finished { ticket: second, failure: .None }]
+    }
+    host.free()
+}

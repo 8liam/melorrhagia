@@ -108,6 +108,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | C2 | `port/engine-driver` |
 | C3 | `port/project` |
 | B8, B5 | `port/synths-b` |
+| D1 | `port/state` |
 
 ## Order
 
@@ -216,7 +217,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
-| D1 | `state` | 7,977 | 55 | C3 |
+| D1, done but for `controllers`, the menu and the settings | `state` | 7,977 | 55 | C3 |
 | D2 | `control`: command, view, model, protocol, error, library, hints | 6,900 | 20 | C3, C4 |
 | D3 | `control`: apply | 8,445 | 53 | D2 |
 | D4 | `control`: session, render, chop, query, catalog | 8,500 | 73 | D2 |

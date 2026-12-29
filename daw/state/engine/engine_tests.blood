@@ -1,0 +1,209 @@
+/// What the interface makes of the engine, with states made up here. `daw/state/rig` has the tests that
+/// need a real engine.
+namespace state
+
+fn tick(raw: u64) -> core.Tick { core.Tick { raw } }
+
+/// A studio whose engine is there.
+fn attached() -> Studio {
+    let s = Studio.new()
+    s.attached(.Some("Speakers"), .None)
+    s
+}
+
+/// The engine reports the state it had, changed by `change`.
+fn Studio.reports(mut s: Studio, change: |mut core.EngineState| -> ()) {
+    let next = s.engine.state.clone()
+    next.callbacks += 1
+    change(mut next)
+    s.follow(next, 1)
+}
+
+test "changes of the engine are counted apart" {
+    let s = attached()
+    let before = s.revs
+    s.follow(core.EngineState {}, 0)
+    assert s.revs == before
+    s.reports({ mut e =>
+        e.playing = true
+        e.playhead = tick(7)
+        e.meters[0].left = 0.5
+    })
+    assert s.revs.transport == before.transport + 1
+    assert s.revs.playhead == before.playhead + 1
+    assert s.revs.meters == before.meters + 1
+    assert s.engine.state.playhead == tick(7) && s.engine.is_sounding()
+    let playing = s.revs
+    s.reports({ mut e => e.playhead = tick(8) })
+    assert s.revs.transport == playing.transport && s.revs.meters == playing.meters
+}
+
+test "playback goes on where it was after an engine is replaced" {
+    let s = attached()
+    s.reports({ mut e =>
+        e.playing = true
+        e.playhead = tick(500)
+        e.xruns = 2
+    })
+    let point = s.detached()
+    assert point == ResumePoint { position: tick(500), playing: true }
+    // Without an engine the playhead stays put and nothing plays.
+    assert !s.engine.state.playing && s.engine.state.playhead == tick(500)
+    assert s.engine.xruns() == 2 && !s.engine.health(0).attached
+
+    s.attached(.None, .None)
+    s.resume_at(point)
+    assert s.engine.resume_due() == .Some(point)
+    s.resume_sent(0)
+    assert s.engine.resume_due() is .None
+    s.follow(core.EngineState { xruns: 1, callbacks: 1 }, 5)
+    // Until the engine has run, a second loss still knows the position.
+    assert s.engine.state.playhead == tick(500) && s.engine.xruns() == 3
+    assert s.detached() == point
+}
+
+test "the playhead follows the engine once it has the resume" {
+    let s = attached()
+    s.resume_at(ResumePoint { position: tick(500), playing: true })
+    s.resume_sent(4)
+    s.follow(core.EngineState { callbacks: 5, playhead: tick(3) }, 0)
+    assert s.engine.state.playhead == tick(500)
+    s.follow(core.EngineState { callbacks: 6, playhead: tick(510) }, 0)
+    assert s.engine.state.playhead == tick(510)
+}
+
+test "stopping cancels a resume and a jump moves it" {
+    let s = attached()
+    s.resume_at(ResumePoint { position: tick(500), playing: true })
+    s.send(.SetPosition(tick(96)))
+    assert s.engine.resume_due() == .Some(ResumePoint { position: tick(96), playing: true })
+    s.send(.Stop)
+    assert s.engine.resume_due() is .None
+}
+
+test "commands without an engine go nowhere" {
+    let s = Studio.new()
+    s.send(.Stop)
+    s.play()
+    assert !s.start_recording(0, false) && !s.has_orders()
+}
+
+test "health tells how long the device has been silent" {
+    let s = attached()
+    assert s.engine.health(9).since_callback_ns is .None
+    s.follow(core.EngineState { callbacks: 1 }, 1_000)
+    let health = s.engine.health(5_000)
+    assert health.since_callback_ns == .Some(4_000) && health.device == .Some("Speakers")
+}
+
+test "a crash is news once" {
+    let s = attached()
+    let key = core.ProcessorKey.Channel(core.ChannelId { raw: 1 })
+    s.set_crashes([(key, "gone")])
+    s.set_crashes([(key, "gone")])
+    assert s.take_news() == [.CrashesChanged]
+    s.set_crashes([])
+    assert s.take_news() == [.CrashesChanged]
+}
+
+/// Performance mode with one slot for the first pattern on the first track. Returns that track.
+fn Studio.launch_grid(mut s: Studio, length: Option<core.Tick>) -> core.PlaylistTrackId fails { core.EditError } {
+    let track = s.project().playlist.tracks[0].id
+    let source = core.ClipSource.Pattern { pattern: s.project().patterns[0].id, offset: core.Tick.ZERO }
+    let slot = core.LaunchSlot { track, scene: 0, content: .Clip { source, length }, mode: .Trigger, key: .None }
+    s.apply(.SetLaunchSlot { track, scene: 0, slot: .Some(slot) })?
+    s.apply(.SetPerformance { enabled: true, quantize: .Bar })?
+    track
+}
+
+/// Start, length and offset of the pattern clips on the playlist.
+fn recorded(s: Studio) -> Vec<(u64, u64, u64)> {
+    let clips: Vec<(u64, u64, u64)> = []
+    for clip in s.project().playlist.clips {
+        if clip.source is .Pattern { offset, .. } { clips.push((clip.start.raw, clip.length.raw, offset.raw)) }
+    }
+    clips
+}
+
+fn looping(track: core.PlaylistTrackId, start: u64, pass: u64) -> Option<core.LaunchLane> {
+    let playing = core.LaunchPlaying { scene: 0, start: tick(start), pass: tick(pass), length: tick(384) }
+    .Some(core.LaunchLane { track, playing: .Some(playing), queued: .None })
+}
+
+test "recorded launches become clips in one undo step" {
+    let s = attached()
+    let track = s.launch_grid(.None)?
+    // Already looping when the take starts, partway through its second bar.
+    s.reports({ mut e =>
+        e.playing = true
+        e.playhead = tick(480)
+        e.launch.lanes[0] = looping(track, 0, 384)
+    })
+    assert s.record_launches(true).is_empty() && s.recording_launches()
+    s.reports({ mut e =>
+        e.launch.ended[0] = core.LaunchSpan { track, scene: 0, start: tick(0), end: tick(768), length: tick(384) }
+        e.launch.ended_count = 1
+        e.launch.lanes[0] = looping(track, 1_152, 1_152)
+        e.playhead = tick(1_300)
+    })
+    // Nothing is written during the take.
+    assert recorded(s).is_empty()
+    assert s.record_launches(false).len() == 2
+    assert recorded(s) == [(480, 288, 96), (1_152, 148, 0)]
+    assert s.undo() == .Some("Record launches")
+    assert recorded(s).is_empty()
+}
+
+test "stopping ends the take and odd loops become one clip per pass" {
+    let s = attached()
+    // The pattern is a bar long, so a half bar loop cannot be one clip.
+    let track = s.launch_grid(.Some(tick(192)))?
+    s.reports({ mut e => e.playing = true })
+    let _ = s.record_launches(true)
+    // A slot cleared before the stop is still recorded.
+    s.apply(.SetLaunchSlot { track, scene: 0, slot: .None })?
+    s.reports({ mut e =>
+        e.playing = false
+        e.launch.ended[0] = core.LaunchSpan { track, scene: 0, start: tick(0), end: tick(480), length: tick(192) }
+        e.launch.ended_count = 1
+    })
+    assert !s.recording_launches()
+    assert recorded(s) == [(0, 192, 0), (192, 192, 0), (384, 96, 0)]
+}
+
+/// How many launches were asked for since the last call.
+fn Studio.launches(mut s: Studio) -> u64 { s.take_orders().count({ order => order is .Launch { .. } }) }
+
+test "a learned MIDI key presses its slot only in performance mode" {
+    let s = attached()
+    let track = s.launch_grid(.None)?
+    // No slot waits for a key.
+    assert !s.learn_launch_key(36)
+    s.start_launch_learn(track, 0)
+    assert s.learn_launch_key(36) && s.workspace.hint == "MIDI key set."
+    // One key ends the learning.
+    assert !s.learn_launch_key(37)
+    assert s.press_launch_key(37) is .None
+    assert s.press_launch_key(36) == .Some(.Slot { track, scene: 0 })
+    assert s.launches() == 1
+    s.apply(.SetPerformance { enabled: false, quantize: .Bar })?
+    assert s.press_launch_key(36) is .None && s.launches() == 0
+}
+
+test "the last file asked for at an instrument wins" {
+    let s = attached()
+    let key = core.ProcessorKey.Channel(core.ChannelId { raw: 1 })
+    let first = s.analyze_for(key, "/voice/first.wav")
+    let second = s.analyze_for(key, "/voice/second.wav")
+    let alone = s.analyze("/voice/first.wav")
+    assert s.workspace.hint == "Analyzing second.wav" && s.engine.loading(key) == .Some("/voice/second.wav")
+    // A file on its way is not read twice.
+    assert s.take_orders().len() == 2 && first != second
+    s.analysis_moved("/voice/first.wav", 0.5)
+    assert s.engine.analysis_progress("/voice/first.wav") == .Some(0.5)
+    s.analyzed("/voice/first.wav", .None)
+    s.analyzed("/voice/second.wav", .None)
+    assert !s.engine.analyzing() && s.engine.loading(key) is .None
+    assert s.workspace.hint == "Analyzed second.wav"
+    assert s.take_news() == [.Finished { ticket: alone, failure: .None }, .Finished { ticket: second, failure: .None }]
+}
