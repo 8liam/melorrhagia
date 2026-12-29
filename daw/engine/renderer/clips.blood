@@ -1,0 +1,209 @@
+/// Playing one clip: the notes of a pattern clip that fall due, or the voice of an audio clip. The
+/// scheduler and the launcher share it.
+namespace engine
+
+/// A pattern clip under the playhead.
+@derive(Copy, Eq, Show)
+struct ActiveClip {
+    /// Index in the song; unused for launched clips.
+    clip: u64
+    /// Which repeat of the pattern inside the clip.
+    pass: u64
+    /// Next note of the pattern.
+    note: u64
+}
+
+/// Loop length of pattern `index`, never zero.
+fn loop_length(song: core.RenderSong, index: u32) -> u64 {
+    let at = index.to_u64()
+    if at < song.patterns.len() && song.patterns[at].length.raw > 0 {
+        song.patterns[at].length.raw
+    } else {
+        EMPTY_PATTERN_TICKS
+    }
+}
+
+/// A note of a pattern clip on the song timeline.
+@derive(Copy)
+struct ClipNote {
+    tick: u64
+    note: core.RenderNote
+}
+
+/// The next note of a pass of a clip, if it still falls inside.
+priv fn clip_note(clip: core.RenderClip, song: core.RenderSong, pattern: u32, offset: core.Tick, at: ActiveClip)
+    -> Option<ClipNote> {
+    let length = loop_length(song, pattern)
+    let notes = song.patterns[pattern.to_u64()].notes.view_of()
+    if at.note >= notes.len() || notes[at.note].start.raw >= length { return .None }
+    let note = notes[at.note]
+    let inner = at.pass.saturating_mul(length).saturating_add(note.start.raw)
+    if inner < offset.raw { return .None }
+    let tick = clip.start.raw.saturating_add(inner - offset.raw)
+    if tick < clip.end.raw { .Some(ClipNote { tick, note }) } else { .None }
+}
+
+/// The pattern a clip plays and its offset, if it is a pattern clip of a pattern that exists.
+priv fn clip_pattern(clip: core.RenderClip, song: core.RenderSong) -> Option<(u32, core.Tick)> {
+    let .Pattern { pattern, offset } = clip.kind else { return .None }
+    if pattern.to_u64() < song.patterns.len() { .Some((pattern, offset)) } else { .None }
+}
+
+/// Points at the first note of a pattern clip.
+fn clip_start(clip: core.RenderClip, index: u64, song: core.RenderSong) -> Option<ActiveClip> {
+    let (pattern, offset) = clip_pattern(clip, song)?
+    let length = loop_length(song, pattern)
+    let inner = offset.raw % length
+    let notes = song.patterns[pattern.to_u64()].notes.view_of()
+    .Some(ActiveClip {
+        clip: index,
+        pass: offset.raw / length,
+        note: notes.partition_point { note => note.start.raw < inner },
+    })
+}
+
+/// Points at the first note of a pattern clip that has not played yet. An audio clip starts partway
+/// through instead, when playing.
+fn resume_clip(
+    clip: core.RenderClip,
+    index: u64,
+    owner: Option<core.PlaylistTrackId>,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) -> Option<ActiveClip> {
+    if transport.playing && clip.kind is .Audio { .. } { stage.start_audio_clip(clip, owner, transport, song) }
+    let (pattern, offset) = clip_pattern(clip, song)?
+    let length = loop_length(song, pattern)
+    let now = transport.position().max(0.0).to_u64().saturating_sub(clip.start.raw)
+    let pass = offset.raw.saturating_add(now) / length
+    let base = pass.saturating_mul(length).saturating_add(clip.start.raw)
+    let note = song.patterns[pattern.to_u64()].notes.view_of().partition_point { note =>
+        let tick = base.saturating_add(note.start.raw)
+        tick < offset.raw || transport.passed(tick - offset.raw)
+    }
+    .Some(ActiveClip { clip: index, pass, note })
+}
+
+/// Where the pass after `at` starts on the song timeline.
+priv fn next_pass_start(clip: core.RenderClip, at: ActiveClip, length: u64, offset: core.Tick) -> u64 {
+    let inner = at.pass.saturating_add(1).saturating_mul(length)
+    clip.start.raw.saturating_add(inner.saturating_sub(offset.raw))
+}
+
+/// Plays the notes of a pattern clip due now. Returns where it is after them, or `.None` once the
+/// clip is over.
+fn play_clip(
+    clip: core.RenderClip,
+    from: ActiveClip,
+    owner: Option<core.PlaylistTrackId>,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) -> Option<ActiveClip> {
+    let (pattern, offset) = clip_pattern(clip, song)?
+    let length = loop_length(song, pattern)
+    let at = from
+    while !transport.due(clip.end.raw) {
+        if clip_note(clip, song, pattern, offset, at) is .Some(next) {
+            if !transport.due(next.tick) { return .Some(at) }
+            let end = std.num.min(next.tick.saturating_add(next.note.length.raw), clip.end.raw)
+            stage.start_note(next.note, transport.frames_between(next.tick, end), owner, song)
+            at.note += 1
+        } else {
+            // This pass is done. Move on if the next one starts inside the clip.
+            let start = next_pass_start(clip, at, length, offset)
+            if start >= clip.end.raw || !transport.due(start) { return .Some(at) }
+            at.pass += 1
+            at.note = 0
+        }
+    }
+    .None
+}
+
+/// Song position of the next note of a pattern clip, of its next pass, or of its end.
+fn next_in_clip(clip: core.RenderClip, at: ActiveClip, song: core.RenderSong) -> Option<u64> {
+    let (pattern, offset) = clip_pattern(clip, song)?
+    if clip_note(clip, song, pattern, offset, at) is .Some(next) { return .Some(next.tick) }
+    .Some(std.num.min(next_pass_start(clip, at, loop_length(song, pattern), offset), clip.end.raw))
+}
+
+/// Starts a note of a pattern that sounds for `frames`.
+fn Stage.start_note(
+    mut stage: Stage,
+    note: core.RenderNote,
+    frames: u64,
+    owner: Option<core.PlaylistTrackId>,
+    song: core.RenderSong,
+) {
+    let curve: Option<core.CurveKey> = .None
+    if note.curve is .Some(index) {
+        if index.to_u64() < song.curves.len() { curve = .Some(song.curves[index.to_u64()].key) }
+    }
+    let play = NotePlay {
+        channel: note.channel,
+        key: note.key,
+        velocity: note.velocity,
+        release: note.release,
+        pan: note.pan,
+        length: .Some(frames),
+        offset: stage.offset,
+        glide: note.glide,
+        owner,
+        fine_pitch: note.fine_pitch,
+        curve,
+    }
+    stage.schedule(song, play)
+}
+
+/// Starts the voice of an audio clip at the playhead, unless it already plays.
+fn Stage.start_audio_clip(
+    mut stage: Stage,
+    clip: core.RenderClip,
+    owner: Option<core.PlaylistTrackId>,
+    transport: Transport,
+    song: core.RenderSong,
+) {
+    let .Audio { channel: index, offset_frames, audio } = clip.kind else { return }
+    if index.to_u64() >= song.channels.len() { return }
+    let .Some(sample) = clip_sample(audio, song.channels[index.to_u64()], song) else { return }
+    let .Some(rate) = stage.rates.of(sample) else { return }
+    let origin: VoiceOrigin = .Clip { start: clip.start.raw, offset_frames, audio: audio.identity() }
+    if stage.voices.plays_clip(index, origin, owner) { return }
+    let remaining = transport.frames_until(clip.end.raw)
+    if remaining <= 0 { return }
+    let frames_per_tick = transport.frames_per_tick
+    let unity = core.STRETCH_UNITY_PPM.to_f64()
+    let step = audio.speed_ppm.to_f64() / unity * rate.to_f64() / stage.sample_rate.to_f64()
+    let buffer_ratio = audio.buffer_ppm.to_f64() / unity
+    let elapsed = (transport.position() - clip.start.raw.to_f64()).max(0.0)
+    let elapsed_frames = (elapsed * frames_per_tick).round()
+    let envelope = ClipEnvelope {
+        played: elapsed_frames,
+        length: elapsed_frames + remaining.to_f64(),
+        fade_in: audio.fades.fade_in.raw.to_f64() * frames_per_tick,
+        fade_out: audio.fades.fade_out.raw.to_f64() * frames_per_tick,
+        fade_in_curve: audio.fades.fade_in_curve,
+        fade_out_curve: audio.fades.fade_out_curve,
+        gain: core.clip_gain(audio.gain_millibels),
+    }
+    let start = VoiceStart {
+        buffer: sample.raw,
+        origin,
+        owner,
+        channel: index,
+        key: song.channels[index.to_u64()].root_key,
+        position: offset_frames.to_f64() * buffer_ratio + elapsed_frames * step,
+        step,
+        release_in: .Some(remaining.to_u64()),
+        envelope: .Some(envelope),
+    }
+    stage.voices.start(start, song.channels[index.to_u64()])
+}
+
+/// The buffer an audio clip plays: its prepared one, or its channel's sample.
+priv fn clip_sample(audio: core.RenderClipAudio, channel: core.RenderChannel, song: core.RenderSong)
+    -> Option<core.SampleSlot> {
+    let .Some(prepared) = audio.buffer else { return channel.sample }
+    if prepared.to_u64() < song.clip_buffers.len() { .Some(song.clip_buffers[prepared.to_u64()]) } else { .None }
+}

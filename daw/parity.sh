@@ -3,12 +3,14 @@
 # the Blood program reproduce it. Exits with an error when a ported part differs too much.
 #
 #   daw/parity.sh            every comparison
-#   daw/parity.sh audio      one of them: maths, kit, audio, project, edits, media,
-#                            compose or analysis
+#   daw/parity.sh audio      one of them: maths, kit, audio, engine, project, edits,
+#                            media, compose or analysis
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood
 #   daw/parity.sh media-speed  milliseconds for decoding, stretching, pitch, edits and search
 #   daw/parity.sh analysis-speed  milliseconds for songs, notes, pictures and folders
+#   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
+#                            median, 99th percentile and longest callback in microseconds
 #
 # GOLDENS  Folder for the golden data. Defaults to target/goldens, which git ignores.
 set -euo pipefail
@@ -47,11 +49,20 @@ if [[ ${1:-} == media-speed || ${1:-} == analysis-speed ]]; then
     exit
 fi
 
+if [[ ${1:-} == engine-speed ]]; then
+    "$rust" "$goldens" engine
+    echo "Rust: song, ms, p50 us, p99 us, max us"
+    "$rust" --engine-speed
+    echo "Blood:"
+    "$blood" engine-speed "$goldens"
+    exit
+fi
+
 # The peak cache and the library lists that the Rust code writes and the Blood code reads.
 export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/config
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio project edits media compose analysis
+    set -- maths kit audio engine project edits media compose analysis
 fi
 "$rust" "$goldens" "$@"
 failed=0

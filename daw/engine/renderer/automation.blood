@@ -1,0 +1,249 @@
+/// Playing automation lanes: values are read at the start of each segment, and segments are kept
+/// short while a lane is active.
+namespace engine
+
+/// A target's last driven value and the static value to restore.
+@derive(Copy)
+struct AppliedAutomation {
+    target: core.RenderAutomationTarget
+    value: f64
+    baseline: Option<f64>
+}
+
+priv fn affects_gain(target: core.RenderAutomationTarget) -> bool {
+    match target {
+        .ChannelVolume(_) => true,
+        .ChannelPan(_) => true,
+        .MixerVolume(_) => true,
+        .MixerPan(_) => true,
+        .MixerSend { .. } => true,
+        .EffectMix { .. } => true,
+        .EffectEnabled { .. } => true,
+        .ChannelPitch(_) => false,
+        .Processor { .. } => false,
+        .Tempo => false,
+    }
+}
+
+/// The value a target has when nothing drives it, as far as the scale knows it.
+fn scale_default(scale: core.AutomationScale) -> Option<f64> {
+    if scale is .Param(descriptor) { .Some(descriptor.default) } else { .None }
+}
+
+/// Whether the playlist timeline is what plays: song mode, and no launched clips in its place.
+fn Renderer.plays_arrangement(renderer: Renderer) -> bool {
+    renderer.transport.mode == .Song && !renderer.song.performance.enabled
+}
+
+/// Whether automation drives anything right now. Lanes play in song mode only.
+fn Renderer.automating(renderer: Renderer) -> bool {
+    renderer.transport.playing && renderer.plays_arrangement() && !renderer.song.automation.is_empty()
+}
+
+/// Whether each segment has to be mixed on its own, because gains move inside the block.
+fn Renderer.split_gain_automation(renderer: Renderer) -> bool {
+    // Recording can start playback partway through this block.
+    (renderer.transport.playing || renderer.recording is .Some(_)) && renderer.plays_arrangement()
+        && renderer.song.automation.any { lane => affects_gain(lane.target) }
+}
+
+/// Frames until automation has to be read again. Keeps the control rate for curves and also lands on
+/// every point, step and pulse edge, so jumps play on their own sample.
+fn Renderer.automation_interval(renderer: Renderer) -> u64 {
+    let transport = renderer.transport
+    let frames = AUTOMATION_INTERVAL_FRAMES
+    let position = transport.position() + FRAME_EPSILON / transport.frames_per_tick
+    for lane in renderer.song.automation {
+        let next = lane.spans.view_of().partition_point { span => transport.due(span.start.raw) }
+        if next < lane.spans.len() {
+            frames = sooner(frames, transport.frames_until(lane.spans[next].start.raw))
+        }
+        if next == 0 || transport.due(lane.spans[next - 1].end.raw) { continue }
+        let span = lane.spans[next - 1]
+        let end = span.end.raw.to_f64()
+        let origin = span.start.raw.to_f64() - span.offset.raw.to_f64()
+        let change = end
+        if core.next_change(span.points, position - origin) is .Some(time) { change = (origin + time).min(end) }
+        frames = sooner(frames, transport.frames_until_exact(change))
+    }
+    frames
+}
+
+/// The smaller of the two, if `until` lies ahead.
+priv fn sooner(frames: u64, until: i64) -> u64 { if until > 0 { std.num.min(frames, until.to_u64()) } else { frames } }
+
+/// Moves every automated target to its value at the playhead. A changed processor value is queued at
+/// the stage's offset inside the block.
+fn Renderer.automate(mut renderer: Renderer) {
+    // A frame that lands on a jump reads the value after it, despite rounding.
+    let tick = renderer.transport.position() + FRAME_EPSILON / renderer.transport.frames_per_tick
+    let gains = false
+    for index in 0..renderer.song.automation.len() {
+        let .Some(value) = renderer.song.automation[index].value_at(tick) else { continue }
+        let target = renderer.song.automation[index].target
+        let default = scale_default(renderer.song.automation[index].scale)
+        if renderer.remember(target, value, default) { if renderer.drive(target, value) { gains = true } }
+    }
+    if gains { renderer.refresh_gains(false) }
+}
+
+/// Follows channel volumes, pans and mutes with every voice and instrument.
+fn Renderer.refresh_gains(mut renderer: Renderer, snap: bool) {
+    renderer.stage.voices.refresh_gains(renderer.song.channels)
+    renderer.refresh_instrument_gains(snap)
+}
+
+/// Records `value` as applied to `target`. False when nothing changed.
+fn Renderer.remember(
+    mut renderer: Renderer,
+    target: core.RenderAutomationTarget,
+    value: f64,
+    default: Option<f64>,
+) -> bool {
+    for entry in mut renderer.automated {
+        if entry.target != target { continue }
+        if entry.value == value { return false }
+        entry.value = value
+        return true
+    }
+    if renderer.automated.len() >= MAX_AUTOMATED_TARGETS { return false }
+    let baseline = renderer.static_value(target, default)
+    renderer.automated.push(AppliedAutomation { target, value, baseline })
+    true
+}
+
+/// What a target is set to without automation.
+priv fn Renderer.static_value(renderer: Renderer, target: core.RenderAutomationTarget, default: Option<f64>)
+    -> Option<f64> {
+    let channels = renderer.song.channels.view_of()
+    let strips = renderer.mixer.strips.view_of()
+    match target {
+        .ChannelVolume(index) => {
+            if index.to_u64() < channels.len() { .Some(channels[index.to_u64()].volume.to_f64()) } else { .None }
+        }
+        .ChannelPan(index) => {
+            if index.to_u64() < channels.len() { .Some(channels[index.to_u64()].pan.to_f64()) } else { .None }
+        }
+        .ChannelPitch(index) => {
+            if index.to_u64() < channels.len() { .Some(channels[index.to_u64()].pitch.to_f64()) } else { .None }
+        }
+        .MixerVolume(track) => {
+            if track.to_u64() < strips.len() { .Some(strips[track.to_u64()].settings.volume.to_f64()) } else { .None }
+        }
+        .MixerPan(track) => {
+            if track.to_u64() < strips.len() { .Some(strips[track.to_u64()].settings.pan.to_f64()) } else { .None }
+        }
+        .MixerSend { track, to } => {
+            if track.to_u64() >= strips.len() { return .None }
+            for entry in strips[track.to_u64()].settings.sends {
+                if entry is .Some(send) { if send.to == to { return .Some(send.level.to_f64()) } }
+            }
+            .None
+        }
+        .EffectMix { track, index } => {
+            let effect = effect_at(strips, track, index)?
+            .Some(effect.mix.to_f64())
+        }
+        .EffectEnabled { track, index } => {
+            let effect = effect_at(strips, track, index)?
+            .Some(if effect.enabled { 1.0 } else { 0.0 })
+        }
+        .Processor { .. } => default,
+        .Tempo => .Some(renderer.transport.tempo.raw),
+    }
+}
+
+priv fn effect_at(strips: [Strip], track: u16, index: u8) -> Option<core.RenderEffect> {
+    if track.to_u64() >= strips.len() || index.to_u64() >= core.MAX_EFFECT_SLOTS { return .None }
+    strips[track.to_u64()].settings.effects[index.to_u64()]
+}
+
+/// A live edit becomes the static value while its lane is active.
+fn Renderer.edit_automated(mut renderer: Renderer, target: core.RenderAutomationTarget, value: f64) -> bool {
+    let playing = renderer.automating()
+    for entry in mut renderer.automated {
+        if entry.target != target { continue }
+        entry.baseline = .Some(value)
+        if !playing { entry.value = value }
+        return playing
+    }
+    false
+}
+
+/// Applies one value. Returns true when channel gains need refreshing.
+fn Renderer.drive(mut renderer: Renderer, target: core.RenderAutomationTarget, value: f64) -> bool {
+    let sample = value.to_f32()
+    match target {
+        .ChannelVolume(index) => {
+            if index.to_u64() >= renderer.song.channels.len() { return false }
+            renderer.song.channels[index.to_u64()].volume = sample
+            return true
+        }
+        .ChannelPan(index) => {
+            if index.to_u64() >= renderer.song.channels.len() { return false }
+            renderer.song.channels[index.to_u64()].pan = sample
+            return true
+        }
+        .ChannelPitch(index) => {
+            if index.to_u64() < renderer.song.channels.len() {
+                renderer.song.channels[index.to_u64()].pitch = sample
+            }
+        }
+        .MixerVolume(track) => renderer.mixer.edit(track.to_u64()) { mut strip => strip.volume = sample },
+        .MixerPan(track) => renderer.mixer.edit(track.to_u64()) { mut strip => strip.pan = sample },
+        .MixerSend { track, to } => renderer.mixer.set_send_level(track.to_u64(), to, sample),
+        .EffectMix { track, index } => {
+            renderer.mixer.edit_effect(track.to_u64(), index.to_u64()) { mut effect =>
+                effect.mix = sample.clamp(0.0, 1.0)
+            }
+        }
+        .EffectEnabled { track, index } => {
+            renderer.mixer.edit_effect(track.to_u64(), index.to_u64()) { mut effect =>
+                effect.enabled = value >= core.EFFECT_SWITCH_ON
+            }
+        }
+        .Processor { slot, param } => {
+            renderer.stage.processors.queue(slot, renderer.stage.offset, .Param { id: param, value })
+        }
+        .Tempo => {
+            if renderer.transport.set_tempo(core.Bpm { raw: value }) is .Some(ratio) {
+                renderer.stage.voices.stretch(ratio)
+                renderer.stage.processors.stretch(ratio)
+            }
+        }
+    }
+    false
+}
+
+/// Restores settings for lanes that no longer drive the current position.
+fn Renderer.reset_automation(mut renderer: Renderer, keep_playing_lanes: bool) {
+    renderer.stage.offset = 0
+    let position = renderer.transport.position()
+    let gains = false
+    let index: u64 = 0
+    while index < renderer.automated.len() {
+        let entry = renderer.automated[index]
+        let plays = keep_playing_lanes
+            && renderer.song.automation.any { lane =>
+                lane.target == entry.target && lane.value_at(position) is .Some(_)
+            }
+        if plays {
+            index += 1
+            continue
+        }
+        renderer.automated.swap_remove(index) ?? continue
+        if entry.baseline is .Some(value) { if renderer.drive(entry.target, value) { gains = true } }
+    }
+    if gains { renderer.refresh_gains(false) }
+}
+
+/// Channel, mixer and tempo state come from the new snapshot. Installed processors can outlive it, so
+/// retain their last value and baseline.
+fn Renderer.keep_processor_automation(mut renderer: Renderer) {
+    renderer.automated.retain { entry => entry.target is .Processor { .. } }
+}
+
+/// A new processor in `slot` starts from its saved values, so its lanes must be sent again.
+fn Renderer.forget_slot(mut renderer: Renderer, slot: u32) {
+    renderer.automated.retain { entry => !(entry.target is .Processor { slot: at, .. } && at == slot) }
+}

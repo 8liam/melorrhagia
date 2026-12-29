@@ -1,0 +1,243 @@
+/// The count-in, the recording clock, live input and printing.
+namespace engine
+
+test "count-in plays clicks before notes or the recording clock" {
+    let rig = Rig.new(song([note(0, 24, 0)]))
+    defer rig.close()
+    rig.send(.StartRecording { count_in_bars: 1, loop_song: false })
+    assert first_sound(rig.left(1)) == .Some(0)
+    let state = rig.state()
+    assert state.playhead == ticks(0) && !state.playing
+    assert state.recording is .Some(counting) && counting.started_at is .None
+
+    let _ = rig.left(BAR * TICK - 1)
+    assert !rig.state().playing
+    assert first_sound(rig.left(1)) == .Some(0)
+    let started = rig.state()
+    assert started.playing
+    assert started.recording is .Some(running) && running.started_at is .Some(_)
+}
+
+test "the recording clock counts loop wraps and song recording keeps running" {
+    let rig = Rig.new(song([]))
+    defer rig.close()
+    rig.send(.StartRecording { count_in_bars: 0, loop_song: false })
+    let _ = rig.left((BAR + 6) * TICK)
+    let state = rig.state()
+    assert state.playhead == ticks(6)
+    assert state.recording is .Some(first) && first.elapsed == ticks(BAR + 6)
+    rig.send(.Stop)
+    rig.send(.SetPlayMode(.Song))
+    rig.send(.SetPosition(ticks(BAR)))
+    rig.send(.StartRecording { count_in_bars: 0, loop_song: false })
+    let _ = rig.left(5 * TICK)
+    let later = rig.state()
+    assert later.playing
+    assert later.recording is .Some(second) && second.origin == ticks(BAR)
+    assert later.playhead == ticks(BAR + 5)
+    rig.send(.EndRecording)
+    let _ = rig.left(1)
+    assert !rig.state().playing
+}
+
+test "count-in lasts one bar of the signature" {
+    let three_four = song([note(0, 24, 0)])
+    three_four.time_signature = core.TimeSignature { numerator: 3, denominator: 4 }
+    let rig = Rig.new(three_four)
+    defer rig.close()
+    rig.send(.StartRecording { count_in_bars: 1, loop_song: false })
+    // Three quarter-note clicks, then the transport starts on the next frame.
+    let _ = rig.left(3 * 96 * TICK)
+    assert !rig.state().playing
+    let _ = rig.left(1)
+    assert rig.state().playing
+}
+
+test "count-in can last several bars with an accent on each" {
+    let rig = Rig.new(song([note(0, 24, 0)]))
+    defer rig.close()
+    rig.send(.StartRecording { count_in_bars: 2, loop_song: false })
+    let beat = 96 * TICK
+    let bar = BAR * TICK
+    let out = rig.left(bar * 2)
+    assert !rig.state().playing
+    assert out[0..64] == out[bar..bar + 64]
+    assert out[0..64] != out[beat..beat + 64]
+    let _ = rig.left(1)
+    assert rig.state().playing
+}
+
+test "song recording loops over the selection only when asked" {
+    for loop_song in [false, true] {
+        let looped = song([])
+        looped.loop_region = core.LoopRegion.between(ticks(96), ticks(192))
+        looped.song_length = ticks(BAR * 4)
+        let rig = Rig.new(looped)
+        defer rig.close()
+        rig.send(.SetPlayMode(.Song))
+        rig.send(.SetPosition(ticks(96)))
+        rig.send(.StartRecording { count_in_bars: 0, loop_song })
+        let _ = rig.left(96 * 2 * TICK + 10 * TICK)
+        let state = rig.state()
+        // The clock counts every pass, looped or not.
+        assert state.recording is .Some(take) && take.elapsed == ticks(96 * 2 + 10)
+        assert state.playhead == ticks(if loop_song { 106 } else { 96 * 3 + 10 })
+    }
+}
+
+test "pausing a looping recording is silent and stays paused" {
+    // Notes fill the loop, so any sound after the pause is a bug.
+    let looped = song([note(96 + step * 12, 12, 0) for step in 0..8u64])
+    looped.loop_region = core.LoopRegion.between(ticks(96), ticks(192))
+    let rig = Rig.new(looped)
+    defer rig.close()
+    rig.send(.SetPlayMode(.Song))
+    rig.send(.SetPosition(ticks(96)))
+    rig.send(.StartRecording { count_in_bars: 0, loop_song: true })
+    let _ = rig.left(150 * TICK)
+    rig.send(.EndRecording)
+    rig.send(.Pause)
+    // Let the declick of the cut notes finish first.
+    let _ = rig.left(declick_frames(RATE).to_u64() + 1)
+    assert first_sound(rig.left(SECOND)) == .None
+    let state = rig.state()
+    assert !state.playing
+    assert state.recording is .None
+}
+
+/// Sends live input of `channels` channels to the engine. Returns the end to write to.
+fn Rig.listen(mut rig: Rig, channels: u64) -> std.sync.Shared<realtime.SampleRing> {
+    let ring = std.sync.Shared.new(realtime.SampleRing.new(32_768))
+    let input: Option<MonitorInput> = .Some(MonitorInput { ring: ring.share(), channels })
+    provide { Mocks } { assert rig.handle.set_monitor_input(input) }
+    ring
+}
+
+fn Rig.route_input(mut rig: Rig, first: Option<core.MonitorRoute>, second: Option<core.MonitorRoute>) {
+    let routes = core.MonitorRoutes.NONE
+    routes.routes[0] = first
+    routes.routes[1] = second
+    provide { Mocks } { assert rig.handle.set_monitor_routes(routes) }
+}
+
+test "monitored input reaches the output through its track" {
+    let rig = Rig.empty()
+    defer rig.close()
+    let ring = rig.listen(4)
+    defer ring.release()
+    // Inputs 3 and 4 into master. The empty song has no inserts, so the route to insert 5 is ignored
+    // rather than sent to master.
+    rig.route_input(.Some(core.MonitorRoute { track: 0, pair: 1 }), .Some(core.MonitorRoute { track: 5, pair: 0 }))
+    let frame: [f32; 4] = [0.0, 0.0, 0.25, 0.5]
+    let input: Vec<f32> = [frame[i % 4] for i in 0..4 * 256u64]
+    let _ = ring.with { r => r.write(input) }
+    let out = rig.stereo(256)
+    let (left, right) = (out[510], out[511])
+    assert left > 0.2 && right > left
+    assert near(right, 2.0 * left, 1e-3)
+
+    // Without routes the input is drained but not heard.
+    rig.route_input(.None, .None)
+    let _ = ring.with { r => r.write(input) }
+    assert silent(rig.stereo(256))
+}
+
+test "a backed up input is trimmed to keep latency low" {
+    let rig = Rig.empty()
+    defer rig.close()
+    let ring = rig.listen(2)
+    defer ring.release()
+    let old = Vec.filled(2 * 10_000, 0.1f32)
+    let _ = ring.with { r => r.write(old) }
+    let _ = rig.stereo(256)
+    // The old input is dropped, so the next block hears fresh input.
+    let fresh = Vec.filled(2 * 256, 0.9f32)
+    let _ = ring.with { r => r.write(fresh) }
+    rig.route_input(.Some(core.MonitorRoute { track: 0, pair: 0 }), .None)
+    let out = rig.stereo(256)
+    assert out[511] > 0.5
+}
+
+/// Frames per render call and per input push.
+const PRINT_BLOCK: u64 = 256
+/// Latency of the effect on the printed insert.
+const PRINT_DELAY: u64 = 100
+/// Input frame that carries the marker.
+const MARK: u64 = 1_000
+const QUIET: f32 = 0.1
+
+/// Insert 1 hears the input through a latent effect, at half volume.
+fn print_rig() -> Rig {
+    let vocal = song([])
+    vocal.mixer = [track(0), track(0)]
+    vocal.mixer[1].effects[0] = effect(10)
+    vocal.mixer[1].volume = 0.5
+    let rig = Rig.new(vocal)
+    let _ = rig.install(10, Mock.latent(PRINT_DELAY))
+    rig.route_input(.Some(core.MonitorRoute { track: 1, pair: 0 }), .None)
+    rig
+}
+
+/// Captures insert 1. Returns the end to read from.
+fn Rig.print(mut rig: Rig) -> std.sync.Shared<realtime.SampleRing> {
+    let ring = std.sync.Shared.new(realtime.SampleRing.new(131_072))
+    let capture: Option<PrintCapture> = .Some(PrintCapture { track: 1, ring: ring.share() })
+    provide { Mocks } { assert rig.handle.set_print_capture(capture) }
+    ring
+}
+
+/// Sings a block from frame `from` on, quiet with one marker, and renders it.
+fn Rig.sing(mut rig: Rig, ring: std.sync.Shared<realtime.SampleRing>, from: u64) {
+    let input: Vec<f32> = [if from + i / 2 == MARK { 1.0 } else { QUIET } for i in 0..PRINT_BLOCK * 2]
+    let _ = ring.with { r => r.write(input) }
+    let _ = rig.stereo(PRINT_BLOCK)
+}
+
+fn drained(ring: std.sync.Shared<realtime.SampleRing>) -> Vec<f32> {
+    let out = Vec.filled(131_072, 0.0f32)
+    let count = ring.with { r => r.read(mut out) }
+    out.truncate(count)
+    out
+}
+
+test "a printed take keeps the effects and drops their latency" {
+    let rig = print_rig()
+    defer rig.close()
+    let input = rig.listen(2)
+    defer input.release()
+    let print = rig.print()
+    defer print.release()
+    // Nothing is printed before recording.
+    rig.sing(input, 0)
+    assert drained(print).is_empty()
+    rig.send(.StartRecording { count_in_bars: 0, loop_song: false })
+    for block in 1..12u64 { rig.sing(input, block * PRINT_BLOCK) }
+    let printed = drained(print)
+    let mark: Option<u64> = .None
+    for frame in 0..printed.len() / 2 { if mark is .None && printed[frame * 2] > 0.5 { mark = .Some(frame) } }
+    // Recording starts at engine frame PRINT_BLOCK, where the bus holds input frame PRINT_BLOCK and
+    // the print input frame PRINT_BLOCK - PRINT_DELAY. The take drops the track's effect latency,
+    // the master's latency (the same effect) and the block the input waited in the ring, so the
+    // marker lands where it was sung against the song the singer heard.
+    let skip = PRINT_DELAY + PRINT_DELAY + PRINT_BLOCK
+    assert mark == .Some(MARK + PRINT_DELAY - PRINT_BLOCK - skip)
+    // Before the fader: the half volume is not printed.
+    assert near(printed[0], QUIET, 1e-6)
+    rig.send(.EndRecording)
+    rig.sing(input, 12 * PRINT_BLOCK)
+    assert drained(print).is_empty()
+}
+
+test "a replaced capture is handed back" {
+    let rig = print_rig()
+    defer rig.close()
+    let print = rig.print()
+    defer print.release()
+    let _ = rig.stereo(PRINT_BLOCK)
+    let _ = rig.collect()
+    assert print.strong_count() == 2
+    provide { Mocks } { assert rig.handle.set_print_capture(.None) }
+    let _ = rig.stereo(PRINT_BLOCK)
+    assert rig.collect() == 1
+    assert print.strong_count() == 1
+}

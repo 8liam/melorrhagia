@@ -1,0 +1,256 @@
+/// Note events for instruments, and the note offs of scheduled notes.
+namespace engine
+
+/// Live ids are MIDI keys, scoped to an instrument slot. Scheduled ids use a separate range and are
+/// kept within the signed range used by native hosts.
+const FIRST_SCHEDULED_ID: u32 = 256
+priv const LAST_SCHEDULED_ID: u32 = 0x7FFF_FFFF
+
+/// How far a note has played its expression curves.
+@derive(Copy, Eq, Show)
+struct CurveProgress {
+    key: core.CurveKey
+    /// Ticks since the note started, at the current segment start.
+    ticks: f64
+    /// Frames until the curves are read next.
+    until: u64
+    /// Last value sent of each kind, in `plugin.EXPRESSION_KINDS` order.
+    sent: [f32; 3]
+}
+
+/// A scheduled note that has started and not yet ended.
+@derive(Copy, Eq, Show)
+struct HeldNote {
+    slot: u32
+    note: plugin.NoteEvent
+    /// Note-off velocity, 0.0 to 1.0.
+    release: f32
+    /// Frames from the current segment start until the note off.
+    remaining: u64
+    /// Playlist track that launched it in performance mode.
+    owner: Option<core.PlaylistTrackId>
+    /// Its expression curves, if it has any.
+    curve: Option<CurveProgress>
+}
+
+/// A note an instrument is to play.
+@derive(Copy)
+struct NoteStart {
+    key: u8
+    velocity: f32
+    /// Velocity of the note off. Not used without a `length`.
+    release: f32 = 0.0
+    /// Frames until the note off. `.None` waits for `note_off`, for live notes.
+    length: Option<u64> = .None
+    glide: plugin.NoteGlide = .Off
+    /// Cents.
+    fine_pitch: f32 = 0.0
+    owner: Option<core.PlaylistTrackId> = .None
+}
+
+priv fn note_event(key: u8, velocity: f32, id: u32) -> plugin.NoteEvent {
+    plugin.NoteEvent { key, velocity, note_id: .Some(id) }
+}
+
+priv fn expression_event(note: plugin.NoteEvent, kind: plugin.ExpressionKind, value: f32) -> plugin.EventKind {
+    .NoteExpression(plugin.NoteExpressionEvent {
+        key: note.key,
+        channel: note.channel,
+        note_id: note.note_id,
+        kind,
+        value,
+    })
+}
+
+/// Starts a note at `offset`. Returns whether a scheduled note is now the last one held.
+fn ProcessorRack.note_on(mut rack: ProcessorRack, slot: u32, offset: u64, start: NoteStart) -> bool {
+    let at = slot.to_u64()
+    if at >= rack.slot_events.len() { return false }
+    let .Some(remaining) = start.length else {
+        rack.live_note_on(slot, offset, start)
+        return false
+    }
+    if rack.held.len() >= MAX_HELD_NOTES {
+        rack.dropped = rack.dropped.saturating_add(1)
+        return false
+    }
+    let id = rack.next_scheduled_id
+    let note = note_event(start.key, start.velocity, id)
+    let sounding = plugin.NoteEvent { glide: start.glide, fine_pitch: start.fine_pitch, ..note }
+    if !rack.try_queue(slot, offset, .NoteOn(sounding), true) { return false }
+    rack.held.push(HeldNote { slot, note, release: start.release, remaining, owner: start.owner, curve: .None })
+    rack.next_scheduled_id = if id == LAST_SCHEDULED_ID { FIRST_SCHEDULED_ID } else { id + 1 }
+    true
+}
+
+priv fn ProcessorRack.live_note_on(mut rack: ProcessorRack, slot: u32, offset: u64, start: NoteStart) {
+    let at = slot.to_u64()
+    let key = start.key.to_u64()
+    let fresh = !rack.slot_events[at].live[key]
+    let note = plugin.NoteEvent {
+        glide: start.glide,
+        fine_pitch: start.fine_pitch,
+        ..note_event(start.key, start.velocity, start.key.to_u32())
+    }
+    if rack.try_queue(slot, offset, .NoteOn(note), fresh) && fresh {
+        rack.slot_events[at].live[key] = true
+        rack.slot_events[at].playing += 1
+    }
+}
+
+/// Gives the note started last the expression curves of `key`.
+fn ProcessorRack.attach_curve(mut rack: ProcessorRack, key: core.CurveKey) {
+    if rack.held.is_empty() { return }
+    let kinds = plugin.EXPRESSION_KINDS
+    let sent = [kinds[0].neutral(), kinds[1].neutral(), kinds[2].neutral()]
+    rack.held[rack.held.len() - 1].curve = .Some(CurveProgress { key, ticks: 0.0, until: 0, sent })
+}
+
+/// Sends the expression of held notes for the segment at `offset`. Call it before `advance_held`.
+/// `curves` is sorted by key; a note whose curves are gone keeps its last expression.
+fn ProcessorRack.follow_curves(
+    mut rack: ProcessorRack,
+    offset: u64,
+    length: u64,
+    frames_per_tick: f64,
+    curves: [core.RenderCurve],
+) {
+    for index in 0..rack.held.len() {
+        let held = rack.held[index]
+        let .Some(progress) = held.curve else { continue }
+        let found = curves.partition_point { curve => curve.key < progress.key }
+        if found < curves.len() && curves[found].key == progress.key {
+            rack.send_curves(held, mut progress, offset, std.num.min(length, held.remaining), frames_per_tick, curves[found])
+        }
+        progress.until = progress.until.saturating_sub(length)
+        progress.ticks += length.to_f64() / frames_per_tick
+        rack.held[index].curve = .Some(progress)
+    }
+}
+
+/// Sends what the curves of one note say in the next `length` frames.
+priv fn ProcessorRack.send_curves(
+    mut rack: ProcessorRack,
+    held: HeldNote,
+    mut progress: CurveProgress,
+    offset: u64,
+    length: u64,
+    frames_per_tick: f64,
+    curve: core.RenderCurve,
+) {
+    while progress.until < length {
+        let at = progress.ticks + progress.until.to_f64() / frames_per_tick
+        for i in 0..plugin.EXPRESSION_KINDS.len() {
+            let kind = plugin.EXPRESSION_KINDS[i]
+            let step = if kind == .Bend { CURVE_BEND_STEP } else { CURVE_UNIT_STEP }
+            let value = core.curve_value(curve.curves.points(kind), at) ?? kind.neutral()
+            if (value - progress.sent[i]).abs() > step {
+                progress.sent[i] = value
+                rack.queue(held.slot, offset + progress.until, expression_event(held.note, kind, value))
+            }
+        }
+        progress.until += CURVE_INTERVAL_FRAMES
+    }
+}
+
+/// Changes the expression of a held live note now. Ignored when the key is not held.
+fn ProcessorRack.express_live(mut rack: ProcessorRack, slot: u32, key: u8, kind: plugin.ExpressionKind, value: f32) {
+    let at = slot.to_u64()
+    if at >= rack.slot_events.len() || !rack.slot_events[at].live[key.to_u64()] || !value.is_finite() { return }
+    let (low, high) = core.curve_range(kind)
+    let note = note_event(key, 0.0, key.to_u32())
+    rack.queue(slot, 0, expression_event(note, kind, value.clamp(low, high)))
+}
+
+/// Ends a live note now.
+fn ProcessorRack.note_off(mut rack: ProcessorRack, slot: u32, key: u8) { rack.release_live_key(slot, key, 0) }
+
+priv fn ProcessorRack.release_live_key(mut rack: ProcessorRack, slot: u32, key: u8, offset: u64) {
+    let at = slot.to_u64()
+    if at >= rack.slot_events.len() || !rack.slot_events[at].live[key.to_u64()] { return }
+    rack.slot_events[at].live[key.to_u64()] = false
+    rack.slot_events[at].playing -= 1
+    rack.queue_release(slot, offset, .NoteOff(note_event(key, 0.0, key.to_u32())))
+}
+
+/// Ends every note of a slot, scheduled and live, at `offset`, for cut groups and mono.
+fn ProcessorRack.release_slot(mut rack: ProcessorRack, slot: u32, offset: u64) {
+    rack.release_held_where(offset) { held => held.slot == slot }
+    rack.release_live_slot(slot, offset)
+}
+
+/// Whether a slot has a live note that has not been released.
+fn ProcessorRack.has_live(rack: ProcessorRack, slot: u32) -> bool {
+    slot.to_u64() < rack.slot_events.len() && rack.slot_events[slot.to_u64()].playing > 0
+}
+
+/// Ends the live notes of a slot at `offset`.
+fn ProcessorRack.release_live_slot(mut rack: ProcessorRack, slot: u32, offset: u64) {
+    if !rack.has_live(slot) { return }
+    for key in 0..256u32 { rack.release_live_key(slot, key.to_u8(), offset) }
+}
+
+/// Ends the scheduled notes a launched track started, at `offset`.
+fn ProcessorRack.release_owner(mut rack: ProcessorRack, owner: core.PlaylistTrackId, offset: u64) {
+    rack.release_held_where(offset) { held => held.owner == .Some(owner) }
+}
+
+priv fn ProcessorRack.release_held_where(mut rack: ProcessorRack, offset: u64, matches: HeldNote -> bool) {
+    let index: u64 = 0
+    while index < rack.held.len() {
+        let held = rack.held[index]
+        if matches(held) {
+            let _ = (rack.held.swap_remove(index) ?? held)
+            rack.release_scheduled(held, offset)
+        } else {
+            index += 1
+        }
+    }
+}
+
+/// Ends every live note now, for stop and pause.
+fn ProcessorRack.release_live(mut rack: ProcessorRack) {
+    for slot in 0..rack.slot_count() { rack.release_live_slot(slot, 0) }
+}
+
+/// Ends every scheduled note now, for stop and seek.
+fn ProcessorRack.release_held(mut rack: ProcessorRack) {
+    // The newest first.
+    let count = rack.held.len()
+    for back in 1..count + 1 { rack.release_scheduled(rack.held[count - back], 0) }
+    rack.held.clear()
+}
+
+priv fn ProcessorRack.release_scheduled(mut rack: ProcessorRack, held: HeldNote, offset: u64) {
+    rack.queue_release(held.slot, offset, .NoteOff(plugin.NoteEvent { velocity: held.release, ..held.note }))
+}
+
+/// Note offs due exactly at the segment start, sent before its note ons.
+fn ProcessorRack.release_due(mut rack: ProcessorRack, offset: u64) { rack.release_within(offset, 0) }
+
+/// Sends the note offs that fall inside a segment and moves the rest on.
+fn ProcessorRack.advance_held(mut rack: ProcessorRack, offset: u64, length: u64) {
+    rack.release_within(offset, length)
+    for held in mut rack.held { held.remaining = held.remaining.saturating_sub(length) }
+}
+
+/// Releases held notes with `remaining <= limit` (`< limit` when it is not zero), at
+/// `offset + remaining`.
+priv fn ProcessorRack.release_within(mut rack: ProcessorRack, offset: u64, limit: u64) {
+    let index: u64 = 0
+    while index < rack.held.len() {
+        let held = rack.held[index]
+        let due = if limit == 0 { held.remaining == 0 } else { held.remaining < limit }
+        if due {
+            let _ = (rack.held.swap_remove(index) ?? held)
+            rack.release_scheduled(held, offset + held.remaining)
+        } else {
+            index += 1
+        }
+    }
+}
+
+/// Rescales the time left when the tempo changes.
+fn ProcessorRack.stretch(mut rack: ProcessorRack, ratio: f64) {
+    for held in mut rack.held { held.remaining = (held.remaining.to_f64() * ratio).round().to_u64() }
+}

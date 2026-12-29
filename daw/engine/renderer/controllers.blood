@@ -1,0 +1,185 @@
+/// Internal controllers: each computes its outputs once per mixed stretch, in every mode, and drives
+/// its linked targets.
+namespace engine
+
+/// What a controller remembers between stretches.
+@derive(Copy)
+struct ControllerState {
+    /// Peak follower level, 0.0 to 1.0.
+    follower: f32 = 0.0
+    /// LFO phase in cycles, 0.0 to 1.0.
+    phase: f64 = 0.0
+    /// Envelope position in ticks from the last note start. Infinite before the first note, which
+    /// reads the envelope's last value.
+    position: f64 = std.f64.INFINITY
+    /// Note count of the source channel when the envelope last restarted.
+    seen: u32 = 0
+}
+
+/// Share of the old follower level kept after `frames`, for a rise or fall time in milliseconds. Zero
+/// time follows at once.
+fn follow_coef(time_ms: f32, frames: u64, sample_rate: u32) -> f32 {
+    if time_ms <= 0.0 { return 0.0 }
+    let time_frames = time_ms / MILLIS_PER_SECOND * sample_rate.to_f32()
+    (-frames.to_f32() / time_frames).exp()
+}
+
+/// The clock a stretch of controllers reads.
+@derive(Copy)
+struct ControllerClock {
+    frames: u64
+    sample_rate: u32
+    seconds: f64
+    /// Seconds since the engine started, at the end of the stretch.
+    time: f64
+    /// Playhead in beats.
+    beat: f64
+    /// Beats per second at the current tempo.
+    beats_per_second: f64
+    ticks: f64
+    playing: bool
+}
+
+priv fn tap_of(taps: [NoteTap], channel: Option<u32>) -> Option<NoteTap> {
+    let index = channel?.to_u64()
+    if index < taps.len() { .Some(taps[index]) } else { .None }
+}
+
+/// Outputs 0 and 1 of a controller, before its LFO.
+priv fn controller_outputs(
+    controller: core.RenderController,
+    mut state: ControllerState,
+    level: f32,
+    taps: [NoteTap],
+    clock: ControllerClock,
+) -> (f32, f32) {
+    match controller.kind {
+        .Peak { base, volume, tension, attack_ms, release_ms, .. } => {
+            let previous = state.follower
+            let time = if level > previous { attack_ms } else { release_ms }
+            let coef = follow_coef(time, clock.frames, clock.sample_rate)
+            state.follower = level + (previous - level) * coef
+            (core.peak_output(base, volume, tension, state.follower), 0.0)
+        }
+        .Envelope { channel, points, sustain } => {
+            if tap_of(taps, channel) is .Some(tap) { state.move_envelope(tap, points, sustain, clock.ticks) }
+            (core.value_at(points, state.position) ?? 0.0, 0.0)
+        }
+        .Keyboard { channel, key_low, key_high } => {
+            let .Some(tap) = tap_of(taps, channel) else { return (0.0, 0.0) }
+            if tap.count == 0 { return (0.0, 0.0) }
+            let span = if key_high > key_low { (key_high - key_low).to_f32() } else { 1.0 }
+            let pitch = (tap.key.to_f32() - key_low.to_f32()) / span
+            (pitch.clamp(0.0, 1.0), tap.velocity.clamp(0.0, 1.0))
+        }
+        .Formula { ops, inputs } => {
+            let values = core.FormulaInputs {
+                a: inputs[0].to_f64(),
+                b: inputs[1].to_f64(),
+                c: inputs[2].to_f64(),
+                time: clock.time,
+                beat: clock.beat,
+            }
+            (core.formula_output(core.eval_ops(ops, values)), 0.0)
+        }
+        .Xy { x, y } => (x, y),
+    }
+}
+
+/// Moves an envelope on by `ticks`, from its start after a new note. It waits at the sustain point
+/// while the note is held.
+priv fn ControllerState.move_envelope(
+    mut state: ControllerState,
+    tap: NoteTap,
+    points: [core.AutomationPoint],
+    sustain: Option<u64>,
+    ticks: f64,
+) {
+    if tap.count != state.seen {
+        state.seen = tap.count
+        state.position = 0.0
+    }
+    let next = state.position + ticks
+    if sustain is .Some(index) {
+        if index < points.len() && tap.held {
+            let hold = points[index].time.raw.to_f64()
+            if state.position <= hold { next = next.min(hold) }
+        }
+    }
+    state.position = next
+}
+
+/// Moves the LFO by a stretch and adds it to `output`. A synced LFO follows the playhead while the
+/// song plays and runs at the tempo otherwise.
+priv fn add_lfo(lfo: core.Lfo, mut state: ControllerState, output: f32, clock: ControllerClock) -> f32 {
+    if lfo.amount == 0.0 { return output }
+    let phase = state.phase + clock.seconds * lfo.speed_hz.to_f64()
+    if lfo.sync_beats is .Some(beats) {
+        phase = if clock.playing {
+            clock.beat / beats.to_f64()
+        } else {
+            state.phase + clock.seconds * clock.beats_per_second / beats.to_f64()
+        }
+    }
+    state.phase = positive_fraction(phase)
+    (output + lfo.amount * core.lfo_wave(lfo.shape, state.phase)).clamp(0.0, 1.0)
+}
+
+/// The remainder of a division by one, never negative, as `f64::rem_euclid(1.0)` gives it.
+priv fn positive_fraction(value: f64) -> f64 {
+    let rest = value % 1.0
+    if rest < 0.0 { rest + 1.0 } else { rest }
+}
+
+/// Moves every controller by the stretch just mixed and drives its targets. Values take effect from
+/// the next stretch.
+fn Renderer.follow_controllers(mut renderer: Renderer, frames: u64) {
+    let seconds = frames.to_f64() / renderer.sample_rate.to_f64()
+    renderer.clock += seconds
+    for tap in mut renderer.stage.rules.taps { tap.advance(frames) }
+    let count = std.num.min(renderer.song.controllers.len(), core.MAX_PEAK_CONTROLLERS)
+    if count == 0 { return }
+    let frames_per_tick = renderer.transport.frames_per_tick
+    let clock = ControllerClock {
+        frames,
+        sample_rate: renderer.sample_rate,
+        seconds,
+        time: renderer.clock,
+        beat: renderer.transport_info().position_beats,
+        beats_per_second: renderer.transport.tempo.raw / core.SECONDS_PER_MINUTE,
+        ticks: if frames_per_tick > 0.0 { frames.to_f64() / frames_per_tick } else { 0.0 },
+        playing: renderer.transport.playing,
+    }
+    // Values reach processors at the start of the next stretch.
+    renderer.stage.offset = 0
+    let gains = false
+    for index in 0..count { if renderer.follow_controller(index, clock) { gains = true } }
+    if gains { renderer.refresh_gains(false) }
+}
+
+/// Moves one controller. Returns true when channel gains need refreshing.
+priv fn Renderer.follow_controller(mut renderer: Renderer, index: u64, clock: ControllerClock) -> bool {
+    let level: f32 = 0.0
+    if renderer.song.controllers[index].kind is .Peak { source, .. } {
+        level = renderer.mixer.level(source.to_u64()).clamp(0.0, 1.0)
+    }
+    let state = renderer.controller_state[index]
+    let controller = renderer.song.controllers[index]
+    let (first, second) = controller_outputs(controller, mut state, level, renderer.stage.rules.taps, clock)
+    first = add_lfo(controller.lfo, mut state, first, clock)
+    renderer.controller_state[index] = state
+    let gains = false
+    for at in 0..renderer.song.controllers[index].targets.len() {
+        let driven = renderer.song.controllers[index].targets[at]
+        let output: f32 = match driven.output {
+            0 => first,
+            1 => second,
+            _ => 0.0,
+        }
+        let value = driven.scale.to_plain(core.link_knob(driven.min, driven.max, driven.curve, output))
+        let default = scale_default(driven.scale)
+        let target = driven.target
+        if renderer.remember(target, value, default) { if renderer.drive(target, value) { gains = true } }
+    }
+    gains
+}

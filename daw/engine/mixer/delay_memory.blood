@@ -1,0 +1,133 @@
+/// The memory of the compensation delay lines, and how a pool travels between the threads.
+///
+/// Lines come from a pool sized for the delays in use. The UI thread allocates a bigger or smaller
+/// pool when the audio thread asks for one, and the old pool goes back the same way.
+namespace engine
+
+/// Lines in a pool and the longest delay each can hold.
+@derive(Copy, Eq, Show)
+struct PoolSize {
+    lines: u64
+    delay: u64
+}
+
+/// The pool for `lines` lines of up to `delay` frames, rounded up so small changes keep the same
+/// pool, and never below the default. `users` caps the lines: nobody needs more than one each.
+fn PoolSize.fitting(lines: u64, delay: u64, users: u64) -> PoolSize {
+    let rounded = (lines + DELAY_LINE_STEP - 1) / DELAY_LINE_STEP * DELAY_LINE_STEP
+    PoolSize {
+        lines: std.num.min(std.num.max(rounded, DEFAULT_DELAY_LINES), users),
+        delay: std.num.max(power_above(std.num.min(delay, MAX_DELAY_COMPENSATION_FRAMES)), DEFAULT_DELAY_FRAMES),
+    }
+}
+
+/// The smallest power of two that is at least `value`.
+priv fn power_above(value: u64) -> u64 {
+    let power: u64 = 1
+    while power < value { power *= 2 }
+    power
+}
+
+fn PoolSize.pack(size: PoolSize) -> u64 { (size.lines << 32) | size.delay }
+fn PoolSize.unpack(packed: u64) -> PoolSize { PoolSize { lines: packed >> 32, delay: packed & 0xFFFF_FFFF } }
+
+/// The samples of a pool.
+struct DelayMemory {
+    size: PoolSize
+    /// Frames per line: the delay plus one block.
+    frames: u64
+    /// Interleaved stereo, one line after the other.
+    data: Vec<f32>
+}
+
+/// Allocates. Not for the audio thread.
+fn DelayMemory.new(size: PoolSize, max_block: u64) -> DelayMemory {
+    let frames = size.delay + max_block
+    DelayMemory { size, frames, data: Vec.filled(size.lines * frames * OUTPUT_CHANNELS, 0.0f32) }
+}
+
+/// Samples of one line.
+fn DelayMemory.line_len(memory: DelayMemory) -> u64 { memory.frames * OUTPUT_CHANNELS }
+
+/// What the two threads share to trade pools. A pool travels in a hot box, whose handle is the
+/// first word of a message.
+struct DelayExchange {
+    /// Size the audio thread asks for.
+    priv wanted: Atomic<u64>
+    /// Size it uses now.
+    priv held: Atomic<u64>
+    priv to_audio: realtime.Spsc
+    priv from_audio: realtime.Spsc
+}
+
+fn DelayExchange.new(size: PoolSize) -> DelayExchange {
+    DelayExchange {
+        wanted: Atomic.new(size.pack()),
+        held: Atomic.new(size.pack()),
+        to_audio: realtime.Spsc.new(DELAY_RING_CAPACITY),
+        from_audio: realtime.Spsc.new(DELAY_RING_CAPACITY),
+    }
+}
+
+/// Frees every pool still under way. Neither thread may use the exchange any more.
+fn DelayExchange.drain(exchange: DelayExchange) {
+    while exchange.to_audio.pop() is .Some(message) { std.hot.box_drop<DelayMemory>(message[0]) }
+    while exchange.from_audio.pop() is .Some(message) { std.hot.box_drop<DelayMemory>(message[0]) }
+}
+
+/// The UI thread's end: allocates the pool the audio thread asks for and frees the one it hands
+/// back.
+struct DelayFeeder {
+    /// Size of the pool sent last.
+    priv sent: PoolSize
+    priv max_block: u64
+    /// Pools sent and not handed back.
+    priv in_flight: u64 = 0
+}
+
+fn DelayFeeder.new(size: PoolSize, max_block: u64) -> DelayFeeder { DelayFeeder { sent: size, max_block } }
+
+/// Call it now and then on the UI thread.
+fn DelayFeeder.service(mut feeder: DelayFeeder, exchange: DelayExchange) {
+    while exchange.from_audio.pop() is .Some(message) {
+        std.hot.box_drop<DelayMemory>(message[0])
+        feeder.in_flight -= 1
+    }
+    let wanted = PoolSize.unpack(exchange.wanted.load(.Acquire))
+    let held = PoolSize.unpack(exchange.held.load(.Acquire))
+    // A pool that arrived after the wanted size moved on was handed back unused, so with nothing
+    // under way it may need sending again.
+    let resend = wanted == feeder.sent && feeder.in_flight == 0
+    if wanted == held || (wanted == feeder.sent && !resend) || feeder.in_flight >= DELAY_RING_CAPACITY { return }
+    let raw = std.hot.box_new_shared<DelayMemory>(DelayMemory.new(wanted, feeder.max_block))
+    if exchange.to_audio.push([raw, 0, 0, 0]) {
+        feeder.sent = wanted
+        feeder.in_flight += 1
+    } else {
+        std.hot.box_drop<DelayMemory>(raw)
+    }
+}
+
+/// Audio thread: tells the UI thread which pool the lines use and which they need.
+fn DelayExchange.publish(exchange: DelayExchange, lines: DelayLines) {
+    exchange.wanted.store(lines.wanted.pack(), .Release)
+    exchange.held.store(lines.memory.size.pack(), .Release)
+}
+
+/// Audio thread: switches `lines` to a pool the UI thread sent, if one is waiting. Returns whether
+/// it switched. The queue back has room for every pool the feeder may have under way.
+fn DelayExchange.adopt(exchange: DelayExchange, mut lines: DelayLines) -> bool {
+    let .Some(message) = exchange.to_audio.pop() else { return false }
+    let switched = false
+    if std.hot.try_box_claim<DelayMemory>(message[0]) is .Claimed(fresh) {
+        // One asked for before the wanted size changed again goes back unused.
+        if fresh.size == lines.wanted {
+            lines.switch_to(mut fresh)
+            switched = true
+        }
+        let _ = std.hot.try_box_put(message[0], fresh)
+    }
+    let _ = exchange.from_audio.push(message)
+    exchange.publish(lines)
+    switched
+}
