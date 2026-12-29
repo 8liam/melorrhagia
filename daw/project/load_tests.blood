@@ -1,0 +1,462 @@
+/// Tests of loading and saving. Not ported:
+/// - `damaged_project_files_fail_cleanly_and_never_panic`: `daw/parity.sh project` loads 3,092 damaged
+///   files and compares them with Rust. Compiling those that load needs the compile step of task C3.
+/// - `concurrent_writers_all_succeed_and_leave_no_temp_files`: it tests the temporary file and the
+///   rename, which are `std.sys.Fs.write_durable` here.
+/// - `load_timing`, a measurement that Rust ignores by default.
+namespace project
+
+priv const SONG: str = "/work/song.osp"
+
+/// Saves to `SONG`, without packs.
+priv fn save_song(project: core.Project) needs { std.sys.Fs } fails { ProjectError } {
+    save_project(project, SONG, .None)?
+}
+
+priv fn load_song() -> core.Project needs { std.Log, std.sys.Fs } fails { ProjectError } {
+    load_project(SONG, .None)?.project
+}
+
+/// Whether the project comes back as it was saved.
+priv fn round_trips(project: core.Project) -> bool needs { std.Log, std.sys.Fs } fails { ProjectError } {
+    save_song(project)?
+    load_song()? == project
+}
+
+/// Why `SONG` does not load.
+priv fn load_failure() -> Option<ProjectError> needs { std.Log, std.sys.Fs } {
+    try {
+        let _ = load_song()?
+        .None
+    } catch { error => .Some(error) }
+}
+
+/// Whether a project with this content is refused as invalid.
+priv fn is_refused(project: core.Project) -> bool needs { std.Log, std.sys.Fs } fails { ProjectError } {
+    save_song(project)?
+    load_failure() is .Some(.InvalidProject { .. })
+}
+
+priv fn song_text() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(SONG)?
+}
+
+priv fn note_at(id: core.NoteId, start: u64, key: u8) -> core.Note {
+    core.Note { id, start: core.Tick { raw: start }, length: core.Tick { raw: 24 }, key, velocity: 0.8, pan: 0.0, muted: false }
+}
+
+/// Adds a lane with `note` on the first channel of the first pattern.
+priv fn add_lane(mut project: core.Project, note: core.Note) {
+    project.patterns[0].lanes.push(core.PatternLane { channel: project.channels[0].id, notes: [note.clone()] })
+}
+
+test "project round trips and save removes the temp file" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert round_trips(core.Project.new_default())?
+        assert std.sys.Fs.list("/work")?.len() == 1
+        assert song_text()?.contains("\n  \"format_version\": ${core.PROJECT_FORMAT_VERSION}")
+    }
+}
+
+test "mixer stereo tools round trip and separation is checked" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        project.mixer.tracks[1].phase_inverted = true
+        project.mixer.tracks[1].swap_stereo = true
+        project.mixer.tracks[1].stereo_separation = -0.5
+        project.mixer.tracks[1].effects_bypassed = true
+        assert round_trips(project)?
+        project.mixer.tracks[1].stereo_separation = 1.5
+        assert is_refused(project)?
+    }
+}
+
+test "files without project info load and info round trips" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        project.meta.author = "Someone"
+        save_song(project)?
+        assert !song_text()?.contains("\"info\"")
+        let loaded = load_song()?
+        assert loaded.meta.info == core.ProjectInfo {}
+        assert loaded.meta.author == "Someone"
+        project.meta.info = core.ProjectInfo { title: "Night drive", genre: "Synthwave", text: "Second draft." }
+        assert round_trips(project)?
+    }
+}
+
+test "markers, loop region and track mode round trip and stay optional" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        save_song(project)?
+        for key in ["\"markers\"", "\"loop_region\"", "\"mode\""] { assert !song_text()?.contains(key) }
+        let id = project.allocate_marker_id()
+        project.playlist.markers.push(core.TimeMarker {
+            id,
+            at: core.Tick { raw: 384 },
+            name: "Drop",
+            action: .Pause,
+            signature: .Some(core.TimeSignature { numerator: 5, denominator: 4 }),
+        })
+        project.playlist.loop_region = core.LoopRegion.between(core.Tick { raw: 0 }, core.Tick { raw: 768 })
+        project.playlist.tracks[0].mode = .Audio
+        assert round_trips(project)?
+
+        let empty = core.Project.new_default()
+        empty.playlist.loop_region = .Some(core.LoopRegion { start: core.Tick { raw: 96 }, end: core.Tick { raw: 96 } })
+        assert is_refused(empty)?
+    }
+}
+
+test "versions are checked before the current layout" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let newer = core.PROJECT_FORMAT_VERSION + 1
+        std.sys.write_text(SONG, "{\"format_version\": $newer, \"next_id\": \"future\"}")?
+        assert load_failure() == .Some(.NewerFormat { found: newer, supported: core.PROJECT_FORMAT_VERSION })
+        std.sys.write_text(SONG, "{\"format_version\": 0}")?
+        assert load_failure() == .Some(.UnsupportedFormat { found: 0 })
+    }
+}
+
+test "a newer file that reads as the current layout is still refused" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        project.format_version = core.PROJECT_FORMAT_VERSION + 1
+        save_song(project)?
+        assert load_failure() is .Some(.NewerFormat { found, .. }) && found == project.format_version
+        std.sys.write_text(SONG, "{\"format_version\": ${core.PROJECT_FORMAT_VERSION}, \"next_id\": \"broken\"}")?
+        assert load_failure() is .Some(.Json { .. })
+    }
+}
+
+test "tempo, pan, gain and note values are checked" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        let fast = project.clone()
+        fast.tempo = core.Bpm { raw: 700.0 }
+        save_song(fast)?
+        assert load_failure() == .Some(.InvalidProject { reason: "tempo is out of range" })
+        let left = project.clone()
+        left.channels[0].pan = -1.1
+        assert is_refused(left)?
+        let loud = project.clone()
+        loud.mixer.tracks[0].volume = 20.0
+        assert is_refused(loud)?
+        for (key, velocity) in [(128u8, 0.5f32), (45, 1.1)] {
+            let bad = project.clone()
+            let note = note_at(bad.allocate_note_id(), 0, key)
+            note.velocity = velocity
+            add_lane(mut bad, note)
+            assert is_refused(bad)?
+        }
+    }
+}
+
+test "instruments and effects survive a save even when unknown" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        let missing = plugin.ProcessorConfig.new("clap:com.example.missing")
+        missing.state.set_param(plugin.ParamId { raw: 9 }, .Some(0.5))
+        missing.state.blob = plugin.StateBlob { bytes: [1, 2, 3] }
+        let id = project.allocate_channel_id()
+        project.channels.push(core.Channel.instrument(id, "Hosted", missing.clone()))
+        let slot = project.allocate_effect_slot_id()
+        project.mixer.tracks[3].effects.push(core.EffectSlot.new(slot, missing))
+        assert round_trips(project)?
+    }
+}
+
+test "automation clips round trip" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        let channel = project.channels[0].id
+        let targets: Vec<core.AutomationTarget> = [
+            .Channel { channel, param: .Pitch },
+            .Processor { owner: .Channel(channel), param: plugin.ParamId { raw: 5 } },
+            .Tempo,
+        ]
+        for i in 0..targets.len() {
+            let id = project.allocate_automation_id()
+            let envelope = core.Automation.flat(id, "Envelope", targets[i], 0.25, core.Tick { raw: 192 })
+            envelope.points.insert(1, core.AutomationPoint {
+                time: core.Tick { raw: 96 }, value: 0.9, shape: .Stairs, tension: -0.4,
+            })?
+            project.automation.push(envelope)
+            let clip = project.allocate_clip_id()
+            project.playlist.clips.push(core.Clip {
+                id: clip,
+                track: project.playlist.tracks[i].id,
+                start: core.Tick { raw: 48 },
+                length: core.Tick { raw: 192 },
+                source: .Automation { automation: id, offset: core.Tick { raw: 24 } },
+                muted: false,
+            })
+        }
+        assert round_trips(project)?
+        // A clip whose envelope is gone is refused.
+        let _ = project.automation.try_pop()
+        assert is_refused(project)?
+    }
+}
+
+test "bad sends and routing loops are repaired on load" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        project.mixer.tracks[0].sends = [send_to(1, 1.0)]
+        project.mixer.tracks[1].sends = [send_to(3, 9.0), send_to(1, 1.0), send_to(2, 0.5), send_to(2, 0.7)]
+        project.mixer.tracks[2].route_to = core.MixerTrackIndex { raw: 4 }
+        project.mixer.tracks[4].sends = [send_to(2, 1.0)]
+        project.mixer.tracks[5].route_to = core.MixerTrackIndex { raw: 5 }
+        save_song(project)?
+        let mixer = load_song()?.mixer
+        assert mixer.tracks[0].sends.is_empty()
+        assert mixer.tracks[1].sends == [send_to(2, 0.5), send_to(3, 2.0)]
+        assert mixer.tracks[5].route_to == core.MixerTrackIndex.MASTER
+        assert mixer.tracks[2].route_to != core.MixerTrackIndex { raw: 4 } || mixer.tracks[4].sends.is_empty()
+        mixer.check_routing()?
+    }
+}
+
+priv fn send_to(track: u16, level: f32) -> core.MixerSend { core.MixerSend.audio(core.MixerTrackIndex { raw: track }, level) }
+
+test "sidechain sends and peak controllers round trip and stay optional" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        project.mixer.tracks[1].sends.push(send_to(3, 0.5))
+        assert round_trips(project)?
+        for key in ["\"sidechain\"", "\"controllers\""] { assert !song_text()?.contains(key) }
+
+        project.mixer.tracks[1].sends[0].sidechain = true
+        let id = project.allocate_controller_id()
+        let peak = core.PeakSettings.new(core.MixerTrackIndex { raw: 1 })
+        peak.volume = -0.5
+        let controller = core.Controller.new(id, "Peak", .Peak(peak))
+        controller.targets.push(core.TargetLink.full(
+            .MixerTrack { track: core.MixerTrackIndex { raw: 3 }, param: .Volume },
+        ))
+        project.controllers.push(controller)
+        assert round_trips(project)?
+
+        // A file saved before controllers had kinds and links had ranges.
+        let kept = project.clone()
+        kept.controllers = []
+        save_song(kept)?
+        let old = std.text.join([
+            "\"controllers\": [{\"id\": ${id.raw}, \"name\": \"Peak\", \"source\": 1, \"base\": 0.0",
+            "\"volume\": -0.5, \"tension\": 0.0, \"attack_ms\": 5.0, \"release_ms\": 150.0",
+            "\"targets\": [{\"MixerTrack\": {\"track\": 3, \"param\": \"Volume\"}}]}], \"samples\"",
+        ], ", ")
+        std.sys.write_text(SONG, song_text()?.replace("\"samples\"", old))?
+        assert load_song()? == project
+    }
+}
+
+test "controller settings out of range are refused" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let good = core.PeakSettings.new(core.MixerTrackIndex { raw: 1 })
+        let nowhere = good
+        nowhere.source = core.MixerTrackIndex { raw: 999 }
+        let high = good
+        high.base = 2.0
+        let backwards = good
+        backwards.lfo.speed_hz = -1.0
+        for peak in [nowhere, high, backwards] {
+            let project = core.Project.new_default()
+            let id = project.allocate_controller_id()
+            project.controllers.push(core.Controller.new(id, "Peak", .Peak(peak)))
+            assert is_refused(project)?
+        }
+    }
+}
+
+test "a project without expression or mpe saves as before" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        add_lane(mut project, note_at(project.allocate_note_id(), 0, 60))
+        assert round_trips(project)?
+        assert !song_text()?.contains("curves") && !song_text()?.contains("mpe")
+    }
+}
+
+test "note expression survives save and load" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        let note = note_at(project.allocate_note_id(), 0, 60)
+        note.expr = core.NoteExpression {
+            release: 0.2,
+            mod_x: 0.1,
+            mod_y: 0.9,
+            glide: .Slide,
+            color: core.NoteColor.new(3),
+            fine_pitch: 42.0,
+            group: .Some(1),
+            accent: true,
+            curves: core.NoteCurves { bend: [curve_point(0, 0.0), curve_point(10, 2.5)] }.some(),
+        }
+        add_lane(mut project, note)
+        project.mpe.bend_range = 24
+        assert round_trips(project)?
+    }
+}
+
+priv fn curve_point(at: u64, value: f32) -> core.CurvePoint { core.CurvePoint { at: core.Tick { raw: at }, value } }
+
+test "empty curves in a file are no curves" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        let note = note_at(project.allocate_note_id(), 0, 60)
+        note.expr.accent = true
+        add_lane(mut project, note)
+        save_song(project)?
+        std.sys.write_text(SONG, song_text()?.replace("\"accent\": true", "\"accent\": true, \"curves\": {}"))?
+        assert load_song()? == project
+    }
+}
+
+test "out of range note expression is refused" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let cases: Vec<core.NoteExpression> = [
+            core.NoteExpression { release: 1.5 },
+            core.NoteExpression { mod_y: -0.5 },
+            core.NoteExpression { color: core.NoteColor { raw: core.NOTE_COLOR_GROUPS } },
+            core.NoteExpression { fine_pitch: core.NOTE_FINE_PITCH_MAX + 1.0 },
+            core.NoteExpression { curves: core.NoteCurves { pressure: [curve_point(0, 1.5)] }.some() },
+            core.NoteExpression { curves: core.NoteCurves { bend: [curve_point(5, 0.0), curve_point(5, 1.0)] }.some() },
+        ]
+        for expr in cases {
+            let project = core.Project.new_default()
+            let note = note_at(project.allocate_note_id(), 0, 60)
+            note.expr = expr.clone()
+            add_lane(mut project, note)
+            assert is_refused(project)?
+        }
+    }
+}
+
+test "recording settings and takes round trip and takes are checked" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        project.mixer.tracks[1].armed = true
+        project.mixer.tracks[1].input = .Some(3)
+        project.mixer.tracks[1].monitor = .Auto
+        let id = project.allocate_take_group_id()
+        // An empty group is refused: its active take does not exist.
+        project.takes.push(core.TakeGroup { id, active: 0, source: .Audio { clips: [] } })
+        assert is_refused(project)?
+        project.takes[0].source = .Audio { clips: [core.ClipId { raw: 1 }] }
+        assert round_trips(project)?
+    }
+}
+
+test "launch slots round trip, stay optional and bad ones are dropped" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        assert round_trips(project)?
+        assert !song_text()?.contains("performance")
+
+        let track = project.playlist.tracks[0].id
+        let clip: core.LaunchContent = .Clip {
+            source: .Pattern { pattern: project.patterns[0].id, offset: core.Tick { raw: 0 } },
+            length: .Some(core.Tick { raw: 192 }),
+        }
+        let missing: core.LaunchContent = .Clip {
+            source: .Audio { channel: core.ChannelId { raw: 9_999 }, offset_frames: 0 },
+            length: .None,
+        }
+        let good: Vec<core.LaunchSlot> = [launch_slot(track, 0, clip), launch_slot(track, 1, .Stop)]
+        project.performance.enabled = true
+        project.performance.quantize = .TwoBars
+        project.performance.slots = good.clone()
+        assert round_trips(project)?
+
+        project.performance.slots.push(launch_slot(track, 200, clip))
+        project.performance.slots.push(launch_slot(track, 3, missing))
+        project.performance.slots.push(launch_slot(track, 1, clip))
+        save_song(project)?
+        assert load_song()?.performance.slots == good
+    }
+}
+
+priv fn launch_slot(track: core.PlaylistTrackId, scene: u8, content: core.LaunchContent) -> core.LaunchSlot {
+    core.LaunchSlot { track, scene, content, mode: .Gate, key: .Some(36) }
+}
+
+test "envelopes of missing patterns are dropped on load" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        let target: core.AutomationTarget = .Channel { channel: project.channels[0].id, param: .Pan }
+        let owned = project.patterns[0].id
+        let missing = project.allocate_pattern_id()
+        let owners: Vec<Option<core.PatternId>> = [.Some(owned), .Some(missing), .None]
+        for owner in owners {
+            let id = project.allocate_automation_id()
+            let envelope = core.Automation.flat(id, "Pan", target, 0.5, core.Tick { raw: 96 })
+            envelope.pattern = owner
+            project.automation.push(envelope)
+        }
+        save_song(project)?
+        let loaded = load_song()?
+        assert loaded.automation.len() == 2
+        assert loaded.automation[0].pattern == .Some(owned) && loaded.automation[1].pattern == .None
+    }
+}
+
+test "pitch edits load and stale ones are dropped" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        let project = core.Project.new_default()
+        let source = project.allocate_sample_id()
+        project.samples.push(core.SampleRef { id: source, path: "/work/vox.wav", relative_path: .None })
+        let played = project.allocate_sample_id()
+        project.samples.push(core.SampleRef { id: played, path: "/work/vox tuned.wav", relative_path: .None })
+        let id = project.allocate_channel_id()
+        let channel = core.Channel.sampler(id, "Vox")
+        channel.kind = .AudioClip { sample: played }
+        project.channels.push(channel)
+        let clip = project.allocate_clip_id()
+        project.playlist.clips.push(core.Clip {
+            id: clip,
+            track: project.playlist.tracks[0].id,
+            start: core.Tick { raw: 0 },
+            length: core.Tick { raw: 96 },
+            source: .Audio { channel: id, offset_frames: 0 },
+            muted: false,
+        })
+        let sheet = core.PitchSheet { frames: 48_000, settings: core.PitchSettings.default(), notes: [core.PitchNote.unedited(0, 24_000, 60.0)] }
+        let edit = core.PitchEdit { clip, source, played, sheet }
+        let orphan = edit.clone()
+        orphan.clip = core.ClipId { raw: 9_999 }
+        project.pitch_edits = [edit.clone(), orphan]
+        save_song(project)?
+        assert load_song()?.pitch_edits == [edit]
+
+        // The clip plays the recording again, so notes of a render are stale.
+        project.channels[project.channels.len() - 1].kind = .AudioClip { sample: source }
+        save_song(project)?
+        assert load_song()?.pitch_edits.is_empty()
+
+        // Without edits the file has no list, as before the pitch editor.
+        project.pitch_edits = []
+        save_song(project)?
+        assert !song_text()?.contains("pitch_edits")
+    }
+}

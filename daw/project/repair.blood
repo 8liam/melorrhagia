@@ -1,0 +1,84 @@
+/// Repairs of a loaded project: what refers to something that is gone is dropped.
+namespace project
+
+/// Drops the note edits of clips that are gone or play another file now. No undo can bring those
+/// back after a load.
+priv fn keep_live_pitch_edits(mut project: core.Project) {
+    let edits = project.pitch_edits.clone()
+    edits.retain { edit => project.clip_sample(edit.clip) == .Some(edit.played) && project.sample(edit.source).is_some() }
+    edits.sort_by { a, b => a.clip.cmp(b.clip) }
+    edits.dedup_by { a, b => a.clip == b.clip }
+    project.pitch_edits = edits
+}
+
+/// Drops envelopes owned by a pattern the file no longer has, with any clip that plays them.
+priv fn drop_orphan_envelopes(mut project: core.Project, patterns: Set<core.PatternId>) needs { std.Log } {
+    let dropped: Set<core.AutomationId> = Set.new()
+    for envelope in project.automation {
+        if envelope.pattern is .Some(pattern) && !patterns.contains(pattern) { dropped.insert(envelope.id) }
+    }
+    if dropped.is_empty() { return }
+    let before = project.automation.len()
+    project.automation.retain { envelope => !(envelope.pattern is .Some(pattern) && !patterns.contains(pattern)) }
+    project.playlist.clips.retain { clip =>
+        !(clip.source is .Automation { automation, .. } && dropped.contains(automation))
+    }
+    std.Log.warn("dropped ${before - project.automation.len()} envelopes of missing patterns")
+}
+
+/// Sorts the launch grid and drops slots outside it or without a source.
+priv fn repair_launch_slots(mut project: core.Project) needs { std.Log } {
+    let slots = project.performance.slots.clone()
+    slots.retain { slot => slot.is_valid(project) }
+    slots.sort_by { a, b => a.cell().cmp(b.cell()) }
+    slots.dedup_by { a, b => a.cell() == b.cell() }
+    if slots.len() != project.performance.slots.len() { std.Log.warn("dropped invalid launch slots") }
+    project.performance.slots = slots
+}
+
+priv fn check_mixer(mut mixer: core.Mixer) needs { std.Log } fails { ProjectError } {
+    let count = mixer.tracks.len()
+    for index in 0..count {
+        repair_sends(index, mut mixer.tracks[index], count)
+        for slot in mut mixer.tracks[index].effects { slot.processor.state.normalize() }
+        let track = mixer.tracks[index].clone()
+        if track.effects.len() > core.MAX_EFFECT_SLOTS
+            || !track.effects.view_of().all({ slot => within(slot.mix, 0.0, 1.0) }) {
+            fail invalid("too many effects or effect mix out of range")
+        }
+        if !within(track.volume, 0.0, MIXER_VOLUME_MAX) || !within(track.pan, -1.0, 1.0)
+            || !within(track.stereo_separation, core.STEREO_SEPARATION_MIN, core.STEREO_SEPARATION_MAX)
+            || track.route_to.raw.to_u64() >= count {
+            fail invalid("mixer gain, pan, separation, or routing is out of range")
+        }
+    }
+    break_routing_loops(mut mixer)
+}
+
+/// Drops sends that lead nowhere or twice to one track, and clamps levels.
+priv fn repair_sends(index: u64, mut track: core.MixerTrack, track_count: u64) needs { std.Log } {
+    let before = track.sends.len()
+    track.sends.sort_by { a, b => a.to.cmp(b.to) }
+    track.sends.dedup_by { a, b => a.to == b.to }
+    track.sends.retain { send =>
+        let to = send.to.raw.to_u64()
+        index != 0 && to != index && to < track_count && send.level.is_finite()
+    }
+    track.sends.truncate(core.MAX_MIXER_SENDS)
+    for send in mut track.sends { send.level = send.level.clamp(0.0, core.MIXER_SEND_LEVEL_MAX) }
+    if track.sends.len() != before { std.Log.warn("dropped invalid sends of mixer track $index") }
+}
+
+/// Removes connections until no output feeds back into itself: first the sends of a track on the
+/// loop, then its route, which goes to the master instead.
+priv fn break_routing_loops(mut mixer: core.Mixer) needs { std.Log } {
+    while mixer.find_cycle() is .Some(track) {
+        std.Log.warn("broke a routing loop at mixer track ${track.raw}")
+        let at = track.raw.to_u64()
+        if mixer.tracks[at].sends.is_empty() {
+            mixer.tracks[at].route_to = core.MixerTrackIndex.MASTER
+        } else {
+            mixer.tracks[at].sends.clear()
+        }
+    }
+}

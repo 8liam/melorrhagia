@@ -1,0 +1,198 @@
+/// Putting pitch-edited audio and its notes into a project.
+namespace core
+
+/// A note heard in an audio file, in frames from the start of the file.
+@derive(Show, Eq)
+pub struct HeardNote {
+    /// First frame.
+    pub start: u64
+    /// Frame after the last.
+    pub end: u64
+    /// MIDI key.
+    pub key: u8
+    /// 0 to 1.
+    pub velocity: f32
+    /// How the pitch moves around `key`, in time order; empty for a steady
+    /// note.
+    pub bend: Vec<HeardBend>
+}
+
+/// One point of a heard note's pitch.
+@derive(Show, Copy, Eq)
+pub struct HeardBend {
+    /// Frame from the start of the file.
+    pub frame: u64
+    /// Semitones from the note's key.
+    pub semitones: f32
+}
+
+/// The channel an audio clip plays and the path of the file behind it.
+pub fn clip_file(project: Project, id: ClipId) -> (Channel, str) fails { EditError } {
+    let channel = project.channels[channel_at(project, clip_channel(project, id)?)?].clone()
+    let .AudioClip { sample } = channel.kind else { fail .NotAudio(id) }
+    let .Some(found) = project.sample(sample) else { fail .SampleNotFound(sample) }
+    (channel, found.path.clone())
+}
+
+/// The edit that saves `sheet`, the notes of the recording `source`, with a
+/// clip whose sound does not change yet. `.None` when it is saved already,
+/// or when the clip plays neither `source` nor a render of it.
+pub fn keep_pitch_edit(project: Project, clip: ClipId, source: str, sheet: PitchSheet) -> Option<Edit> {
+    let played = project.clip_sample(clip)?
+    let saved: Option<PitchEdit> = if project.pitch_edit(clip) is .Some((edit, _)) { .Some(edit.clone()) } else { .None }
+    let recording = sample_at_path(project, source)
+    if recording != .Some(played) {
+        // Not the recording itself, so the clip has to play a render of it.
+        let .Some(recording) = recording else { return .None }
+        if !saved.clone().map_or(false, { move edit => edit.source == recording }) { return .None }
+    }
+    let edit = PitchEdit { clip, source: recording?, played, sheet: sheet.clone() }
+    if saved.clone() == .Some(edit.clone()) { .None } else { .Some(.SetPitchEdit { clip, edit: .Some(edit) }) }
+}
+
+/// The edits that make one audio clip play `path` in place of its file,
+/// and the channel it then plays. The clip keeps its place, length and
+/// settings, so the new file must run in step with the old one. Other clips
+/// of the channel keep their sound: the clip then gets a copy of the
+/// channel. `sheet`, the notes of the recording `source` that `path` was
+/// rendered from, is saved with the clip. Only ids are allocated; apply the
+/// edits as one batch.
+pub fn swap_clip_file(
+    mut project: Project,
+    id: ClipId,
+    path: str,
+    source: str,
+    sheet: PitchSheet,
+) -> (Vec<Edit>, ChannelId) fails { EditError } {
+    let (channel, _) = clip_file(project, id)?
+    let edits: Vec<Edit> = []
+    let sample = pool_id(mut project, path, mut edits)
+    let kept: Option<PitchEdit> = .None
+    if sample_at_path(project, source) is .Some(known) {
+        kept = .Some(PitchEdit { clip: id, source: known, played: sample, sheet: sheet.clone() })
+    }
+    edits.push(.SetPitchEdit { clip: id, edit: kept })
+    if !project.playlist.clips.any({ clip => clip.id != id && clip.source.plays_channel(channel.id) }) {
+        edits.push(.SetChannel { id: channel.id, field: .Kind(.AudioClip { sample }) })
+        return (edits, channel.id)
+    }
+    let copy = copy_for_clip(mut project, channel, sample, mut edits)
+    let .Some(clip) = project.clip(id) else { fail .ClipNotFound(id) }
+    let moved = clip.to_owned()
+    if moved.source is .Audio { offset_frames, audio, .. } { moved.source = .Audio { channel: copy, offset_frames, audio } }
+    edits.push(.ReplaceClips { clips: [moved] })
+    (edits, copy)
+}
+
+/// Where the frames of a file land in ticks.
+@derive(Copy)
+priv struct HeardPlace {
+    /// First frame that plays.
+    offset: f64 = 0.0
+    /// Ticks per frame.
+    scale: f64
+    /// Last tick that plays.
+    end: f64 = std.f64.INFINITY
+    /// Keys the clip plays the file higher.
+    keys: f64 = 0.0
+}
+
+priv fn HeardPlace.tick(place: HeardPlace, frame: u64) -> u64 {
+    ((frame.to_f64() - place.offset) * place.scale).clamp(0.0, place.end).round().to_u64()
+}
+
+/// `heard` on the timeline of a file: ticks from its first frame at the
+/// project tempo, or from the start of `clip` as the clip plays it, with
+/// its offset, stretch and pitch. Notes the clip does not play are left out,
+/// and a clip that plays backwards is refused. Only ids are allocated.
+pub fn place_heard_notes(
+    mut project: Project,
+    clip: Option<ClipId>,
+    sample_rate: u32,
+    heard: [HeardNote],
+) -> Vec<Note> fails { EditError } {
+    let place = heard_place(project, clip, sample_rate)?
+    let notes: Vec<Note> = []
+    for note in heard {
+        let (start, end) = (place.tick(note.start), place.tick(note.end))
+        let key = (note.key.to_f64() + place.keys).round()
+        if start >= end || !(key >= 0.0 && key <= MIDI_KEY_MAX.to_f64()) { continue }
+        let bend: Vec<CurvePoint> = []
+        for point in note.bend {
+            let at = Tick { raw: std.num.clamp(place.tick(point.frame), start, end) - start }
+            bend.push(CurvePoint { at, value: point.semitones })
+        }
+        let curves = NoteCurves { bend: curve_from_samples(.Bend, bend) }
+        notes.push(Note {
+            id: project.allocate_note_id(),
+            start: Tick { raw: start },
+            length: Tick { raw: end - start },
+            key: key.to_u8(),
+            velocity: note.velocity.clamp(0.0, 1.0),
+            pan: 0.0,
+            muted: false,
+            expr: NoteExpression { curves: NoteCurves.some(move curves) },
+        })
+    }
+    notes
+}
+
+priv fn heard_place(project: Project, clip: Option<ClipId>, sample_rate: u32) -> HeardPlace fails { EditError } {
+    let place = HeardPlace { scale: 1.0 / frames_per_tick(sample_rate, project.tempo) }
+    let .Some(id) = clip else { return place }
+    let .Some(played) = project.clip(id) else { fail .ClipNotFound(id) }
+    let .Audio { offset_frames, audio, .. } = played.source else { return place }
+    if audio.reverse { fail .ReversedClip(id) }
+    place.scale *= audio.time_ratio(project.tempo)
+    place.offset = offset_frames.to_f64()
+    place.end = played.length.raw.to_f64()
+    place.keys = audio.speed(project.tempo).log2() * KEYS_PER_OCTAVE.to_f64()
+    place
+}
+
+/// A pattern built from notes heard in audio.
+@derive(Show, Eq)
+pub struct HeardPattern {
+    /// Apply as one batch.
+    pub edits: Vec<Edit>
+    /// The new pattern.
+    pub pattern: PatternId
+    /// The channel that plays the notes.
+    pub channel: ChannelId
+    /// Notes written.
+    pub notes: u64
+}
+
+/// A new pattern named `name` with the notes heard in a file of
+/// `sample_rate`, on `channel` or a new synth channel. With `clip`, the
+/// notes line up with the clip when the pattern starts where it does. Only
+/// ids are allocated.
+pub fn heard_pattern(
+    mut project: Project,
+    name: str,
+    clip: Option<ClipId>,
+    sample_rate: u32,
+    heard: [HeardNote],
+    channel: Option<ChannelId>,
+) -> HeardPattern fails { EditError } {
+    let notes = place_heard_notes(mut project, clip, sample_rate, heard)?
+    let edits: Vec<Edit> = []
+    let target = match channel {
+        .Some(id) => {
+            if project.channels[channel_at(project, id)?].kind is .AudioClip { .. } { fail .NoPianoRoll(id) }
+            id
+        }
+        .None => {
+            let id = project.allocate_channel_id()
+            let synth = plugin.ProcessorConfig.new(plugin.SYNTH_ID)
+            edits.push(.AddChannel { channel: Channel.instrument(id, name, move synth), index: project.channels.len() })
+            id
+        }
+    }
+    let pattern = project.allocate_pattern_id()
+    let index = project.patterns.len()
+    edits.push(.AddPattern { pattern: Pattern { name: name.clone(), ..Pattern.numbered(pattern, index + 1) }, index })
+    let count = notes.len()
+    edits.push(.AddNotes { pattern, channel: target, notes })
+    HeardPattern { edits, pattern, channel: target, notes: count }
+}
