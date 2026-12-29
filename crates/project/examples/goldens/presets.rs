@@ -167,7 +167,6 @@ fn listings() -> Result<Vec<Listing>, Box<dyn Error>> {
     let prefix = factory_preset_key("");
     Registry::with_builtins()
         .list()
-        .into_iter()
         .map(|info| {
             let shown: Vec<_> = list_presets(&info.id)
                 .into_iter()
