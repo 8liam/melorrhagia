@@ -37,4 +37,7 @@ pub(crate) struct DebugOverlay {
     pub(super) launched: Instant,
     pub(super) shown: bool,
     pub(super) log: Option<Task<()>>,
+    /// Shown in place of the measured times.
+    #[cfg(test)]
+    pub(super) fixed: Option<Summary>,
 }

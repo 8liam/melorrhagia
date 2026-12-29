@@ -566,7 +566,7 @@ fn report_failure(
 }
 
 /// A modal progress bar with a Cancel button that sets `cancel`.
-fn open_progress_dialog(
+pub(super) fn open_progress_dialog(
     permille: &Arc<AtomicU32>,
     cancel: &Arc<AtomicBool>,
     window: &mut Window,

@@ -39,6 +39,23 @@ impl PluginLibrary {
         cx.set_global(PluginLibraryGlobal(library));
     }
 
+    /// The library with `catalog` in place of a scan. The plugins are listed
+    /// but cannot be loaded.
+    #[cfg(test)]
+    pub(crate) fn init_with(catalog: PluginCatalog, cx: &mut App) {
+        let library = cx.new(|_| Self {
+            catalog,
+            scanning: false,
+            pending: Default::default(),
+            changes: Vec::new(),
+            editors_open: false,
+            hook: None,
+            _scan: None,
+            _idle: None,
+        });
+        cx.set_global(PluginLibraryGlobal(library));
+    }
+
     /// The library entity. `init` must have run.
     pub(crate) fn global(cx: &App) -> Entity<Self> {
         cx.global::<PluginLibraryGlobal>().0.clone()
