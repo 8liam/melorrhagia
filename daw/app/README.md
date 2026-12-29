@@ -75,6 +75,16 @@ A release build on an Apple Silicon Mac that other programs were using, `night-d
 
 The two longest frames on the clock were 12.6 and 65 ms. The window counts as at rest when the tail of the reverb is over, about 6 s after Stop in this song.
 
+100 channels, all 33 mixer tracks and 24 of them with four sends, rack and mixer open, a window of 1600 x 1000 points, 1250 frames in which every level and the playhead move, on a Mac busy with other builds:
+
+| | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Rust, one tick with layout and paint, the quietest of five runs | 5.9 ms | 10.9 ms | 13.6 ms |
+| Blood, turn, layout and paint, median of three runs | 0.10 ms | 0.11 ms | 0.13 ms |
+| Blood with the graphics card, on the clock, the same three runs | 3.9 ms | 8.4 ms | 14.6 ms |
+
+The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so compare the first two rows. The third row depends on what else the Mac does: two quieter runs had 3.6 and 4.0 ms for the 95th percentile. No frame is drawn after Stop once the marks of the meters have fallen.
+
 [docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
 
 ## Limits

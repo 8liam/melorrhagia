@@ -43,6 +43,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `apply` of `crates/control`, with the cutting of slices that `chop` shares | `daw/control/apply` | Done. The tests compare whole projects where Rust compared snapshots, which are D4 |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
+| `crates/panels/src/{channel_rack,mixer}` | `daw/panels/{channel_rack,mixer}`, shared parts in `daw/panels/parts` | Done. Dropping samples on them waits for the browser |
 | `crates/editors/src/shared`, `playlist`, `piano_roll` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits). `pitch_editor`, `audio_editor` and `automation` are open |
 | `crates/hosting` | `daw/hosting` | Done. `daw/engine/hosted` plays its processors in the engine. `tests/export_render.rs` is `daw/project/hosted/real_plugin_tests.blood` |
 | `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. |
