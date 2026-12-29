@@ -1,0 +1,241 @@
+/// The processor instances of a project, from the UI thread's side.
+namespace project.processors
+
+/// Creates processor instances and works out the commands that bring the engine's instances in line
+/// with a project.
+///
+/// Instances are keyed by their owner (channel or effect slot id), so edits and reorders keep them,
+/// with their voices and tails, alive. A changed processor kind or blob replaces the instance; changed
+/// parameters are sent as live parameter commands. Undo, redo and project loads go the same way.
+///
+/// It holds plugins, so it has to be closed.
+pub linear struct ProcessorHost {
+    /// The folder of the installed packs.
+    packs: Option<str>
+    setup: plugin.ProcessSetup
+    live: Vec<Live>
+    /// Unused engine slots, oldest freed first so a slot is not reused while the engine's previous
+    /// song may still point at it.
+    free: Vec<u32>
+    /// Slots whose removal may not have reached the engine. `sync` sends it again until
+    /// `confirm_delivered`, and only then are they free.
+    removing: Vec<u32>
+    slots: project.compile.ProcessorSlots
+}
+
+/// One project processor as the engine has it.
+struct Live {
+    key: core.ProcessorKey
+    slot: u32
+    /// The configuration the engine's instance reflects.
+    config: plugin.ProcessorConfig
+    /// `.None` when the instance could not be created or has to be made again.
+    controller: Option<Control>
+    error: Option<plugin.PluginError> = .None
+    /// State saved from an instance that `reinstall_all` dropped, so the new instance continues where
+    /// it left off instead of at the last project save. Used only while the project still has the same
+    /// processor.
+    carried: Option<Carried> = .None
+    /// Whether the instance was created in a helper process.
+    sandboxed: bool
+    /// Whether `sync` has to make it again whatever the project says.
+    stale: bool = false
+}
+
+/// The UI thread's half of an instance. A built-in has nothing but its parameters.
+@derive(Copy, Eq)
+enum Control { Builtin, Guest(u64) }
+
+/// A dropped instance's own state, waiting for the instance that replaces it.
+struct Carried {
+    /// The project's data when the state was saved.
+    project: plugin.ProcessorConfig
+    blob: plugin.StateBlob
+}
+
+/// A host with no instances. `setup` is the engine's rate and block size, `packs` the folder of the
+/// installed packs.
+pub fn ProcessorHost.new(setup: plugin.ProcessSetup, packs: Option<str>) -> ProcessorHost {
+    ProcessorHost {
+        packs: packs.clone(),
+        setup,
+        live: [],
+        free: [slot.to_u32() for slot in 0..core.MAX_PROCESSORS],
+        removing: [],
+        slots: project.compile.ProcessorSlots.new(),
+    }
+}
+
+/// Frees every plugin's UI half. The engine frees the processors.
+pub fn ProcessorHost.close(move host: ProcessorHost) needs { Plugins } {
+    let ProcessorHost { live, .. } = move host
+    for each in live { if each.controller is .Some(.Guest(handle)) { Plugins.close(handle) } }
+}
+
+/// The engine slot of every instance, for `project.compile.compile_song`.
+pub fn ProcessorHost.slots(host: ProcessorHost) -> view project.compile.ProcessorSlots from { host } { host.slots }
+
+/// Where `key` is in `live`. A key of a chain's node is not: its host is.
+fn ProcessorHost.place(host: ProcessorHost, key: core.ProcessorKey) -> Option<u64> {
+    for i in 0..host.live.len() { if host.live[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Whether an instance of `key` runs.
+pub fn ProcessorHost.runs(host: ProcessorHost, key: core.ProcessorKey) -> bool {
+    match host.place(key) {
+        .Some(at) => host.live[at].controller.is_some(),
+        .None => false,
+    }
+}
+
+/// The handle of a hosted plugin for the editor calls of `Plugins`, `.None` for a built-in.
+pub fn ProcessorHost.guest(host: ProcessorHost, key: core.ProcessorKey) -> Option<u64> {
+    if host.live[host.place(key)?].controller? is .Guest(handle) { .Some(handle) } else { .None }
+}
+
+/// Lets every plugin do its own work and collects the parameter changes the plugins made themselves,
+/// keyed by owner.
+pub fn ProcessorHost.idle(mut host: ProcessorHost, mut out: Vec<(core.ProcessorKey, ParamChange)>)
+    needs { Plugins } {
+    let changes: Vec<ParamChange> = []
+    for each in host.live {
+        let .Some(.Guest(handle)) = each.controller else { continue }
+        Plugins.idle(handle)
+        Plugins.drain_param_changes(handle, mut changes)
+        for change in changes { out.push((each.key, change)) }
+        changes.clear()
+    }
+}
+
+/// Whether any plugin editor window is open.
+pub fn ProcessorHost.any_editor_open(host: ProcessorHost) -> bool needs { Plugins } {
+    for each in host.live {
+        if each.controller is .Some(.Guest(handle)) { if Plugins.editor_open(handle) { return true } }
+    }
+    false
+}
+
+/// Tries instances that could not be created again on the next `sync`, as after a scan found more
+/// plugins. Working instances are kept.
+pub fn ProcessorHost.retry_failed(mut host: ProcessorHost) {
+    for each in mut host.live {
+        if each.error.is_some() {
+            each.error = .None
+            each.stale = true
+        }
+    }
+}
+
+/// Recreates one instance on the next `sync`, from the state it had. For a crashed sandboxed plugin
+/// that is the last state its helper sent. Returns whether there is such an instance.
+pub fn ProcessorHost.reload(mut host: ProcessorHost, key: core.ProcessorKey) -> bool needs { Plugins } {
+    let .Some(at) = host.place(key) else { return false }
+    host.live[at].reinstall()
+    true
+}
+
+/// Why the helper process of a sandboxed plugin is gone, or why the plugin did not start in one.
+/// `reload` tries again.
+pub fn ProcessorHost.crashed(host: ProcessorHost, key: core.ProcessorKey) -> Option<str> needs { Plugins } {
+    let each = host.live[host.place(key)?]
+    match each.controller {
+        .Some(.Guest(handle)) => match Plugins.sandbox(handle) {
+            .Crashed { reason } => .Some(reason.clone()),
+            .Off | .Running => .None,
+        },
+        .Some(.Builtin) => .None,
+        .None => {
+            let .Some(error) = each.error else { return .None }
+            if each.sandboxed { .Some("$error") } else { .None }
+        }
+    }
+}
+
+/// Every crashed instance with the reason.
+pub fn ProcessorHost.crashes(host: ProcessorHost) -> Vec<(core.ProcessorKey, str)> needs { Plugins } {
+    let found: Vec<(core.ProcessorKey, str)> = []
+    for each in host.live { if host.crashed(each.key) is .Some(reason) { found.push((each.key, reason)) } }
+    found
+}
+
+/// Why an instance could not be created, such as a missing plugin.
+pub fn ProcessorHost.error(host: ProcessorHost, key: core.ProcessorKey) -> Option<plugin.PluginError> {
+    host.live[host.place(key)?].error.clone()
+}
+
+/// Changes the rate or block size. Every instance is recreated on the next `sync`, starting from the
+/// state the old one had.
+pub fn ProcessorHost.set_setup(mut host: ProcessorHost, setup: plugin.ProcessSetup) needs { Plugins } {
+    if host.setup == setup { return }
+    host.setup = setup
+    host.reinstall_all()
+}
+
+/// Recreates every instance on the next `sync`, keeping the slots. Call after the engine restarts or
+/// after an install command was dropped. Removals not yet confirmed are sent again too. Hosted plugins
+/// keep the state they had, even when it was not saved into the project yet.
+pub fn ProcessorHost.reinstall_all(mut host: ProcessorHost) needs { Plugins } {
+    for i in 0..host.live.len() { host.live[i].reinstall() }
+}
+
+/// Tells the host every command from the last `sync` reached the engine. Slots of removed processors
+/// become free for reuse.
+pub fn ProcessorHost.confirm_delivered(mut host: ProcessorHost) {
+    for slot in host.removing { host.free.push(slot) }
+    host.removing.clear()
+}
+
+/// The configuration of `key` with the state its instance has right now, for a preset: the project's
+/// copy of a hosted plugin's can lag behind.
+pub fn ProcessorHost.live_config(host: ProcessorHost, project: core.Project, key: core.ProcessorKey)
+    -> Option<plugin.ProcessorConfig> needs { Plugins } {
+    let config = project.processor(key)?
+    if host.guest(key) is .Some(handle) {
+        if Plugins.save_blob(handle) is .Some(blob) { config.state.blob = blob }
+    }
+    .Some(config)
+}
+
+/// Copies each instance's own data into the project, for saving. Built-ins have none. No undo step is
+/// recorded, and the instances are kept. An instance that fails to save keeps the blob captured last.
+pub fn ProcessorHost.capture_blobs(mut host: ProcessorHost, mut project: core.Project)
+    needs { Plugins, std.Log } {
+    for i in 0..host.live.len() {
+        let key = host.live[i].key
+        let .Some(.Guest(handle)) = host.live[i].controller else { continue }
+        let .Some(blob) = Plugins.save_blob(handle) else {
+            std.Log.warn("keeping the last saved state of a processor: $key")
+            continue
+        }
+        if blob == host.live[i].config.state.blob { continue }
+        let .Some(config) = project.processor(key) else { continue }
+        config.state.blob = blob.clone()
+        if project.set_processor(key, config) { host.live[i].config.state.blob = blob }
+    }
+}
+
+/// Drops the instance and keeps its state, so the next `sync` recreates it where it left off.
+fn Live.reinstall(mut live: Live) needs { Plugins } {
+    if live.controller is .Some(control) {
+        let blob = live.config.state.blob.clone()
+        if control is .Guest(handle) {
+            if Plugins.save_blob(handle) is .Some(saved) { blob = saved }
+            Plugins.close(handle)
+        }
+        live.carried = .Some(Carried { project: live.config.clone(), blob })
+    }
+    live.controller = .None
+    live.error = .None
+    live.stale = true
+}
+
+/// `config` with the state of the dropped instance, where the project still has the processor and data
+/// it had then.
+fn Carried.resume(carried: Carried, config: plugin.ProcessorConfig) -> plugin.ProcessorConfig {
+    let resumed = config.clone()
+    if carried.project.processor == config.processor && carried.project.state.blob == config.state.blob {
+        resumed.state.blob = carried.blob.clone()
+    }
+    resumed
+}

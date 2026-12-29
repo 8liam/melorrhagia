@@ -1,0 +1,182 @@
+/// Diffing the project's processors against the engine's.
+namespace project.processors
+
+/// Commands that bring the engine in line with `project`, to send in order before the song compiled
+/// with `slots`. Instances are created here. Removals come first, including any not confirmed since an
+/// earlier `sync`; call `confirm_delivered` once all of them were sent.
+pub fn ProcessorHost.sync(mut host: ProcessorHost, project: core.Project) -> Vec<HostCommand>
+    needs { Plugins, std.Log, std.sys.Fs } {
+    let keys = project.processors()
+    let wanted: Set<core.ProcessorKey> = Set.new()
+    for key in keys { wanted.insert(key) }
+    host.drop_unwanted(wanted)
+    let commands: Vec<HostCommand> = [.Remove { slot } for slot in host.removing]
+    for key in keys {
+        if project.processor(key) is .Some(config) { host.sync_one(key, config, mut commands) }
+    }
+    commands
+}
+
+/// Lets go of the instances whose owner is gone. Their slots wait in `removing`.
+priv fn ProcessorHost.drop_unwanted(mut host: ProcessorHost, wanted: Set<core.ProcessorKey>) needs { Plugins } {
+    for each in host.live {
+        if wanted.contains(each.key) { continue }
+        if each.controller is .Some(.Guest(handle)) { Plugins.close(handle) }
+        host.slots.forget(each.key)
+        host.removing.push(each.slot)
+    }
+    host.live.retain { each => wanted.contains(each.key) }
+}
+
+priv fn ProcessorHost.sync_one(
+    mut host: ProcessorHost,
+    key: core.ProcessorKey,
+    config: plugin.ProcessorConfig,
+    mut commands: Vec<HostCommand>,
+) needs { Plugins, std.Log, std.sys.Fs } {
+    let sandboxed = Plugins.sandboxes(config)
+    let .Some(at) = host.place(key) else {
+        let .Some(slot) = host.take_slot() else {
+            std.Log.warn("no engine slot left for a processor: $key")
+            return
+        }
+        host.slots.put(key, slot)
+        host.live.push(Live { key, slot, config: config.clone(), controller: .None, sandboxed })
+        host.create(host.live.len() - 1, config, mut commands)
+        return
+    }
+    if host.live[at].plays(config) {
+        if host.live[at].sandboxed == sandboxed {
+            host.send_params(at, config.state, mut commands)
+            return
+        }
+        // Only the process changes, so the state carries over.
+        host.live[at].reinstall()
+    } else if host.live[at].takes_blob(config, sandboxed) {
+        host.live[at].config.state.blob = config.state.blob.clone()
+        host.send_params(at, config.state, mut commands)
+        return
+    }
+    host.live[at].sandboxed = sandboxed
+    host.create(at, config, mut commands)
+}
+
+priv fn ProcessorHost.take_slot(mut host: ProcessorHost) -> Option<u32> {
+    if host.free.is_empty() { return .None }
+    .Some(host.free.remove(0) ?? return .None)
+}
+
+/// Whether the instance is of `config`'s kind and has its data.
+priv fn Live.plays(live: Live, config: plugin.ProcessorConfig) -> bool {
+    !live.stale && live.config.processor == config.processor && live.config.state.blob == config.state.blob
+}
+
+/// Whether the running instance took the data of `config` without being made again.
+priv fn Live.takes_blob(live: Live, config: plugin.ProcessorConfig, sandboxed: bool) -> bool needs { Plugins } {
+    if live.stale || live.config.processor != config.processor || live.sandboxed != sandboxed { return false }
+    let .Some(.Guest(handle)) = live.controller else { return false }
+    Plugins.load_blob(handle, config.state.blob)
+}
+
+/// Makes the instance in place `at` and the command that installs it, or that silences its slot when it
+/// cannot be made.
+priv fn ProcessorHost.create(
+    mut host: ProcessorHost,
+    at: u64,
+    config: plugin.ProcessorConfig,
+    mut commands: Vec<HostCommand>,
+) needs { Plugins, std.Log, std.sys.Fs } {
+    let resumed = match host.live[at].carried {
+        .Some(carried) => carried.resume(config),
+        .None => config.clone(),
+    }
+    if host.live[at].controller is .Some(.Guest(handle)) { Plugins.close(handle) }
+    host.live[at].carried = .None
+    host.live[at].stale = false
+    host.live[at].config = config.clone()
+    let key = host.live[at].key
+    let slot = host.live[at].slot
+    let created = try instance(resumed, host.packs, host.setup)
+    match move created {
+        .Ok(made) => {
+            let Made { processor, control, params } = move made
+            host.slots.describe(key, .Some(params))
+            host.live[at].controller = .Some(control)
+            host.live[at].error = .None
+            commands.push(.Install { slot, processor })
+        }
+        .Err(error) => {
+            std.Log.warn("processor left silent: $error")
+            host.slots.describe(key, .None)
+            host.live[at].controller = .None
+            host.live[at].error = .Some(error)
+            commands.push(.Remove { slot })
+        }
+    }
+}
+
+/// Both halves of a new instance.
+struct Made {
+    processor: engine.EngineProcessor
+    control: Control
+    params: Vec<plugin.ParamDescriptor>
+}
+
+/// A built-in, or a plugin when no built-in has that id.
+priv fn instance(config: plugin.ProcessorConfig, packs: Option<str>, setup: plugin.ProcessSetup) -> Made
+    needs { Plugins, std.sys.Fs } fails { plugin.PluginError } {
+    let made = create_builtin(config, packs, setup) catch {
+        plugin.PluginError.UnknownProcessor(_) => return guest_instance(config, setup)?
+        error => fail error
+    }
+    let plugin.builtins.Instance { processor, params, .. } = move made
+    Made { processor: .Builtin(processor), control: .Builtin, params }
+}
+
+priv fn guest_instance(config: plugin.ProcessorConfig, setup: plugin.ProcessSetup) -> Made
+    needs { Plugins } fails { plugin.PluginError } {
+    let created = Plugins.create(config, setup)
+    match move created {
+        .Ok(made) => Made {
+            processor: .Guest(made.processor),
+            control: .Guest(made.controller),
+            params: made.params.clone(),
+        },
+        .Err(error) => fail error,
+    }
+}
+
+/// Sends every parameter whose value differs from what the engine has.
+priv fn ProcessorHost.send_params(
+    mut host: ProcessorHost,
+    at: u64,
+    state: plugin.ProcessorState,
+    mut commands: Vec<HostCommand>,
+) needs { Plugins } {
+    if host.live[at].config.state.params == state.params { return }
+    let key = host.live[at].key
+    let ids: Vec<plugin.ParamId> = [param.id for param in host.live[at].config.state.params]
+    for param in state.params { ids.push(param.id) }
+    ids.sort()
+    ids.dedup()
+    for id in ids {
+        let initial: Option<f64> = match host.slots.param(key, id) {
+            .Some(descriptor) => .Some(descriptor.default),
+            .None => .None,
+        }
+        let wanted = param_or(state, id, initial)
+        if wanted == param_or(host.live[at].config.state, id, initial) { continue }
+        let .Some(value) = wanted else { continue }
+        if host.live[at].controller is .Some(.Guest(handle)) { Plugins.host_param_changed(handle, id, value) }
+        commands.push(.SetParam { slot: host.live[at].slot, param: id, value })
+    }
+    host.live[at].config.state.params = state.params.clone()
+}
+
+/// The saved value of a parameter, or `initial` when none is saved.
+priv fn param_or(state: plugin.ProcessorState, id: plugin.ParamId, initial: Option<f64>) -> Option<f64> {
+    match state.param(id) {
+        .Some(value) => .Some(value),
+        .None => initial,
+    }
+}

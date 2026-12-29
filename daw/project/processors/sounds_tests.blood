@@ -1,0 +1,145 @@
+/// Tests of the buffers in the engine and of offline loading.
+namespace project.processors
+
+priv fn tone(frames: u64) -> core.SampleBuffer {
+    let data = [(i.to_f32() * 0.05).sin() * 0.5 for i in 0..frames]
+    core.SampleBuffer { sample_rate: 48_000, channels: 1, frames, data }
+}
+
+/// A project whose second channel plays sample 9 in a clip fitted from 100 to 120 BPM.
+priv fn fitted() -> core.Project {
+    let model = core.Project.new_default()
+    model.tempo = core.Bpm { raw: 120.0 }
+    model.channels[1].kind = .AudioClip { sample: core.SampleId { raw: 9 } }
+    let audio = core.AudioClipParams.default()
+    audio.stretch = core.ClipStretch.from_source_tempo(core.Bpm { raw: 100.0 })
+    model.playlist.clips = [core.Clip {
+        id: core.ClipId { raw: 1 },
+        track: model.playlist.tracks[0].id,
+        start: core.Tick.ZERO,
+        length: core.Tick { raw: 100 },
+        source: .Audio { channel: model.channels[1].id, offset_frames: 0, audio },
+        muted: false,
+    }]
+    model
+}
+
+test "pending stretches warm the cache for the next compile" {
+    provide { std.tasks.PoolTasks, std.Log.Null, engine.NoGuests } {
+        let model = fitted()
+        let pool = core.SamplePool.new()
+        pool.insert(core.SampleId { raw: 9 }, tone(48_000))
+        let cache = project.compile.StretchCache.new()
+        // The fitted clip needs one buffer.
+        assert run_stretches(model, pool, mut cache) == 1
+        assert run_stretches(model, pool, mut cache) == 0
+        let (renderer, handle) = engine.Renderer.new(48_000, 512)
+        let bank = SoundBank.new()
+        let first = bank.load(model, pool, mut cache, mut handle)
+        assert bank.is_complete() && bank.len() == 2
+        let again = bank.load(model, pool, mut cache, mut handle)
+        assert first == again
+        let song = project.compile.compile_song(model, again, project.compile.ProcessorSlots.new())
+        assert song.clip_buffers.len() == 1
+        assert song.channels[1].sample.is_some()
+        renderer.close()
+        handle.close()
+        cache.release()
+        pool.release()
+    }
+}
+
+test "a sample decoded again keeps its slot and another take gets a new one" {
+    provide { engine.NoGuests } {
+        let model = core.Project.new_default()
+        let id = core.SampleId { raw: 9 }
+        model.channels[1].kind = .AudioClip { sample: id }
+        let pool = core.SamplePool.new()
+        let cache = project.compile.StretchCache.new()
+        let (renderer, handle) = engine.Renderer.new(48_000, 512)
+        let bank = SoundBank.new()
+        pool.insert(id, tone(480))
+        let first = bank.load(model, pool, mut cache, mut handle).sample(id)
+        assert first.is_some()
+        pool.insert(id, tone(480))
+        assert bank.load(model, pool, mut cache, mut handle).sample(id) == first
+        pool.insert(id, tone(481))
+        let second = bank.load(model, pool, mut cache, mut handle).sample(id)
+        assert second.is_some() && second != first
+        // The old buffer comes back once the engine has let go of it, and its slot is used again.
+        bank.drop_unused(mut handle)
+        let block = Vec.filled(64, 0.0f32)
+        renderer.render(mut block)
+        let _ = handle.collect_garbage()
+        pool.insert(id, tone(482))
+        assert bank.load(model, pool, mut cache, mut handle).sample(id) == first
+        renderer.close()
+        handle.close()
+        cache.release()
+        pool.release()
+    }
+}
+
+test "an offline project plays" {
+    let fakes = new_fakes()
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = fitted()
+        let _ = add_effect(mut model, 1, plugin.DELAY_ID)
+        let _ = add_effect(mut model, 2, STATEFUL_ID)
+        let pool = core.SamplePool.new()
+        pool.insert(core.SampleId { raw: 9 }, tone(48_000))
+        let (renderer, handle) = engine.Renderer.new(48_000, 512)
+        let host = load_offline(model, pool, .None, test_setup(), mut renderer, mut handle)
+        assert handle.send(.SetPlayMode(.Song))
+        assert handle.send(.Play)
+        let block = Vec.filled(1024, 0.0f32)
+        let peak: f32 = 0.0
+        for _ in 0..10 {
+            renderer.render(mut block)
+            for sample in block { peak = peak.max(sample.abs()) }
+        }
+        assert peak > 0.1
+        renderer.close()
+        handle.close()
+        host.close()
+        pool.release()
+    }
+    assert fakes.with({ lock => lock.with({ mut seen => seen.offline }) }) == 1
+    std.sync.Shared.release_mutex(move fakes)
+}
+
+/// More buffers than the command queue holds: every clip has a stretch of its own.
+test "an offline project may be larger than the queue" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = fitted()
+        let count = engine.COMMAND_QUEUE_CAPACITY + 50
+        let first = model.playlist.clips[0]
+        let clips: Vec<core.Clip> = []
+        for i in 0..count {
+            let audio = core.AudioClipParams.default()
+            audio.stretch = .Ratio { ppm: 1_100_000 + i.to_u32() }
+            clips.push(core.Clip {
+                id: core.ClipId { raw: i + 1 },
+                start: core.Tick { raw: i * 100 },
+                source: .Audio { channel: model.channels[1].id, offset_frames: 0, audio },
+                ..first
+            })
+        }
+        model.playlist.clips = clips
+        let pool = core.SamplePool.new()
+        pool.insert(core.SampleId { raw: 9 }, tone(1_024))
+        let (renderer, handle) = engine.Renderer.new(48_000, 512)
+        let host = load_offline(model, pool, .None, test_setup(), mut renderer, mut handle)
+        assert handle.send(.SetPlayMode(.Song))
+        // The last buffer is there: its clip can be heard.
+        assert handle.send(.SetPosition(core.Tick { raw: (count - 1) * 100 }))
+        assert handle.send(.Play)
+        let block = Vec.filled(1024, 0.0f32)
+        renderer.render(mut block)
+        assert block.view_of().any({ sample => sample.abs() > 0.05 })
+        renderer.close()
+        handle.close()
+        host.close()
+        pool.release()
+    }
+}

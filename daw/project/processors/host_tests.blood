@@ -1,0 +1,292 @@
+/// Tests of the processor host.
+///
+/// These wait for the processor they play: "a deferring host keeps the old sound until the file is
+/// analyzed" for Filament, whose file analysis is what a host defers. "a changed curve reaches the
+/// running instance" for Slackline. "chain edits reach the running instance", "a chain nobody runs is
+/// installed again", "saving captures the state of nodes", "a reloaded node leaves the chain running"
+/// and "a missing plugin in a chain has an error of its own" for Weave, whose controller holds the
+/// nodes.
+namespace project.processors
+
+test "new processors are installed once" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let synth = add_instrument(mut model, plugin.SYNTH_ID)
+        let delay = add_effect(mut model, 1, plugin.DELAY_ID)
+        let host = test_host()
+        assert summary(host.sync(model)) == ["install 0", "install 1"]
+        assert host.slots().get(synth) == .Some(0)
+        assert host.slots().get(delay) == .Some(1)
+        assert host.runs(synth)
+        assert summary(host.sync(model)).is_empty()
+        host.close()
+    }
+}
+
+test "param changes and undo become live param commands" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let synth = add_instrument(mut model, plugin.SYNTH_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        let initial = 0.0
+        if host.slots().param(synth, plugin.ParamId { raw: 5 }) is .Some(cutoff) { initial = cutoff.default }
+        assert initial > 0.0
+        change_param(mut model, synth, 5, .Some(800.0))
+        assert summary(host.sync(model)) == ["param 0 5 ${800.0f64}"]
+        // Undo back to "not set" sends the default.
+        change_param(mut model, synth, 5, .None)
+        assert summary(host.sync(model)) == ["param 0 5 $initial"]
+        host.close()
+    }
+}
+
+test "reorders keep instances and removals free slots" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let synth = add_instrument(mut model, plugin.SYNTH_ID)
+        let delay = add_effect(mut model, 1, plugin.DELAY_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        model.channels.reverse()
+        assert summary(host.sync(model)).is_empty()
+        model.mixer.tracks[1].effects.clear()
+        assert summary(host.sync(model)) == ["remove 1"]
+        assert host.slots().get(delay).is_none()
+        assert host.slots().get(synth) == .Some(0)
+        host.close()
+    }
+}
+
+test "an undelivered removal is sent again and its slot stays taken" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let _ = add_instrument(mut model, plugin.SYNTH_ID)
+        let delay = add_effect(mut model, 1, plugin.DELAY_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        host.confirm_delivered()
+        model.mixer.tracks[1].effects.clear()
+        assert summary(host.sync(model)) == ["remove 1"]
+        // The queue was full: the bridge reinstalls without confirming.
+        host.reinstall_all()
+        assert summary(host.sync(model)) == ["remove 1", "install 0"]
+        // A new processor must not take the slot the engine may still fill.
+        let added = add_effect(mut model, 2, plugin.DELAY_ID)
+        let commands = summary(host.sync(model))
+        assert commands[0] == "remove 1"
+        assert host.slots().get(added) != .Some(1)
+        assert host.slots().get(delay).is_none()
+        host.confirm_delivered()
+        assert summary(host.sync(model)).is_empty()
+        host.close()
+    }
+}
+
+test "a new kind or blob replaces the instance" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let synth = add_instrument(mut model, plugin.SYNTH_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        assert model.set_processor(synth, plugin.ProcessorConfig.new(plugin.DELAY_ID))
+        assert summary(host.sync(model)) == ["install 0"]
+        change_state(mut model, synth, [7])
+        assert summary(host.sync(model)) == ["install 0"]
+        host.close()
+    }
+}
+
+test "unknown processors stay silent and keep their slot" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let gone = add_instrument(mut model, "clap:gone")
+        let _ = add_effect(mut model, 1, plugin.DELAY_ID)
+        let host = test_host()
+        assert summary(host.sync(model)) == ["remove 0", "install 1"]
+        assert host.error(gone).is_some()
+        assert !host.runs(gone)
+        assert host.slots().get(gone) == .Some(0)
+        assert summary(host.sync(model)).is_empty()
+        // It ran in this process, so nothing crashed.
+        assert host.crashes().is_empty()
+        host.close()
+    }
+}
+
+test "reinstall recreates everything in place" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let _ = add_instrument(mut model, plugin.SYNTH_ID)
+        let _ = add_effect(mut model, 1, plugin.DELAY_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        host.set_setup(plugin.ProcessSetup { sample_rate: 44_100, ..test_setup() })
+        assert summary(host.sync(model)) == ["install 0", "install 1"]
+        host.set_setup(plugin.ProcessSetup { sample_rate: 44_100, ..test_setup() })
+        assert summary(host.sync(model)).is_empty()
+        host.close()
+    }
+}
+
+test "a failed state save keeps the last saved blob" {
+    let fakes = new_fakes()
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let key = add_effect(mut model, 1, FLAKY_ID)
+        let host = test_host()
+        assert summary(host.sync(model)) == ["install 0"]
+        for _ in 0..2 {
+            host.capture_blobs(mut model)
+            assert model.processor(key) is .Some(config) && config.state.blob.bytes == blob_of(SAVED)
+        }
+        assert summary(host.sync(model)).is_empty()
+        host.close()
+    }
+    std.sync.Shared.release_mutex(move fakes)
+}
+
+test "a setup change keeps unsaved plugin state" {
+    let fakes = new_fakes()
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let key = add_effect(mut model, 1, STATEFUL_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        host.set_setup(plugin.ProcessSetup { sample_rate: 44_100, ..test_setup() })
+        assert summary(host.sync(model)) == ["install 0"]
+        // A later project change of kind or blob wins over the carried state.
+        host.reinstall_all()
+        change_state(mut model, key, [1])
+        let _ = summary(host.sync(model))
+        host.close()
+    }
+    let started = fakes.with { lock => lock.with { mut seen => [blob.bytes.clone() for blob in seen.started] } }
+    let first: Vec<u8> = []
+    assert started == [first, blob_of(EDITED), [1]]
+    // Every instance was closed.
+    assert fakes.with({ lock => lock.with({ mut seen => seen.closed.len() }) }) == 3
+    std.sync.Shared.release_mutex(move fakes)
+}
+
+test "a plugin hears of parameters and tells of its own" {
+    let fakes = new_fakes()
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let key = add_effect(mut model, 1, STATEFUL_ID)
+        let _ = add_effect(mut model, 1, plugin.DELAY_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        change_param(mut model, key, 3, .Some(0.25))
+        assert summary(host.sync(model)) == ["param 0 3 ${0.25f64}"]
+        let changes: Vec<(core.ProcessorKey, ParamChange)> = []
+        host.idle(mut changes)
+        assert changes == [(key, ParamChange { id: plugin.ParamId { raw: 3 }, value: 2.0, kind: .Perform })]
+        assert host.any_editor_open()
+        assert host.live_config(model, key) is .Some(config) && config.state.blob.bytes == blob_of(EDITED)
+        host.close()
+    }
+    assert fakes.with({ lock => lock.with({ mut seen => seen.moved.clone() }) }) == [(3, 0.25)]
+    std.sync.Shared.release_mutex(move fakes)
+}
+
+test "a crashed plugin is named and reloaded from its last state" {
+    let fakes = new_fakes()
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let key = add_effect(mut model, 1, STATEFUL_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        assert host.crashes().is_empty()
+        fakes.with { lock => lock.with { mut seen => seen.crashed = true } }
+        assert host.crashes() == [(key, "gone")]
+        assert host.reload(key)
+        assert summary(host.sync(model)) == ["install 0"]
+        assert !host.reload(.Effect(core.EffectSlotId { raw: 999 }))
+        host.close()
+    }
+    let started = fakes.with { lock => lock.with { mut seen => [blob.bytes.clone() for blob in seen.started] } }
+    assert started.len() == 2 && started[1] == blob_of(EDITED)
+    std.sync.Shared.release_mutex(move fakes)
+}
+
+test "plugins found by a later scan are tried again" {
+    let fakes = new_fakes()
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let key = add_effect(mut model, 1, STATEFUL_ID)
+        let _ = add_effect(mut model, 1, plugin.DELAY_ID)
+        let host = test_host()
+        assert summary(host.sync(model)) == ["remove 0", "install 1"]
+        provide { FakePlugins(fakes) } {
+            assert summary(host.sync(model)).is_empty()
+            host.retry_failed()
+            assert summary(host.sync(model)) == ["install 0"]
+            assert host.error(key).is_none()
+        }
+        host.close()
+    }
+    std.sync.Shared.release_mutex(move fakes)
+}
+
+test "moving a plugin to another process keeps its state" {
+    let fakes = new_fakes()
+    provide { std.Log.Null, std.sys.MemFs, FakePlugins(fakes), engine.NoGuests } {
+        let model = core.Project.new_default()
+        let key = add_effect(mut model, 1, STATEFUL_ID)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        assert (try core.apply(mut model, .SetProcessorSandbox { target: key, sandbox: .Some(true) })) is .Ok(_)
+        assert summary(host.sync(model)) == ["install 0"]
+        assert summary(host.sync(model)).is_empty()
+        host.close()
+    }
+    let started = fakes.with { lock => lock.with { mut seen => [blob.bytes.clone() for blob in seen.started] } }
+    assert started.len() == 2 && started[1] == blob_of(EDITED)
+    std.sync.Shared.release_mutex(move fakes)
+}
+
+/// 16-bit mono WAV bytes.
+priv fn wav(samples: [i16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let size = samples.len().to_u32() * 2
+    push_text(mut out, "RIFF")
+    push_u32(mut out, 36 + size)
+    push_text(mut out, "WAVEfmt ")
+    push_u32(mut out, 16)
+    push_u32(mut out, 1 | (1u32 << 16))
+    push_u32(mut out, 48_000)
+    push_u32(mut out, 96_000)
+    push_u32(mut out, 2 | (16u32 << 16))
+    push_text(mut out, "data")
+    push_u32(mut out, size)
+    for sample in samples {
+        out.push((sample & 255).to_u8())
+        out.push(((sample >> 8) & 255).to_u8())
+    }
+    out
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) { for byte in std.bytes.of_str(text) { out.push(byte) } }
+
+priv fn push_u32(mut out: Vec<u8>, value: u32) { for i in 0u32..4 { out.push(((value >> (i * 8)) & 255).to_u8()) } }
+
+test "a convolver plays the file its state names" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        std.sys.Fs.make_dir_all("/packs/room")?
+        std.sys.Fs.write("/packs/room/hall.wav", wav([16_000, -8_000, 4_000]))?
+        let model = core.Project.new_default()
+        let key = add_effect(mut model, 1, plugin.CONVOLVER_ID)
+        let settings = plugin.convolver.ImpulseSettings { file: .Some("pack:/room/hall.wav") }
+        change_state(mut model, key, settings.blob().bytes.clone())
+        let host = ProcessorHost.new(test_setup(), .Some("/packs"))
+        assert summary(host.sync(model)) == ["install 0"]
+        assert host.error(key).is_none()
+        host.close()
+        // Without the pack the slot is silent, and the reason names the file.
+        let bare = test_host()
+        assert summary(bare.sync(model)) == ["remove 0"]
+        assert bare.error(key) is .Some(error) && "$error".contains("the sample pack file is missing")
+        bare.close()
+    }
+}

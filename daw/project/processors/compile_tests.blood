@@ -1,0 +1,124 @@
+/// Tests of compiled songs that need real processors.
+namespace project.processors
+
+priv fn compiled(host: ProcessorHost, model: core.Project) -> core.RenderSong needs { std.Log } {
+    project.compile.compile_song(model, project.compile.Sounds.new(), host.slots())
+}
+
+priv fn mixer_track(raw: u16) -> core.MixerTrackIndex { core.MixerTrackIndex { raw } }
+
+/// Adds an envelope for `target` with a clip on the first playlist track.
+priv fn automate(
+    mut model: core.Project,
+    target: core.AutomationTarget,
+    start: u64,
+    move points: Vec<core.AutomationPoint>,
+) {
+    let id = model.allocate_automation_id()
+    let length = points[points.len() - 1].time
+    let made = core.Automation.flat(id, "Lane", target, 0.5, length)
+    made.points = points
+    model.automation.push(made)
+    model.playlist.clips.push(core.Clip {
+        id: model.allocate_clip_id(),
+        track: model.playlist.tracks[0].id,
+        start: core.Tick { raw: start },
+        length,
+        source: .Automation { automation: id, offset: core.Tick.ZERO },
+        muted: false,
+    })
+}
+
+priv fn point(time: u64, value: f32) -> core.AutomationPoint {
+    core.AutomationPoint { time: core.Tick { raw: time }, value, shape: .Single, tension: 0.0 }
+}
+
+priv fn is_near(lane: core.RenderAutomation, tick: f64, expected: f64, slack: f64) -> bool {
+    ((lane.value_at(tick) ?? 0.0) - expected).abs() < slack
+}
+
+test "instruments and effects get their slots" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let synth = add_instrument(mut model, plugin.SYNTH_ID)
+        let keys = [add_effect(mut model, 2, plugin.DELAY_ID) for _ in 0..3]
+        model.mixer.tracks[2].effects[1].enabled = false
+        model.mixer.tracks[2].effects[2].mix = 0.25
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        let song = compiled(host, model)
+        let channel = song.channels[song.channels.len() - 1]
+        assert channel.instrument.is_some() && channel.instrument == host.slots().get(synth)
+        assert channel.sample.is_none()
+        assert song.channels[0].instrument.is_none()
+        let chain = song.mixer[2].effects
+        assert chain[0] is .Some(first) && host.slots().get(keys[0]) == .Some(first.slot) && first.enabled
+        // A disabled slot keeps its place, so switching it fades.
+        assert chain[1] is .Some(second) && host.slots().get(keys[1]) == .Some(second.slot) && !second.enabled
+        assert chain[2] is .Some(third) && host.slots().get(keys[2]) == .Some(third.slot) && third.mix == 0.25
+        for i in 3..core.MAX_EFFECT_SLOTS { assert chain[i].is_none() }
+
+        // The FX master switch empties the chain but leaves each slot enabled.
+        model.mixer.tracks[2].effects_bypassed = true
+        let bypassed = compiled(host, model)
+        for i in 0..core.MAX_EFFECT_SLOTS { assert bypassed.mixer[2].effects[i].is_none() }
+        assert model.mixer.tracks[2].effects[0].enabled
+        host.close()
+    }
+}
+
+test "synth cutoff automation becomes a lane on its slot" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let synth = add_instrument(mut model, plugin.SYNTH_ID)
+        let cutoff = plugin.ParamId { raw: 5 }
+        let last = core.AutomationPoint { shape: .Hold, ..point(192, 0.0) }
+        let points: Vec<core.AutomationPoint> = [point(0, 0.0), point(96, 1.0), last]
+        automate(mut model, .Processor { owner: synth, param: cutoff }, 96, points)
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        let song = compiled(host, model)
+        assert song.song_length.raw == 288
+        assert song.automation.len() == 1
+        let lane = song.automation[0]
+        assert host.slots().get(synth) is .Some(slot) && lane.target == .Processor { slot, param: cutoff }
+        // The synth's cutoff knob is logarithmic from 20 Hz to 20 kHz.
+        assert lane.value_at(95.0).is_none()
+        assert is_near(lane, 96.0, 20.0, 0.000001)
+        assert is_near(lane, 144.0, 632.455, 0.01)
+        assert is_near(lane, 192.0, 20_000.0, 0.000001)
+        // Back down to the bottom at the clip's end, which then holds.
+        assert is_near(lane, 240.0, 632.455, 0.01)
+        assert is_near(lane, 288.0, 20.0, 0.000001)
+        assert is_near(lane, 10_000.0, 20.0, 0.000001)
+        host.close()
+    }
+}
+
+test "send and slot targets resolve to engine positions" {
+    provide { std.Log.Null, std.sys.MemFs, NoPlugins, engine.NoGuests } {
+        let model = core.Project.new_default()
+        let _ = add_effect(mut model, 3, plugin.DELAY_ID)
+        let _ = add_effect(mut model, 3, plugin.DELAY_ID)
+        model.mixer.tracks[3].effects[0].enabled = false
+        model.mixer.tracks[1].sends = [core.MixerSend.audio(mixer_track(2), 1.0)]
+        let first = model.mixer.tracks[3].effects[0].id
+        let second = model.mixer.tracks[3].effects[1].id
+        let host = test_host()
+        let _ = summary(host.sync(model))
+        let targets: Vec<core.AutomationTarget> = [
+            .SendLevel { track: mixer_track(1), to: mixer_track(2) },
+            .EffectSlot { slot: second, param: .Mix },
+            .EffectSlot { slot: first, param: .Enabled },
+            // No such send: skipped.
+            .SendLevel { track: mixer_track(1), to: mixer_track(4) },
+        ]
+        for target in targets { automate(mut model, target, 0, [point(0, 0.5), point(96, 0.5)]) }
+        let lanes = [(lane.target, lane.value_at(10.0)) for lane in compiled(host, model).automation]
+        assert lanes.len() == 3
+        assert lanes[0] == (.MixerSend { track: 1, to: 2 }, .Some(core.MIXER_SEND_LEVEL_MAX.to_f64() / 2.0))
+        assert lanes[1] == (.EffectMix { track: 3, index: 1 }, .Some(0.5))
+        assert lanes[2] == (.EffectEnabled { track: 3, index: 0 }, .Some(0.5))
+        host.close()
+    }
+}
