@@ -1,0 +1,170 @@
+/// The state of the window: the studio, the panels, and what the app itself asks and waits for. The loop
+/// in `loop.blood` serves it.
+namespace app
+
+/// What to do once unsaved changes are dealt with.
+@derive(Copy, Eq, Show)
+enum Next { Quit, Open }
+
+/// What the loop has to do for the app, because it needs the rig or the system.
+@derive(Copy, Eq, Show)
+enum Wish {
+    /// Ask for a project to open.
+    PickProject,
+    /// Ask where to save, and go on with `next` when it is saved.
+    PickTarget(Option<Next>),
+    RestartAudio,
+    /// The device under the engine failed.
+    Recover(state.DeviceEvent),
+}
+
+struct App {
+    studio: state.Studio
+    panels: Panels = Panels {}
+    touch: bloodkit.Touch = bloodkit.Touch.new()
+    theme: bloodkit.Theme
+    /// The question about unsaved changes, and what waits for the answer.
+    asking: Option<Next> = .None
+    /// The save that runs, and what waits for it.
+    saving: Option<(state.Ticket, Option<Next>)> = .None
+    opening: Option<state.Ticket> = .None
+    wishes: Vec<Wish> = []
+    /// The window may close.
+    done: bool = false
+    /// `Revs.shown` when the view was built last.
+    shown: u64 = 0
+    /// Counts of the playhead and the meters in the last frame.
+    live: u64 = 0
+}
+
+fn App.new(move studio: state.Studio, choice: bloodkit.ThemeChoice = .Clot) -> App {
+    App { studio, theme: bloodkit.Theme.of(choice) }
+}
+
+fn sent(e: bloodkit.Event) -> Msg { .Dialog(e) }
+
+impl ui.App<Msg> for App {
+    fn draw(a: App, mut v: ui.View<Msg>) {
+        for bound in KEYS { v.key(bound.key, bound.mods, .Command(bound.command)) }
+        v.stack("root", ui.Box.fill()) { mut v =>
+            v.col("panels", ui.Box.fill()) { mut v => a.panels.view(mut v, a.studio, a.touch) }
+            if a.touch.tip_owner() is .Some((at, _)) {
+                let window = ui.Size { w: v.width(), h: v.height() }
+                a.panels.tip(at, a.studio).view(mut v, a.touch, window, a.theme)
+            }
+            if a.asking is .Some(_) { unsaved_view(mut v, a.touch) }
+        }
+    }
+
+    fn on(mut a: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Command(command) => a.studio.ask(command)
+            .Dialog(e) => a.answer(e, mut cmds)
+            .Toolbar(m) => cmds.scope({ move m => Msg.Toolbar(m) }) { mut c =>
+                a.panels.toolbar.on(m, mut a.studio, mut a.touch, mut c)
+            }
+            .Levels(m) => cmds.scope({ move m => Msg.Levels(m) }) { mut c =>
+                a.panels.levels.on(m, mut a.studio, mut a.touch, mut c)
+            }
+        }
+    }
+}
+
+impl bloodkit.Painter for App {
+    fn paint(a: App, mut b: bloodkit.Brush, spot: ui.CanvasSpot) {
+        if spot.id.family == bloodkit.TIPS {
+            bloodkit.paint_tip(mut b, bloodkit.whole(spot), a.theme)
+        } else if spot.id.family >= DIALOG_FAMILIES { unsaved_paint(mut b, spot, a.touch, a.theme) }
+            else { a.panels.paint(mut b, spot, a.studio, a.touch, a.theme) }
+    }
+
+    fn advance(mut a: App, now_ns: u64) -> bool {
+        let live = a.studio.revs.playhead + a.studio.revs.meters
+        let moved = live != a.live
+        a.live = live
+        a.panels.advance(a.studio, now_ns) || moved
+    }
+
+    fn look(a: App) -> bloodkit.Look {
+        bloodkit.Look { cursor: a.touch.cursor, paper: bloodkit.Rev {}.text(a.theme.choice.name()).count(), light: a.theme.light }
+    }
+}
+
+/// Carries out what was asked for and tells the news to whom they concern. True when the view has to be
+/// built again.
+fn App.settle(mut a: App) -> bool {
+    for command in a.studio.take_asked() { a.run(command) }
+    for news in a.studio.take_news() { a.told(news) }
+    let shown = a.studio.revs.shown()
+    let changed = shown != a.shown
+    a.shown = shown
+    a.panels.follow(a.studio) || changed
+}
+
+fn App.told(mut a: App, news: state.News) {
+    match news {
+        .Finished { ticket, failure } => a.finished(ticket, failure)
+        .Device(event) => a.wishes.push(.Recover(event))
+        _ => {}
+    }
+    a.panels.told(news)
+}
+
+fn App.finished(mut a: App, ticket: state.Ticket, failure: Option<state.Failure>) {
+    if a.opening == .Some(ticket) {
+        a.opening = .None
+        if failure is .Some(why) { a.studio.set_hint("$OPEN_FAILED: $why") }
+    }
+    let (saving, next) = a.saving ?? return
+    if saving != ticket { return }
+    a.saving = .None
+    if failure is .Some(why) {
+        a.studio.set_hint("$SAVE_FAILED: $why")
+        return
+    }
+    a.studio.set_hint("$SAVED ${a.studio.path() ?? ""}")
+    if next is .Some(then) { a.go(then) }
+}
+
+/// Opens the project at `path`.
+fn App.open(mut a: App, path: str) { a.opening = .Some(a.studio.open(path)) }
+
+/// Saves where the project is, or asks for a place first. Goes on with `next` once it is saved.
+fn App.save(mut a: App, next: Option<Next>) {
+    if a.studio.path() is .None {
+        a.wishes.push(.PickTarget(next))
+        return
+    }
+    a.saving = .Some((a.studio.save(), next))
+}
+
+/// Saves as `path`, which the user picked.
+fn App.save_as(mut a: App, path: str, next: Option<Next>) {
+    let named = if path.ends_with(".$PROJECT_EXTENSION") { path.clone() } else { "$path.$PROJECT_EXTENSION" }
+    a.saving = .Some((a.studio.save(.Some(named)), next))
+}
+
+/// Does `next` now, or asks first what to do with unsaved changes.
+fn App.request(mut a: App, next: Next) {
+    if a.asking is .Some(_) { return }
+    if a.studio.is_dirty() { a.asking = .Some(next) } else { a.go(next) }
+}
+
+fn App.go(mut a: App, next: Next) {
+    match next {
+        .Quit => a.done = true
+        .Open => a.wishes.push(.PickProject)
+    }
+}
+
+/// The name in the title bar.
+fn App.title(a: App) -> str {
+    let name = if a.studio.path() is .Some(path) { stem(path) } else { a.studio.project().meta.name.clone() }
+    "$name${if a.studio.is_dirty() { DIRTY_MARK } else { "" }}$TITLE_SEPARATOR$APP_TITLE"
+}
+
+/// The name of a file without its folder and ending.
+fn stem(path: str) -> str {
+    let name = std.path.file_name(path) catch { std.NotFound { .. } => path }
+    name.strip_suffix(".$PROJECT_EXTENSION") ?? name
+}
