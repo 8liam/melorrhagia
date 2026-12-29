@@ -1,6 +1,6 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the playlist, the piano roll and the channel rack. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the playlist, the piano roll, the channel rack and the mixer. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
@@ -13,6 +13,7 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the playlist, the
 | `loop.blood` | a turn: commands, engine, files, dialogs |
 | `unsaved.blood` | the question about unsaved changes |
 | `measure.blood` | pictures and measurements without a window |
+| `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
 
@@ -36,6 +37,20 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
+| `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
+
+A script has one step in each line. `301.1` is the middle of the canvas with that family and index, and `301.1+4+8` is 4 across and 8 down from its corner.
+
+| Step | What it does |
+| --- | --- |
+| `open FILE` | opens a project |
+| `click POINT [MODS]`, `right POINT`, `double POINT`, `hover POINT` | uses the pointer |
+| `hold POINT DX DY` | presses and drags, and does not let go |
+| `wheel POINT DX DY` | scrolls the content by that much |
+| `key CODE [MODS]` | presses a key |
+| `play` | shows the levels and the place of a song that plays |
+| `shot FILE` | saves a picture |
+| `bench FRAMES` | measures frames in which every level and the playhead move, then frames at rest |
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
