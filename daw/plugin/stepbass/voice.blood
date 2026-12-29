@@ -1,0 +1,236 @@
+/// The voice of Step Bass: an oscillator into a four-pole ladder.
+namespace plugin.stepbass
+
+/// What follows the parameters, worked out once per segment.
+@derive(Copy)
+struct Sound {
+    rate: f64
+    wave: u64
+    /// Pitch bend in semitones.
+    bend: f64
+    /// Share of the way to the target covered per frame of a slide.
+    glide: f64
+    attack: f64
+    release: f64
+    decay_ms: f64
+    cutoff: f64
+    sweep: f64
+    resonance: f64
+    drive: f64
+}
+
+fn Sound.new(params: [f64], bend: f64, rate: f64) -> Sound {
+    let time = params[SLIDE] * 0.001 * rate
+    Sound {
+        rate,
+        // The saw and the square among the waves of `kit.oscillator`.
+        wave: if params[WAVE].to_u64() == 0 { 2 } else { 3 },
+        bend,
+        glide: 1.0 - (-1.0 / time.max(1.0)).exp(),
+        attack: 1.0 / (AMP_ATTACK_MS * 0.001 * rate).max(1.0),
+        release: 1.0 / (AMP_RELEASE_MS * 0.001 * rate).max(1.0),
+        decay_ms: params[DECAY],
+        cutoff: params[CUTOFF],
+        sweep: params[ENV_MOD] * ENV_RANGE,
+        resonance: params[RESONANCE] * MAX_FEEDBACK,
+        drive: 1.0 + params[DRIVE] * DRIVE_RANGE,
+    }
+}
+
+/// What changes only when a note starts or slides.
+@derive(Copy)
+struct Pace {
+    /// Phase step per frame.
+    step: f64
+    /// Fall of the filter envelope per frame.
+    fall: f64
+}
+
+@derive(Copy)
+struct Voice {
+    phase: f64 = 0.0
+    pitch: f64 = 0.0
+    target: f64 = 0.0
+    sliding: bool = false
+    gate: bool = false
+    amp: f64 = 0.0
+    filter_env: f64 = 0.0
+    accent: f64 = 0.0
+    ladder: [f64; 4] = [0.0; 4]
+    feedback: f64 = 0.0
+    /// Removes the offset that the saturating ladder leaves on a saw.
+    dc: dsp.DcBlocker
+}
+
+fn Voice.new(rate: f64) -> Voice {
+    let dc = dsp.DcBlocker.default()
+    dc.set_rate(rate)
+    Voice { dc }
+}
+
+/// Starts a note at `pitch`, or glides to it without retriggering when `slide` and a note is already
+/// sounding.
+fn Voice.trigger(mut voice: Voice, pitch: f64, accent: f64, slide: bool) {
+    voice.target = pitch
+    if slide && voice.gate {
+        voice.sliding = true
+        return
+    }
+    voice.sliding = false
+    voice.pitch = pitch
+    voice.gate = true
+    voice.filter_env = 1.0
+    voice.accent = accent
+}
+
+@inline
+priv fn Voice.step(voice: Voice, sound: Sound) -> f64 {
+    (kit.hz(voice.pitch + sound.bend) / sound.rate).min(MAX_STEP)
+}
+
+fn Voice.pace(voice: Voice, sound: Sound) -> Pace {
+    let decay_ms = sound.decay_ms * (1.0 - ACCENT_DECAY * voice.accent)
+    Pace { step: voice.step(sound), fall: kit.decay(decay_ms, sound.rate) }
+}
+
+/// The next frames at `level`, any number of them.
+fn Voice.render(mut voice: Voice, sound: Sound, pace: Pace, level: f64, mut out: [f32]) {
+    let start = 0u64
+    while start < out.len() {
+        let end = std.num.min(start + CHUNK, out.len())
+        voice.chunk(sound, pace, level, mut out[start..end])
+        start = end
+    }
+}
+
+/// The next frames, at most `CHUNK`. Each piece of maths has a loop of its own, so that the pieces
+/// without memory run on several frames at once.
+priv fn Voice.chunk(mut voice: Voice, sound: Sound, pace: Pace, level: f64, mut out: [f32]) {
+    let steps: [f64; 32] = [pace.step; 32]
+    if voice.sliding { voice.slide(sound, mut steps[..out.len()]) }
+    let amps: [f64; 32] = [0.0; 32]
+    let sounding = voice.envelope(sound, mut amps[..out.len()])
+    let waves: [f64; 32] = [0.0; 32]
+    voice.oscillate(sound.wave, steps[..sounding], mut waves[..sounding])
+    let coefficients: [f64; 32] = [0.0; 32]
+    voice.sweep(sound, pace, mut coefficients[..sounding])
+    voice.filter(sound, coefficients[..sounding], mut waves)
+    // The saturating ladder and output stage turn the asymmetric saw into an offset. The blocker removes
+    // it before the amp envelope, so a released note still ends in exact silence. Removing the offset
+    // can push a clipped wave past full scale.
+    let gain = 1.0 + FEEDBACK_MAKEUP * sound.resonance
+    let accent = 1.0 + voice.accent * ACCENT_LEVEL
+    let dc = voice.dc
+    for n in 0..sounding {
+        let shaped = dc.process(kit.output(waves[n] * gain * accent * OUTPUT_GAIN * level))
+        let low = if shaped < -1.0 { -1.0 } else { shaped }
+        out[n] = (if low > 1.0 { 1.0 } else { low }) * amps[n].to_f32()
+    }
+    voice.dc = dc
+    if sounding < out.len() {
+        voice.ladder = [0.0; 4]
+        voice.feedback = 0.0
+        voice.dc.reset()
+        for n in sounding..out.len() { out[n] = 0.0 }
+    }
+}
+
+/// Moves the pitch towards its target and writes the phase step of each frame.
+@inline(never)
+priv fn Voice.slide(mut voice: Voice, sound: Sound, mut steps: [f64]) {
+    let pitch = voice.pitch
+    for n in 0..steps.len() {
+        pitch += (voice.target - pitch) * sound.glide
+        let step = kit.hz(pitch + sound.bend) / sound.rate
+        steps[n] = if step > MAX_STEP { MAX_STEP } else { step }
+    }
+    voice.pitch = pitch
+}
+
+/// Writes the amp envelope and returns the number of frames before it ends. An envelope that has
+/// ended stays so until the next note.
+priv fn Voice.envelope(mut voice: Voice, sound: Sound, mut amps: [f64]) -> u64 {
+    let amp = voice.amp
+    let sounding = amps.len()
+    if voice.gate {
+        for n in 0..amps.len() {
+            amp += sound.attack
+            if amp > 1.0 { amp = 1.0 }
+            amps[n] = amp
+        }
+    } else {
+        for n in 0..amps.len() {
+            amp -= sound.release
+            if amp <= 0.0 {
+                amp = 0.0
+                sounding = n
+                break
+            }
+            amps[n] = amp
+        }
+    }
+    voice.amp = amp
+    sounding
+}
+
+/// Moves the phase on and writes its wave.
+priv fn Voice.oscillate(mut voice: Voice, wave: u64, steps: [f64], mut waves: [f64]) {
+    let phases: [f64; 32] = [0.0; 32]
+    let phase = voice.phase
+    for n in 0..steps.len() {
+        phases[n] = phase
+        phase = (phase + steps[n]).fract()
+    }
+    voice.phase = phase
+    kit.fill_wave(wave, phases[..steps.len()], steps, mut waves)
+}
+
+/// Moves the filter envelope on and writes the coefficient of the ladder at each frame.
+priv fn Voice.sweep(mut voice: Voice, sound: Sound, pace: Pace, mut coefficients: [f64]) {
+    let env = voice.filter_env
+    let sweep = sound.sweep + voice.accent * ACCENT_SWEEP
+    for n in 0..coefficients.len() {
+        env *= pace.fall
+        if env < FLUSH { env = 0.0 }
+        coefficients[n] = env * sweep
+    }
+    voice.filter_env = env
+    let highest = MAX_CUTOFF * sound.rate
+    for n in 0..coefficients.len() {
+        let swept = sound.cutoff * kit.ratio(coefficients[n])
+        let low = if swept < MIN_CUTOFF { MIN_CUTOFF } else { swept }
+        coefficients[n] = if low > highest { highest } else { low }
+    }
+    for n in 0..coefficients.len() {
+        let g = dsp.tan(std.f64.PI * coefficients[n] / sound.rate)
+        coefficients[n] = g / (1.0 + g)
+    }
+}
+
+/// Runs the waves through the ladder.
+priv fn Voice.filter(mut voice: Voice, sound: Sound, coefficients: [f64], mut waves: [f64; 32]) {
+    let ladder = voice.ladder
+    let (first, second, third, fourth) = (ladder[0], ladder[1], ladder[2], ladder[3])
+    let feedback = voice.feedback
+    for n in 0..coefficients.len() {
+        let coefficient = coefficients[n]
+        let signal = dsp.tanh(waves[n] * sound.drive - sound.resonance * feedback)
+        signal = pole(mut first, signal, coefficient)
+        signal = pole(mut second, signal, coefficient)
+        signal = pole(mut third, signal, coefficient)
+        feedback = pole(mut fourth, signal, coefficient)
+        waves[n] = feedback
+    }
+    voice.ladder = [first, second, third, fourth]
+    voice.feedback = feedback
+}
+
+/// One pole of the ladder.
+@inline(always)
+priv fn pole(mut place: f64, signal: f64, coefficient: f64) -> f64 {
+    let moved = (signal - place) * coefficient
+    let low = moved + place
+    let state = low + moved
+    place = if state.abs() < FLUSH { 0.0 } else { state }
+    low
+}

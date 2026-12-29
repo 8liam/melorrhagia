@@ -1,0 +1,147 @@
+/// Tests of how a slice is read: its edges, stretching and the formant warp.
+namespace plugin.slicer
+
+/// A buzzy tone: the first eight harmonics of `freq`, falling off.
+priv fn buzz(freq: f64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for frame in 0..count {
+        let sum: f32 = 0.0
+        for harmonic in 1..9u64 {
+            let phase = std.f64.TAU * freq * harmonic.to_f64() * frame.to_f64()
+            sum += (0.1 / harmonic.to_f64() * (phase / RATE.to_f64()).sin()).to_f32()
+        }
+        out.push(sum)
+    }
+    out
+}
+
+test "chop pitch down an octave halves the dominant frequency" {
+    for chop in [0.0f64, 1.0] {
+        let rig = one_slice(testkit.sine(880.0, 0.3, RATE.to_u64() / 2))
+        rig.change(CHOP_MODE.raw, chop)
+        rig.change(main_id(0, PITCH).raw, -12.0)
+        let out = rig.play(RATE.to_u64(), [testkit.on(60, 0)])
+        let body = out.left[4096..40_000]
+        assert testkit.tone_power(body, 440.0) > 100.0 * testkit.tone_power(body, 880.0)
+        assert (testkit.peak_frequency(body, 440.0, 100) / 440.0 - 1.0).abs() < 0.002
+    }
+}
+
+test "reverse plays the slice backwards" {
+    let rig = one_slice([frame.to_f32() / SLICE.to_f32() * 0.5 for frame in 0..SLICE])
+    rig.change(main_id(0, REVERSE).raw, 1.0)
+    let out = rig.play(SLICE, [testkit.on(60, 0)])
+    for at in [500u64, 1000, 2400, 4000] {
+        let expected = (SLICE - 1 - at).to_f64() / SLICE.to_f64() * 0.5 * 0.85
+        assert (level(out.left[at]) - expected).abs() < 1.0e-4
+    }
+}
+
+/// How strong the sixth harmonic of 220 Hz is against the first.
+priv fn tilt(samples: [f32]) -> f64 { testkit.tone_power(samples, 1320.0) / testkit.tone_power(samples, 220.0) }
+
+test "formant shift keeps pitch and timing but moves the spectrum" {
+    let frames = RATE.to_u64() / 2
+    let source = buzz(220.0, frames)
+    let unshifted = one_slice(source)
+    let plain = unshifted.play(frames + 4000, [testkit.on(60, 0)])
+    for chop in [0.0f64, 1.0] {
+        let rig = one_slice(source)
+        rig.change(CHOP_MODE.raw, chop)
+        rig.change(chop_id(0, FORMANT).raw, 7.0)
+        let out = rig.play(frames + 4000, [testkit.on(60, 0)])
+        assert testkit.is_finite(out.left)
+        let body = out.left[4096..20_000]
+        assert (testkit.peak_frequency(body, 220.0, 100) / 220.0 - 1.0).abs() < 0.002
+        // The upper harmonics gain against the fundamental.
+        assert tilt(body) > 1.5 * tilt(plain.left[4096..20_000])
+        // Pre-rolled: sound from the first frames, none after the slice.
+        assert testkit.rms(out.left[200..1200]) > 0.5 * testkit.rms(plain.left[200..1200])
+        assert testkit.rms(out.left[frames + 2000..]) < 1.0e-3
+    }
+}
+
+test "chop voices stay finite" {
+    let rig = step_slicer()
+    rig.change(CUT.to_u32(), 0.0)
+    rig.change(CHOP_MODE.raw, 1.0)
+    for slice in 0..4u64 {
+        rig.change(main_id(slice, PITCH).raw, -7.0)
+        rig.change(chop_id(slice, FORMANT).raw, -3.0)
+    }
+    let events = [testkit.on(60 + (index % 4).to_u8(), index * 64) for index in 0..16u64]
+    let out = rig.play(RATE.to_u64() / 2, events)
+    assert testkit.is_finite(out.left) && testkit.is_finite(out.right)
+    assert testkit.peak(out.left) > 0.0
+}
+
+/// Largest step between neighbouring samples of `output`.
+priv fn largest_step(output: [f32]) -> f32 {
+    let largest: f32 = 0.0
+    for n in 1..output.len() { largest = largest.max((output[n] - output[n - 1]).abs()) }
+    largest
+}
+
+test "slices start on the notes own frame" {
+    // A slowly rising source, so any shift of a frame shows.
+    let source = [0.1 + 0.4 * frame.to_f32() / (4 * SLICE).to_f32() for frame in 0..4 * SLICE]
+    for (slice, offset) in [(0u64, 0u64), (1, 1), (2, 255), (3, 1777)] {
+        for stretch in [1.0f64, 2.0] {
+            let rig = rig_playing(source, step_loop())
+            rig.change(shape_id(slice, STRETCH).raw, stretch)
+            let out = rig.play(SLICE, [testkit.on(60 + slice.to_u8(), offset)])
+            assert is_silent(out.left[..offset])
+            assert out.left[offset] > 0.0
+            // Past the attack the output is the source, frame for frame.
+            for at in [100u64, 500, 900] {
+                let expected = source[slice * SLICE + at].to_f64() * 0.85
+                assert (level(out.left[offset + at]) - expected).abs() < 1.0e-6
+            }
+        }
+    }
+}
+
+test "slice ends and cuts do not click" {
+    // Constant levels: the slice edges are the only steps there are, and the
+    // shortest fade, 1 ms, moves by at most 1/48 of the level a frame.
+    let limit: f32 = 0.45 / 48.0
+    for (reverse, stretch, pitch) in [
+        (0.0f64, 1.0f64, 0.0f64),
+        (1.0, 1.0, 0.0),
+        (0.0, 1.7, 0.0),
+        (1.0, 0.6, 5.0),
+        (0.0, 1.0, -7.0),
+    ] {
+        let rig = step_slicer()
+        for slice in 0..4u64 {
+            rig.change(main_id(slice, REVERSE).raw, reverse)
+            rig.change(main_id(slice, PITCH).raw, pitch)
+            rig.change(shape_id(slice, STRETCH).raw, stretch)
+        }
+        let whole = rig.play(3 * SLICE, [testkit.on(63, 10)])
+        let cut = rig.play(3 * SLICE, [testkit.on(63, 10), testkit.on(62, 2000)])
+        assert largest_step(whole.left) < limit && largest_step(cut.left) < limit
+        assert whole.left[3 * SLICE - 1] == 0.0 && cut.left[3 * SLICE - 1] == 0.0
+    }
+}
+
+test "stretch changes the length and keeps the pitch" {
+    let frames = RATE.to_u64() / 2
+    for (stretch, reverse) in [(0.5f64, 0.0f64), (1.5, 0.0), (2.0, 1.0)] {
+        let rig = one_slice(testkit.sine(440.0, 0.3, frames))
+        rig.change(shape_id(0, STRETCH).raw, stretch)
+        rig.change(main_id(0, REVERSE).raw, reverse)
+        let length = (frames.to_f64() * stretch).to_u64()
+        let out = rig.play(length + 1000, [testkit.on(60, 0)])
+        assert testkit.rms(out.left[length - 500..length - 100]) > 0.1
+        assert is_silent(out.left[length + 1..])
+        let body = out.left[2000..length - 2000]
+        assert (testkit.peak_frequency(body, 440.0, 100) / 440.0 - 1.0).abs() < 0.005
+        // The grains join in phase: the level holds across every hop.
+        let whole = testkit.rms(body)
+        for window in 0..body.len() / 480 {
+            let ratio = testkit.rms(body[window * 480..(window + 1) * 480]) / whole
+            assert ratio >= 0.9 && ratio < 1.1
+        }
+    }
+}

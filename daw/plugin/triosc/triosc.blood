@@ -1,0 +1,173 @@
+/// The Tri Osc processor.
+namespace plugin.triosc
+
+/// The notes held down, oldest first. The most recent one sounds, and the others are there to fall back
+/// on.
+struct HeldNotes {
+    /// Always `HELD_NOTES` long.
+    notes: Vec<Option<plugin.NoteEvent>>
+    count: u64 = 0
+}
+
+priv fn HeldNotes.push(mut held: HeldNotes, note: plugin.NoteEvent) {
+    if held.count == held.notes.len() {
+        for i in 1..held.count { held.notes[i - 1] = held.notes[i] }
+        held.count -= 1
+    }
+    held.notes[held.count] = .Some(note)
+    held.count += 1
+}
+
+/// Forgets every note that `end` ends.
+priv fn HeldNotes.remove(mut held: HeldNotes, end: plugin.NoteEvent) {
+    let kept: u64 = 0
+    for i in 0..held.count {
+        if held.notes[i] is .Some(note) && !note.is_ended_by(end) {
+            held.notes[kept] = .Some(note)
+            kept += 1
+        }
+    }
+    held.count = kept
+}
+
+priv fn HeldNotes.last(held: HeldNotes) -> Option<plugin.NoteEvent> {
+    if held.count == 0 { .None } else { held.notes[held.count - 1] }
+}
+
+pub struct TriOsc {
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    /// The mono modes play the first one only.
+    priv voices: kit.Voices<Voice>
+    priv held: HeldNotes
+    /// Pitch of the last note, where the next one glides from.
+    priv last_key: Option<f64> = .None
+    /// Pitch bend in semitones.
+    priv bend: f64 = 0.0
+}
+
+pub fn info() -> plugin.ProcessorInfo { kit.instrument_info(plugin.TRIOSC_ID, NAME) }
+pub fn params() -> Vec<plugin.ParamDescriptor> { kit.descriptors(SPECS) }
+
+pub fn new() -> TriOsc {
+    TriOsc {
+        params: kit.defaults(SPECS),
+        voices: kit.Voices.new(),
+        held: HeldNotes { notes: Vec.filled(HELD_NOTES, .None) },
+    }
+}
+
+priv fn TriOsc.mode(p: TriOsc) -> u64 { p.params[MODE].to_u64() }
+
+priv fn TriOsc.start(mut p: TriOsc, note: plugin.NoteEvent) {
+    let key = note.pitch()
+    let glides = p.params[GLIDE] > 0.0
+    if p.mode() == MODE_POLY {
+        let from = if glides { p.last_key ?? key } else { key }
+        let at = p.voices.start(note, kit.POLYPHONY)
+        p.voices.slots[at].data.start(note, from)
+    } else {
+        p.start_mono(note, glides)
+    }
+    p.last_key = .Some(key)
+}
+
+/// Plays `note` on the one voice of the mono modes.
+priv fn TriOsc.start_mono(mut p: TriOsc, note: plugin.NoteEvent, glides: bool) {
+    let connected = p.voices.slots[0].amp.active() && !p.voices.slots[0].amp.released()
+    if connected {
+        p.voices.slots[0].data.retarget(note.pitch(), glides)
+    } else {
+        p.voices.slots[0].data.start(note, note.pitch())
+    }
+    if p.mode() == MODE_MONO || !connected {
+        p.voices.slots[0].amp.trigger()
+        p.voices.slots[0].data.filter_env.trigger()
+        p.voices.slots[0].data.pitch_clock = 0.0
+    }
+    p.voices.slots[0].note = .Some(note)
+}
+
+priv fn TriOsc.stop(mut p: TriOsc, end: plugin.NoteEvent) {
+    if p.mode() == MODE_POLY {
+        p.voices.release(end)
+        return
+    }
+    p.held.remove(end)
+    if !(p.voices.slots[0].note is .Some(sounding) && sounding.is_ended_by(end)) { return }
+    if p.held.last() is .Some(next) { p.start(next) } else { p.voices.release(end) }
+}
+
+impl kit.Segmented for TriOsc {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => {
+                if p.mode() != MODE_POLY { p.held.push(note) }
+                p.start(note)
+            }
+            .NoteOff(note) => p.stop(note),
+            .AllNotesOff => {
+                p.held.count = 0
+                p.last_key = .None
+                p.voices.release_all()
+            }
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(_) => {}
+            .PitchBend { value, .. } => p.bend = kit.bend_semitones(value),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let patch = Patch.new(p.params, p.rate, kit.ratio(p.bend))
+        for i in 0..p.voices.slots.len() {
+            if !p.voices.slots[i].amp.active() { continue }
+            let .Some(note) = p.voices.slots[i].note else { continue }
+            if p.voices.slots[i].amp.released() { p.voices.slots[i].data.filter_env.release() }
+            let velocity = 1.0 + patch.velocity * (note.velocity.clamp(0.0, 1.0).to_f64() - 1.0)
+            add_voice(mut p.voices.slots[i], patch, velocity, mut left, mut right)
+        }
+        for n in 0..left.len() {
+            left[n] = kit.output(left[n].to_f64())
+            right[n] = kit.output(right[n].to_f64())
+        }
+    }
+}
+
+priv fn add_voice(mut slot: kit.Slot<Voice>, patch: Patch, velocity: f64, mut left: [f32], mut right: [f32]) {
+    let start = 0u64
+    while start < left.len() && slot.amp.active() {
+        let levels: [f64; 32] = [0.0; 32]
+        let end = std.num.min(start + CHUNK, left.len())
+        let sounding = 0u64
+        while sounding < end - start && slot.amp.active() {
+            levels[sounding] = slot.amp.next(patch.amp) * velocity * patch.gain
+            sounding += 1
+        }
+        slot.data.render(patch, levels[..sounding], mut left[start..end], mut right[start..end])
+        start = end
+    }
+}
+
+impl plugin.Processor for TriOsc {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) { p.rate = std.num.max(setup.sample_rate, 1).to_f64() }
+
+    fn reset(mut p: Self) {
+        p.voices.reset()
+        p.held.count = 0
+        p.last_key = .None
+        p.bend = 0.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        let mode = p.params[MODE]
+        kit.set(SPECS, mut p.params[..], id, value)
+        if p.params[MODE] != mode { plugin.Processor.reset(mut p) }
+    }
+}
