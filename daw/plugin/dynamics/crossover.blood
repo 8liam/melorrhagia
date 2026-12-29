@@ -1,0 +1,124 @@
+/// A Linkwitz-Riley band splitter whose bands sum back to an allpass.
+///
+/// Each split is a 4th-order Linkwitz-Riley pair (two Butterworth biquads in
+/// series). The band below split `k` also runs through a 2nd-order allpass at
+/// every higher split, which is what the low and high halves of that split
+/// add up to, so all bands keep the same phase and their sum is flat.
+namespace dynamics
+
+/// Two identical Butterworth biquads in series.
+struct Lr4 {
+    first: dsp.Biquad = dsp.Biquad.new()
+    second: dsp.Biquad = dsp.Biquad.new()
+}
+
+priv fn Lr4.set(mut filter: Lr4, coeffs: dsp.Coeffs) {
+    filter.first.set(coeffs)
+    filter.second.set(coeffs)
+}
+
+priv fn Lr4.reset(mut filter: Lr4) {
+    filter.first.reset()
+    filter.second.reset()
+}
+
+@inline
+priv fn Lr4.process(mut filter: Lr4, input: f32) -> f32 { filter.second.process(filter.first.process(input)) }
+
+/// A 2nd-order allpass (transposed direct form II, `f64` state).
+@derive(Copy)
+struct Rotation {
+    b0: f64 = 1.0
+    b1: f64 = 0.0
+    z1: f64 = 0.0
+    z2: f64 = 0.0
+}
+
+/// The allpass a Linkwitz-Riley split at `freq` sums to.
+priv fn Rotation.set(mut filter: Rotation, freq: f64, sample_rate: f64) {
+    let (sin, cos) = (2.0 * std.f64.PI * freq / sample_rate).sin_cos()
+    let alpha = sin / (2.0 * dsp.BUTTERWORTH_Q)
+    let a0 = 1.0 + alpha
+    // b2 is 1 and a1 equals b1, a2 equals b0, after normalising.
+    filter.b0 = (1.0 - alpha) / a0
+    filter.b1 = -2.0 * cos / a0
+}
+
+priv fn Rotation.reset(mut filter: Rotation) {
+    filter.z1 = 0.0
+    filter.z2 = 0.0
+}
+
+@inline
+priv fn Rotation.process(mut filter: Rotation, input: f32) -> f32 {
+    let x = input.to_f64()
+    let y = filter.b0 * x + filter.z1
+    filter.z1 = filter.b1 * x - filter.b1 * y + filter.z2
+    filter.z2 = x - filter.b0 * y
+    dsp.flush_denormal(y.to_f32())
+}
+
+/// Splits one channel into up to `MAX_BANDS` bands. Give each channel its own.
+pub struct BandSplitter {
+    priv bands: u64
+    /// One pair for each of the `MAX_CROSSOVERS` splits.
+    priv low: Vec<Lr4>
+    priv high: Vec<Lr4>
+    /// The allpass of `band` at a higher `split` is at `band * MAX_CROSSOVERS + split`.
+    priv rotations: Vec<Rotation>
+}
+
+/// A splitter with one band. Allocates; nothing else does.
+pub fn BandSplitter.new() -> BandSplitter {
+    BandSplitter {
+        bands: 1,
+        low: [Lr4 {} for _ in 0..MAX_CROSSOVERS],
+        high: [Lr4 {} for _ in 0..MAX_CROSSOVERS],
+        rotations: [Rotation {} for _ in 0..MAX_CROSSOVERS * MAX_CROSSOVERS],
+    }
+}
+
+/// Bands in use.
+pub fn BandSplitter.bands(splitter: BandSplitter) -> u64 { splitter.bands }
+
+/// Sets the band count (1 to `MAX_BANDS`) and the crossover frequencies.
+/// Only the first `bands - 1` frequencies are used. They are made to
+/// rise by at least `CROSSOVER_MIN_SPACING` and to stay under Nyquist.
+pub fn BandSplitter.configure(mut splitter: BandSplitter, bands: u64, wanted: [f64; 4], sample_rate: f64) {
+    let used = std.num.clamp(bands, 1, MAX_BANDS)
+    if used != splitter.bands {
+        splitter.bands = used
+        splitter.reset()
+    }
+    let top = sample_rate * CROSSOVER_MAX_RATIO
+    let floor = 0.0
+    for split in 0..used - 1 {
+        let freq = wanted[split].max(floor).min(top)
+        floor = freq * CROSSOVER_MIN_SPACING
+        splitter.low[split].set(dsp.Coeffs.butterworth_low_pass(freq, sample_rate))
+        splitter.high[split].set(dsp.Coeffs.high_pass(freq, dsp.BUTTERWORTH_Q, sample_rate))
+        for band in 0..split { splitter.rotations[band * MAX_CROSSOVERS + split].set(freq, sample_rate) }
+    }
+}
+
+pub fn BandSplitter.reset(mut splitter: BandSplitter) {
+    for split in 0..MAX_CROSSOVERS {
+        splitter.low[split].reset()
+        splitter.high[split].reset()
+    }
+    for i in 0..splitter.rotations.len() { splitter.rotations[i].reset() }
+}
+
+/// Splits one sample into the first `bands` places of `out`, lowest first.
+@inline
+pub fn BandSplitter.split(mut splitter: BandSplitter, input: f32, mut out: [f32; 5]) {
+    let last = splitter.bands - 1
+    let rest = input
+    for split in 0..last {
+        let band = splitter.low[split].process(rest)
+        rest = splitter.high[split].process(rest)
+        for higher in split + 1..last { band = splitter.rotations[split * MAX_CROSSOVERS + higher].process(band) }
+        out[split] = band
+    }
+    out[last] = rest
+}
