@@ -1,0 +1,213 @@
+/// Shift: a tempo-synced record buffer read back through a time envelope,
+/// then shaped by a volume envelope and a step gate.
+namespace plugin.shift
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.SHIFT_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let lengths = [length.0.clone() for length in LENGTHS]
+    let params: Vec<plugin.ParamDescriptor> = [
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        // Slot 1 of each list is the neutral shape: play through, full volume.
+        .choice(TIME_PRESET, TIME_PRESET_NAME, preset_labels(.Time), CUSTOM_SLOT + 1),
+        .choice(VOLUME_PRESET, VOLUME_PRESET_NAME, preset_labels(.Volume), CUSTOM_SLOT + 1),
+        .choice(TIME_LENGTH, TIME_LENGTH_NAME, lengths, LENGTH_DEFAULT),
+        .choice(VOLUME_LENGTH, VOLUME_LENGTH_NAME, lengths, LENGTH_DEFAULT),
+        kit.ms_linear_param(ATTACK, ATTACK_NAME, ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.ms_linear_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+        kit.ms_linear_param(CROSSFADE, CROSSFADE_NAME, CROSSFADE_RANGE, CROSSFADE_DEFAULT),
+        kit.number_param(TIME_TENSION, TIME_TENSION_NAME, TENSION_RANGE, TENSION_DEFAULT),
+        kit.number_param(VOLUME_TENSION, VOLUME_TENSION_NAME, TENSION_RANGE, TENSION_DEFAULT),
+        .stepped(TIME_POINTS, TIME_POINTS_NAME, POINTS_RANGE, POINTS_DEFAULT),
+        .stepped(VOLUME_POINTS, VOLUME_POINTS_NAME, POINTS_RANGE, POINTS_DEFAULT),
+    ]
+    for envelope in ENVELOPES {
+        for index in 0..CUSTOM_POINTS {
+            let point = envelope.default_point(index)
+            for (field, suffix, range, default) in [
+                (POINT_X, POINT_X_SUFFIX, UNIT_RANGE, point.x),
+                (POINT_Y, POINT_Y_SUFFIX, UNIT_RANGE, point.y),
+                (POINT_TENSION, POINT_TENSION_SUFFIX, TENSION_RANGE, point.tension),
+            ] {
+                let name = point_name(envelope, index, suffix)
+                params.push(kit.number_param(point_id(envelope, index, field), name, range, default.to_f64()))
+            }
+        }
+    }
+    for param in gate_params() { params.push(param.clone()) }
+    params
+}
+
+/// Shift as a processor.
+pub fn new() -> kit.EffectProcessor<Shift> { kit.EffectProcessor.metered(Shift.new()) }
+
+pub struct Shift {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv mix: f32
+    priv attack_ms: f64 = ATTACK_DEFAULT
+    priv release_ms: f64 = RELEASE_DEFAULT
+    priv crossfade_ms: f64 = CROSSFADE_DEFAULT
+    priv attack: f32 = 0.0
+    priv release: f32 = 0.0
+    priv crossfade: u64 = 0
+    priv time: Lane
+    priv volume: Lane
+    priv gate: Gate
+    priv left: dsp.DelayLine
+    priv right: dsp.DelayLine
+    /// The longest delay the record buffer holds, in frames.
+    priv longest: f64 = 0.0
+    /// Song position in beats of the frame being rendered.
+    priv beat: f64 = 0.0
+    priv last_position: f64 = 0.0
+    priv was_playing: bool = false
+    /// Read delay of the last frame, in frames.
+    priv delay: f64 = 0.0
+    /// Delay of the read head being faded out.
+    priv old_delay: f64 = 0.0
+    priv fade_left: u64 = 0
+    priv gain: f32 = 1.0
+}
+
+priv fn Shift.new() -> Shift {
+    let e = Shift {
+        mix: MIX_DEFAULT.to_f32(),
+        time: .new(.Time),
+        volume: .new(.Volume),
+        gate: .new(),
+        left: .new(),
+        right: .new(),
+    }
+    e.update()
+    e
+}
+
+priv fn Shift.update(mut e: Shift) {
+    e.attack = dsp.time_coef(e.attack_ms, e.rate)
+    e.release = dsp.time_coef(e.release_ms, e.rate)
+    e.crossfade = dsp.ms_to_frames(e.crossfade_ms, e.rate)
+}
+
+/// Follows the host clock at block starts and free-runs otherwise.
+priv fn Shift.sync(mut e: Shift, transport: plugin.TransportInfo) {
+    let moved = transport.position_beats != e.last_position
+    if transport.playing && (moved || !e.was_playing) { e.beat = transport.position_beats }
+    e.last_position = transport.position_beats
+    e.was_playing = transport.playing
+}
+
+/// The frame `delay` frames before the newest one.
+@inline(always)
+priv fn Shift.read(e: Shift, delay: f64) -> (f32, f32) {
+    let whole = delay.floor()
+    let frac = (delay - whole).to_f32()
+    let at = whole.to_u64() + 1
+    let (left, right) = (e.left.read(at), e.right.read(at))
+    (left + (e.left.read(at + 1) - left) * frac, right + (e.right.read(at + 1) - right) * frac)
+}
+
+/// Volume envelope times the step gate, while it is on, at `beat`.
+@inline(always)
+priv fn Shift.volume_target(e: Shift, beat: f64, volume_beats: f64) -> f32 {
+    let target = e.volume.shape.value(phase(beat, volume_beats), e.volume.tension)
+    if e.gate.on { target * e.gate.gain(beat) } else { target }
+}
+
+/// The whole-cycle phase of `beat`, 0 to 1.
+@inline(always)
+priv fn phase(beat: f64, cycle_beats: f64) -> f32 {
+    let cycles = beat / cycle_beats
+    (cycles - cycles.floor()).to_f32()
+}
+
+impl kit.Effect for Shift {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.longest = (BUFFER_SECONDS * sample_rate).ceil()
+        e.left.allocate(e.longest.to_u64() + BUFFER_GUARD)
+        e.right.allocate(e.longest.to_u64() + BUFFER_GUARD)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+        e.beat = 0.0
+        e.last_position = 0.0
+        e.was_playing = false
+        e.delay = 0.0
+        e.old_delay = 0.0
+        e.fade_left = 0
+        e.gain = e.volume_target(0.0, 1.0)
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            MIX => e.mix = kit.within(value, MIX_RANGE).to_f32(),
+            TIME_PRESET => e.time.set_slot(value),
+            VOLUME_PRESET => e.volume.set_slot(value),
+            TIME_LENGTH => e.time.length = kit.choice_of(value, LENGTHS.len()),
+            VOLUME_LENGTH => e.volume.length = kit.choice_of(value, LENGTHS.len()),
+            ATTACK => e.attack_ms = kit.within(value, ATTACK_RANGE),
+            RELEASE => e.release_ms = kit.within(value, RELEASE_RANGE),
+            CROSSFADE => e.crossfade_ms = kit.within(value, CROSSFADE_RANGE),
+            TIME_TENSION => e.time.tension = kit.within(value, TENSION_RANGE).to_f32(),
+            VOLUME_TENSION => e.volume.tension = kit.within(value, TENSION_RANGE).to_f32(),
+            TIME_POINTS => e.time.set_count(value),
+            VOLUME_POINTS => e.volume.set_count(value),
+            _ => {
+                let _ = e.gate.set(id, value) || e.time.set_point(id, value) || e.volume.set_point(id, value)
+                return
+            }
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        e.sync(block.transport)
+        let tempo = if block.transport.tempo > 0.0 { block.transport.tempo } else { FALLBACK_TEMPO }
+        let bar = if block.transport.beats_per_bar > 0 {
+            block.transport.beats_per_bar
+        } else {
+            FALLBACK_BEATS_PER_BAR
+        }
+        let frames_per_beat = e.rate * dsp.SECONDS_PER_MINUTE / tempo
+        let beats_per_frame = 1.0 / frames_per_beat
+        let time_beats = e.time.cycle_beats(bar.to_f64())
+        let volume_beats = e.volume.cycle_beats(bar.to_f64())
+        let cycle = (time_beats * frames_per_beat).min(e.longest)
+        let (mix, dry) = (e.mix, 1.0 - e.mix)
+        for frame in 0..block.frames {
+            e.left.push(in_left[frame])
+            e.right.push(in_right[frame])
+            let x = phase(e.beat, time_beats)
+            let y = e.time.shape.value(x, e.time.tension)
+            let ahead = (x - y).to_f64() * cycle
+            // Ahead of the record head: play the previous cycle.
+            let delay = (if ahead < 0.0 { ahead + cycle } else { ahead }).clamp(0.0, cycle)
+            if e.crossfade > 0 && (delay - e.delay).abs() > JUMP_FRAMES {
+                e.old_delay = e.delay
+                e.fade_left = e.crossfade
+            }
+            e.delay = delay
+            let wet = e.read(delay)
+            if e.fade_left > 0 {
+                let old = e.fade_left.to_f32() / std.num.max(e.crossfade, 1).to_f32()
+                let new = 1.0 - old
+                let before = e.read(e.old_delay)
+                wet = (wet.0 * new + before.0 * old, wet.1 * new + before.1 * old)
+                e.fade_left -= 1
+            }
+            let target = e.volume_target(e.beat, volume_beats)
+            let coef = if target > e.gain { e.attack } else { e.release }
+            e.gain = target + (e.gain - target) * coef
+            let share = e.gain * mix
+            left[frame] = in_left[frame] * dry + wet.0 * share
+            right[frame] = in_right[frame] * dry + wet.1 * share
+            e.beat += beats_per_frame
+        }
+    }
+}

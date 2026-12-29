@@ -1,0 +1,155 @@
+/// Wavetable's editor: the oscillators with their tables drawn as stacks of frames, the filter responses and
+/// envelopes, then the LFO shapes and the matrix as a grid of source, destination and amount rows.
+namespace plugin.wavetable
+
+/// Points across each drawn curve.
+priv const CURVE_POINTS: u64 = 128
+/// The filter response span, and the rate it is drawn at.
+priv const RESPONSE_HZ: (f64, f64) = (20.0, 20_000.0)
+priv const RESPONSE_DB: (f64, f64) = (-36.0, 18.0)
+priv const DRAW_RATE: f64 = 48_000.0
+/// Resonance 0 to 1 draws as Q from the first to the second.
+priv const DRAW_Q: (f64, f64) = (0.5, 12.0)
+/// What the random LFO draws, as held steps.
+priv const RANDOM_STEPS: [f64; 8] = [0.3, -0.7, 0.9, -0.2, 0.5, -0.9, 0.1, 0.7]
+
+priv fn read_value(values: layout.Values, id: u64) -> f64 { values.of(id.to_u32()) }
+
+/// Maps a -1 to 1 level into the 0 to 1 curve box.
+priv fn level_y(level: f64) -> f32 { (0.5 + 0.5 * level).clamp(0.0, 1.0).to_f32() }
+
+/// One cycle of the shape of LFO `lfo`.
+priv fn lfo_curve(values: layout.Values, lfo: u64) -> Vec<[f32; 2]> {
+    let shape = read_value(values, LFO + lfo * LFO_STRIDE + LFO_SHAPE).round().to_u64()
+    let points: Vec<[f32; 2]> = []
+    for step in 0..CURVE_POINTS + 1 {
+        let x = step.to_f64() / CURVE_POINTS.to_f64()
+        let held = std.num.min((x * RANDOM_STEPS.len().to_f64()).to_u64(), RANDOM_STEPS.len() - 1)
+        points.push([x.to_f32(), level_y(lfo_value(shape, x, RANDOM_STEPS[held]) * 0.9)])
+    }
+    points
+}
+
+priv fn first_lfo(values: layout.Values) -> Vec<[f32; 2]> { lfo_curve(values, 0) }
+priv fn second_lfo(values: layout.Values) -> Vec<[f32; 2]> { lfo_curve(values, 1) }
+
+/// The response of the filter whose block starts at `base`: its cutoff, resonance, mode and slope.
+priv fn filter_curve(values: layout.Values, base: u64) -> Vec<[f32; 2]> {
+    let steep = read_value(values, base + FILTER_SLOPE - FILTER_MODE).round().to_u64() == SLOPE_24
+    let cutoff = read_value(values, base + FILTER_CUTOFF - FILTER_MODE)
+    let resonance = read_value(values, base + FILTER_RESONANCE - FILTER_MODE).clamp(0.0, 1.0)
+    let q = DRAW_Q.0 + (DRAW_Q.1 - DRAW_Q.0) * resonance * resonance
+    let coeffs = match read_value(values, base).round().to_u64() {
+        MODE_HIGH => dsp.Coeffs.high_pass(cutoff, q, DRAW_RATE),
+        MODE_BAND => dsp.Coeffs.band_pass(cutoff, q, DRAW_RATE),
+        MODE_LOW => dsp.Coeffs.low_pass(cutoff, q, DRAW_RATE),
+        _ => dsp.Coeffs.IDENTITY,
+    }
+    let points: Vec<[f32; 2]> = []
+    for step in 0..CURVE_POINTS + 1 {
+        let x = step.to_f64() / CURVE_POINTS.to_f64()
+        let gain = coeffs.magnitude(RESPONSE_HZ.0 * std.f64.pow(RESPONSE_HZ.1 / RESPONSE_HZ.0, x), DRAW_RATE)
+        if steep { gain *= gain }
+        let y = (20.0 * gain.max(1.0e-6).log10() - RESPONSE_DB.0) / (RESPONSE_DB.1 - RESPONSE_DB.0)
+        points.push([x.to_f32(), y.clamp(0.0, 1.0).to_f32()])
+    }
+    points
+}
+
+priv fn first_response(values: layout.Values) -> Vec<[f32; 2]> { filter_curve(values, FILTER_MODE) }
+priv fn second_response(values: layout.Values) -> Vec<[f32; 2]> { filter_curve(values, FILTER_2) }
+
+/// A row of the parameters `"{name} {field}"`.
+priv fn fields(name: str, of: [str]) -> Vec<layout.ItemSpec> { [layout.param("$name $field") for field in of] }
+
+priv fn oscillator_section(index: u64) -> layout.SectionSpec {
+    let name = "Osc ${index + 1}"
+    layout.SectionSpec {
+        title: name.clone(),
+        prefix: .Some("$name "),
+        enable: .Some("$name On"),
+        rows: [
+            [if index == 0 { layout.frames(first_frames, 0) } else { layout.frames(second_frames, 1) }],
+            fields(name, ["Table", "Imported", "Position", "Level"]),
+            fields(name, ["Warp Mode", "Warp", "Random Phase"]),
+            fields(name, ["Octave", "Semi", "Fine (cents)", "Pan"]),
+            fields(name, ["Unison", "Detune (cents)", "Blend", "Spread"]),
+        ],
+    }
+}
+
+priv fn lfo_section(index: u64) -> layout.SectionSpec {
+    let name = "LFO ${index + 1}"
+    layout.SectionSpec {
+        title: name.clone(),
+        prefix: .Some("$name "),
+        rows: [
+            [if index == 0 { layout.curve(first_lfo) } else { layout.curve(second_lfo) }],
+            fields(name, ["Shape", "Sync"]),
+            fields(name, ["Rate", "Retrigger"]),
+        ],
+    }
+}
+
+priv fn matrix_section() -> layout.SectionSpec {
+    let rows: Vec<Vec<layout.ItemSpec>> = []
+    for slot in 1..MOD_SLOTS + 1 {
+        // Labels of one line, so all the slots fit a laptop's window.
+        rows.push([
+            layout.param("Mod $slot $field").label("$slot $field") for field in ["Source", "Destination", "Amount"]
+        ])
+    }
+    layout.section("Matrix", rows)
+}
+
+priv fn filter_section(name: str, draw: fn(layout.Values) -> Vec<[f32; 2]>) -> layout.SectionSpec {
+    layout.SectionSpec {
+        title: name.clone(),
+        prefix: .Some("$name "),
+        rows: [
+            [layout.curve(draw)],
+            fields(name, ["Mode", "Slope"]),
+            fields(name, ["Cutoff", "Resonance", "Drive"]),
+            fields(name, ["Key Track", "Env Amount"]),
+        ],
+    }
+}
+
+priv fn envelope_section(title: str, prefix: str) -> layout.SectionSpec {
+    layout.SectionSpec {
+        title: title.clone(),
+        prefix: .Some(prefix.clone()),
+        rows: [[layout.envelope(prefix)], layout.adsr(prefix)],
+    }
+}
+
+pub fn editor() -> layout.LayoutSpec {
+    let sources = layout.section("Sub and noise", [
+        layout.params(["Sub Shape", "Sub Octave", "Sub Level"]),
+        layout.params(["Noise Color", "Noise Level"]),
+    ])
+    let voice = layout.section("Voice", [
+        layout.params(["Voice Mode", "Polyphony", "Glide"]),
+        layout.params(["Velocity", "Level"]),
+    ])
+    let second = filter_section("Filter 2", second_response)
+    second.enable = .Some("Filter 2 On")
+    second.rows.push(layout.params(["Filter Routing"]))
+    layout.LayoutSpec {
+        width: .Wide,
+        tabs: [
+            layout.TabSpec { title: "Osc", sections: [oscillator_section(0), oscillator_section(1), sources, voice] },
+            layout.TabSpec {
+                title: "Filter",
+                sections: [
+                    filter_section("Filter", first_response),
+                    second,
+                    envelope_section("Env 1 (amp)", "Amp "),
+                    envelope_section("Env 2", "Env 2 "),
+                    envelope_section("Env 3", "Env 3 "),
+                ],
+            },
+            layout.TabSpec { title: "Mod", sections: [lfo_section(0), lfo_section(1), matrix_section()] },
+        ],
+    }
+}

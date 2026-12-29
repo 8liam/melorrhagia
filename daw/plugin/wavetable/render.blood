@@ -1,0 +1,198 @@
+/// Renders one voice, a control period at a time.
+namespace plugin.wavetable
+
+/// The shared oscillator waves the sub uses, in `SUB_SHAPES` order.
+priv const SUB_WAVES: [u64; 3] = [0, 1, 3]
+/// Sub level relative to a full oscillator.
+priv const SUB_GAIN: f64 = 0.8
+
+/// Adds one voice to `left` and `right`.
+fn render_voice(
+    mut slot: kit.Slot<Voice>,
+    patch: Patch,
+    tables: TableSet,
+    bend: f64,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    if slot.amp.released() {
+        slot.data.env2.release()
+        slot.data.env3.release()
+    }
+    let start = 0
+    while start < left.len() && slot.amp.active() {
+        let end = std.num.min(start + CONTROL_FRAMES, left.len())
+        render_period(mut slot, patch, tables, bend, mut left[start..end], mut right[start..end])
+        start = end
+    }
+}
+
+/// `render_voice` for the frames of one control period.
+priv fn render_period(
+    mut slot: kit.Slot<Voice>,
+    patch: Patch,
+    tables: TableSet,
+    bend: f64,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let frames = left.len()
+    slot.data.glide_on(frames)
+    let lfos = slot.data.next_lfos(patch, frames)
+    let mods = slot.data.matrix(patch, lfos)
+    let pitch = slot.data.key + bend + slot.expression.bend() + mods[DEST_PITCH] * MOD_PITCH_SEMITONES
+    let l: [f64; 16] = [0.0; 16]
+    let r: [f64; 16] = [0.0; 16]
+    slot.data.add_oscillators(patch, tables, Moves { mods, pitch, rate: patch.rate }, mut l[0..frames], mut r[0..frames])
+    let sub_level = (patch.sub_level + mods[DEST_SUB]).clamp(0.0, 1.0) * SUB_GAIN
+    if sub_level > 0.0 {
+        let step = (kit.hz(pitch - 12.0 * patch.sub_octaves) / patch.rate).min(MAX_HARMONIC_STEP)
+        slot.data.add_sub(patch.sub_shape, step, sub_level, mut l[0..frames], mut r[0..frames])
+    }
+    let noise_level = (patch.noise_level + mods[DEST_NOISE]).clamp(0.0, 1.0)
+    if noise_level > 0.0 {
+        let coef = NOISE_DARKEST + (1.0 - NOISE_DARKEST) * (patch.noise_color * patch.noise_color)
+        slot.data.add_noise(coef, noise_level, mut l[0..frames], mut r[0..frames])
+    }
+    let brightness = slot.expression.brightness()
+    let first = slot.data.filter(patch, mods, brightness, 0)
+    if !patch.filter_2 {
+        first.run(mut l[0..frames], mut r[0..frames], mut slot.data.filters[0])
+    } else {
+        let second = slot.data.filter(patch, mods, brightness, 1)
+        slot.data.run_filters(first, second, patch.parallel, mut l[0..frames], mut r[0..frames])
+    }
+    let velocity_gain = 1.0 - patch.velocity * (1.0 - slot.data.velocity)
+    let amp_gain = (1.0 + mods[DEST_AMP]).max(0.0) * velocity_gain * VOICE_GAIN
+    let (amp, expression) = (slot.amp, slot.expression)
+    let level = 0.0f64
+    for n in 0..frames {
+        level = amp.next(patch.amp)
+        let gain = level * amp_gain * expression.next_gain()
+        left[n] += (l[n] * gain).to_f32()
+        right[n] += (r[n] * gain).to_f32()
+    }
+    slot.amp = amp
+    slot.expression = expression
+    slot.data.amp_level = level
+    slot.data.env2_level = advance(mut slot.data.env2, patch.env2, frames)
+    if patch.env3_used { slot.data.env3_level = advance(mut slot.data.env3, patch.env3, frames) }
+    if slot.data.noise_state.abs() < FLUSH { slot.data.noise_state = 0.0 }
+}
+
+/// Moves a free envelope on by `frames` (at least 1) and returns its level.
+priv fn advance(mut place: kit.Envelope, adsr: kit.Adsr, frames: u64) -> f64 {
+    let envelope = place
+    let level = 0.0f64
+    for _ in 0..frames { level = envelope.next(adsr) }
+    place = envelope
+    level
+}
+
+/// Adds the oscillators, warped ones through the decimator and the DC filter.
+priv fn Voice.add_oscillators(
+    mut voice: Voice,
+    patch: Patch,
+    tables: TableSet,
+    base: Moves,
+    mut left: [f64],
+    mut right: [f64],
+) {
+    if !patch.warps {
+        for index in 0..OSCILLATORS {
+            let .Some((cycle, copies)) = base.plain(patch, tables, index) else { continue }
+            add_plain(cycle, copies, patch.oscs[index].unison, mut voice.phases[index], mut left, mut right)
+        }
+        return
+    }
+    // Sync and FM run both oscillators faster, so their steps are shorter.
+    let moves = if patch.oversampled { Moves { rate: patch.rate * OVERSAMPLE.to_f64(), ..base } } else { base }
+    let controls = [moves.control(patch, tables, 0), moves.control(patch, tables, 1)]
+    if patch.oversampled {
+        let fast_left: [f64; 32] = [0.0; 32]
+        let fast_right: [f64; 32] = [0.0; 32]
+        let fast = left.len() * OVERSAMPLE
+        run_warped(controls, mut voice.phases, mut voice.last, mut fast_left[0..fast], mut fast_right[0..fast])
+        voice.decimators[0].run(fast_left[0..fast], mut left)
+        voice.decimators[1].run(fast_right[0..fast], mut right)
+    } else {
+        run_warped(controls, mut voice.phases, mut voice.last, mut left, mut right)
+    }
+    let coef = std.f64.TAU * WARP_DC_HZ / patch.rate
+    remove_dc(mut left, coef, mut voice.dc[0])
+    remove_dc(mut right, coef, mut voice.dc[1])
+}
+
+priv fn remove_dc(mut signal: [f64], coef: f64, mut place: f64) {
+    let dc = place
+    for n in 0..signal.len() {
+        dc += coef * (signal[n] - dc)
+        signal[n] -= dc
+    }
+    place = dc
+}
+
+priv fn Voice.add_sub(mut voice: Voice, shape: u64, step: f64, level: f64, mut left: [f64], mut right: [f64]) {
+    let wave = SUB_WAVES[std.num.min(shape, SUB_WAVES.len() - 1)]
+    let (phase, noise) = (voice.sub_phase, voice.noise)
+    for n in 0..left.len() {
+        let value = kit.oscillator(wave, phase, step, mut noise) * level
+        left[n] += value
+        right[n] += value
+        phase = (phase + step).fract()
+    }
+    voice.sub_phase = phase
+}
+
+priv fn Voice.add_noise(mut voice: Voice, coef: f64, level: f64, mut left: [f64], mut right: [f64]) {
+    let (state, noise) = (voice.noise_state, voice.noise)
+    for n in 0..left.len() {
+        state += coef * (noise.next() - state)
+        left[n] += state * level
+        right[n] += state * level
+    }
+    voice.noise_state = state
+    voice.noise = noise
+}
+
+/// Filter `index` for this period.
+priv fn Voice.filter(voice: Voice, patch: Patch, mods: [f64; 21], brightness: f64, index: u64) -> VoiceFilter {
+    let moves = FilterMods {
+        key: voice.key,
+        env: voice.env2_level,
+        cutoff: mods[DEST_CUTOFF[index]],
+        brightness,
+        resonance: mods[DEST_RESONANCE[index]],
+        drive: mods[DEST_DRIVE],
+    }
+    VoiceFilter.new(patch.filters[index], moves, patch.rate)
+}
+
+/// Runs both filters, one after the other or side by side.
+priv fn Voice.run_filters(
+    mut voice: Voice,
+    first: VoiceFilter,
+    second: VoiceFilter,
+    parallel: bool,
+    mut left: [f64],
+    mut right: [f64],
+) {
+    if !parallel {
+        first.run(mut left, mut right, mut voice.filters[0])
+        second.run(mut left, mut right, mut voice.filters[1])
+        return
+    }
+    let dry_left: [f64; 16] = [0.0; 16]
+    let dry_right: [f64; 16] = [0.0; 16]
+    let count = left.len()
+    for n in 0..count {
+        dry_left[n] = left[n]
+        dry_right[n] = right[n]
+    }
+    first.run(mut left, mut right, mut voice.filters[0])
+    second.run(mut dry_left[0..count], mut dry_right[0..count], mut voice.filters[1])
+    for n in 0..count {
+        left[n] = (left[n] + dry_left[n]) * PARALLEL_GAIN
+        right[n] = (right[n] + dry_right[n]) * PARALLEL_GAIN
+    }
+}

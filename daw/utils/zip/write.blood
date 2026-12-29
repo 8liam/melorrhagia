@@ -1,0 +1,205 @@
+/// Writing an archive.
+namespace utils.zip
+
+priv fn push_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xff).to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, value: u32) {
+    push_u16(mut out, (value & 0xffff).to_u16())
+    push_u16(mut out, (value >> 16).to_u16())
+}
+
+priv fn push_u64(mut out: Vec<u8>, value: u64) {
+    push_u32(mut out, (value & 0xffff_ffff).to_u32())
+    push_u32(mut out, (value >> 32).to_u32())
+}
+
+/// The value, or the mark that it is in the zip64 part.
+priv fn push_capped(mut out: Vec<u8>, value: u64) {
+    push_u32(mut out, std.num.min(value, IN_ZIP64_32.to_u64()).to_u32())
+}
+
+/// An entry that was written.
+struct Written {
+    name: str
+    crc: u32
+    size: u64
+    compressed_size: u64
+    method: u16
+    start: u64
+    /// Whether the sizes are in a zip64 field, decided before they are known.
+    is_large: bool
+}
+
+priv fn Written.version(entry: Written) -> u16 {
+    if entry.is_large { return VERSION_ZIP64 }
+    if entry.method == METHOD_DEFLATED { VERSION_DEFLATED } else { VERSION_STORED }
+}
+
+/// The part that the local and the central header share, from the version on.
+priv fn Written.push_common(entry: Written, mut out: Vec<u8>, extra_length: u64) {
+    push_u16(mut out, entry.version())
+    push_u16(mut out, if is_ascii(entry.name) { 0 } else { FLAG_UTF8 })
+    push_u16(mut out, entry.method)
+    push_u16(mut out, 0)
+    push_u16(mut out, FIRST_DATE)
+    push_u32(mut out, entry.crc)
+    push_capped(mut out, if entry.is_large { std.u64.MAX } else { entry.compressed_size })
+    push_capped(mut out, if entry.is_large { std.u64.MAX } else { entry.size })
+    push_u16(mut out, entry.name.len().to_u16())
+    push_u16(mut out, extra_length.to_u16())
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 0x80 { return false } }
+    true
+}
+
+priv fn Written.local_header(entry: Written) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32(mut out, LOCAL_HEADER)
+    entry.push_common(mut out, if entry.is_large { 20 } else { 0 })
+    out.append_copy(std.bytes.of_str(entry.name))
+    if entry.is_large {
+        push_u16(mut out, ZIP64_FIELD)
+        push_u16(mut out, 16)
+        push_u64(mut out, entry.size)
+        push_u64(mut out, entry.compressed_size)
+    }
+    out
+}
+
+priv fn Written.push_central_header(entry: Written, mut out: Vec<u8>) {
+    let is_far = entry.start >= IN_ZIP64_32.to_u64()
+    let field = (if entry.is_large { 16u64 } else { 0 }) + if is_far { 8 } else { 0 }
+    let system = if std.path.host_flavor() == .Windows { SYSTEM_DOS } else { SYSTEM_UNIX }
+    push_u32(mut out, CENTRAL_HEADER)
+    push_u16(mut out, system.to_u16() << 8 | entry.version())
+    entry.push_common(mut out, if field > 0 { field + FIELD_HEADER_BYTES } else { 0 })
+    // No comment, the first disk and no internal attributes.
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u32(mut out, MODE_WRITTEN << 16)
+    push_capped(mut out, entry.start)
+    out.append_copy(std.bytes.of_str(entry.name))
+    if field == 0 { return }
+    push_u16(mut out, ZIP64_FIELD)
+    push_u16(mut out, field.to_u16())
+    if entry.is_large {
+        push_u64(mut out, entry.size)
+        push_u64(mut out, entry.compressed_size)
+    }
+    if is_far { push_u64(mut out, entry.start) }
+}
+
+/// What an archive that is being written holds so far. Each call takes the open file `fd`, empty at first and
+/// the same one every time, and `finish` completes the archive.
+pub struct ZipWriter {
+    priv at: u64 = 0
+    priv entries: Vec<Written> = []
+}
+
+/// An archive without entries.
+pub fn ZipWriter.new() -> ZipWriter { ZipWriter {} }
+
+priv fn ZipWriter.put(mut writer: ZipWriter, fd: std.os.Fd, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.write_at(fd, writer.at, bytes)?
+    writer.at += bytes.len()
+}
+
+/// Adds an entry with `content`, deflated.
+pub fn ZipWriter.add_deflated(mut writer: ZipWriter, fd: std.os.Fd, name: str, content: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packed = std.compress.deflate.deflate(content)
+    let entry = Written {
+        name: name.clone(),
+        crc: std.hash.crc32(content),
+        size: content.len(),
+        compressed_size: packed.len(),
+        method: METHOD_DEFLATED,
+        start: writer.at,
+        is_large: false,
+    }
+    writer.put(fd, entry.local_header())?
+    writer.put(fd, packed)?
+    writer.entries.push(entry)
+}
+
+/// Adds an entry with the content of the file at `source`, stored as it is.
+pub fn ZipWriter.add_file(mut writer: ZipWriter, fd: std.os.Fd, name: str, source: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let entry = Written {
+        name: name.clone(),
+        crc: 0,
+        size: 0,
+        compressed_size: 0,
+        method: METHOD_STORED,
+        start: writer.at,
+        is_large: std.sys.Fs.size(input)? >= IN_ZIP64_32.to_u64(),
+    }
+    writer.put(fd, entry.local_header())?
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = std.sys.Fs.read_at(input, entry.size, CHUNK_BYTES, mut chunk)?
+        if count == 0 { break }
+        writer.put(fd, chunk.view_of())?
+        entry.crc = std.hash.crc32_from(entry.crc, chunk.view_of())
+        entry.size += count
+    }
+    if entry.size >= IN_ZIP64_32.to_u64() && !entry.is_large { fail std.sys.io(.Invalid, source) }
+    entry.compressed_size = entry.size
+    // The header again, now that the sizes and the checksum are known.
+    let _ = std.sys.Fs.write_at(fd, entry.start, entry.local_header())?
+    writer.entries.push(entry)
+}
+
+/// Writes the directory, which completes the archive.
+pub fn ZipWriter.finish(mut writer: ZipWriter, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = writer.at
+    let out: Vec<u8> = []
+    let version = VERSION_STORED
+    for entry in writer.entries {
+        entry.push_central_header(mut out)
+        version = std.num.max(version, entry.version())
+    }
+    let size = out.len()
+    let count = writer.entries.len()
+    let limit = IN_ZIP64_32.to_u64()
+    let is_zip64 = count > IN_ZIP64_16.to_u64() || size > limit || start > limit
+    if is_zip64 { push_zip64_end(mut out, version, count, start) }
+    let short_count = std.num.min(count, IN_ZIP64_16.to_u64()).to_u16()
+    push_u32(mut out, DIRECTORY_END)
+    push_u32(mut out, 0)
+    push_u16(mut out, short_count)
+    push_u16(mut out, short_count)
+    push_capped(mut out, if is_zip64 { limit } else { size })
+    push_capped(mut out, start)
+    push_u16(mut out, 0)
+    writer.put(fd, out)?
+}
+
+/// Adds the zip64 directory end and its locator behind the directory in `out`, which starts at `start` in
+/// the file.
+priv fn push_zip64_end(mut out: Vec<u8>, version: u16, count: u64, start: u64) {
+    let size = out.len()
+    push_u32(mut out, ZIP64_DIRECTORY_END)
+    push_u64(mut out, ZIP64_DIRECTORY_END_BYTES - 12)
+    push_u16(mut out, version)
+    push_u16(mut out, version)
+    push_u64(mut out, 0)
+    push_u64(mut out, count)
+    push_u64(mut out, count)
+    push_u64(mut out, size)
+    push_u64(mut out, start)
+    push_u32(mut out, ZIP64_LOCATOR)
+    push_u32(mut out, 0)
+    push_u64(mut out, start + size)
+    push_u32(mut out, 1)
+}

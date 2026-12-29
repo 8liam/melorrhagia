@@ -1,0 +1,224 @@
+/// One wavetable oscillator of a voice, a control block at a time: phases, warped phases, table reads
+/// and the sum of the unison voices, each in a loop of its own.
+namespace plugin.prism
+
+/// One oscillator's settings for one control block.
+@derive(Copy)
+struct OscBlock {
+    /// Place in `TableSet.tables`.
+    table: u64 = 0
+    scan: Scan = Scan {}
+    /// Copy of the table that has no harmonics past half the sample rate.
+    level: u64 = 0
+    warp: f64 = 0.0
+    gain: f64 = 0.0
+    /// Offset from the note in semitones.
+    pitch: f64 = 0.0
+    /// The detune and pan with their modulation, when a row moves one of them.
+    spread: Option<(f64, f64)> = .None
+}
+
+fn OscBlock.new(patch: OscPatch, index: u64, tables: TableSet, dests: [f64]) -> OscBlock {
+    let own = dests[DEST_OSC[index]..DEST_OSC[index] + DEST_LEVEL + 1]
+    let extra = dests[DEST_OSC_EXTRA[index]..DEST_OSC_EXTRA[index] + DEST_FINE + 1]
+    let table = tables.index(index, patch.table)
+    let (detune, pan) = (extra[DEST_DETUNE], extra[DEST_PAN_OFFSET])
+    OscBlock {
+        table,
+        scan: .at(tables.tables[table].frames, patch.position + own[DEST_POSITION]),
+        warp: (patch.warp + own[DEST_WARP]).clamp(0.0, 1.0),
+        gain: (patch.level + own[DEST_LEVEL]).clamp(0.0, 1.0),
+        pitch: patch.semitones
+            + own[DEST_PITCH] * MOD_PITCH_SEMITONES
+            + extra[DEST_FINE] * MOD_FINE_CENTS / CENTS_PER_SEMITONE,
+        spread: if detune != 0.0 || pan != 0.0 {
+            .Some(((patch.detune + detune).clamp(0.0, 1.0), patch.pan + pan))
+        } else {
+            .None
+        },
+    }
+}
+
+/// How much faster than its phase a warped oscillator reads the table at most, for the choice of the
+/// copy.
+fn OscBlock.reach(block: OscBlock, mode: u64) -> f64 {
+    if mode == WARP_SYNC { 1.0 + block.warp * (SYNC_MAX_RATIO - 1.0) } else { 1.0 }
+}
+
+/// Whether the oscillator plays with a warp that hears another one.
+fn OscPatch.listens(patch: OscPatch) -> bool { patch.on && patch.warp_mode is WARP_FM | WARP_AM | WARP_RM }
+
+/// The gain that amplitude or ring modulation by `other` gives.
+@inline(always)
+fn ring_gain(mode: u64, amount: f64, other: f64) -> f64 {
+    1.0 - amount + amount * if mode == WARP_AM { 0.5 + 0.5 * other } else { other }
+}
+
+/// The settings of the unison voices, with their modulation.
+fn OscPatch.stack_of(patch: OscPatch, block: OscBlock) -> Stack {
+    let .Some((detune, pan)) = block.spread else { return patch.stack }
+    let stack = Stack {}
+    patch.spread_into(detune, pan, mut stack)
+    stack
+}
+
+/// Work space for one oscillator: a value for each frame of a control block.
+struct OscWork {
+    phases: [f64; 16] = [0.0; 16]
+    reads: [f64; 16] = [0.0; 16]
+    samples: [f64; 16] = [0.0; 16]
+    shifted: [f64; 16] = [0.0; 16]
+}
+
+/// What an oscillator plays in one run.
+@derive(Copy)
+struct OscRun {
+    block: OscBlock
+    /// The warp.
+    mode: u64
+    /// Cycles per frame, one for each frame.
+    steps: [f64]
+    /// Whether `steps` differ.
+    gliding: bool
+    /// The oscillator that a coupled warp hears.
+    other: [f64]
+}
+
+/// Adds the oscillator to `bus`, left and right in turn, and its unison voices, without their gains,
+/// to `mono`. `phases` are those of its unison voices.
+fn OscWork.play(
+    mut work: OscWork,
+    run: OscRun,
+    patch: OscPatch,
+    table: Wavetable,
+    mut phases: [f64],
+    mut mono: [f64],
+    mut bus: [f64],
+) {
+    if run.block.spread is .None {
+        work.run(run, patch, table, patch.stack, mut phases, mut mono, mut bus)
+    } else {
+        work.run(run, patch, table, patch.stack_of(run.block), mut phases, mut mono, mut bus)
+    }
+}
+
+priv fn OscWork.run(
+    mut work: OscWork,
+    run: OscRun,
+    patch: OscPatch,
+    table: Wavetable,
+    stack: Stack,
+    mut phases: [f64],
+    mut mono: [f64],
+    mut bus: [f64],
+) {
+    let frames = run.steps.len()
+    let mode = run.mode
+    for voice in 0..patch.unison {
+        let ratio = stack.ratios[voice]
+        phases[voice] = if run.gliding {
+            glide_phases(phases[voice], run.steps, ratio, mut work.phases[..frames])
+        } else {
+            steady_phases(phases[voice], (run.steps[0] * ratio).min(MAX_STEP), mut work.phases[..frames])
+        }
+        warp(mode, run.block.warp, run.other, work.phases[..frames], mut work.reads[..frames])
+        table.read(run.block.scan, run.block.level, work.reads[..frames], mut work.samples[..frames])
+        match mode {
+            WARP_PWM => {
+                let offset = PWM_OFFSET.0 + run.block.warp * PWM_OFFSET.1
+                for n in 0..frames { work.reads[n] = (work.reads[n] + offset).fract() }
+                table.read(run.block.scan, run.block.level, work.reads[..frames], mut work.shifted[..frames])
+                for n in 0..frames { work.samples[n] = (work.samples[n] - work.shifted[n]) * 0.5 }
+            }
+            WARP_AM | WARP_RM => for n in 0..frames {
+                work.samples[n] *= ring_gain(mode, run.block.warp, run.other[n])
+            }
+            _ => {}
+        }
+        let (left, right) = (stack.gains[voice][0], stack.gains[voice][1])
+        add_panned(work.samples[..frames], left * run.block.gain, right * run.block.gain, mut bus)
+        for n in 0..frames { mono[n] += work.samples[n] }
+    }
+}
+
+/// Adds `samples` to `bus`, left and right in turn, at a gain for each side.
+priv fn add_panned(samples: [f64], left: f64, right: f64, mut bus: [f64]) requires bus.len() >= 2 * samples.len() {
+    let gains = std.simd.f64x2.from_array([left, right])
+    for n in 0..samples.len() {
+        let sum = std.simd.f64x2.load_slice(bus, 2 * n) + std.simd.f64x2.splat(samples[n]) * gains
+        std.simd.f64x2.store_slice(sum, mut bus, 2 * n)
+    }
+}
+
+/// The phase of each frame at a steady `step`, counted from the first so that the frames do not wait
+/// for each other. Returns the phase after the last one.
+priv fn steady_phases(start: f64, step: f64, mut phases: [f64]) -> f64 {
+    for n in 0..phases.len() {
+        let phase = start + n.to_f64() * step
+        phases[n] = phase - phase.floor()
+    }
+    let end = start + phases.len().to_f64() * step
+    end - end.floor()
+}
+
+/// The phase of each frame while the pitch glides. Returns the phase after the last one.
+priv fn glide_phases(start: f64, steps: [f64], ratio: f64, mut phases: [f64]) -> f64 {
+    let phase = start
+    for n in 0..phases.len() {
+        phases[n] = phase
+        phase += (steps[n] * ratio).min(MAX_STEP)
+        phase -= phase.floor()
+    }
+    phase
+}
+
+/// Writes where in the table a warped oscillator reads for each of `phases`.
+priv fn warp(mode: u64, amount: f64, other: [f64], phases: [f64], mut reads: [f64]) {
+    match mode {
+        WARP_SYNC => {
+            let ratio = 1.0 + amount * (SYNC_MAX_RATIO - 1.0)
+            for n in 0..reads.len() {
+                let read = phases[n] * ratio
+                reads[n] = read - read.floor()
+            }
+        }
+        WARP_BEND => {
+            let g = 1.0 + amount * BEND_MAX
+            for n in 0..reads.len() { reads[n] = phases[n] / (g - (g - 1.0) * phases[n]) }
+        }
+        WARP_BEND_DOWN => {
+            let g = 1.0 + amount * BEND_MAX
+            for n in 0..reads.len() { reads[n] = g * phases[n] / (1.0 + (g - 1.0) * phases[n]) }
+        }
+        WARP_PULSE => {
+            let width = 1.0 - amount * (1.0 - PULSE_MIN_WIDTH)
+            for n in 0..reads.len() { reads[n] = if phases[n] < width { phases[n] / width } else { 0.0 } }
+        }
+        WARP_MIRROR => {
+            let turn = 1.0 - 0.5 * amount
+            for n in 0..reads.len() {
+                reads[n] = if phases[n] < turn { phases[n] / turn } else { (1.0 - phases[n]) / (1.0 - turn) }
+            }
+        }
+        WARP_FM => for n in 0..reads.len() {
+            let read = phases[n] + amount * FM_INDEX * other[n]
+            reads[n] = read - read.floor()
+        }
+        WARP_ASYM => {
+            let middle = 0.5 + amount * ASYM_MAX
+            for n in 0..reads.len() {
+                reads[n] = if phases[n] < middle {
+                    0.5 * phases[n] / middle
+                } else {
+                    0.5 + 0.5 * (phases[n] - middle) / (1.0 - middle)
+                }
+            }
+        }
+        WARP_QUANTIZE => {
+            let bits = QUANTIZE_BITS.0 + (QUANTIZE_BITS.1 - QUANTIZE_BITS.0) * amount
+            let steps = bits.exp2().round()
+            for n in 0..reads.len() { reads[n] = (phases[n] * steps).floor() / steps }
+        }
+        _ => for n in 0..reads.len() { reads[n] = phases[n] }
+    }
+}

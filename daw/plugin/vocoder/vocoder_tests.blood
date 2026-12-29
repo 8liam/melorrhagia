@@ -1,0 +1,304 @@
+/// Tests of the vocoder.
+namespace plugin.vocoder
+
+const SECOND: u64 = 48_000
+/// MIDI 45 is 110 Hz: the saw carrier has harmonics at multiples of it.
+const CARRIER_HZ: f32 = 110.0
+
+/// Power of one frequency in `samples` at `rate` (Goertzel).
+priv fn power_at_rate(samples: [f32], freq: f32, rate: u32) -> f32 {
+    let coeff = 2.0 * (std.f32.TAU * freq / rate.to_f32()).cos()
+    let (s1, s2) = (0.0f32, 0.0f32)
+    for sample in samples {
+        let s0 = sample + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    }
+    (s1 * s1 + s2 * s2 - coeff * s1 * s2) / samples.len().to_f32()
+}
+
+priv fn power_at(samples: [f32], freq: f32) -> f32 { power_at_rate(samples, freq, testkit.SAMPLE_RATE) }
+
+/// What a fresh vocoder set up by `changes` makes of `input`.
+priv fn vocoded(changes: [(u32, f64)], input: [f32]) -> Vec<f32> {
+    let rig = testkit.Rig.with_state(new(), params(), changes)
+    rig.mono(input)
+}
+
+test "silence in gives silence out" { assert testkit.peak(vocoded([], testkit.silence(SECOND / 4))) < 1.0e-6 }
+
+test "the input spectrum shapes the carrier" {
+    let (low, high) = (CARRIER_HZ * 3.0, CARRIER_HZ * 36.0)
+    let below = vocoded([], testkit.sine(low, 0.5, SECOND))
+    let above = vocoded([], testkit.sine(high, 0.5, SECOND))
+    assert testkit.is_finite(below)
+    assert testkit.is_finite(above)
+    let (first, second) = (below[SECOND / 2..], above[SECOND / 2..])
+    assert power_at(first, low) > power_at(second, low) * 100.0
+    assert power_at(second, high) > power_at(first, high) * 100.0
+}
+
+test "the output plays the carrier pitch" {
+    let output = vocoded([(PITCH, 57.0)], testkit.noise(0.5, SECOND, 3))
+    let tail = output[SECOND / 2..]
+    // MIDI 57 is 220 Hz; 110 Hz is not one of its harmonics.
+    assert power_at(tail, 660.0) > power_at(tail, 550.0) * 10.0
+    assert testkit.rms(tail) > 0.01
+}
+
+test "the level follows the input and decays" {
+    let input = testkit.noise(0.5, SECOND / 4, 4)
+    for _ in 0..SECOND / 2 { input.push(0.0) }
+    let output = vocoded([], input)
+    let loud = testkit.rms(output[SECOND / 8..SECOND / 4])
+    assert loud > 0.01
+    assert testkit.rms(output[SECOND / 2..]) < loud * 0.01
+}
+
+/// Whether a carrier sounds and stays bounded at every band count and chord.
+priv fn carrier_is_bounded(carrier: u64) -> bool {
+    let input = testkit.noise(0.8, SECOND / 4, 5)
+    for bands in 0..BANDS_LABELS.len() {
+        for chord in 0..CHORD_LABELS.len() {
+            let output = vocoded([(CARRIER, carrier.to_f64()), (BANDS, bands.to_f64()), (CHORD, chord.to_f64())], input)
+            if !testkit.is_finite(output) || testkit.peak(output) >= 4.0 || testkit.rms(output) <= 1.0e-3 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "a saw stays finite at every band count and chord" { assert carrier_is_bounded(SAW) }
+test "a pulse stays finite at every band count and chord" { assert carrier_is_bounded(PULSE) }
+test "noise stays finite at every band count and chord" { assert carrier_is_bounded(NOISE) }
+test "saw and noise stay finite at every band count and chord" { assert carrier_is_bounded(SAW_NOISE) }
+test "a supersaw stays finite at every band count and chord" { assert carrier_is_bounded(SUPERSAW) }
+
+test "live retuning does not allocate" {
+    let rig = testkit.Rig.new(new(), params())
+    let changes: Vec<(u32, f64)> = [(BANDS, 2.0), (SHIFT, 7.0), (WIDTH, 2.0), (PITCH, 60.0), (CHORD, 4.0), (LOW, 300.0)]
+    for (id, value) in changes { rig.change(id, value) }
+    assert testkit.is_finite(rig.mono(testkit.noise(0.5, 2_048, 6)))
+}
+
+test "the level holds across band counts" {
+    let input = testkit.noise(0.5, SECOND, 9)
+    for bands in 0..BANDS_LABELS.len() {
+        let output = vocoded([(BANDS, bands.to_f64())], input)
+        let gain = testkit.gain_db(input[SECOND / 2..], output[SECOND / 2..])
+        assert gain >= -12.0 && gain < 0.0
+    }
+}
+
+/// A sine at `rate`.
+priv fn sine_at(freq: f32, amp: f32, frames: u64, rate: u32) -> Vec<f32> {
+    [amp * (std.f32.TAU * freq * n.to_f32() / rate.to_f32()).sin() for n in 0..frames]
+}
+
+/// A naive saw at `rate`: every harmonic of `freq`, for a sidechain carrier.
+priv fn saw_at(freq: f32, amp: f32, frames: u64, rate: u32) -> Vec<f32> {
+    [amp * (2.0 * (freq * n.to_f32() / rate.to_f32()).fract() - 1.0) for n in 0..frames]
+}
+
+/// A rig reading its carrier from the sidechain key.
+priv fn keyed(rate: u32) -> testkit.Rig<kit.EffectProcessor<Vocoder>> {
+    let rig = testkit.Rig.at(new(), params(), rate)
+    rig.set(SOURCE, SOURCE_SIDECHAIN.to_f64())
+    rig
+}
+
+test "the vocoder takes a sidechain key and notes" {
+    assert plugin.Processor.sidechain_input(new())
+    assert plugin.Processor.accepts_notes(new())
+}
+
+test "a silent modulator silences a loud sidechain carrier" {
+    let rig = keyed(testkit.SAMPLE_RATE)
+    rig.set(SIBILANCE, 1.0)
+    let carrier = saw_at(CARRIER_HZ, 0.9, SECOND / 2, testkit.SAMPLE_RATE)
+    assert testkit.peak(rig.mono_keyed(testkit.silence(SECOND / 2), carrier)) < 1.0e-6
+}
+
+test "sidechain mode with no key plays no carrier" {
+    let rig = keyed(testkit.SAMPLE_RATE)
+    assert testkit.peak(rig.mono(testkit.noise(0.5, SECOND / 4, 11))) < 1.0e-6
+}
+
+/// Whether the band the modulator plays in picks what is heard of the key.
+priv fn shapes_the_key(rate: u32) -> bool {
+    let frames = rate.to_u64()
+    let (low, high) = (CARRIER_HZ * 3.0, CARRIER_HZ * 36.0)
+    let carrier = saw_at(CARRIER_HZ, 0.5, frames, rate)
+    let (one, other) = (keyed(rate), keyed(rate))
+    let below = one.mono_keyed(sine_at(low, 0.5, frames, rate), carrier)
+    let above = other.mono_keyed(sine_at(high, 0.5, frames, rate), carrier)
+    if !testkit.is_finite(below) || !testkit.is_finite(above) { return false }
+    let (first, second) = (below[frames / 2..], above[frames / 2..])
+    power_at_rate(first, low, rate) > power_at_rate(second, low, rate) * 100.0
+        && power_at_rate(second, high, rate) > power_at_rate(first, high, rate) * 100.0
+}
+
+test "the modulator shapes the sidechain carrier at 44.1 kHz" { assert shapes_the_key(44_100) }
+test "the modulator shapes the sidechain carrier at 48 kHz" { assert shapes_the_key(48_000) }
+test "the modulator shapes the sidechain carrier at 96 kHz" { assert shapes_the_key(96_000) }
+
+test "the output follows the sidechain pitch" {
+    let rig = keyed(testkit.SAMPLE_RATE)
+    let carrier = saw_at(220.0, 0.5, SECOND, testkit.SAMPLE_RATE)
+    let output = rig.mono_keyed(testkit.noise(0.5, SECOND, 12), carrier)
+    let tail = output[SECOND / 2..]
+    assert power_at(tail, 660.0) > power_at(tail, 550.0) * 10.0
+    assert testkit.rms(tail) > 0.01
+}
+
+/// Level of a sine through a keyed vocoder without a key: only the sibilance path reaches the output.
+priv fn hiss(amount: f64, freq: f32) -> f32 {
+    let rig = keyed(testkit.SAMPLE_RATE)
+    rig.set(SIBILANCE, amount)
+    let output = rig.mono(testkit.sine(freq, 0.5, SECOND / 2))
+    testkit.rms(output[SECOND / 4..])
+}
+
+test "sibilance passes the high band of the input" {
+    assert hiss(0.0, 9_000.0) < 1.0e-6
+    assert hiss(1.0, 9_000.0) > 0.2
+    assert hiss(1.0, 300.0) < 0.01
+}
+
+test "changing the band count mid stream stays finite and free of clicks" {
+    let rig = testkit.Rig.new(new(), params())
+    let input = testkit.noise(0.5, SECOND / 8, 13)
+    let steady = testkit.peak(rig.mono(input))
+    for value in [3.0f64, 0.0, 2.0, 1.0, 3.0, 0.0, 3.0] {
+        rig.change(BANDS, value)
+        let output = rig.mono(input)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < steady * 3.0
+    }
+}
+
+test "a non-finite key or input does not poison the bands" {
+    let rig = keyed(testkit.SAMPLE_RATE)
+    let key = saw_at(CARRIER_HZ, 0.5, 4_096, testkit.SAMPLE_RATE)
+    key[100] = std.f32.NAN
+    key[200] = std.f32.INFINITY
+    assert testkit.is_finite(rig.mono_keyed(testkit.noise(0.5, 4_096, 14), key))
+    // A NaN input frame may pass through the dry share, but must not stick.
+    let input = testkit.noise(0.5, 4_096, 14)
+    input[300] = std.f32.NAN
+    let _ = rig.mono_keyed(input, key)
+    let carrier = saw_at(CARRIER_HZ, 0.5, SECOND / 4, testkit.SAMPLE_RATE)
+    let clean = rig.mono_keyed(testkit.noise(0.5, SECOND / 4, 15), carrier)
+    assert testkit.is_finite(clean)
+    assert testkit.rms(clean) > 1.0e-3
+}
+
+test "the band meters light the band the input plays in" {
+    let rig = testkit.Rig.new(new(), params())
+    rig.set(BANDS, 3.0)
+    let _ = rig.mono(testkit.sine(1_000.0, 0.5, SECOND / 2))
+    let live = rig.live()
+    let points = live.backdrop.view_of()
+    assert points.len() == 32 * 4
+    let tallest = 0u64
+    for band in 1u64..32 { if points[band * 4 + 1][1] >= points[tallest * 4 + 1][1] { tallest = band } }
+    let ratio = std.f64.pow(HIGH_DEFAULT / LOW_DEFAULT, 1.0 / 31.0)
+    let centre = LOW_DEFAULT * std.f64.pow(ratio, tallest.to_f64())
+    assert (centre / 1_000.0).log2().abs() < 0.5
+    for point in points { assert point[0] >= 0.0 && point[0] <= 1.0 && point[1] >= 0.0 && point[1] <= 1.0 }
+    assert !(live.meters is .None)
+}
+
+/// What a carrier playing `events` makes of `input`, with `changes`.
+priv fn played(changes: [(u32, f64)], input: [f32], events: [plugin.Event]) -> Vec<f32> {
+    let all: Vec<(u32, f64)> = [(SOURCE, SOURCE_MIDI.to_f64())]
+    for change in changes { all.push(change) }
+    let rig = testkit.Rig.with_state(new(), params(), all)
+    rig.mono_events(input, events)
+}
+
+/// A steady modulator between carrier harmonics, so only the carrier's harmonics near it come out.
+priv fn talk(frames: u64) -> Vec<f32> { testkit.sine(1_000.0, 0.5, frames) }
+
+test "a note on plays the carrier at its pitch within two cents" {
+    for (key, fine) in [(57u8, 0.0f32), (52, 30.0), (60, -25.0)] {
+        let output = played([], talk(SECOND), [testkit.detuned(key, fine, 0)])
+        let tail = output[SECOND / 2..]
+        assert testkit.rms(tail) > 0.01
+        let fundamental = hertz(key.to_f64() + fine.to_f64() / 100.0)
+        // The harmonic nearest the modulator carries the pitch most clearly.
+        let expected = fundamental * (1_000.0 / fundamental).round()
+        assert testkit.cents(testkit.peak_frequency(tail, expected, 50), expected).abs() < 2.0
+    }
+}
+
+test "a chord of notes plays every note" {
+    let events = [testkit.on(57, 0), testkit.on(61, 0), testkit.on(64, 0)]
+    let output = played([], testkit.noise(0.5, SECOND, 21), events)
+    let tail = output[SECOND / 2..]
+    // A major triad on A3: each note's third harmonic, then a gap.
+    let gap = power_at(tail, (hertz(57.5) * 3.0).to_f32())
+    for key in [57.0f64, 61.0, 64.0] { assert power_at(tail, (hertz(key) * 3.0).to_f32()) > gap * 10.0 }
+}
+
+/// Largest step between neighbouring samples.
+priv fn max_step(samples: [f32]) -> f32 {
+    let most = 0.0f32
+    for i in 1..samples.len() { most = most.max((samples[i] - samples[i - 1]).abs()) }
+    most
+}
+
+test "a note off releases cleanly to silence" {
+    let end = SECOND / 2
+    let output = played([], talk(SECOND * 3), [testkit.on(57, 0), testkit.off(57, end)])
+    assert testkit.is_finite(output)
+    // No click on release.
+    assert max_step(output[end..end + SECOND / 4]) <= max_step(output[end / 2..end]) * 1.05
+    // Release 120 ms: half a second later it is down 34 dB, two seconds later silent.
+    let held = testkit.rms(output[end / 2..end])
+    assert testkit.rms(output[end + SECOND / 2..end + SECOND * 3 / 4]) < held * 0.02
+    assert testkit.peak(output[end + SECOND * 2..]) < 1.0e-6
+}
+
+test "MIDI mode with no notes is silent" {
+    for carrier in 0..CARRIER_LABELS.len() {
+        let output = played([(CARRIER, carrier.to_f64())], testkit.noise(0.5, SECOND / 2, 22), [])
+        assert testkit.peak(output) < 1.0e-6
+    }
+}
+
+test "internal mode ignores notes" {
+    let rig = testkit.Rig.new(new(), params())
+    assert (rig.mono_events(talk(SECOND / 2), [testkit.on(72, 0)]) == vocoded([], talk(SECOND / 2)))
+}
+
+test "glide moves the pitch to the new note" {
+    let half = SECOND / 2
+    let events = [testkit.on(57, 0), testkit.off(57, half), testkit.on(59, half)]
+    let output = played([(GLIDE, 200.0)], talk(SECOND * 2), events)
+    let expected = hertz(59.0) * 4.0
+    assert testkit.cents(testkit.peak_frequency(output[SECOND..], expected, 50), expected).abs() < 2.0
+    // Halfway through the glide the pitch is between the notes.
+    let start = half + SECOND / 20
+    let middle = output[start..start + SECOND / 10]
+    assert power_at(middle, (hertz(58.0) * 4.0).to_f32()) > power_at(middle, expected.to_f32())
+}
+
+test "many notes steal voices and stay bounded" {
+    let events: Vec<plugin.Event> = [testkit.on((40 + n).to_u8(), n * 500) for n in 0u64..20]
+    for carrier in 0..CARRIER_LABELS.len() {
+        let input = testkit.noise(0.8, SECOND / 2, 23)
+        let output = played([(CARRIER, carrier.to_f64()), (CHORD, 4.0)], input, events)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < 4.0
+        assert testkit.rms(output) > 1.0e-3
+    }
+}
+
+test "pitch bend moves the carrier" {
+    let bend = plugin.Event { offset: 0, kind: .PitchBend { channel: 0, value: 1.0 } }
+    let output = played([], talk(SECOND), [testkit.on(57, 0), bend])
+    let expected = hertz(59.0) * 4.0
+    assert testkit.cents(testkit.peak_frequency(output[SECOND / 2..], expected, 50), expected).abs() < 2.0
+}

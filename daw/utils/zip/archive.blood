@@ -1,0 +1,264 @@
+/// Opening an archive: finding its directory and reading it.
+namespace utils.zip
+
+/// An archive open for reading. Close it.
+pub struct ZipArchive {
+    /// The entries, in the order of the directory. The last of several with one name counts, in the place
+    /// of the first.
+    pub entries: Vec<ZipEntry>
+    priv fd: std.os.Fd
+    priv size: u64
+}
+
+/// Closes the file.
+pub fn ZipArchive.close(move archive: ZipArchive) needs { std.sys.Fs } {
+    let ZipArchive { fd, .. } = move archive
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Opens the archive at `path` and reads its directory.
+pub fn open_zip(path: str) -> ZipArchive needs { std.sys.Fs } fails { ZipError } {
+    try { opened(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail .Io(std.sys.IoError { kind, path: at.clone() }),
+        _ => ?,
+    }
+}
+
+priv fn opened(path: str) -> ZipArchive needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let entries = read_entries(fd)?
+    let size = std.sys.Fs.size(fd)?
+    ZipArchive { entries, fd, size }
+}
+
+/// Where the directory of an archive is. `shift` is the length of what stands before the archive, which
+/// its offsets do not count.
+@derive(Copy)
+struct Directory { start: u64, end: u64, count: u64, shift: u64, meets_end: bool }
+
+/// The directory of the last directory end that has a readable one. Other readers stop at a directory that
+/// ends right at its record, so that one is never passed over.
+priv fn read_entries(fd: std.os.Fd) -> Vec<ZipEntry> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let size = std.sys.Fs.size(fd)?
+    let tail_start = size.saturating_sub(TAIL_BYTES)
+    let tail = std.sys.Fs.read_exact_at(fd, tail_start, size - tail_start)?
+    let first: Option<ZipError> = .None
+    let tried: u64 = 0
+    let at = tail.len()
+    while at > 0 && tried < MAX_CANDIDATES {
+        at -= 1
+        if at + DIRECTORY_END_BYTES > tail.len() || u32_at(tail, at) != DIRECTORY_END { continue }
+        tried += 1
+        let place: Option<Directory> = .None
+        try {
+            place = .Some(find_directory(fd, tail, at, tail_start + at)?)
+            if place is .Some(found) { return read_directory(fd, found)? }
+        } catch {
+            ZipError.Invalid(reason) => {
+                if place is .Some(found) && found.meets_end { fail .Invalid(reason.clone()) }
+                if first.is_none() { first = .Some(ZipError.Invalid(reason.clone())) }
+            }
+            _ => ?,
+        }
+    }
+    fail first ?? ZipError.Invalid("Could not find EOCD")
+}
+
+priv fn u16_at(bytes: [u8], at: u64) -> u16 { std.bytes.load_u16_le(bytes, at) }
+priv fn u32_at(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
+priv fn u64_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u64_le(bytes, at) }
+
+/// The directory that the record at `at` of `tail` names. The record is at `end` in the file.
+priv fn find_directory(fd: std.os.Fd, tail: [u8], at: u64, end: u64) -> Directory
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let comment = u16_at(tail, at + 20).to_u64()
+    if at + DIRECTORY_END_BYTES + comment > tail.len() { fail .Invalid("Invalid EOCD comment length") }
+    let count = u16_at(tail, at + 10)
+    let length = u32_at(tail, at + 12)
+    let offset = u32_at(tail, at + 16)
+    if count == IN_ZIP64_16 || length == IN_ZIP64_32 || offset == IN_ZIP64_32 {
+        if find_zip64(fd, end)? is .Some(found) { return found }
+    }
+    if u16_at(tail, at + 4) != 0 || u16_at(tail, at + 6) != 0 || u16_at(tail, at + 8) != count {
+        fail .Invalid("Multi-disk ZIP files are not supported")
+    }
+    let start = offset.to_u64()
+    if start > end || (count > 0 && start == end) { fail .Invalid("Invalid CDFH offset in EOCD") }
+    if count == 0 { return Directory { start: end, end, count: 0, shift: end - start, meets_end: true } }
+    // Bytes before the archive move the directory, which ends at its record.
+    let expected = end.saturating_sub(length.to_u64())
+    let found = if expected >= start && is_signature(fd, expected, CENTRAL_HEADER)? {
+        expected
+    } else {
+        find_signature(fd, start, end)?
+    }
+    Directory {
+        start: found,
+        end,
+        count: count.to_u64(),
+        shift: found - start,
+        meets_end: found + length.to_u64() == end,
+    }
+}
+
+/// The directory of a large archive whose plain directory end is at `end`. `.None` when there is no zip64
+/// locator before it.
+priv fn find_zip64(fd: std.os.Fd, end: u64) -> Option<Directory>
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    if end < ZIP64_LOCATOR_BYTES { return .None }
+    let locator_at = end - ZIP64_LOCATOR_BYTES
+    let locator = std.sys.Fs.read_exact_at(fd, locator_at, ZIP64_LOCATOR_BYTES)?
+    if u32_at(locator, 0) != ZIP64_LOCATOR { return .None }
+    let declared = u64_at(locator, 8)
+    if declared >= locator_at { fail .Invalid("Invalid EOCD64 Locator CD offset") }
+    if u32_at(locator, 16) > 1 { fail .Invalid("Multi-disk ZIP files are not supported") }
+    // The record is where the locator says, or right before the locator when bytes precede the archive.
+    let at = if is_signature(fd, declared, ZIP64_DIRECTORY_END)? {
+        declared
+    } else {
+        locator_at.saturating_sub(ZIP64_DIRECTORY_END_BYTES)
+    }
+    if at < declared || at + ZIP64_DIRECTORY_END_BYTES > locator_at { fail .Invalid("Could not find EOCD64") }
+    let record = std.sys.Fs.read_exact_at(fd, at, ZIP64_DIRECTORY_END_BYTES)?
+    if u32_at(record, 0) != ZIP64_DIRECTORY_END { fail .Invalid("Could not find EOCD64") }
+    if u64_at(record, 4) != locator_at - at - 12 { fail .Invalid("Invalid EOCD64: inconsistent length") }
+    let count = u64_at(record, 32)
+    if u32_at(record, 16) != 0 || u32_at(record, 20) != 0 || u64_at(record, 24) != count {
+        fail .Invalid("Multi-disk ZIP files are not supported")
+    }
+    let shift = at - declared
+    let start = u64_at(record, 48).saturating_add(shift)
+    if count.saturating_mul(CENTRAL_HEADER_BYTES).saturating_add(u64_at(record, 48)) > at {
+        fail .Invalid("Invalid EOCD64: inconsistent number of files")
+    }
+    let meets_end = start.saturating_add(u64_at(record, 40)) == at
+    .Some(Directory { start, end: at, count, shift, meets_end })
+}
+
+priv fn is_signature(fd: std.os.Fd, at: u64, signature: u32) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_at(fd, at, 4, mut bytes)? == 4 && u32_at(bytes.view_of(), 0) == signature
+}
+
+/// The first central header from `start` to `end`.
+priv fn find_signature(fd: std.os.Fd, start: u64, end: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let at = start
+    while at + 4 <= end {
+        let length = std.num.min(end - at, CHUNK_BYTES)
+        let chunk = std.sys.Fs.read_exact_at(fd, at, length)?
+        for i in 0..length - 3 { if chunk[i] == 'P' && u32_at(chunk, i) == CENTRAL_HEADER { return at + i } }
+        // The next chunk starts with the last three bytes of this one.
+        at += length - 3
+    }
+    fail .Invalid("No CDFH found")
+}
+
+priv fn read_directory(fd: std.os.Fd, place: Directory) -> Vec<ZipEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let entries: Vec<ZipEntry> = []
+    let known: Map<Vec<u8>, u64> = Map.new()
+    let window = Window { at: place.start }
+    for _ in 0..place.count {
+        window.fill(fd, place.end, CENTRAL_HEADER_BYTES)?
+        let header = window.bytes[window.used..window.used + CENTRAL_HEADER_BYTES].to_vec()
+        if u32_at(header, 0) != CENTRAL_HEADER { fail .Invalid("Invalid Central Directory header") }
+        let name_length = u16_at(header, 28).to_u64()
+        let extra_length = u16_at(header, 30).to_u64()
+        let length = CENTRAL_HEADER_BYTES + name_length + extra_length + u16_at(header, 32).to_u64()
+        window.fill(fd, place.end, length)?
+        let rest = window.bytes[window.used + CENTRAL_HEADER_BYTES..window.used + length]
+        let extra = rest[name_length..name_length + extra_length]
+        let entry = read_entry(header, rest[..name_length], extra)?
+        entry.header_start = entry.header_start.checked_add(place.shift) ?? fail .Invalid("Archive header is too large")
+        window.used += length
+        if known.lookup(entry.raw_name) is .Some(index) {
+            entries[index] = entry
+        } else {
+            known.insert(entry.raw_name.clone(), entries.len())
+            entries.push(entry)
+        }
+    }
+    entries
+}
+
+/// A part of the directory in memory.
+struct Window {
+    /// Where the next bytes of the file go on.
+    at: u64
+    bytes: Vec<u8> = []
+    /// How much of `bytes` is done with.
+    used: u64 = 0
+}
+
+/// Makes at least `length` bytes ready, from a directory that ends at `end`.
+priv fn Window.fill(mut window: Window, fd: std.os.Fd, end: u64, length: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let ready = window.bytes.len() - window.used
+    if ready >= length { return }
+    let missing = length - ready
+    let left = end.saturating_sub(window.at)
+    if missing > left { fail .Invalid("Variable-length field extends beyond file boundary") }
+    let more = std.sys.Fs.read_exact_at(fd, window.at, std.num.min(left, std.num.max(missing, CHUNK_BYTES)))?
+    window.at += more.len()
+    let kept = window.bytes[window.used..].to_vec()
+    kept.append_copy(more)
+    window.bytes = kept
+    window.used = 0
+}
+
+priv fn read_entry(header: [u8], name: [u8], extra: [u8]) -> ZipEntry fails { ZipError } {
+    let entry = ZipEntry {
+        name: "",
+        size: u32_at(header, 24).to_u64(),
+        raw_name: name.to_vec(),
+        compressed_size: u32_at(header, 20).to_u64(),
+        crc: u32_at(header, 16),
+        method: u16_at(header, 10),
+        flags: u16_at(header, 8),
+        header_start: u32_at(header, 42).to_u64(),
+        system: header[5],
+        attributes: u32_at(header, 38),
+    }
+    entry.read_extra(extra)?
+    entry.name = name_text(entry.raw_name)
+    entry
+}
+
+/// Applies the extra fields that change what the header says.
+priv fn ZipEntry.read_extra(mut entry: ZipEntry, extra: [u8]) fails { ZipError } {
+    let name_crc = std.hash.crc32(entry.raw_name)
+    let at: u64 = 0
+    // Less than a field header is padding.
+    while at + FIELD_HEADER_BYTES <= extra.len() {
+        let id = u16_at(extra, at)
+        let length = u16_at(extra, at + 2).to_u64()
+        at += FIELD_HEADER_BYTES
+        if at + length > extra.len() { fail .Invalid("Extra field content truncated") }
+        let content = extra[at..at + length]
+        at += length
+        if id == ZIP64_FIELD { entry.read_zip64(content)? }
+        // A name in UTF-8 counts when it belongs to the name of the header.
+        if id == UNICODE_PATH_FIELD && length >= 5 && u32_at(content, 1) == name_crc {
+            let text: Option<str> = try std.text.from_utf8_slice(content[5..])
+            if text.is_some() { entry.raw_name = content[5..].to_vec() }
+        }
+    }
+}
+
+/// Takes the values that did not fit in the header, in their fixed order.
+priv fn ZipEntry.read_zip64(mut entry: ZipEntry, content: [u8]) fails { ZipError } {
+    let at: u64 = 0
+    let limit = IN_ZIP64_32.to_u64()
+    if entry.size == limit { entry.size = take_u64(content, mut at)? }
+    if entry.compressed_size == limit { entry.compressed_size = take_u64(content, mut at)? }
+    if entry.header_start == limit { entry.header_start = take_u64(content, mut at)? }
+}
+
+priv fn take_u64(content: [u8], mut at: u64) -> u64 fails { ZipError } {
+    if at + 8 > content.len() { fail .Invalid("ZIP64 extra field truncated") }
+    at += 8
+    u64_at(content, at - 8)
+}

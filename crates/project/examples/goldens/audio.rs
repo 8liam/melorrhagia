@@ -169,19 +169,7 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
             cases.extend(keyed(&params));
         }
         let id = info.id.as_str();
-        let usual = players::blob(id)?;
-        let mut cases: Vec<(Variation, String)> = cases
-            .into_iter()
-            .map(|case| (case, usual.clone()))
-            .collect();
-        for (name, values, blob) in players::cases(id, &params)? {
-            let settings = values
-                .into_iter()
-                .map(|(id, value)| Setting { id, value })
-                .collect();
-            cases.push(((name, settings, Vec::new()), blob));
-        }
-        let mut cases: Vec<_> = cases
+        let mut cases: Vec<_> = with_states(id, &params, cases)?
             .into_iter()
             .map(|(case, blob)| (case, None, blob))
             .collect();
@@ -217,6 +205,27 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `cases` of processor `id` with the saved state they share, and its own cases with theirs.
+fn with_states(
+    id: &str,
+    params: &[ParamDescriptor],
+    cases: Vec<Variation>,
+) -> Result<Vec<(Variation, String)>, Box<dyn Error>> {
+    let usual = players::blob(id)?;
+    let mut cases: Vec<(Variation, String)> = cases
+        .into_iter()
+        .map(|case| (case, usual.clone()))
+        .collect();
+    for (name, values, blob) in players::cases(id, params)? {
+        let settings = values
+            .into_iter()
+            .map(|(id, value)| Setting { id, value })
+            .collect();
+        cases.push(((name, settings, Vec::new()), blob));
+    }
+    Ok(cases)
+}
+
 /// Prints the time each processor in `ids` takes per frame, with its default parameters, or with
 /// those of a case for `openstudio.undertow@high`: the fastest of several runs, which other work on the machine disturbs least. `kit.voices` measures the
 /// kit piece of that name. `daw/parity` measures the Blood code the same way.
@@ -241,14 +250,15 @@ pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
             config.state.chain = chains::wired(name)?.map(Box::new);
             config
         } else {
-            let (_, settings, _) = variations(&params)
+            let usual = variations(&params).into_iter().chain(extra_cases(name));
+            let ((_, settings, _), blob) = with_states(name, &params, usual.collect())?
                 .into_iter()
-                .chain(extra_cases(name))
-                .find(|(each, ..)| *each == case)
+                .find(|((each, ..), _)| *each == case)
                 .ok_or("no such case")?;
-            config_of(name, &settings)
+            let mut config = config_of(name, &settings);
+            config.state.blob.0 = blob.into_bytes();
+            config
         };
-        config.state.blob.0 = players::blob(name)?.into_bytes();
         if case == DEFAULT_CASE {
             config.state = players::speed_state(name, &params)?;
         }

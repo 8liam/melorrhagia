@@ -1,0 +1,176 @@
+/// The oscillators' values for one control period: which cycle each reads, how it is warped, and the
+/// step and gains of every unison copy.
+namespace plugin.wavetable
+
+/// Per-oscillator values for one control period.
+@derive(Copy)
+struct OscControl {
+    on: bool
+    unison: u64
+    /// The cycle playing, and for a mirror warp its folded version.
+    cycle: Cycle
+    folded: Cycle
+    /// What the other oscillator's FM reads: `cycle`, or a narrower copy.
+    modulation: Cycle
+    /// The other's FM hears something else than this one plays, so it needs reading too.
+    separate: bool = false
+    warp: Warp = .Off
+    copies: Copies = Copies {}
+}
+
+/// The unison copies of an oscillator.
+@derive(Copy)
+struct Copies {
+    /// Phase steps, in cycles per sample.
+    steps: [f64; 8] = [0.0; 8]
+    left: [f64; 8] = [0.0; 8]
+    right: [f64; 8] = [0.0; 8]
+    fastest: f64 = 0.0
+}
+
+/// What moves the oscillators in one control period.
+@derive(Copy)
+struct Moves {
+    mods: [f64; 21]
+    /// The voice's key with every bend.
+    pitch: f64
+    /// The rate the oscillators run at.
+    rate: f64
+}
+
+/// Phase step of oscillator `index`, in cycles per sample.
+priv fn Moves.step(moves: Moves, patch: Patch, index: u64) -> f64 {
+    let semitones = moves.pitch
+        + patch.oscs[index].transpose
+        + moves.mods[DEST_OSC_PITCH[index]] * MOD_PITCH_SEMITONES
+    kit.hz(semitones) / moves.rate
+}
+
+priv fn Moves.warp(moves: Moves, patch: Patch, index: u64) -> f64 {
+    (patch.oscs[index].warp + moves.mods[DEST_WARP[index]]).clamp(0.0, 1.0)
+}
+
+/// The frame of `table` that oscillator `index` plays, and the crossfade to the next.
+priv fn Moves.frame(moves: Moves, patch: Patch, index: u64, table: Wavetable) -> (u64, f32) {
+    table.frame_position(patch.oscs[index].position + moves.mods[DEST_POSITION[index]])
+}
+
+/// The copy oscillator `index` lends the other's FM, and how steep it is. Harmonics only the fast rate has
+/// room for stay out of it.
+priv fn Moves.modulator(moves: Moves, patch: Patch, tables: TableSet, index: u64, step: f64) -> (u64, f64) {
+    let settings = patch.oscs[index]
+    let table = tables.table(index, settings.table, settings.imported)
+    let (first, mix) = moves.frame(patch, index, table)
+    let limit = steepest_modulator(moves.warp(patch, OSCILLATORS - 1 - index), step)
+    let level = mip_level(step * OVERSAMPLE.to_f64())
+    while level < MIP_LEVELS - 1 && table.slope(first, mix, level) > limit { level += 1 }
+    (level, table.slope(first, mix, level))
+}
+
+/// Constant-power left and right gains for a pan from -1 to 1.
+priv fn pan_gains(pan: f64) -> (f64, f64) {
+    let (sin, cos) = dsp.sin_cos((pan.clamp(-1.0, 1.0) + 1.0) * (std.f64.PI / 4.0))
+    (cos, sin)
+}
+
+/// Level of unison `copy` of `count` against the centre: the middle copy, or the middle two, stay at 1.
+priv fn weight_of(copy: u64, count: u64, blend: f64) -> f64 {
+    let (from_first, from_last) = (2 * copy, count - 1)
+    let off_centre = if from_first > from_last { from_first - from_last } else { from_last - from_first }
+    if off_centre <= 1 { 1.0 } else { blend }
+}
+
+/// How loud oscillator `index` is heard.
+priv fn Moves.level(moves: Moves, patch: Patch, index: u64) -> f64 {
+    if !patch.oscs[index].on { return 0.0 }
+    (patch.oscs[index].level + moves.mods[DEST_OSC_LEVEL[index]]).clamp(0.0, 1.0)
+}
+
+/// The values of oscillator `index` in a patch without warps: the cycle it plays, and its copies. `.None`
+/// when it is silent.
+fn Moves.plain(moves: Moves, patch: Patch, tables: TableSet, index: u64) -> Option<(Cycle, Copies)>
+    from { tables } {
+    let level = moves.level(patch, index)
+    if level <= 0.0 { return .None }
+    let settings = patch.oscs[index]
+    let table = tables.table(index, settings.table, settings.imported)
+    let (first, mix) = moves.frame(patch, index, table)
+    let copies = moves.copies(settings, index, moves.step(patch, index), level)
+    .Some((table.cycle(first, mix, mip_level(copies.fastest)), copies))
+}
+
+/// The values of oscillator `index` in a patch with warps.
+fn Moves.control(moves: Moves, patch: Patch, tables: TableSet, index: u64) -> OscControl from { tables } {
+    let settings = patch.oscs[index]
+    let level = moves.level(patch, index)
+    let table = tables.table(index, settings.table, settings.imported)
+    let (first, mix) = moves.frame(patch, index, table)
+    let cycle = table.cycle(first, mix, 0)
+    // A silent oscillator still runs while the other's FM reads it.
+    let on = level > 0.0 || settings.modulates
+    let control = OscControl { on, unison: settings.unison, cycle, folded: cycle, modulation: cycle }
+    if !on { return control }
+    let step = moves.step(patch, index)
+    control.copies = moves.copies(settings, index, step, level)
+    let fastest = control.copies.fastest
+    if settings.warp_mode == WARP_OFF && !settings.modulates {
+        control.cycle = table.cycle(first, mix, mip_level(fastest))
+        return control
+    }
+    // The decimator takes out what only the fast rate has room for.
+    let copy = mip_level(fastest * OVERSAMPLE.to_f64())
+    if settings.warp_mode != WARP_OFF {
+        let mode = settings.warp_mode
+        let amount = moves.warp(patch, index)
+        let other_step = step
+        if mode == WARP_FM {
+            let other = OSCILLATORS - 1 - index
+            let modulating = moves.step(patch, other)
+            other_step = modulating * moves.modulator(patch, tables, other, modulating).1.max(1.0)
+        }
+        copy = mip_level(fastest_step(mode, amount, fastest, other_step))
+        control.warp = Warp.new(mode, amount, fastest, other_step)
+        control.folded = table.folded_cycle(first, mix, copy)
+    }
+    control.cycle = table.warp_cycle(first, mix, copy)
+    if !settings.modulates { return control }
+    let narrow = moves.modulator(patch, tables, index, step).0
+    control.modulation = table.warp_cycle(first, mix, narrow)
+    if level > 0.0 {
+        control.separate = narrow > copy || settings.warp_mode == WARP_FM
+    } else {
+        // Only the other's FM hears it.
+        control.cycle = control.modulation
+        if settings.warp_mode == WARP_FM { control.warp = .Off }
+    }
+    control
+}
+
+/// The unison copies of oscillator `index` around `step`.
+priv fn Moves.copies(moves: Moves, settings: OscPatch, index: u64, step: f64, level: f64) -> Copies {
+    let mods = moves.mods
+    let count = settings.unison
+    let detune = (settings.detune + mods[DEST_DETUNE[index]] * MOD_DETUNE_CENTS).clamp(0.0, MOD_DETUNE_CENTS)
+    let power = count.to_f64()
+    if settings.blend != 1.0 {
+        power = 0.0
+        for copy in 0..count {
+            let weight = weight_of(copy, count, settings.blend)
+            power += weight * weight
+        }
+    }
+    let gain = level / power.sqrt()
+    let copies = Copies {}
+    for copy in 0..count {
+        let offset = if count > 1 { copy.to_f64() / (count - 1).to_f64() * 2.0 - 1.0 } else { 0.0 }
+        let detuned = if offset == 0.0 { step } else { step * kit.ratio(offset * detune * 0.5 / 100.0) }
+        let copy_step = if detuned < MAX_HARMONIC_STEP { detuned } else { MAX_HARMONIC_STEP }
+        if copy_step > copies.fastest { copies.fastest = copy_step }
+        copies.steps[copy] = copy_step
+        let (left, right) = pan_gains(settings.pan + offset * settings.spread + mods[DEST_PAN])
+        let weight = weight_of(copy, count, settings.blend)
+        copies.left[copy] = left * gain * weight
+        copies.right[copy] = right * gain * weight
+    }
+    copies
+}
