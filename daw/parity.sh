@@ -29,7 +29,9 @@ if [[ ! -e package.lock ]]; then
 fi
 
 scripts/cargo-slot.sh build --quiet --release -p studio-project --example goldens
-blood build parity.main --release -o "$blood"
+# Blood stops inlining small functions between packages once a program is large. Link-time
+# optimisation does it later, see "Fast loops" in docs/porting.md. Linux needs ld.lld for it.
+blood build parity.main --release --lto thin -o "$blood"
 
 if [[ ${1:-} == speed ]]; then
     shift
