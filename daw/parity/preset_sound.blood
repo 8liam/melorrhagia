@@ -1,0 +1,114 @@
+/// Plays every factory preset for half a second and compares the sound with the Rust code.
+namespace parity
+
+/// How far the peak and the loudness may be from those of Rust, in dB.
+priv const LEVEL_LIMIT_DB: f64 = 0.1
+priv const SOUND_RATE: u32 = 48_000
+/// A sound that stays below this is silent: -60 dBFS.
+priv const SILENT: f64 = 0.001
+
+@derive(serde.Json)
+struct Sound {
+    id: str
+    is_instrument: bool
+    key: u8
+    release: u32
+    frames: u64
+    block_frames: u64
+    tempo: f64
+}
+
+/// Peak and loudness of a sound.
+@derive(Copy)
+priv struct Level {
+    peak: f64
+    /// RMS over both channels.
+    rms: f64
+    is_finite: bool
+}
+
+priv fn level_of(audio: Audio) -> Level {
+    let (peak, energy, is_finite) = (0.0f64, 0.0f64, true)
+    for channel in [audio.left.view_of(), audio.right.view_of()] {
+        for sample in channel {
+            if !sample.is_finite() { is_finite = false }
+            peak = peak.max(sample.abs().to_f64())
+            energy += sample.to_f64() * sample.to_f64()
+        }
+    }
+    Level { peak, rms: (energy / (2 * audio.left.len()).to_f64()).sqrt(), is_finite }
+}
+
+priv fn gap_db(ours: f64, golden: f64) -> f64 {
+    if ours == golden { 0.0 } else { 20.0 * (ours / golden).log10() }
+}
+
+/// Plays the presets again and returns the number of those that fail.
+fn check_preset_sounds(folder: str) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, serde.Error, plugin.PluginError } {
+    let sounds: Vec<Sound> = records(folder, "sounds.jsonl")?
+    let entries = plugin.preset.factory.factory_entries()
+    let input = read_audio(std.path.join(folder, INPUT_FILE))?
+    let packs = library.packs.root(std.sys.Process.self_path()?)
+    let (failed, equal, widest) = (0u64, 0u64, 0.0f64)
+    for at in 0..sounds.len() {
+        let sound = sounds[at]
+        if at >= entries.len() || entries[at].id() != sound.id {
+            std.sys.Stdio.write_out("${sound.id} is missing\n")?
+            failed += 1
+            continue
+        }
+        let golden = read_audio(std.path.join(folder, "$at$AUDIO_SUFFIX"))?
+        let ours = sound_of(entries[at], sound, input, packs)?
+        let difference = Difference.between(golden, ours)
+        let (mine, theirs) = (level_of(ours), level_of(golden))
+        let peak = gap_db(mine.peak, theirs.peak)
+        let rms = gap_db(mine.rms, theirs.rms)
+        if difference.count == 0 { equal += 1 }
+        widest = widest.max(peak.abs()).max(rms.abs())
+        let faults: Vec<str> = []
+        if !mine.is_finite { faults.push("not finite") }
+        if mine.peak < SILENT { faults.push("silent, Rust peaks at ${theirs.peak}") }
+        if mine.peak > 1.0 && mine.peak > theirs.peak && peak > LEVEL_LIMIT_DB { faults.push("clips more than Rust") }
+        if peak.abs().max(rms.abs()) > LEVEL_LIMIT_DB { faults.push("peak $peak dB, loudness $rms dB") }
+        if faults.is_empty() { continue }
+        failed += 1
+        std.sys.Stdio.write_out("${sound.id}: ${std.text.join(faults, ", ")}, ${difference.level()}\n")?
+    }
+    let gap = std.text.fmt_f64_fixed_ties_even(widest, 3)
+    std.sys.Stdio.write_out("${sounds.len()} preset sounds, $equal bit equal, levels within $gap dB, $failed failed\n")?
+    if sounds.is_empty() { 1 } else { failed }
+}
+
+priv fn sound_of(entry: plugin.preset.factory.FactoryPreset, sound: Sound, input: Audio, packs: Option<str>) -> Audio
+    needs { std.sys.Fs } fails { plugin.PluginError } {
+    let preset = plugin.preset.factory.build_factory_preset(entry) catch {
+        error => fail plugin.PluginError.CreateFailed {
+            id: plugin.ProcessorId.new(entry.processor),
+            reason: "$error",
+        },
+    }
+    let setup = plugin.ProcessSetup { sample_rate: SOUND_RATE, max_block_frames: sound.block_frames }
+    let instance = plugin.files.instantiate(preset.config, packs, setup)?
+    let note = plugin.NoteEvent { key: sound.key, velocity: 1.0 }
+    let events: Vec<plugin.Event> = if sound.is_instrument {
+        [
+            plugin.Event { offset: 0, kind: .NoteOn(note) },
+            plugin.Event { offset: sound.release, kind: .NoteOff(note) },
+        ]
+    } else {
+        []
+    }
+    let silence = Audio.silence(sound.frames)
+    let (audio, _) = play(
+        mut instance.processor,
+        if sound.is_instrument { silence } else { input },
+        !sound.is_instrument,
+        SOUND_RATE,
+        sound.block_frames,
+        events,
+        sound.tempo,
+    )
+    audio
+}

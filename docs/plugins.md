@@ -100,7 +100,7 @@ A preset is a `ProcessorConfig` plus a name, saved as a small JSON file with the
 | Factory | `assets/presets/<group>/<processor>/<name>.ospreset`, found next to the executable like `packs` (`studio_library::presets::root`) |
 | User | `<config dir>/presets/<processor id>/<name>.ospreset`, with `:` and other odd characters in the id replaced by `_` |
 
-The factory presets are authored by parameter name in `crates/plugin/src/preset/factory.rs`. A misspelled name or an out-of-range value fails the tests. Regenerate the files with `cargo run -p studio-plugin --example gen_presets -- assets/presets`. A test fails when the files are stale.
+The factory presets are authored by parameter name in `crates/plugin/src/preset/factory.rs`. A misspelled name or an out-of-range value fails the tests. Regenerate the files with `cargo run -p studio-plugin --example gen_presets -- assets/presets`. A test fails when the files are stale. The Blood port has the same tables in `daw/plugin/preset/factory/packs` and the same command, `blood run plugin.preset.files.main -- assets/presets`. Change a preset in both until the Rust code is gone, see [porting.md](porting.md#factory-presets).
 
 The Sampler's blob is a UTF-8 path. A file inside the packs folder is stored as `pack:/<relative path>` (`builtin::sample_blob`) and resolved when the processor is created, so presets and projects survive moving the install. Decoding happens in `create`, on the UI thread, never on the audio thread. A long file blocks the UI for the time it takes to decode.
 
@@ -614,7 +614,7 @@ No block was late and the added latency was 0 samples, with other builds running
 
 `cargo test -p studio-hosting --test sandbox` runs a test plugin in a real helper process and makes it crash, panic, hang and fail to load.
 
-`cargo test -p studio-hosting --test export_render` renders projects through the WAV export path with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `MELORRHAGIA_TEST_PLUGINS` at a folder with the plugin files; without it the test is skipped. The format crates have smoke tests gated the same way.
+`cargo test -p studio-hosting --test export_render` renders projects through the WAV export path with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `MELORRHAGIA_TEST_PLUGINS` at a folder with the plugin files; without it the test is skipped. The Blood port has the same test: `blood test daw/project/hosted -k "through an export"`, with the same variable. The format crates have smoke tests gated the same way.
 
 `cargo test -p studio-host-au` runs Apple's AUDelay and DLSMusicDevice with no setup, on any Mac: rendering, notes to the instrument, state save and restore, and the host callbacks read back from a real unit. `cargo test -p studio-mcp --test hosted` drives the `melorrhagia-mcp` binary in headless mode: it lists the Apple units, adds DLSMusicDevice as an instrument channel and AUDelay on the master, sets and reads back AUDelay's wet/dry mix, renders, saves, reopens and renders again.
 
