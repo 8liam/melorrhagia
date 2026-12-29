@@ -25,6 +25,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
+| `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
 | `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. The case of `hosting.Processor` in the enum of processors belongs to C2 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
@@ -61,9 +62,9 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 
 | Task | Branch |
 |---|---|
-| B17 | `port/ui-base` |
 | The device driver for C2 | `port/audio-io` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
+| The rest of B1, and B12 | `port/effects-a` |
 | B4 | `port/reverbs` |
 
 ## Order
@@ -126,7 +127,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 
 | Task | Families | Lines | Tests |
 |---|---|---:|---:|
-| B1 | multiband, limiter, maximizer, compressor (done), deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
+| B1, done | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
 | B2 | filter, eq, filament | 5,874 | 45 |
 | B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
@@ -137,7 +138,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
-| B12 | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
+| B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
 | B13 | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
 | B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
 
@@ -155,7 +156,7 @@ These need only `core`.
 | B18 | `project/io/flp`: FL Studio import | 5,543 | 40 | A2 |
 | B19 | `host-common`, `host-clap`, `host-vst3`, `host-au` | 7,515 | 27 | plugin |
 
-B17 fixes how a gpui view becomes a Blood view, so its author should write that chapter of the guide before wave D starts.
+How a gpui view becomes a Blood view is in [porting-ui.md](porting-ui.md).
 
 Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Blood cannot ask for services, and a hosted plugin needs some, so `hosting.Processor` enters the engine as its own case of the enum of processors. `daw/hosting/run.sh compare` compares it with the Rust hosts.
 
@@ -214,6 +215,5 @@ Test counts of tasks that split a crate are estimates; the counts per crate are 
 
 ## Open questions
 
-- gpui has no Blood counterpart with the same layout rules. `pkg/ui` is the closest. B17 decides.
 - Audio devices: no package that comes with Blood 0.0.26 mentions CoreAudio. `port/audio-io` writes the driver that Rust gets from cpal.
 - Saved projects must stay readable by the released Rust app for as long as both exist, so a change of the format waits until the end of the port.

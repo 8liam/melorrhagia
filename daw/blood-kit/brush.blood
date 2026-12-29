@@ -1,0 +1,221 @@
+/// What a canvas paints with. It writes the instances the graphics card reads, so a mark costs a
+/// few 64 byte records and nothing else. All places are points from the top left of the canvas.
+namespace bloodkit
+
+/// The sizes of all lists, to go back to.
+@derive(Copy)
+pub struct Mark { images: u64 = 0, strokes: u64 = 0, runs: u64 = 0, text: u64 = 0, clips: u64 = 0 }
+
+pub struct Brush {
+    pub out: ui.Painting
+    /// Points for `Brush.trace`. Painters fill it, so that a curve needs no list of its own.
+    pub line: Vec<[f32; 2]> = []
+    atlas: ui.ImageId = ui.ImageId.none()
+    /// Top left corner of the canvas in the window.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// What shows, in window coordinates.
+    shown: ui.Rect = ui.Rect.zero()
+    alpha: f32 = 1.0
+    priv flags: u32 = 0
+    priv band: u32 = 0
+    priv overlay: bool = false
+    priv clip: u32 = 0
+}
+
+pub fn Brush.new(atlas: ui.ImageId) -> Brush { Brush { out: ui.Painting {}, atlas } }
+
+pub fn Brush.mark(b: Brush) -> Mark {
+    Mark {
+        images: b.out.images.len(), strokes: b.out.strokes.len(), runs: b.out.runs.len()
+        text: b.out.text.len(), clips: b.out.clips.len()
+    }
+}
+
+/// Forgets everything painted after `mark`.
+@budget(max_heap_allocs: 0)
+pub fn Brush.back_to(mut b: Brush, mark: Mark) {
+    b.out.images.truncate(mark.images)
+    b.out.strokes.truncate(mark.strokes)
+    b.out.runs.truncate(mark.runs)
+    b.out.text.truncate(mark.text)
+    b.out.clips.truncate(mark.clips)
+}
+
+/// Moves to a canvas.
+pub fn Brush.enter(mut b: Brush, spot: ui.CanvasSpot) {
+    b.x = spot.at.x
+    b.y = spot.at.y
+    b.band = spot.band
+    b.overlay = spot.overlay
+    b.alpha = spot.alpha
+    b.clip_window(spot.clip)
+}
+
+/// Shows only what lies in `area`. Gives what showed before, for `Brush.unclip`.
+pub fn Brush.clip_to(mut b: Brush, area: ui.Rect) -> ui.Rect {
+    let before = b.shown
+    b.clip_window(meet(ui.Rect.new(area.x + b.x, area.y + b.y, area.w, area.h), before))
+    before
+}
+
+/// Goes back to what showed before `Brush.clip_to`.
+pub fn Brush.unclip(mut b: Brush, before: ui.Rect) { b.clip_window(before) }
+
+/// Shows only what lies in `area`, in window coordinates.
+fn Brush.clip_window(mut b: Brush, area: ui.Rect) {
+    b.shown = area
+    b.clip = b.out.clips.len().to_u32()
+    b.out.clips.push(ui.engine.clip_rect(area))
+    b.flags = ui.engine.IMAGE_CLIP_INDEX | (b.band << ui.engine.IMAGE_DRAW_BAND_SHIFT) | (b.clip << CLIP_SHIFT)
+        | (if b.overlay { ui.engine.QUAD_OVERLAY } else { 0 })
+}
+
+/// Whether any of a rectangle shows.
+@inline
+pub fn Brush.shows(b: Brush, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let left = x + b.x
+    let top = y + b.y
+    left < b.shown.x + b.shown.w && left + w > b.shown.x && top < b.shown.y + b.shown.h && top + h > b.shown.y
+}
+
+/// The part of the canvas that shows, so that a painter of a long list can skip the rest.
+pub fn Brush.visible(b: Brush) -> ui.Rect { ui.Rect.new(b.shown.x - b.x, b.shown.y - b.y, b.shown.w, b.shown.h) }
+
+/// The part two rectangles share.
+pub fn meet(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    let right = std.f32.min(a.x + a.w, b.x + b.w)
+    let bottom = std.f32.min(a.y + a.h, b.y + b.h)
+    ui.Rect.new(x, y, std.f32.max(right - x, 0.0), std.f32.max(bottom - y, 0.0))
+}
+
+@inline
+priv fn Brush.tint(b: Brush, ink: Ink) -> simd<f16, 4> {
+    std.simd.f16x4.from_array([ink.r.to_f16(), ink.g.to_f16(), ink.b.to_f16(), (ink.a * b.alpha).to_f16()])
+}
+
+/// The corners of the part `cell` of a picture, as shares of the atlas.
+@inline
+priv fn corners(place: Place, cell: Cell) -> simd<f32, 4> {
+    let across: f32 = 1.0 / ATLAS_W.to_f32()
+    let down: f32 = 1.0 / ATLAS_H.to_f32()
+    let u = (place.x + cell.x) * across
+    let v = (place.y + cell.y) * down
+    std.simd.f32x4.from_array([u, v, u + cell.w * across, v + cell.h * down])
+}
+
+/// Stretches the part `cell` of a picture of the atlas over a rectangle.
+@inline
+priv fn Brush.put(mut b: Brush, place: Place, cell: Cell, x: f32, y: f32, w: f32, h: f32, kind: u32, ink: Ink) {
+    if !b.shows(x, y, w, h) { return }
+    b.out.images.push(ui.engine.ImageInst {
+        rect: std.simd.f32x4.from_array([x + b.x, y + b.y, w, h])
+        clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        uv: corners(place, cell), tint: b.tint(ink), image: b.atlas.raw, flags: b.flags | kind
+    })
+}
+
+/// Stretches a cell between two points. `from_half` and `to_half` point from the middle of the
+/// strip to its lower edge at each end.
+@inline
+fn Brush.bend(
+    mut b: Brush, place: Place, cell: Cell, from: [f32; 2], from_half: [f32; 2], to: [f32; 2], to_half: [f32; 2], kind: u32, ink: Ink,
+) {
+    let reach = std.f32.max(widest(from_half), widest(to_half))
+    let left = std.f32.min(from[0], to[0]) - reach
+    let top = std.f32.min(from[1], to[1]) - reach
+    let w = std.f32.abs(to[0] - from[0]) + 2.0 * reach
+    let h = std.f32.abs(to[1] - from[1]) + 2.0 * reach
+    if !b.shows(left, top, w, h) { return }
+    b.out.images.push(ui.engine.ImageInst {
+        rect: std.simd.f32x4.from_array([from[0] + b.x, from[1] + b.y, to[0] + b.x, to[1] + b.y])
+        clip: std.simd.f32x4.from_array([from_half[0], from_half[1], to_half[0], to_half[1]])
+        uv: corners(place, cell), tint: b.tint(ink), image: b.atlas.raw, flags: b.flags | kind | ui.engine.IMAGE_MARK_BENT
+    })
+}
+
+@inline
+priv fn widest(v: [f32; 2]) -> f32 { std.f32.max(std.f32.abs(v[0]), std.f32.abs(v[1])) }
+
+@inline
+fn kind(ink: Ink) -> u32 { if ink.state is .Wet { ui.engine.IMAGE_MARK_WET } else { ui.engine.IMAGE_MARK_DRY } }
+
+/// Paints a piece of a sheet.
+@inline
+fn Brush.piece(mut b: Brush, sheet: Sheet, cell: Cell, x: f32, y: f32, w: f32, h: f32, ink: Ink, calm: bool = false) {
+    let quiet: u32 = if calm { ui.engine.IMAGE_MARK_CALM } else { 0 }
+    b.put(PLACES[sheet.index()], cell, x, y, w, h, kind(ink) | quiet, ink)
+}
+
+/// The opaque square, one pixel in, so that a stretched one keeps its full coverage.
+@inline
+priv fn solid() -> (Place, Cell) {
+    let place = PLACES[PLACES.len - 1]
+    (place, Cell { x: 1.0, y: 1.0, w: place.w - 2.0, h: place.h - 2.0 })
+}
+
+/// A plain rectangle.
+@inline
+pub fn Brush.fill(mut b: Brush, x: f32, y: f32, w: f32, h: f32, ink: Ink) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let (place, cell) = solid()
+    b.put(place, cell, x, y, w, h, ui.engine.IMAGE_MARK_MASK, ink)
+}
+
+/// A plain area between two upright edges: from `top0` to `bottom0` at `x0` and from `top1` to
+/// `bottom1` at `x1`. Slices of it fill the space under a curve.
+pub fn Brush.slab(mut b: Brush, x0: f32, top0: f32, bottom0: f32, x1: f32, top1: f32, bottom1: f32, ink: Ink) {
+    let (place, cell) = solid()
+    b.bend(
+        place, cell, [x0, (top0 + bottom0) * 0.5], [0.0, (bottom0 - top0) * 0.5],
+        [x1, (top1 + bottom1) * 0.5], [0.0, (bottom1 - top1) * 0.5], ui.engine.IMAGE_MARK_MASK, ink,
+    )
+}
+
+/// A plain straight line of any direction.
+pub fn Brush.rule(mut b: Brush, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: Ink) {
+    let length = std.f32.hypot(x1 - x0, y1 - y0)
+    if length <= 0.0 { return }
+    let half: [f32; 2] = [(y0 - y1) / length * width * 0.5, (x1 - x0) / length * width * 0.5]
+    let (place, cell) = solid()
+    b.bend(place, cell, [x0, y0], half, [x1, y1], half, ui.engine.IMAGE_MARK_MASK, ink)
+}
+
+/// A glyph centered on a point, `side` points large.
+pub fn Brush.glyph(mut b: Brush, glyph: bloodkit.glyphs.Glyph, cx: f32, cy: f32, side: f32, ink: Ink) {
+    let place = glyph_place(glyph, side)
+    let room = side * (1.0 + 2.0 * bloodkit.glyphs.BLEED / bloodkit.glyphs.GRID)
+    // On whole pixels of a double density screen, or the edges blur.
+    let snap: fn(f32) -> f32 = { v => std.f32.round(v * 2.0) * 0.5 }
+    b.put(
+        place, Cell { x: 0.0, y: 0.0, w: place.w, h: place.h },
+        snap(cx + b.x - room * 0.5) - b.x, snap(cy + b.y - room * 0.5) - b.y, room, room, ui.engine.IMAGE_MARK_MASK, ink,
+    )
+}
+
+/// Side on which a line of text starts.
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+/// Face, size and side of a line of text. The face is always the one of the interface.
+@derive(Copy, Eq)
+pub struct Type { size: f32 = TEXT_SIZE, face: u8 = ui.FACE_REGULAR, align: Align = .Left }
+
+/// One line of text in a box, centered from top to bottom.
+pub fn Brush.words(mut b: Brush, words: str, x: f32, y: f32, w: f32, h: f32, font: Type, ink: Ink) {
+    if words.is_empty() || w <= 0.0 || !b.shows(x, y, w, h) { return }
+    let from = b.out.text.len()
+    for i in 0..words.len() { b.out.text.push(words.byte(i)) }
+    let side: u8 = match font.align { .Left => 0, .Center => 1, .Right => 2 }
+    let align = ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_TRIM_CAP | side
+        | (if b.overlay { ui.engine.RUN_OVERLAY } else { 0 })
+    let run = ui.engine.text_run(
+        ui.Rect.new(x + b.x, y + b.y, w, h), ui.Rect.zero(), from.to_u32(), words.len().to_u32(),
+        font.size, font.face, align, byte(ink.r).to_u8(), byte(ink.g).to_u8(), byte(ink.b).to_u8(), byte(ink.a * b.alpha).to_u8(),
+    )
+    b.out.runs.push(ui.engine.TextRun {
+        clip: std.simd.f32x4.from_array([std.f32.from_bits(b.clip), std.f32.from_bits(b.band), 0.0, 0.0]), ..run
+    })
+}

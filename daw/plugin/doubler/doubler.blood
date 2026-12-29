@@ -1,0 +1,210 @@
+/// The doubler. The input, summed to mono, feeds one delay line. Each
+/// voice reads it at its own share of Delay, swung by a slow drift and a
+/// faster wobble whose depth Variation sets; the moving read bends the
+/// pitch a few cents and loosens the timing. Voices are panned left and
+/// right by Width with a constant-power law, summed, high-passed by Low
+/// cut and mixed with the dry signal. The dry path is not delayed, so
+/// there is no latency.
+namespace plugin.doubler
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.DOUBLER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        .stepped(VOICES, VOICES_NAME, VOICES_RANGE, VOICES_DEFAULT),
+        kit.ms_param(DELAY, DELAY_NAME, DELAY_RANGE, DELAY_DEFAULT),
+        kit.percent_param(VARIATION, VARIATION_NAME, VARIATION_RANGE, VARIATION_DEFAULT),
+        kit.percent_param(WIDTH, WIDTH_NAME, WIDTH_RANGE, WIDTH_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.hz_param(LOW_CUT, LOW_CUT_NAME, LOW_CUT_RANGE, LOW_CUT_DEFAULT),
+    ]
+}
+
+/// The doubler as a processor.
+pub fn new() -> kit.EffectProcessor<Doubler> { kit.EffectProcessor.metered(Doubler.new()) }
+
+/// Left and right gains for `pan` -1 to 1, constant power.
+priv fn pan_gains(pan: f32) -> (f32, f32) {
+    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * EIGHTH_TURN
+    (angle.cos(), angle.sin())
+}
+
+/// The longest delay any voice has before its drift, in ms.
+priv fn longest_ms() -> f64 {
+    let most = 0.0f64
+    for spread in DELAY_SPREAD { most = most.max(spread) }
+    DELAY_RANGE.1 * most
+}
+
+@derive(Copy)
+struct Voice {
+    drift: dsp.Lfo
+    wobble: dsp.Lfo
+    /// Cycles of both for each frame.
+    drift_step: f32 = 0.0
+    wobble_step: f32 = 0.0
+    /// This voice's delay as a multiple of Delay.
+    spread: f32
+    left: f32 = 0.0
+    right: f32 = 0.0
+}
+
+priv fn Voice.new(index: u64) -> Voice {
+    Voice { drift: dsp.Lfo.default(), wobble: dsp.Lfo.default(), spread: DELAY_SPREAD[index].to_f32() }
+}
+
+/// The delay of the voice in frames: its share of `base` and a swing. Takes the sines of its drift and
+/// wobble, and their depths in frames.
+@inline(always)
+priv fn Voice.delay(voice: Voice, base: f32, slow: f32, fast: f32, drift: f32, wobble: f32) -> f32 {
+    base * voice.spread + drift * (1.0 + slow) + wobble * (1.0 + fast)
+}
+
+pub struct Doubler {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv voices: u64
+    priv delay_ms: f64 = DELAY_DEFAULT
+    /// Delay in frames as it glides towards `delay_ms`.
+    priv delay_frames: f64 = 0.0
+    priv glide: f64 = 0.0
+    priv variation: f64 = VARIATION_DEFAULT
+    priv width: f32
+    priv mix: f32
+    priv low_cut: f64 = LOW_CUT_DEFAULT
+    priv line: dsp.DelayLine
+    /// `MAX_VOICES` of them.
+    priv voice: [Voice; 4]
+    priv left: dsp.Biquad
+    priv right: dsp.Biquad
+}
+
+priv fn Doubler.new() -> Doubler {
+    let e = Doubler {
+        voices: VOICES_DEFAULT.to_u64(),
+        width: WIDTH_DEFAULT.to_f32(),
+        mix: MIX_DEFAULT.to_f32(),
+        line: .new(),
+        voice: [Voice.new(0), Voice.new(1), Voice.new(2), Voice.new(3)],
+        left: .new(),
+        right: .new(),
+    }
+    e.update_pans()
+    e
+}
+
+priv fn Doubler.target_frames(e: Doubler) -> f64 { e.delay_ms * (e.rate / dsp.MS_PER_SECOND) }
+
+priv fn Doubler.update_pans(mut e: Doubler) {
+    // More voices share the level, so the doubles stay as loud.
+    let level = 1.0 / e.voices.to_f32().sqrt() * SQRT_2
+    for index in 0..MAX_VOICES {
+        let (left, right) = pan_gains(PANS[index] * e.width)
+        e.voice[index].left = left * level
+        e.voice[index].right = right * level
+    }
+}
+
+priv fn Doubler.update_filters(mut e: Doubler) {
+    let coeffs = dsp.Coeffs.high_pass(e.low_cut, dsp.BUTTERWORTH_Q, e.rate)
+    e.left.set(coeffs)
+    e.right.set(coeffs)
+}
+
+impl kit.Effect for Doubler {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.line.allocate(dsp.ms_to_frames(longest_ms() + DRIFT_MS + WOBBLE_MS, sample_rate) + 2)
+        e.update_filters()
+        for index in 0..MAX_VOICES {
+            e.voice[index].drift_step = DRIFT_HZ[index] / sample_rate.to_f32()
+            e.voice[index].wobble_step = WOBBLE_HZ[index] / sample_rate.to_f32()
+        }
+        e.glide = dsp.time_coef(GLIDE_MS, sample_rate).to_f64()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.line.clear()
+        e.left.reset()
+        e.right.reset()
+        for index in 0..MAX_VOICES {
+            e.voice[index].drift.reset()
+            e.voice[index].drift.advance(DRIFT_PHASES[index])
+            e.voice[index].wobble.reset()
+            e.voice[index].wobble.advance(DRIFT_PHASES[index])
+        }
+        e.delay_frames = e.target_frames()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            VOICES => {
+                e.voices = kit.within(value, VOICES_RANGE).round().to_u64()
+                e.update_pans()
+            }
+            DELAY => e.delay_ms = kit.within(value, DELAY_RANGE),
+            VARIATION => e.variation = kit.within(value, VARIATION_RANGE),
+            WIDTH => {
+                e.width = kit.within(value, WIDTH_RANGE).to_f32()
+                e.update_pans()
+            }
+            MIX => e.mix = kit.within(value, MIX_RANGE).to_f32(),
+            LOW_CUT => {
+                e.low_cut = kit.within(value, LOW_CUT_RANGE)
+                e.update_filters()
+            }
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let per_ms = e.rate / dsp.MS_PER_SECOND
+        let (target, glide, delay_frames) = (e.target_frames(), e.glide, e.delay_frames)
+        let drift = (DRIFT_MS * e.variation * per_ms).to_f32()
+        let wobble = (WOBBLE_MS * e.variation * per_ms).to_f32()
+        let (voices, mix) = (std.num.min(e.voices, MAX_VOICES), e.mix)
+        let dry = 1.0 - mix
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let start: u64 = 0
+        let voice = e.voice
+        while start < block.frames {
+            let count = std.num.min(CHUNK, block.frames - start)
+            // The delays hang on nothing but time, so they are worked out first: the phases of all
+            // voices together, because each waits for its last one, and then the sines in a row.
+            let bases: [f32; 32] = [0.0; 32]
+            let drifts: [f32; 128] = [0.0; 128]
+            let wobbles: [f32; 128] = [0.0; 128]
+            for n in 0..count {
+                delay_frames = target + (delay_frames - target) * glide
+                bases[n] = delay_frames.to_f32()
+                for index in 0..voices {
+                    drifts[index * CHUNK + n] = voice[index].drift.phase()
+                    wobbles[index * CHUNK + n] = voice[index].wobble.phase()
+                    voice[index].drift.advance(voice[index].drift_step)
+                    voice[index].wobble.advance(voice[index].wobble_step)
+                }
+            }
+            dsp.sines(mut drifts[0..voices * CHUNK])
+            dsp.sines(mut wobbles[0..voices * CHUNK])
+            for n in 0..count {
+                let (wet_left, wet_right) = (0.0f32, 0.0f32)
+                for index in 0..voices {
+                    let place = index * CHUNK + n
+                    let delay = voice[index].delay(bases[n], drifts[place], wobbles[place], drift, wobble)
+                    let sample = e.line.read_frac(delay)
+                    wet_left += sample * voice[index].left
+                    wet_right += sample * voice[index].right
+                }
+                let frame = start + n
+                let (dry_left, dry_right) = (in_left[frame], in_right[frame])
+                e.line.push(0.5 * (dry_left + dry_right))
+                left[frame] = dry_left * dry + e.left.process(wet_left) * mix
+                right[frame] = dry_right * dry + e.right.process(wet_right) * mix
+            }
+            start += count
+        }
+        e.voice = voice
+        e.delay_frames = delay_frames
+    }
+}

@@ -1,0 +1,242 @@
+/// The distortion processor.
+///
+/// Signal path per channel: drive, shaper (optionally at twice the sample
+/// rate), bit crush, sample-rate reduction, tone filter, output gain, mix.
+/// The Thicken shape soft clips at full-scale-normalised gain, then runs a
+/// feedback glue compressor whose ratio follows Drive, with makeup gain
+/// capped at `THICKEN_MAX_MAKEUP_DB` and a soft ceiling after it.
+namespace plugin.distortion
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.DISTORTION_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        .choice(SHAPE, SHAPE_NAME, SHAPE_LABELS, SHAPE_DEFAULT),
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+        kit.hz_param(TONE, TONE_NAME, TONE_RANGE, TONE_DEFAULT),
+        .stepped(BITS, BITS_NAME, BITS_RANGE, BITS_DEFAULT),
+        .stepped(DOWNSAMPLE, DOWNSAMPLE_NAME, DOWNSAMPLE_RANGE, DOWNSAMPLE_DEFAULT),
+        .toggle(OVERSAMPLE, OVERSAMPLE_NAME, true),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+    ]
+}
+
+/// The distortion as a processor.
+pub fn new() -> kit.EffectProcessor<Distortion> { kit.EffectProcessor.metered(Distortion.new()) }
+
+/// `x` through the shaper `kind`.
+@inline(always)
+priv fn shaped(kind: u32, x: f32) -> f32 {
+    if kind == HARD { return x.clamp(-1.0, 1.0) }
+    if kind == OFF { return x }
+    // Different curves for the two halves add even harmonics.
+    if kind == TUBE && x < 0.0 { x / (TUBE_NEGATIVE_KNEE + x.abs()) } else { dsp.tanh_near(x) }
+}
+
+/// `x` rounded to one of `levels` steps to each side of 0.
+@inline(always)
+priv fn crushed(x: f32, levels: f32) -> f32 { (x * levels).round() / levels }
+
+/// Steps to each side of 0 at a depth of `bits`.
+priv fn levels_of(bits: u32) -> f32 { (1u32 << (std.num.clamp(bits, 1, FULL_BITS) - 1)).to_f32() }
+
+/// Thicken settings derived from Drive.
+@derive(Copy)
+struct Thicken {
+    /// Scales the soft clip so full scale in reaches full scale out.
+    norm: f32
+    ratio: f32
+    makeup_db: f32
+}
+
+priv fn Thicken.new(drive_db: f32) -> Thicken {
+    let gain = dsp.db_to_lin(drive_db)
+    let amount = (drive_db / THICKEN_FULL_DRIVE_DB).clamp(0.0, 1.0)
+    let (low, high) = THICKEN_RATIO_RANGE
+    let ratio = low + (high - low) * amount
+    let makeup_db = (-THICKEN_THRESHOLD_DB * (1.0 - 1.0 / ratio) / 2.0).min(THICKEN_MAX_MAKEUP_DB)
+    Thicken { norm: 1.0 / gain.tanh(), ratio, makeup_db }
+}
+
+struct Channel {
+    up: dsp.SteepLowPass = dsp.SteepLowPass.new()
+    down: dsp.SteepLowPass = dsp.SteepLowPass.new()
+    tone: dsp.Biquad = dsp.Biquad.new()
+    dc: dsp.DcBlocker
+    held: f32 = 0.0
+    counter: u32 = 0
+    /// Thicken's compressor: level of its last output, and that output.
+    glue: dsp.Follower
+    last: f32 = 0.0
+}
+
+priv fn Channel.new() -> Channel { Channel { dc: dsp.DcBlocker.default(), glue: dsp.Follower.default() } }
+
+priv fn Channel.reset(mut c: Channel) {
+    c.up.reset()
+    c.down.reset()
+    c.tone.reset()
+    c.dc.reset()
+    c.held = 0.0
+    c.counter = 0
+    c.glue.reset()
+    c.last = 0.0
+}
+
+/// Thicken's glue stage on one base-rate sample.
+@inline(always)
+priv fn Channel.thicken(mut c: Channel, sample: f32, thicken: Thicken) -> f32 {
+    let level = c.glue.follow(c.last.abs())
+    let over = dsp.lin_to_db(level) - THICKEN_THRESHOLD_DB
+    let reduction = if over > 0.0 { over * (1.0 - 1.0 / thicken.ratio) } else { 0.0 }
+    c.last = dsp.flush_denormal(sample * thicken.norm * dsp.db_to_lin(thicken.makeup_db - reduction))
+    dsp.tanh_near(c.last)
+}
+
+pub struct Distortion {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv kind: u32 = SOFT
+    priv drive: f32
+    priv thicken: Thicken
+    priv tone: f64 = TONE_DEFAULT
+    priv bits: u32 = FULL_BITS
+    priv downsample: u32 = 1
+    priv oversample: bool = true
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    priv left: Channel
+    priv right: Channel
+}
+
+priv fn Distortion.new() -> Distortion {
+    Distortion {
+        drive: dsp.db_to_lin(DRIVE_DEFAULT.to_f32()),
+        thicken: Thicken.new(DRIVE_DEFAULT.to_f32()),
+        output: .new(1.0),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        left: Channel.new(),
+        right: Channel.new(),
+    }
+}
+
+priv fn Channel.set(mut c: Channel, tone: dsp.Coeffs, rate: f64) {
+    let doubled = rate * 2.0
+    c.up.set(doubled * OVERSAMPLE_CUTOFF_RATIO / 2.0, doubled)
+    c.down.set(doubled * OVERSAMPLE_CUTOFF_RATIO / 2.0, doubled)
+    c.tone.set(tone)
+    c.dc.set_rate(rate)
+    c.glue.set(THICKEN_ATTACK_MS, THICKEN_RELEASE_MS, rate)
+}
+
+priv fn Distortion.update(mut e: Distortion) {
+    let tone = dsp.Coeffs.low_pass(e.tone, TONE_Q, e.rate)
+    e.left.set(tone, e.rate)
+    e.right.set(tone, e.rate)
+}
+
+/// What both channels read during a block.
+@derive(Copy)
+struct Settings {
+    kind: u32
+    drive: f32
+    thicken: Thicken
+    levels: f32
+    crush: bool
+    downsample: u32
+    oversample: bool
+    open_tone: bool
+}
+
+/// One sample through the shaper, at twice the rate if asked to.
+@inline(always)
+priv fn Channel.shape(mut c: Channel, s: Settings, dry: f32) -> f32 {
+    if s.kind == OFF { return dry }
+    let driven = dry * s.drive
+    if !s.oversample { return shaped(s.kind, driven) }
+    let first = shaped(s.kind, c.up.process(driven * 2.0))
+    let second = shaped(s.kind, c.up.process(0.0))
+    let _ = c.down.process(first)
+    c.down.process(second)
+}
+
+priv fn Channel.run(
+    mut c: Channel,
+    s: Settings,
+    output: dsp.SmoothedParam,
+    mix: dsp.SmoothedParam,
+    input: [f32],
+    mut out: [f32],
+) {
+    for frame in 0..input.len() {
+        let dry = input[frame]
+        let wet = c.shape(s, dry)
+        if s.kind == TUBE { wet = c.dc.process(wet) }
+        if s.kind == THICKEN { wet = c.thicken(wet, s.thicken) }
+        if s.crush { wet = crushed(wet, s.levels) }
+        if s.downsample > 1 {
+            if c.counter == 0 { c.held = wet }
+            c.counter = (c.counter + 1) % s.downsample
+            wet = c.held
+        }
+        if !s.open_tone { wet = c.tone.process(wet) }
+        let blend = mix.peek(frame)
+        out[frame] = dry * (1.0 - blend) + wet * output.peek(frame) * blend
+    }
+}
+
+impl kit.Effect for Distortion {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.rate = sample_rate
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.reset()
+        e.right.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            SHAPE => e.kind = value.clamp(0.0, THICKEN.to_f64()).round().to_u32(),
+            DRIVE => {
+                let drive_db = kit.within(value, DRIVE_RANGE).to_f32()
+                e.drive = dsp.db_to_lin(drive_db)
+                e.thicken = Thicken.new(drive_db)
+            }
+            TONE => {
+                e.tone = kit.within(value, TONE_RANGE)
+                e.update()
+            }
+            BITS => e.bits = kit.within(value, BITS_RANGE).round().to_u32(),
+            DOWNSAMPLE => e.downsample = kit.within(value, DOWNSAMPLE_RANGE).round().to_u32(),
+            OVERSAMPLE => e.oversample = kit.is_on(value),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let settings = Settings {
+            kind: e.kind,
+            drive: e.drive,
+            thicken: e.thicken,
+            levels: levels_of(e.bits),
+            crush: e.bits < FULL_BITS,
+            downsample: e.downsample,
+            oversample: e.oversample,
+            open_tone: e.tone >= TONE_OPEN,
+        }
+        e.left.run(settings, e.output, e.mix, block.input.left[0..block.frames], mut left)
+        e.right.run(settings, e.output, e.mix, block.input.right[0..block.frames], mut right)
+        e.output.advance(block.frames)
+        e.mix.advance(block.frames)
+    }
+}

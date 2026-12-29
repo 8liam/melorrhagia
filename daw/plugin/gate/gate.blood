@@ -1,0 +1,148 @@
+/// The gate.
+namespace plugin.gate
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.GATE_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.db_param(THRESHOLD, THRESHOLD_NAME, THRESHOLD_RANGE, THRESHOLD_DEFAULT),
+        kit.ms_param(ATTACK, ATTACK_NAME, ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.ms_linear_param(HOLD, HOLD_NAME, HOLD_RANGE, HOLD_DEFAULT),
+        kit.ms_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+        kit.db_param(RANGE, RANGE_NAME, RANGE_RANGE, RANGE_DEFAULT),
+        kit.db_param(HYSTERESIS, HYSTERESIS_NAME, HYSTERESIS_RANGE, HYSTERESIS_DEFAULT),
+        kit.ms_linear_param(LOOKAHEAD, LOOKAHEAD_NAME, LOOKAHEAD_RANGE, LOOKAHEAD_DEFAULT),
+        .choice(SIDECHAIN, SIDECHAIN_NAME, SIDECHAIN_LABELS, SIDECHAIN_DEFAULT),
+    ]
+}
+
+/// The gate as a processor.
+pub fn new() -> kit.EffectProcessor<Gate> { kit.EffectProcessor.metered(Gate.new()) }
+
+pub struct Gate {
+    priv rate: f64 = 0.0
+    priv threshold: f32
+    priv hysteresis: f32
+    priv attack_ms: f64 = ATTACK_DEFAULT
+    priv release_ms: f64 = RELEASE_DEFAULT
+    priv hold_ms: f64 = HOLD_DEFAULT
+    priv lookahead_ms: f64 = LOOKAHEAD_DEFAULT
+    priv attack: f32 = 0.0
+    priv release: f32 = 0.0
+    priv detector_release: f32 = 0.0
+    priv hold_frames: u64 = 0
+    /// Lookahead in frames, below the length of the delay lines.
+    priv lookahead: u64 = 0
+    priv floor: f32
+    /// Whether the detector listens to the sidechain input.
+    priv external: bool = false
+    priv detector: f32 = 0.0
+    priv open: bool = false
+    priv hold_left: u64 = 0
+    priv gain: f32 = 1.0
+    priv left: dsp.DelayLine
+    priv right: dsp.DelayLine
+    /// Lowest gain since the meter last read it, linear.
+    priv lowest_gain: f32 = 1.0
+}
+
+priv fn Gate.new() -> Gate {
+    Gate {
+        threshold: THRESHOLD_DEFAULT.to_f32(),
+        hysteresis: HYSTERESIS_DEFAULT.to_f32(),
+        floor: dsp.db_to_lin(RANGE_DEFAULT.to_f32()),
+        left: .new(),
+        right: .new(),
+    }
+}
+
+priv fn Gate.update(mut e: Gate) {
+    e.attack = dsp.time_coef(e.attack_ms, e.rate)
+    e.release = dsp.time_coef(e.release_ms, e.rate)
+    e.detector_release = dsp.time_coef(DETECTOR_RELEASE_MS, e.rate)
+    e.hold_frames = dsp.ms_to_frames(e.hold_ms, e.rate)
+    let wanted = dsp.ms_to_frames(e.lookahead_ms, e.rate)
+    e.lookahead = std.num.min(wanted, e.left.capacity().saturating_sub(1))
+}
+
+impl kit.Effect for Gate {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        let frames = dsp.ms_to_frames(LOOKAHEAD_RANGE.1, sample_rate) + 2
+        e.left.allocate(frames)
+        e.right.allocate(frames)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+        e.detector = 0.0
+        e.open = false
+        e.hold_left = 0
+        e.gain = 1.0
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            THRESHOLD => e.threshold = kit.within(value, THRESHOLD_RANGE).to_f32(),
+            ATTACK => e.attack_ms = kit.within(value, ATTACK_RANGE),
+            HOLD => e.hold_ms = kit.within(value, HOLD_RANGE),
+            RELEASE => e.release_ms = kit.within(value, RELEASE_RANGE),
+            RANGE => e.floor = dsp.db_to_lin(kit.within(value, RANGE_RANGE).to_f32()),
+            HYSTERESIS => e.hysteresis = kit.within(value, HYSTERESIS_RANGE).to_f32(),
+            LOOKAHEAD => e.lookahead_ms = kit.within(value, LOOKAHEAD_RANGE),
+            SIDECHAIN => e.external = kit.is_external(value, SIDECHAIN_EXTERNAL),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        // Copies of what the loop reads and moves: behind `mut e` each would be loaded and stored
+        // on every frame.
+        let (attack, release, detector_release) = (e.attack, e.release, e.detector_release)
+        let (threshold, floor, closes, external) = (e.threshold, e.floor, e.threshold - e.hysteresis, e.external)
+        let (detector, open, hold_left, gain) = (e.detector, e.open, e.hold_left, e.gain)
+        let (hold_frames, lookahead, lowest_gain) = (e.hold_frames, e.lookahead, e.lowest_gain)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        for frame in 0..block.frames {
+            let level = kit.detector_level(external, block, frame)
+            detector = if level > detector { level } else { level + (detector - level) * detector_release }
+            let level_db = dsp.lin_to_db(detector)
+            if level_db >= threshold {
+                open = true
+                hold_left = hold_frames
+            } else if open && level_db < closes {
+                if hold_left > 0 { hold_left -= 1 } else { open = false }
+            }
+            let target: f32 = if open { 1.0 } else { floor }
+            gain = target + (gain - target) * (if open { attack } else { release })
+            if gain < lowest_gain { lowest_gain = gain }
+            let (wet_left, wet_right) = (in_left[frame], in_right[frame])
+            if lookahead > 0 {
+                wet_left = e.left.delayed(wet_left, lookahead)
+                wet_right = e.right.delayed(wet_right, lookahead)
+            }
+            left[frame] = wet_left * gain
+            right[frame] = wet_right * gain
+        }
+        e.detector = detector
+        e.open = open
+        e.hold_left = hold_left
+        e.gain = gain
+        e.lowest_gain = lowest_gain
+    }
+
+    fn sidechain_input(_e: Self) -> bool { true }
+
+    fn latency(e: Self) -> u32 { e.lookahead.to_u32() }
+
+    fn take_reduction_db(mut e: Self) -> f32 {
+        let lowest = e.lowest_gain
+        e.lowest_gain = 1.0
+        -(dsp.lin_to_db(lowest).min(0.0))
+    }
+}
