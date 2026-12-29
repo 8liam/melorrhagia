@@ -1,0 +1,205 @@
+/// Tests of the project queries, on projects made with commands.
+namespace control.query
+
+/// Applies commands to `model` one after another.
+priv fn run_all(mut model: core.Project, commands: [control.Command]) fails { control.ControlError } {
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty } {
+        for command in commands {
+            let _ = control.apply.apply(mut model, command, control.apply.Files.new(.None))?
+        }
+    }
+}
+
+priv fn ask(model: core.Project, question: control.Query) -> control.Response fails { control.ControlError } {
+    provide { std.Log.Null } { query(model, question)? }
+}
+
+priv fn snapshot_of(model: core.Project) -> control.Snapshot fails { control.ControlError } {
+    match ask(model, .Snapshot)? {
+        .Snapshot(found) => found,
+        _ => fail .LiveOnly,
+    }
+}
+
+test "a default project shows only the master" {
+    let shown = snapshot_of(core.Project.new_default())?
+    assert shown.mixer.len() == 1
+    assert shown.info.ppq == core.PPQ
+    assert shown.info.ticks_per_bar == core.Tick { raw: 384 }
+    assert shown.channels.len() == 4
+}
+
+test "used inserts appear" {
+    let model = core.Project.new_default()
+    let channel = model.channels[0].id
+    run_all(mut model, [
+        .SetChannel { channel, setting: .MixerTrack(core.MixerTrackIndex { raw: 2 }) },
+        .SetMixerTrack { track: core.MixerTrackIndex { raw: 5 }, setting: .Pan(-0.5) },
+    ])?
+    assert [track.index.raw for track in snapshot_of(model)?.mixer] == [0, 2, 5]
+}
+
+/// Sixteen steps with one on every beat.
+priv fn beats() -> Vec<bool> { [i % 4 == 0 for i in 0..16] }
+
+test "step lanes are shown as a grid" {
+    let model = core.Project.new_default()
+    let pattern = model.patterns[0].id
+    let note = control.NoteSpec { start: core.Tick { raw: 0 }, length: core.Tick { raw: 96 }, key: 62 }
+    run_all(mut model, [
+        .SetSteps { pattern, channel: model.channels[0].id, steps: beats(), velocity: .None },
+        .WriteNotes { pattern, channel: model.channels[1].id, notes: [note], mode: .Add },
+    ])?
+    let shown = snapshot_of(model)?
+    let lanes = shown.patterns[0].lanes
+    assert lanes[0].steps == .Some("x...x...x...x...")
+    assert lanes[1].steps == .None
+    assert lanes[1].key_range == .Some((62, 62))
+}
+
+priv fn stats_of(model: core.Project, drum_only: bool) -> control.PatternStatsView fails { control.ControlError } {
+    match ask(model, .PatternStats { pattern: .None, drum_only })? {
+        .PatternStats(stats) => stats,
+        _ => fail .LiveOnly,
+    }
+}
+
+priv fn hit(start: u64, key: u8, velocity: f32) -> control.NoteSpec {
+    control.NoteSpec {
+        start: core.Tick { raw: start },
+        length: core.Tick { raw: 24 },
+        key,
+        velocity: .Some(velocity),
+    }
+}
+
+/// A kick on every beat of bar one, eighth-note hats over two bars at alternating velocity and one bass
+/// note on the downbeat. The pattern plays at bar 0 for two bars and at bar 4 for four, which is two
+/// loops, with markers at bars 1 and 4.
+priv fn groove_project() -> core.Project fails { control.ControlError } {
+    let model = core.Project.new_default()
+    let pattern = model.patterns[0].id
+    let bass = model.channels[1].id
+    let track = model.playlist.tracks[0].id
+    let hats = [hit(i * 48, 60, if i % 2 == 0 { 0.5 } else { 1.0 }) for i in 0..16]
+    let clips = [
+        control.PatternClipSpec {
+            track,
+            pattern,
+            start: core.Tick { raw: at.0 * 384 },
+            length: .Some(core.Tick { raw: at.1 * 384 }),
+        }
+        for at in [(0u64, 2u64), (4u64, 4u64)]
+    ]
+    run_all(mut model, [
+        .SetChannel { channel: bass, setting: .Name("Bass") },
+        .SetSteps { pattern, channel: model.channels[0].id, steps: beats(), velocity: .None },
+        .WriteNotes { pattern, channel: model.channels[2].id, notes: hats, mode: .Add },
+        .WriteNotes { pattern, channel: bass, notes: [hit(0, 36, 0.8)], mode: .Add },
+        .PlacePatternClips { clips },
+        .AddTimeMarker { at: core.Tick { raw: 384 }, name: .Some("Intro") },
+        .AddTimeMarker { at: core.Tick { raw: 4 * 384 }, name: .Some("Drop") },
+    ])?
+    model
+}
+
+priv fn is_near(value: f32, wanted: f32) -> bool { (value - wanted).abs() < 1e-5 }
+
+priv fn lane_named(pattern: control.PatternStats, name: str) -> control.LaneStats fails { control.ControlError } {
+    for lane in pattern.lanes { if lane.name == name { return lane.clone() } }
+    fail .UnknownProcessor(name.clone())
+}
+
+test "pattern statistics count hits per lane" {
+    let stats = stats_of(groove_project()?, false)?
+    let pattern = stats.patterns[0]
+    assert pattern.bars == 2
+    assert pattern.hits == 21
+    assert (pattern.hits_per_bar.min, pattern.hits_per_bar.max) == (8, 13)
+    assert is_near(pattern.hits_per_bar.mean, 10.5)
+    // Kick, hat and bass share tick 0. Kick and hat share 96, 192 and 288.
+    assert pattern.overlaps.stacked_ticks == 4
+    assert pattern.overlaps.max_lanes == 3
+    assert is_near(pattern.overlaps.per_bar, 2.0)
+
+    let kick = lane_named(pattern, "Kick")?
+    assert kick.drum
+    assert kick.hits == 4
+    assert (kick.hits_per_bar.min, kick.hits_per_bar.max) == (0, 4)
+    assert is_near(kick.hits_per_bar.mean, 2.0)
+    assert [(s.step, s.hits) for s in kick.common_steps] == [(0, 1), (4, 1), (8, 1), (12, 1)]
+
+    let hat = lane_named(pattern, "Hat")?
+    assert hat.hits == 16
+    assert (hat.hits_per_bar.min, hat.hits_per_bar.max) == (8, 8)
+    let .Some(velocity) = hat.velocity else { fail control.ControlError.LiveOnly }
+    assert is_near(velocity.mean, 0.75)
+    assert is_near(velocity.spread, 0.25)
+    assert (velocity.min, velocity.max) == (0.5, 1.0)
+    assert [(s.step, s.hits) for s in hat.common_steps] == [(0, 2), (2, 2), (4, 2), (6, 2)]
+
+    assert !lane_named(pattern, "Bass")?.drum
+}
+
+test "pattern statistics of drums drop the other lanes" {
+    let stats = stats_of(groove_project()?, true)?
+    let pattern = stats.patterns[0]
+    assert pattern.lanes.len() == 2
+    assert pattern.lanes.all({ lane => lane.drum })
+    assert pattern.hits == 20
+    assert pattern.overlaps.max_lanes == 2
+    for section in stats.sections { assert section.elements.all({ element => element.drum }) }
+}
+
+test "pattern statistics follow markers and loops" {
+    let model = groove_project()?
+    let stats = stats_of(model, false)?
+    let sections = stats.sections
+    let bounds = [(section.name.clone(), section.start.raw, section.end.raw) for section in sections]
+    let wanted: Vec<(Option<str>, u64, u64)> =
+        [(.None, 0, 384), (.Some("Intro"), 384, 1536), (.Some("Drop"), 1536, 3072)]
+    assert bounds == wanted
+    // Bar 0: four kicks, eight hats and the bass note.
+    assert is_near(sections[0].drum_hits_per_bar, 12.0)
+    assert is_near(sections[0].hits_per_bar, 13.0)
+    // Bars 1 to 3: only the rest of the first clip's hats.
+    assert is_near(sections[1].drum_hits_per_bar, 8.0 / 3.0)
+    assert sections[1].elements.len() == 1
+    // Bars 4 to 7: the pattern loops twice.
+    let drop = sections[2]
+    assert is_near(drop.drum_hits_per_bar, 10.0)
+    assert drop.elements[0].name == "Hat"
+    assert drop.elements[0].hits == 32
+    assert drop.patterns.len() == 1
+    // A 4/4 bar lasts four beats at the project tempo.
+    let bar_secs = 4.0 * 60.0 / model.tempo.raw
+    assert (drop.start_secs - 4.0 * bar_secs).abs() < 1e-6
+    assert (drop.end_secs - 8.0 * bar_secs).abs() < 1e-6
+}
+
+test "pattern statistics use blocks of bars without markers" {
+    let model = groove_project()?
+    model.playlist.markers.clear()
+    let stats = stats_of(model, false)?
+    assert [(section.start.raw, section.end.raw) for section in stats.sections] == [(0, 3072)]
+    assert stats.sections[0].name.is_none()
+}
+
+test "a question about a missing item names the ones there are" {
+    let model = core.Project.new_default()
+    let answer: Result<control.Response, control.ControlError> =
+        try ask(model, .Pattern { pattern: core.PatternId { raw: 9_999 } })
+    let .Err(error) = answer else { fail control.ControlError.LiveOnly }
+    assert error is .NotFound { kind, .. } && kind == "pattern"
+}
+
+test "rich responses round trip" {
+    let model = core.Project.new_default()
+    let track = core.MixerTrackIndex { raw: 1 }
+    run_all(mut model, [.AddEffect { track, processor: plugin.REVERB_ID.clone(), index: .None }])?
+    let questions: Vec<control.Query> = [.Snapshot, .MixerTrack { track }]
+    for question in questions {
+        let envelope = control.ResponseEnvelope.new(control.RequestId { raw: 3 }, .Ok(ask(model, question)?))
+        assert control.decode_response(control.encode_line(envelope)?)? == envelope
+    }
+}

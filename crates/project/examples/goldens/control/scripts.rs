@@ -20,7 +20,7 @@ use crate::project::digest;
 use crate::random::Random;
 use facts::Facts;
 use maker::Maker;
-use start::{Files, bench};
+pub(crate) use start::{Files, bench};
 
 const SCRIPTS: usize = 6_000;
 /// Most commands of one script.

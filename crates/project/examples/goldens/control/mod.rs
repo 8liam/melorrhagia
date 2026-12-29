@@ -5,6 +5,8 @@ mod schemas;
 mod scripts;
 mod wire;
 
+pub(crate) use scripts::{Files, bench};
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;
