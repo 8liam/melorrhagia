@@ -1,0 +1,110 @@
+/// Offline renders and their levels.
+namespace mixassist
+
+/// Linear gain to decibels, floored.
+fn to_db(linear: f32) -> f32 {
+    if linear <= 0.0 { return DB_FLOOR }
+    (utils.DB_PER_AMPLITUDE_DECADE * linear.log10()).max(DB_FLOOR)
+}
+
+/// Decibels to linear gain.
+fn from_db(db: f32) -> f32 { std.f32.pow(10.0, db / utils.DB_PER_AMPLITUDE_DECADE) }
+
+/// What a measurement render hears.
+@derive(Copy)
+enum Listen {
+    /// The whole mix.
+    Mix,
+    /// One insert soloed.
+    Solo(core.MixerTrackIndex),
+}
+
+/// A copy of `model` set up to measure the master input: master effects off and the master fader at
+/// `MEASURE_MASTER_GAIN`, so nothing clamps. `master_gain_db` is what to add back to measured levels.
+fn measurement_copy(model: core.Project, listen: Listen) -> core.Project {
+    let copy = match listen {
+        .Solo(track) => engine.export.isolate_track(model, track),
+        .Mix => {
+            let mix = model.clone()
+            for track in mut mix.mixer.tracks { track.solo = false }
+            mix
+        }
+    }
+    let master = core.MixerTrackIndex.MASTER.raw.to_u64()
+    if master < copy.mixer.tracks.len() {
+        copy.mixer.tracks[master].volume = MEASURE_MASTER_GAIN
+        for slot in mut copy.mixer.tracks[master].effects { slot.enabled = false }
+    }
+    copy
+}
+
+fn master_gain_db() -> f32 { -to_db(MEASURE_MASTER_GAIN) }
+
+/// What a render sounds like.
+struct Heard {
+    level: LevelView
+    /// Of both channels averaged to mono. `.None` when it was not asked for, or for silence.
+    analysis: Option<analysis.features.Analysis>
+}
+
+/// Measures a render as a 24-bit WAV file gives it back.
+@derive(Copy)
+struct Ear {
+    /// Gain in dB to add back.
+    gain_db: f32 = 0.0
+    /// Whether to analyze the sound too.
+    analyze: bool = false
+}
+
+impl control.render.SongListener<Heard> for Ear {
+    fn listen(listener: Self, move audio: engine.export.RenderedAudio) -> Heard {
+        let rate = audio.sample_rate
+        let (left, right) = audio.read_back(.TwentyFour)
+        let loudness = media.signal.integrated_loudness_channels([left, right], rate)
+        let peak = audio.report.peak * from_db(listener.gain_db)
+        let level = LevelView {
+            peak_dbfs: to_db(peak),
+            loudness_lufs: if loudness is .Some(lufs) { .Some(lufs + listener.gain_db) } else { .None },
+            clipping: peak > CLIP_LEVEL,
+        }
+        if !listener.analyze || level.peak_dbfs <= SILENT_DBFS { return Heard { level, analysis: .None } }
+        let mono = [(left[i] + right[i]) / 2.0 for i in 0..left.len()]
+        let found: Result<analysis.features.Analysis, analysis.features.SoundError> =
+            try analysis.features.analyze_samples(mono, rate)
+        Heard { level, analysis: match move found { .Ok(all) => .Some(all), .Err(_) => .None } }
+    }
+}
+
+/// Renders copies of one project with its samples decoded once. Release it when the plan is ready.
+linear struct Studio { priv songs: control.render.SongRenderer }
+
+fn Studio.open(model: core.Project, files: control.apply.Files, sample_rate: u32) -> Studio
+    needs { std.Log, std.sys.Fs, std.tasks.Tasks } fails { MixError } {
+    let songs = control.render.SongRenderer.new(model, files.packs, sample_rate, .Song, .Leave) catch {
+        error => fail .Control(error.clone())
+    }
+    Studio { songs }
+}
+
+fn Studio.release(move studio: Studio) {
+    let Studio { songs } = move studio
+    songs.release()
+}
+
+/// Renders every project and listens to each, several at once.
+fn Studio.hear(studio: Studio, models: [core.Project], ear: Ear) -> Vec<Heard>
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } fails { MixError } {
+    studio.songs.render_each(models, ear) catch { error => fail .Control(error.clone()) }
+}
+
+/// Level of the master output of `model`.
+fn Studio.output_level(studio: Studio, model: core.Project) -> LevelView
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } fails { MixError } {
+    studio.hear([model.clone()], Ear {})?[0].level
+}
+
+/// Level of the master input of `model`, the whole mix.
+fn Studio.input_level(studio: Studio, model: core.Project) -> LevelView
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } fails { MixError } {
+    studio.hear([measurement_copy(model, .Mix)], Ear { gain_db: master_gain_db() })?[0].level
+}
