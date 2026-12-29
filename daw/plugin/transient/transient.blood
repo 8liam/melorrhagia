@@ -1,0 +1,208 @@
+/// The transient shaper. Followers track the linked stereo peak envelope:
+/// while a fast-rising one sits above a slow-rising one a sound is starting,
+/// and while a slow-falling one sits above a fast-falling one it is ringing
+/// out. Each gap, scaled by the sensitivity, sets how much of the attack or
+/// sustain gain applies. No lookahead, so no latency.
+namespace plugin.transient
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.TRANSIENT_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.db_param(ATTACK, ATTACK_NAME, ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.db_param(SUSTAIN, SUSTAIN_NAME, SUSTAIN_RANGE, SUSTAIN_DEFAULT),
+        kit.percent_param(SENSITIVITY, SENSITIVITY_NAME, SENSITIVITY_RANGE, SENSITIVITY_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.hz_param(SPLIT, SPLIT_NAME, SPLIT_RANGE, SPLIT_DEFAULT),
+        .choice(BAND, BAND_NAME, BAND_LABELS, BAND_FULL),
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+    ]
+}
+
+/// The transient shaper as a processor.
+pub fn new() -> kit.EffectProcessor<TransientShaper> { kit.EffectProcessor.metered(TransientShaper.new()) }
+
+/// The followers of the peak envelope. Rust has one more, the fast-falling
+/// one, with the times of the fast-rising one and so always its level.
+@derive(Copy)
+struct Detector {
+    envelope: dsp.Follower
+    fast: dsp.Follower
+    slow_rise: dsp.Follower
+    slow_fall: dsp.Follower
+}
+
+priv fn Detector.set_rate(mut d: Detector, rate: f64) {
+    d.envelope.set(0.0, ENVELOPE_RELEASE_MS, rate)
+    d.fast.set(FAST_MS, FALL_MS, rate)
+    d.slow_rise.set(SLOW_RISE_MS, FALL_MS, rate)
+    d.slow_fall.set(FAST_MS, SLOW_FALL_MS, rate)
+}
+
+priv fn Detector.reset(mut d: Detector) {
+    d.envelope.reset()
+    d.fast.reset()
+    d.slow_rise.reset()
+    d.slow_fall.reset()
+}
+
+/// The two gains in dB, and the dB gap between followers that gives all of
+/// one.
+@derive(Copy)
+struct Shape {
+    attack_db: f32
+    sustain_db: f32
+    range_db: f32
+}
+
+/// Share of the gain change, 0 to 1, for a gap of `gap_db`.
+@inline(always)
+priv fn Shape.share(s: Shape, gap_db: f32) -> f32 { (gap_db / s.range_db).clamp(0.0, 1.0) }
+
+/// The gain change, in dB, for a detector level.
+@inline(always)
+priv fn Detector.change_db(mut d: Detector, detected: f32, s: Shape) -> f32 {
+    let level = d.envelope.follow(detected)
+    let fast = dsp.lin_to_db(d.fast.follow(level))
+    let slow_rise = dsp.lin_to_db(d.slow_rise.follow(level))
+    let slow_fall = dsp.lin_to_db(d.slow_fall.follow(level))
+    let change = s.attack_db * s.share(fast - slow_rise) + s.sustain_db * s.share(slow_fall - fast)
+    if slow_fall < GATE_DB { 0.0 } else { change }
+}
+
+pub struct TransientShaper {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv split_hz: f64 = SPLIT_DEFAULT
+    priv band: u64 = BAND_FULL
+    /// Linkwitz-Riley low-passes (two Butterworth stages).
+    priv low_left: dsp.BiquadPair
+    priv low_right: dsp.BiquadPair
+    priv drive_db: f32
+    priv drive: f32 = 1.0
+    priv shape: Shape
+    priv output: dsp.SmoothedParam
+    priv detector: Detector
+}
+
+priv fn TransientShaper.new() -> TransientShaper {
+    TransientShaper {
+        low_left: .new(),
+        low_right: .new(),
+        drive_db: DRIVE_DEFAULT.to_f32(),
+        shape: Shape {
+            attack_db: ATTACK_DEFAULT.to_f32(),
+            sustain_db: SUSTAIN_DEFAULT.to_f32(),
+            range_db: range_db(SENSITIVITY_DEFAULT),
+        },
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+        detector: Detector {
+            envelope: dsp.Follower.default(),
+            fast: dsp.Follower.default(),
+            slow_rise: dsp.Follower.default(),
+            slow_fall: dsp.Follower.default(),
+        },
+    }
+}
+
+/// The gap that gives the full gain change at `sensitivity`.
+priv fn range_db(sensitivity: f64) -> f32 {
+    RANGE_AT_LOW_SENSITIVITY_DB
+        + (RANGE_AT_HIGH_SENSITIVITY_DB - RANGE_AT_LOW_SENSITIVITY_DB) * sensitivity.to_f32()
+}
+
+priv fn TransientShaper.update_split(mut e: TransientShaper) {
+    let coeffs = dsp.Coeffs.butterworth_low_pass(e.split_hz, e.rate)
+    e.low_left.set(coeffs)
+    e.low_right.set(coeffs)
+}
+
+/// Shapes the whole signal.
+priv fn TransientShaper.render_full(
+    mut e: TransientShaper,
+    in_left: [f32],
+    in_right: [f32],
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let (shape, output, drive, amount) = (e.shape, e.output, e.drive, e.drive_db / DRIVE_FADE_DB)
+    let detector = e.detector
+    for frame in 0..in_left.len() {
+        let (dry_left, dry_right) = (in_left[frame], in_right[frame])
+        let change = detector.change_db(dsp.louder(dry_left, dry_right), shape)
+        let gain = dsp.db_to_lin(change) * output.peek(frame)
+        left[frame] = dsp.saturate(dry_left * gain, drive, amount)
+        right[frame] = dsp.saturate(dry_right * gain, drive, amount)
+    }
+    e.detector = detector
+}
+
+/// Shapes only the low or high band: the rest passes untouched.
+priv fn TransientShaper.render_band(
+    mut e: TransientShaper,
+    in_left: [f32],
+    in_right: [f32],
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let (shape, outputs, drive, amount) = (e.shape, e.output, e.drive, e.drive_db / DRIVE_FADE_DB)
+    let (detector, high) = (e.detector, e.band != BAND_LOW)
+    for frame in 0..in_left.len() {
+        let (dry_left, dry_right) = (in_left[frame], in_right[frame])
+        let (low_left, low_right) = (e.low_left.process(dry_left), e.low_right.process(dry_right))
+        let band_left = if high { dry_left - low_left } else { low_left }
+        let band_right = if high { dry_right - low_right } else { low_right }
+        let change = detector.change_db(dsp.louder(band_left, band_right), shape)
+        let extra = dsp.db_to_lin(change) - 1.0
+        let output = outputs.peek(frame)
+        left[frame] = dsp.saturate(dry_left + band_left * extra, drive, amount) * output
+        right[frame] = dsp.saturate(dry_right + band_right * extra, drive, amount) * output
+    }
+    e.detector = detector
+}
+
+impl kit.Effect for TransientShaper {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.update_split()
+        e.detector.set_rate(sample_rate)
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.detector.reset()
+        e.low_left.reset()
+        e.low_right.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            ATTACK => e.shape.attack_db = kit.within(value, ATTACK_RANGE).to_f32(),
+            SUSTAIN => e.shape.sustain_db = kit.within(value, SUSTAIN_RANGE).to_f32(),
+            SENSITIVITY => e.shape.range_db = range_db(kit.within(value, SENSITIVITY_RANGE)),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            SPLIT => {
+                e.split_hz = kit.within(value, SPLIT_RANGE)
+                e.update_split()
+            }
+            BAND => e.band = kit.choice_of(value, BAND_LABELS.len()),
+            DRIVE => {
+                e.drive_db = kit.within(value, DRIVE_RANGE).to_f32()
+                e.drive = dsp.db_to_lin(e.drive_db)
+            }
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        if e.band == BAND_FULL {
+            e.render_full(in_left, in_right, mut left, mut right)
+        } else {
+            e.render_band(in_left, in_right, mut left, mut right)
+        }
+        e.output.advance(block.frames)
+    }
+}

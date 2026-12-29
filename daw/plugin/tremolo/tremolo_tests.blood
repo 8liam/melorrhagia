@@ -1,0 +1,201 @@
+/// Tests of the tremolo.
+namespace plugin.tremolo
+
+const FRAMES: u64 = 48_000
+/// Index of 1/4 in the synced note choices.
+const SYNC_QUARTER: f64 = 8.0
+/// Frames the declick glide needs to settle well inside.
+const SETTLE: u64 = 480
+/// How far an extreme may lie from its place, in frames.
+const NEAR: u64 = 100
+
+/// Renders `input` on both channels from `start` beats with the song playing at `tempo`.
+priv fn play(
+    mut rig: testkit.Rig<kit.EffectProcessor<Tremolo>>,
+    input: [f32],
+    start: f64,
+    tempo: f64,
+) -> testkit.Audio {
+    rig.transport = plugin.TransportInfo { playing: true, tempo, position_beats: start }
+    rig.run(plugin.Stereo { left: input, right: input }, [])
+}
+
+priv fn rig_with(saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Tremolo>> {
+    let rig = testkit.Rig.new(new(), params())
+    for (id, value) in saved { rig.set(id, value) }
+    rig
+}
+
+priv fn ones(count: u64) -> Vec<f32> { Vec.filled(count, 1.0) }
+
+priv fn argmin(samples: [f32]) -> u64 {
+    let best: u64 = 0
+    for n in 0..samples.len() { if samples[n] < samples[best] { best = n } }
+    best
+}
+
+priv fn argmax(samples: [f32]) -> u64 {
+    let best: u64 = 0
+    for n in 0..samples.len() { if samples[n] >= samples[best] { best = n } }
+    best
+}
+
+priv fn is_near(a: u64, b: u64) -> bool { std.num.max(a, b) - std.num.min(a, b) < NEAR }
+
+test "silence in gives silence out in every shape and mode" {
+    let quiet = testkit.silence(FRAMES)
+    for mode in 0..MODE_LABELS.len() {
+        for shape in 0..SHAPE_LABELS.len() {
+            let rig = rig_with([
+                (MODE, mode.to_f64()),
+                (SHAPE, shape.to_f64()),
+                (DEPTH, 1.0),
+                (OUTPUT, OUTPUT_RANGE.1),
+            ])
+            let out = rig.run(plugin.Stereo { left: quiet, right: quiet }, [])
+            assert out.left.all({ sample => sample == 0.0 })
+            assert out.right.all({ sample => sample == 0.0 })
+        }
+    }
+}
+
+test "a synced cycle lands on the beat grid" {
+    let dc = ones(FRAMES)
+    let rig = rig_with([(SYNC, SYNC_QUARTER), (DEPTH, 1.0)])
+    // 120 BPM, one cycle a beat: the sine peaks a quarter beat in (6000
+    // frames) and dips at three quarters (18000), less the declick lag.
+    let first = play(mut rig, dc, 0.0, 120.0)
+    assert is_near(argmax(first.left[..24_000]), 6000)
+    assert is_near(argmin(first.left[..24_000]), 18_000)
+    assert first.left[18_000] < 0.01
+    // Starting half a beat in, the dip is a quarter beat away.
+    rig.reset()
+    let half = play(mut rig, dc, 0.5, 120.0)
+    assert is_near(argmin(half.left[..12_000]), 6000)
+    // At 60 BPM a beat is twice as long.
+    rig.reset()
+    let slow = play(mut rig, ones(FRAMES * 2), 0.0, 60.0)
+    assert is_near(argmin(slow.left[..FRAMES]), 36_000)
+}
+
+test "a seek resyncs the cycle" {
+    let rig = rig_with([(SYNC, SYNC_QUARTER), (DEPTH, 1.0)])
+    let dc = ones(FRAMES / 2)
+    let _ = play(mut rig, dc, 0.0, 120.0)
+    // Jump to a quarter beat in: the peak.
+    assert play(mut rig, dc, 3.25, 120.0).left[SETTLE] > 0.99
+}
+
+test "free rate sets the period" {
+    let rig = rig_with([(SYNC, 0.0), (RATE, 2.0), (DEPTH, 1.0)])
+    let output = rig.mono(ones(FRAMES))
+    // 2 Hz from phase 0: dips at 0.375 s and 0.875 s.
+    assert is_near(argmin(output[..24_000]), 18_000)
+    assert is_near(argmin(output[24_000..]), 18_000)
+}
+
+/// The largest step from one frame to the next of a square at `smooth`.
+priv fn steepest(smooth: f64) -> f32 {
+    let rig = rig_with([(SYNC, 0.0), (RATE, 4.0), (SHAPE, SHAPE_SQUARE.to_f64()), (SMOOTH, smooth), (DEPTH, 1.0)])
+    let output = rig.mono(ones(FRAMES))
+    let most: f32 = 0.0
+    for n in 1..output.len() { most = most.max((output[n] - output[n - 1]).abs()) }
+    most
+}
+
+test "smooth softens the square" {
+    let (hard, soft) = (steepest(0.0), steepest(1.0))
+    // Even hard, the declick keeps a step under a whole swing a frame.
+    assert hard < 0.1
+    assert soft < hard / 10.0
+}
+
+test "sample and hold steps once a cycle and repeats" {
+    let rig = rig_with([(SYNC, 0.0), (RATE, 4.0), (SHAPE, SHAPE_HOLD.to_f64()), (SMOOTH, 0.0), (DEPTH, 1.0)])
+    let first = rig.mono(ones(FRAMES))
+    let cycle = FRAMES / 4
+    let levels: Vec<f32> = [first[n * cycle + cycle / 2] for n in 0..4]
+    for n in 0..4 {
+        let spread: f32 = 0.0
+        for value in first[n * cycle + SETTLE..(n + 1) * cycle] { spread = spread.max((value - levels[n]).abs()) }
+        assert spread < 1.0e-4
+    }
+    let steps: Vec<f32> = [(levels[n] - levels[n + 1]).abs() for n in 0..3]
+    assert steps.any({ step => step > 0.05 })
+    rig.reset()
+    assert (rig.mono(ones(FRAMES)) == first)
+}
+
+test "stereo phase offsets the right channel" {
+    let dc = ones(FRAMES / 2)
+    let input = plugin.Stereo { left: dc, right: dc }
+    let apart = rig_with([(SYNC, 0.0), (RATE, 2.0), (DEPTH, 1.0), (PHASE, 0.5)])
+    let out = apart.run(input, [])
+    // Half a cycle apart: the left dips where the right peaks.
+    assert is_near(argmin(out.left), argmax(out.right))
+    let together = rig_with([(SYNC, 0.0), (DEPTH, 1.0)])
+    let same = together.run(input, [])
+    assert (same.left == same.right)
+}
+
+test "auto pan keeps constant power" {
+    let dc = ones(FRAMES)
+    let input = plugin.Stereo { left: dc, right: dc }
+    let rig = rig_with([(MODE, MODE_PAN.to_f64()), (SYNC, 0.0), (RATE, 3.0), (DEPTH, 1.0)])
+    let out = rig.run(input, [])
+    let furthest: f32 = 0.0
+    for n in SETTLE..FRAMES {
+        let power = out.left[n] * out.left[n] + out.right[n] * out.right[n]
+        furthest = furthest.max((power - 2.0).abs())
+    }
+    assert furthest < 0.02
+    assert testkit.peak(out.left) > 1.4
+    assert out.left[argmin(out.left)] < 0.05
+    let still = rig_with([(MODE, MODE_PAN.to_f64()), (DEPTH, 0.0)])
+    let centred = still.run(input, [])
+    assert centred.left.all({ sample => (sample - 1.0).abs() < 1.0e-6 })
+    assert centred.right.all({ sample => (sample - 1.0).abs() < 1.0e-6 })
+}
+
+test "noise then silence stays finite without subnormals" {
+    for shape in 0..SHAPE_LABELS.len() {
+        let rig = rig_with([(SHAPE, shape.to_f64()), (DEPTH, 1.0), (SMOOTH, 1.0)])
+        let input = testkit.noise(1.0, FRAMES, 11)
+        input.append_move(testkit.silence(FRAMES))
+        let output = rig.mono(input)
+        assert testkit.is_finite(output)
+        assert testkit.has_no_subnormals(output)
+        assert output[FRAMES..].all({ sample => sample == 0.0 })
+    }
+}
+
+/// Both pictures of `shape` with the right channel `phase` ahead.
+priv fn pictures(shape: u64, phase: f64) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+    let all = params()
+    let values: Vec<f64> = Vec.filled(all.len(), 0.0)
+    for i in 0..all.len() {
+        match all[i].id.raw {
+            SHAPE => values[i] = shape.to_f64(),
+            DEPTH => values[i] = 1.0,
+            PHASE => values[i] = phase,
+            SMOOTH => values[i] = 0.5,
+            _ => {}
+        }
+    }
+    let read = layout.Values { params: all, values }
+    (left_curve(read), right_curve(read))
+}
+
+test "the pictures follow shape and phase" {
+    for shape in 0..SHAPE_LABELS.len() {
+        let (left, right) = pictures(shape, 0.25)
+        assert left.len() == CURVE_POINTS + 1
+        for points in [left, right] {
+            assert points.all({ p => p[0] >= 0.0 && p[0] <= 1.0 && p[1] >= 0.0 && p[1] <= 1.0 })
+        }
+    }
+    let (left, right) = pictures(SHAPE_SINE, 0.5)
+    let quarter = CURVE_POINTS / (4 * PREVIEW_CYCLES)
+    assert left[quarter][1] > 0.99
+    assert right[quarter][1] < 0.01
+}

@@ -1,0 +1,155 @@
+/// The de-esser. A 4th-order high-pass at Frequency feeds a stereo-linked
+/// peak follower. Every decibel the follower sits over Threshold comes off,
+/// up to Range. Split mode takes it off the band above a Linkwitz-Riley
+/// low-pass at Frequency (the input less that low band), so the two parts
+/// add back to the input and the body of the voice is left alone. Wide
+/// turns the whole signal down. Listen plays the detector band. No
+/// lookahead, so no latency.
+namespace plugin.deesser
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.DEESSER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.hz_param(FREQUENCY, FREQUENCY_NAME, FREQUENCY_RANGE, FREQUENCY_DEFAULT),
+        kit.db_param(THRESHOLD, THRESHOLD_NAME, THRESHOLD_RANGE, THRESHOLD_DEFAULT),
+        kit.db_param(RANGE, RANGE_NAME, RANGE_RANGE, RANGE_DEFAULT),
+        .choice(MODE, MODE_NAME, MODE_LABELS, MODE_SPLIT),
+        .toggle(LISTEN, LISTEN_NAME, false),
+        kit.ms_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+    ]
+}
+
+/// The de-esser as a processor.
+pub fn new() -> kit.EffectProcessor<DeEsser> { kit.EffectProcessor.metered(DeEsser.new()) }
+
+/// Two biquad stages in series for one channel: the detector high-pass or
+/// the split low-pass.
+struct Fourth {
+    first: dsp.Biquad = dsp.Biquad.new()
+    second: dsp.Biquad = dsp.Biquad.new()
+}
+
+priv fn Fourth.set(mut filter: Fourth, coeffs: dsp.Coeffs) {
+    filter.first.set(coeffs)
+    filter.second.set(coeffs)
+}
+
+priv fn Fourth.reset(mut filter: Fourth) {
+    filter.first.reset()
+    filter.second.reset()
+}
+
+@inline(always)
+priv fn Fourth.process(mut filter: Fourth, input: f32) -> f32 { filter.second.process(filter.first.process(input)) }
+
+pub struct DeEsser {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv frequency: f64 = FREQUENCY_DEFAULT
+    priv threshold_db: f32
+    priv range_db: f32
+    priv wide: bool = false
+    priv listen: bool = false
+    priv release_ms: f64 = RELEASE_DEFAULT
+    priv high_left: Fourth = Fourth {}
+    priv high_right: Fourth = Fourth {}
+    priv low_left: Fourth = Fourth {}
+    priv low_right: Fourth = Fourth {}
+    priv follower: dsp.Follower
+    /// Most reduction since the editor last read it, in dB.
+    priv reduction_db: f32 = 0.0
+}
+
+priv fn DeEsser.new() -> DeEsser {
+    DeEsser {
+        threshold_db: THRESHOLD_DEFAULT.to_f32(),
+        range_db: RANGE_DEFAULT.to_f32(),
+        follower: dsp.Follower.default(),
+    }
+}
+
+priv fn DeEsser.update_filters(mut e: DeEsser) {
+    let high = dsp.Coeffs.high_pass(e.frequency, DETECTOR_Q, e.rate)
+    e.high_left.set(high)
+    e.high_right.set(high)
+    let low = dsp.Coeffs.butterworth_low_pass(e.frequency, e.rate)
+    e.low_left.set(low)
+    e.low_right.set(low)
+}
+
+priv fn DeEsser.update_follower(mut e: DeEsser) { e.follower.set(ATTACK_MS, e.release_ms, e.rate) }
+
+impl kit.Effect for DeEsser {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.update_filters()
+        e.update_follower()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.high_left.reset()
+        e.high_right.reset()
+        e.low_left.reset()
+        e.low_right.reset()
+        e.follower.reset()
+        e.reduction_db = 0.0
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            FREQUENCY => {
+                e.frequency = kit.within(value, FREQUENCY_RANGE)
+                e.update_filters()
+            }
+            THRESHOLD => e.threshold_db = kit.within(value, THRESHOLD_RANGE).to_f32(),
+            RANGE => e.range_db = kit.within(value, RANGE_RANGE).to_f32(),
+            MODE => e.wide = value.round().to_u64() == MODE_WIDE,
+            LISTEN => e.listen = kit.is_on(value),
+            RELEASE => {
+                e.release_ms = kit.within(value, RELEASE_RANGE)
+                e.update_follower()
+            }
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (threshold_db, range_db, wide, listen) = (e.threshold_db, e.range_db, e.wide, e.listen)
+        let (follower, most) = (e.follower, e.reduction_db)
+        let (source_left, source_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        for frame in 0..block.frames {
+            let (in_left, in_right) = (source_left[frame], source_right[frame])
+            let high_left = e.high_left.process(in_left)
+            let high_right = e.high_right.process(in_right)
+            let level = follower.follow(dsp.louder(high_left, high_right))
+            let over = dsp.lin_to_db(level) - threshold_db
+            // How far to turn down, in dB.
+            let reduction = (over * OVER_SHARE).clamp(0.0, range_db)
+            most = dsp.larger(most, reduction)
+            let gain = dsp.db_to_lin(-reduction)
+            let low_left = e.low_left.process(in_left)
+            let low_right = e.low_right.process(in_right)
+            if listen {
+                left[frame] = high_left
+                right[frame] = high_right
+            } else if wide {
+                left[frame] = in_left * gain
+                right[frame] = in_right * gain
+            } else {
+                let cut = gain - 1.0
+                left[frame] = in_left + (in_left - low_left) * cut
+                right[frame] = in_right + (in_right - low_right) * cut
+            }
+        }
+        e.follower = follower
+        e.reduction_db = most
+    }
+
+    fn take_reduction_db(mut e: Self) -> f32 {
+        let most = e.reduction_db
+        e.reduction_db = 0.0
+        most
+    }
+}

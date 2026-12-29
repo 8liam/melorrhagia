@@ -1,0 +1,482 @@
+/// State, messages and view. One function for each family of widgets makes the widget from the
+/// state, and the view, the painter and the messages all call it, so they never disagree.
+namespace bloodkit.desk
+
+@derive(Copy, Eq)
+enum Page { Playlist, Roll }
+
+@derive(Copy)
+enum Msg {
+    Touch(bloodkit.Event)
+    Tick
+    Go(Page)
+    Theme(bloodkit.ThemeChoice)
+    Panel(u32)
+    Delete
+    Mute
+}
+
+/// Blood of a project color, and the ink for text on it.
+@derive(Copy)
+struct Dye { face: bloodkit.Ink, text: bloodkit.Ink }
+
+struct Desk {
+    touch: bloodkit.Touch = bloodkit.Touch.new()
+    theme: bloodkit.Theme
+    /// The project colors in the theme. Finding a readable ink for the text takes too long for each
+    /// clip of each frame.
+    dyes: Vec<Dye> = []
+    song: Song
+    page: Page = .Playlist
+    list: Camera = Camera {}
+    roll: Camera = Camera { zoom: 6.0, top: 480.0 }
+    steps: Vec<bool>
+    knobs: Vec<f32>
+    faders: Vec<f32>
+    levels: Vec<[f32; 2]>
+    holds: Vec<bloodkit.Holds>
+    tempo: i32 = 128
+    snap: bool = true
+    playing: bool = false
+    /// Steps played so far.
+    playhead: f32 = 24.0
+    clock: bloodkit.Clock = bloodkit.Clock.new()
+    /// From back to front.
+    panels: Vec<bloodkit.Panel>
+    points: Vec<[f32; 2]> = [[0.0, 0.0], [0.12, 0.95], [0.34, 0.6], [0.72, 0.6], [1.0, 0.0]]
+    curve: Vec<[f32; 2]>
+    peaks: Vec<f32>
+    quarters: Vec<f32> = [0.25, 0.5, 0.75]
+    slices: Vec<f32> = [0.3, 0.62]
+    zones: Vec<[u8; 2]> = [[48, 71]]
+    roots: Vec<u8> = [60]
+    size: ui.Size = ui.Size { w: WINDOW_W, h: WINDOW_H }
+    last_ns: u64 = 0
+}
+
+fn Desk.demo(choice: bloodkit.ThemeChoice) -> Desk {
+    let seed = bloodkit.Seed.of("desk", 1)
+    let steps: Vec<bool> = []
+    for i in 0..RACK_ROWS * RACK_STEPS { steps.push(seed.roll(5000 + i) < 0.18 || (i < RACK_STEPS && i % 4 == 0)) }
+    let knobs: Vec<f32> = []
+    for i in 0..KNOBS { knobs.push(seed.roll(6000 + i)) }
+    let faders: Vec<f32> = []
+    for i in 0..STRIP_COUNT { faders.push(seed.between(7000 + i, 0.5, 0.9)) }
+    let peaks: Vec<f32> = []
+    for i in 0..300u64 { peaks.push(seed.roll(8000 + i / 2) * (1.0 - i.to_f32() / 330.0)) }
+    let curve: Vec<[f32; 2]> = []
+    for i in 0..90u64 { curve.push([i.to_f32() / 89.0, 0.5 + 0.3 * std.f32.sin(i.to_f32() * 0.16)]) }
+    let desk = Desk {
+        theme: bloodkit.Theme.of(choice), song: Song.demo(), steps, knobs, faders, curve, peaks
+        levels: Vec.filled(STRIP_COUNT, [0.0f32, 0.0]), holds: Vec.filled(STRIP_COUNT, bloodkit.Holds.new())
+        panels: [
+            bloodkit.Panel {
+                number: INSTRUMENT_PANEL, title: "Dusk Chords", place: ui.Rect.new(800.0, 40.0, 420.0, 330.0), menu: true
+            }
+            bloodkit.Panel { number: MIXER_PANEL, title: "Mixer", place: ui.Rect.new(500.0, 400.0, 698.0, 262.0), menu: true }
+            bloodkit.Panel {
+                number: RACK_PANEL, title: "Channel rack", place: ui.Rect.new(250.0, 36.0, 540.0, 350.0), menu: true, header: true
+            }
+        ]
+    }
+    desk.dye()
+    move desk
+}
+
+/// Works the project colors out again, after a change of the theme.
+fn Desk.dye(mut d: Desk) {
+    d.dyes.clear()
+    for stored in PROJECT_COLORS {
+        let face = d.theme.project_color(stored)
+        d.dyes.push(Dye { face, text: d.theme.ink_on(face) })
+    }
+}
+
+// The widgets, each made from the state.
+
+fn Desk.knob(d: Desk, i: u64) -> bloodkit.Knob {
+    bloodkit.Knob {
+        range: bloodkit.Range { value: d.knobs[i], default: 0.5 }
+        side: if i >= INSTRUMENT_KNOBS { bloodkit.KNOB_LARGE } else { bloodkit.KNOB_SMALL }
+        bipolar: i < STRIP_KNOBS && i % 2 == 0, label: if i % 2 == 0 { "Pan" } else { "Volume" }, words: .Some(percent), menu: true
+    }
+}
+
+fn percent(value: f32) -> str { "${(value * 100.0 + 0.5).to_u64()}%" }
+
+fn Desk.fader(d: Desk, i: u64) -> bloodkit.Fader {
+    bloodkit.Fader {
+        range: bloodkit.Range { value: d.faders[i], default: 0.8 }
+        selected: i == 0, label: "Level", words: .Some(bloodkit.format_db)
+    }
+}
+
+fn Desk.meter(d: Desk, i: u64) -> bloodkit.Meter { bloodkit.Meter { peak: d.levels[i], hold: d.holds[i].value } }
+
+fn Desk.step(d: Desk, i: u64) -> bloodkit.StepButton { bloodkit.StepButton { on: d.steps[i], index: i % RACK_STEPS } }
+
+@derive(Copy, Eq)
+enum Tool { Play, Stop, Record, Playlist, PianoRoll, Rack, Mixer, Snap }
+
+const TOOLS: [Tool; 8] = [.Play, .Stop, .Record, .Playlist, .PianoRoll, .Rack, .Mixer, .Snap]
+
+fn Desk.tool(d: Desk, i: u64) -> bloodkit.ToolButton {
+    match TOOLS[i] {
+        .Play => bloodkit.ToolButton { glyph: .Play, active: d.playing, solid: true, label: "Play" }
+        .Stop => bloodkit.ToolButton { glyph: .Stop, label: "Stop" }
+        .Record => bloodkit.ToolButton { glyph: .Record, ink: .Some(d.theme.accent), label: "Record" }
+        .Playlist => bloodkit.ToolButton { glyph: .Playlist, active: d.page is .Playlist, label: "Playlist" }
+        .PianoRoll => bloodkit.ToolButton { glyph: .PianoRoll, active: d.page is .Roll, label: "Piano roll" }
+        .Rack => bloodkit.ToolButton { glyph: .ChannelRack, active: d.open(RACK_PANEL), label: "Channel rack" }
+        .Mixer => bloodkit.ToolButton { glyph: .Mixer, active: d.open(MIXER_PANEL), label: "Mixer" }
+        .Snap => bloodkit.ToolButton { glyph: .Magnet, active: d.snap, label: "Snap" }
+    }
+}
+
+fn Desk.tempo(d: Desk) -> bloodkit.Lcd { bloodkit.Lcd { text: "${d.tempo}.000", min_chars: 7, label: "Tempo" } }
+
+fn Desk.envelope(d: Desk) -> bloodkit.CurveView {
+    bloodkit.CurveView {
+        points: d.points.view_of(), backdrop: d.curve.view_of(), handles: d.points.view_of(), upright: d.quarters.view_of(), level: d.quarters.view_of()
+        height: 110.0
+    }
+}
+
+fn Desk.sample(d: Desk) -> bloodkit.SampleView {
+    bloodkit.SampleView {
+        peaks: d.peaks.view_of(), version: 1, end: 0.8, looped: true, markers: d.slices.view_of(), height: 60.0
+    }
+}
+
+fn Desk.keys(d: Desk) -> bloodkit.KeyStrip {
+    bloodkit.KeyStrip { low: 36, high: 84, zones: d.zones.view_of(), marks: d.roots.view_of() }
+}
+
+fn Desk.view_menu(d: Desk) -> ui.Menu<Msg> {
+    let menu = ui.Menu.new<Msg>()
+    menu.item("Playlist", .Go(.Playlist))
+    menu.checked(d.page is .Playlist)
+    menu.item("Piano roll", .Go(.Roll))
+    menu.checked(d.page is .Roll)
+    menu.line()
+    menu.item("Channel rack", .Panel(RACK_PANEL))
+    menu.key(ui.cmd("r"))
+    menu.checked(d.open(RACK_PANEL))
+    menu.item("Mixer", .Panel(MIXER_PANEL))
+    menu.checked(d.open(MIXER_PANEL))
+    menu.item("Instrument", .Panel(INSTRUMENT_PANEL))
+    menu.checked(d.open(INSTRUMENT_PANEL))
+    move menu
+}
+
+fn Desk.theme_menu(d: Desk) -> ui.Menu<Msg> {
+    let menu = ui.Menu.new<Msg>()
+    for choice in bloodkit.THEMES {
+        menu.item(choice.name(), .Theme(choice))
+        menu.checked(d.theme.choice == choice)
+    }
+    move menu
+}
+
+fn Desk.clip_menu(d: Desk) -> ui.Menu<Msg> {
+    let menu = ui.Menu.new<Msg>()
+    menu.item("Mute", .Mute)
+    menu.item("Delete", .Delete)
+    menu.key(ui.cmd("d"))
+    menu.enabled(d.song.selected() > 0)
+    menu.line()
+    menu.menu("Go to") { mut m =>
+        m.item("Playlist", .Go(.Playlist))
+        m.item("Piano roll", .Go(.Roll))
+    }
+    move menu
+}
+
+/// The menu that is open.
+fn Desk.menu(d: Desk) -> ui.Menu<Msg> {
+    let title: Option<u32> = if d.touch.menu is .Some(open) { open.title } else { .None }
+    match title {
+        .Some(0) => d.view_menu()
+        .Some(_) => d.theme_menu()
+        .None => d.clip_menu()
+    }
+}
+
+fn Desk.open(d: Desk, number: u32) -> bool { d.place(number) is .Some(_) }
+
+fn Desk.place(d: Desk, number: u32) -> Option<u64> {
+    for i in 0..d.panels.len() { if d.panels[i].number == number { return .Some(i) } }
+    .None
+}
+
+fn Desk.camera(d: Desk) -> Camera { if d.page is .Playlist { d.list } else { d.roll } }
+
+/// The words of the tooltip.
+fn Desk.tip(d: Desk) -> bloodkit.Tip {
+    let (id, _) = d.touch.tip_owner() ?? return bloodkit.Tip { name: "" }
+    let i = id.index.to_u64()
+    if bloodkit.panel_of(id) is .Some(number) && d.place(number) is .Some(at) {
+        return bloodkit.Tip { name: d.panels[at].tip(id) }
+    }
+    match id.family {
+        KNOB => bloodkit.Tip { name: d.knob(i).tip() }
+        FADER => bloodkit.Tip { name: d.fader(i).tip() }
+        TOOL => bloodkit.Tip { name: d.tool(i).label, keys: if TOOLS[i] is .Play { "Space" } else { "" } }
+        TEMPO => bloodkit.Tip { name: "Tempo" }
+        _ => bloodkit.Tip { name: "" }
+    }
+}
+
+// The view. It says where the canvases lie; `paint` fills them.
+
+fn at(x: f32, y: f32) -> ui.Box { ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } } }
+
+fn pt(size: f32) -> ui.Sizing { ui.Sizing.Fixed { pt: size } }
+
+fn id(family: u32, index: u64 = 0) -> ui.CanvasId { ui.CanvasId { family, index: index.to_u32() } }
+
+fn sent(e: bloodkit.Event) -> Msg { .Touch(e) }
+
+impl ui.App<Msg> for Desk {
+    fn draw(d: Desk, mut v: ui.View<Msg>) {
+        v.key(.Space, ui.Mods {}, .Tick)
+        v.stack("root", ui.Box.fill()) { mut v =>
+            v.col("base", ui.Box.fill()) { mut v =>
+                bloodkit.menu_bar_view(mut v, MENU_TITLES, d.touch, sent)
+                d.toolbar(mut v)
+                v.row("middle", ui.Box.fill()) { mut v =>
+                    v.painted_sized("browser", pt(BROWSER_W), .Fill, id(BROWSER), 1)
+                    v.stack("workspace", ui.Box.fill()) { mut v => d.workspace(mut v) }
+                }
+                v.painted_sized("hint", .Fill, pt(HINT_H), id(HINT), bloodkit.Rev {}.int(d.song.version).count())
+            }
+            if d.touch.tip_owner() is .Some(_) { d.tip().view(mut v, d.touch, d.size, d.theme) }
+            if d.touch.menu is .Some(_) {
+                let menu = d.menu()
+                bloodkit.menu_view(mut v, menu.nodes(), d.touch, d.size, true, sent)
+            }
+        }
+    }
+
+    fn on(mut d: Desk, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Touch(e) => {
+                d.touch.hear(e, mut cmds, sent)
+                d.heard(e, mut cmds)
+            }
+            .Tick => d.playing = !d.playing
+            .Go(page) => d.page = page
+            .Theme(choice) => {
+                d.theme = bloodkit.Theme.of(choice)
+                d.dye()
+            }
+            .Panel(number) => d.turn_panel(number)
+            .Delete => d.song.delete()
+            .Mute => d.song.mute()
+        }
+    }
+}
+
+fn Desk.toolbar(d: Desk, mut v: ui.View<Msg>) {
+    v.stack("toolbar", ui.Box { w: .Fill, h: pt(TOOLBAR_H) }) { mut v =>
+        v.painted_sized("face", .Fill, .Fill, id(TOOLBAR), 1)
+        v.row("tools", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            for i in 0..3u64 { d.tool(i).view(mut v, TOOL_KEYS[i], id(TOOL, i), d.touch, sent) }
+            d.tempo().view(mut v, "tempo", id(TEMPO), d.touch, sent)
+            v.painted("clock", ui.Size { w: 92.0, h: 24.0 }, id(CLOCK), 0, true)
+            for i in 3..TOOLS.len { d.tool(i).view(mut v, TOOL_KEYS[i], id(TOOL, i), d.touch, sent) }
+        }
+    }
+}
+
+const TOOL_KEYS: [str; 8] = ["play", "stop", "record", "playlist", "roll", "rack", "mixer", "snap"]
+
+fn Desk.workspace(d: Desk, mut v: ui.View<Msg>) {
+    let camera = d.camera()
+    let rev = bloodkit.Rev {}.int(d.song.version).flag(d.page is .Playlist).num(camera.step).num(camera.top).num(camera.zoom)
+    v.painted_sized("grid", .Fill, .Fill, id(GRID), rev.count())
+    bloodkit.listen(
+        mut v, bloodkit.Control {
+            id: id(GRID), sense: .Surface, cursor: d.touch.cursor, tab: false, menu: d.page is .Playlist
+        }, d.touch, sent
+    )
+    v.painted_sized("playhead", .Fill, .Fill, id(PLAYHEAD), 0, true)
+    for panel in d.panels {
+        let bar = panel.open(mut v, d.touch, d.theme, sent)
+        let body = panel.body(mut v, move bar, d.touch, sent)
+        match panel.number {
+            RACK_PANEL => d.rack(mut v)
+            MIXER_PANEL => d.mixer(mut v)
+            _ => d.instrument(mut v)
+        }
+        panel.close(mut v, move body, d.touch, sent)
+    }
+}
+
+fn Desk.rack(d: Desk, mut v: ui.View<Msg>) {
+    v.painted_sized("still", .Fill, .Fill, id(RACK), 1)
+    for row in 0..RACK_ROWS {
+        v.row_at(
+            "row", row, ui.Box {
+                w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 28.0, top: 4.0 + row.to_f32() * bloodkit.CHANNEL_ROW_HEIGHT }
+            }
+        ) { mut v =>
+            for i in row * 2..row * 2 + 2 {
+                d.knob(i).view(mut v, if i % 2 == 0 { "pan" } else { "volume" }, id(KNOB, i), d.touch, sent)
+            }
+            v.stack("name", ui.Box { w: pt(140.0), h: pt(1.0) }) { mut _v => }
+            for i in 0..RACK_STEPS {
+                v.stack_at("step", i, ui.Box { w: pt(bloodkit.STEP_WIDTH), h: pt(bloodkit.STEP_HEIGHT) }) { mut v =>
+                    d.step(row * RACK_STEPS + i).view(mut v, "face", id(STEP, row * RACK_STEPS + i), "Step", d.touch, sent)
+                }
+            }
+        }
+    }
+}
+
+fn Desk.mixer(d: Desk, mut v: ui.View<Msg>) {
+    v.painted_sized("still", .Fill, .Fill, id(STRIPS), 1)
+    for i in 0..STRIP_COUNT {
+        v.col_at(
+            "strip", i, ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 12.0 + i.to_f32() * STRIP_W, top: 24.0 } }
+        ) { mut v =>
+            d.knob(STRIP_KNOBS + i).view(mut v, "knob", id(KNOB, STRIP_KNOBS + i), d.touch, sent)
+            bloodkit.ClipLight { clipped: d.levels[i][0] >= 1.0 }.view(mut v, "light", id(LIGHT, i), "Clipped", d.touch, sent)
+            v.row("level", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                d.fader(i).view(mut v, "fader", id(FADER, i), d.touch, sent)
+                d.meter(i).view(mut v, "meter", id(METER, i), "Level")
+            }
+        }
+    }
+}
+
+fn Desk.instrument(d: Desk, mut v: ui.View<Msg>) {
+    v.col("parts", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+        d.envelope().view(mut v, "envelope", id(CURVE), "Envelope", d.touch, sent)
+        v.row("knobs", ui.Box { w: .Fill, h: pt(bloodkit.KNOB_LARGE), gap: 12.0 }) { mut v =>
+            for i in INSTRUMENT_KNOBS..KNOBS {
+                v.stack_at("knob", i, ui.Box { w: pt(bloodkit.KNOB_LARGE), h: .Fill }) { mut v => d.knob(i).view(mut v, "face", id(KNOB, i), d.touch, sent) }
+            }
+        }
+        d.sample().view(mut v, "sample", id(SAMPLE), "Sample")
+        d.keys().view(mut v, "keys", id(KEYS), "Keys")
+    }
+}
+
+// The messages.
+
+fn Desk.heard(mut d: Desk, e: bloodkit.Event, mut cmds: ui.Cmds<Msg>) {
+    let i = e.id.index.to_u64()
+    // A press on a control inside a panel brings that panel to the front.
+    if e.act is .Down { .. } { d.raise(match e.id.family {
+        STEP => RACK_PANEL
+        KNOB => if i < STRIP_KNOBS { RACK_PANEL } else if i < INSTRUMENT_KNOBS { MIXER_PANEL } else { INSTRUMENT_PANEL }
+        FADER | LIGHT => MIXER_PANEL
+        CURVE => INSTRUMENT_PANEL
+        _ => bloodkit.panel_of(e.id) ?? return d.answer(e, i, mut cmds)
+    }) }
+    d.answer(e, i, mut cmds)
+}
+
+fn Desk.answer(mut d: Desk, e: bloodkit.Event, i: u64, mut cmds: ui.Cmds<Msg>) {
+    match e.id.family {
+        TOOL => if d.touch.press(e) { d.press_tool(TOOLS[i]) }
+        STEP => if d.touch.press(e) { d.steps[i] = !d.steps[i] }
+        LIGHT => { let _ = d.touch.press(e) }
+        KNOB => { let range = d.knob(i).range; d.knobs[i] = d.touch.turn(e, range).value }
+        FADER => { let range = d.fader(i).range; d.faders[i] = d.touch.turn(e, range).value }
+        TEMPO => d.tempo = std.num.clamp<i32>(d.tempo + d.touch.steps(e), 10, 522)
+        CURVE => if d.touch.pulled(e, d.points.view_of()) is .Some(pull) { d.points[pull.handle] = pull.at }
+        GRID => d.on_grid(e)
+        bloodkit.MENU_BAR => d.touch.menu_bar(e)
+        bloodkit.MENUS => {
+            let menu = d.menu()
+            if d.touch.pick(e, menu.nodes()) is .Some(picked) && menu.take(picked) is .Some(msg) { cmds.send(msg) }
+        }
+        _ => if bloodkit.panel_of(e.id) is .Some(number) && d.place(number) is .Some(at) { d.on_panel(e, at) }
+    }
+}
+
+fn Desk.press_tool(mut d: Desk, tool: Tool) {
+    match tool {
+        .Play => d.playing = !d.playing
+        .Stop => { d.playing = false; d.playhead = 0.0 }
+        .Record => {}
+        .Playlist => d.page = .Playlist
+        .PianoRoll => d.page = .Roll
+        .Rack => d.turn_panel(RACK_PANEL)
+        .Mixer => d.turn_panel(MIXER_PANEL)
+        .Snap => d.snap = !d.snap
+    }
+}
+
+fn Desk.on_panel(mut d: Desk, e: bloodkit.Event, at: u64) {
+    match d.touch.panel(e, d.panels[at]) {
+        .Place { place, .. } => d.panels[at].place = place
+        .State(state) => d.panels[at].state = state
+        .Close => d.drop_panel(at)
+        _ => {}
+    }
+}
+
+fn Desk.raise(mut d: Desk, number: u32) {
+    let from = d.place(number) ?? return
+    for i in from + 1..d.panels.len() { d.panels.swap(i - 1, i) }
+}
+
+fn Desk.drop_panel(mut d: Desk, at: u64) { let _ = d.panels.remove(at) catch { std.NotFound { .. } => return } }
+
+/// Opens a panel in front, or closes it.
+fn Desk.turn_panel(mut d: Desk, number: u32) {
+    if d.place(number) is .Some(at) {
+        d.drop_panel(at)
+        return
+    }
+    let fresh = Desk.demo(d.theme.choice)
+    if fresh.place(number) is .Some(at) { d.panels.push(fresh.panels[at].clone()) }
+}
+
+fn Desk.on_grid(mut d: Desk, e: bloodkit.Event) {
+    let playlist = d.page is .Playlist
+    let x = e.x - (if playlist { HEADER_W } else { PIANO_W })
+    let y = e.y - bloodkit.DOCKED_TITLE_HEIGHT - RULER_H
+    match e.act {
+        .Scroll { dx, dy } => {
+            let camera = d.camera()
+            let content = if playlist { TRACKS.to_f32() * TRACK_H } else { PIANO_KEYS.to_f32() * KEY_H }
+            if e.mods.cmd || e.mods.ctrl { camera.zoom_at(x, std.f32.exp2(dy / ZOOM_POINTS)) }
+            else if e.mods.shift { camera.scroll(dy, 0.0, 0.0, 0.0) }
+            else { camera.scroll(dx, dy, e.box.h - bloodkit.DOCKED_TITLE_HEIGHT - RULER_H, content) }
+            if playlist { d.list = camera } else { d.roll = camera }
+        }
+        .Down { .. } => if playlist && x >= 0.0 && y >= 0.0 { d.song.press(d.list, x, y, e.mods.shift) }
+        .Menu => {
+            d.song.press(d.list, x, y, false)
+            d.song.let_go()
+        }
+        .Drag => d.song.drag(d.list, x, y)
+        .Over | .Move => d.touch.cursor = if playlist && x >= 0.0 && y >= 0.0 {
+            d.song.hit(d.list, x, y).cursor()
+        } else { .Default }
+        .Up | .Cancel => {
+            let _ = d.touch.press(e)
+            d.song.let_go()
+        }
+        _ => {}
+    }
+}
+
+/// Moves the song on by `passed` seconds. `now` is the time that swings the meters.
+fn Desk.play(mut d: Desk, now: f32, passed: f32) {
+    d.playhead += passed * PACE
+    let beat = std.f32.fract(d.playhead / STEPS_PER_BEAT)
+    for i in 0..STRIP_COUNT {
+        for side in 0..2u64 {
+            let phase = (i * 2 + side).to_f32() * 0.7
+            let swing = 0.5 + 0.5 * std.f32.sin(now * (2.0 + phase * 0.3) + phase)
+            d.levels[i][side] = std.f32.clamp((1.0 - beat) * 0.5 + swing * 0.5, 0.02, 1.0) * d.faders[i]
+        }
+        let _ = d.holds[i].follow(d.levels[i], (now * 1_000_000_000.0).to_u64())
+    }
+    d.clock.feed(bloodkit.Vitals { playing: true, level: d.levels[0][0], beat }, passed)
+}

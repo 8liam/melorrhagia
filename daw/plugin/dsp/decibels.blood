@@ -3,60 +3,109 @@ namespace dsp
 
 /// `a`, or `b` when it is larger. A NaN in `b` loses. `f32.max` also orders NaNs and signed zeros,
 /// which takes three branches: too slow for every frame.
-@inline
+@inline(always)
 pub fn larger(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
 
 /// The louder of two samples, as a level. NaN counts as silence.
-@inline
+@inline(always)
 pub fn louder(left: f32, right: f32) -> f32 { larger(larger(0.0, left.abs()), right.abs()) }
 
 /// The gain of a level in decibels.
-@inline
+@inline(always)
 pub fn db_to_lin(db: f32) -> f32 {
-    let decades = db / DB_PER_DECADE
-    if decades.abs() < MAX_FAST_DECADES { pow10(decades.to_f64()).to_f32() } else { std.f32.pow(10.0, decades) }
+    // Past these decades an f32 is infinite or 0 anyway. A call for them would make the loop around
+    // this give up its registers.
+    let decades = (db / DB_PER_DECADE).clamp(-MAX_DECADES, MAX_DECADES)
+    pow10(decades.to_f64()).to_f32()
 }
 
 /// Decibels of a linear amplitude, floored at silence.
-@inline
+@inline(always)
 pub fn lin_to_db(lin: f32) -> f32 {
     let held = larger(SILENCE, lin)
     DB_PER_DECADE * (if held < std.f32.INFINITY { log10(held.to_f64()).to_f32() } else { held })
 }
 
-/// `10^x` for `x` within `MAX_FAST_DECADES` of 0, as `2^whole * e^rest`. The first term left out of
-/// the series is under 1e-12 of the result, far below an `f32`. `std.f32.pow` works out a
-/// logarithm of the 10 on every call.
-@inline
-@overflow(wrap)
-priv fn pow10(x: f64) -> f64 {
-    let octaves = x * LOG2_10
-    let whole = (octaves + 0.5).floor()
-    let t = (octaves - whole) * LN_2
-    let t2 = t * t
-    let t4 = t2 * t2
-    let a = 1.0 / 2.0 + 1.0 / 6.0 * t
-    let b = 1.0 / 24.0 + 1.0 / 120.0 * t
-    let c = 1.0 / 720.0 + 1.0 / 5040.0 * t
-    let d = 1.0 / 40_320.0 + 1.0 / 362_880.0 * t
-    let series = 1.0 + (t + t2 * (((a + b * t2) + (c + d * t2) * t4) + 1.0 / 3_628_800.0 * (t4 * t4)))
-    series * std.f64.from_bits(((whole.to_i64() + EXPONENT_BIAS) << MANTISSA_BITS).cast_unsigned())
+/// `lin_to_db` of each level. A loop of its own has the registers for all the constants.
+pub fn levels_to_db(mut levels: [f32]) {
+    for n in 0..levels.len() { levels[n] = lin_to_db(levels[n]) }
 }
 
-/// The base-10 logarithm of a normal, finite `x` above 0. It takes out the power of two that leaves
-/// a factor within a square root of 2 of 1, and sums the series of `ln((1 + s) / (1 - s))`.
-@inline
+/// `db_to_lin` of each gain, likewise.
+pub fn gains_to_lin(mut gains: [f32]) {
+    for n in 0..gains.len() { gains[n] = db_to_lin(gains[n]) }
+}
+
+/// `10^x` for `x` within `MAX_DECADES` of 0, about 3e-15 off: a power of two, a step of
+/// `STEP_GAINS` and a short series for the rest. `std.f32.pow` works out a logarithm of the 10 on
+/// every call.
+@inline(always)
+priv fn pow10(x: f64) -> f64 { exp2_near(x * LOG2_10) }
+
+/// `2^x` for `x` within 1000 of 0, about 3e-15 off.
+@inline(always)
+@overflow(wrap)
+pub fn exp2_near(x: f64) -> f64 {
+    let marked = x * GAIN_STEPS + ROUND_TO_WHOLE
+    let step = marked.to_bits()
+    let t = (x * GAIN_STEPS - (marked - ROUND_TO_WHOLE)) * (LN_2 / GAIN_STEPS)
+    let t2 = t * t
+    let a = std.f64.fma(t, 1.0 / 6.0, 0.5)
+    let b = std.f64.fma(t, 1.0 / 120.0, 1.0 / 24.0)
+    let series = std.f64.fma(t2, std.f64.fma(t2, b, a), t)
+    // The bits of `step` above the table's go into the exponent.
+    let base = std.f64.from_bits(STEP_GAINS[step & 31].to_bits() + ((step >> 5) << EXPONENT_SHIFT))
+    std.f64.fma(base, series, base)
+}
+
+/// The base-10 logarithm of a normal, finite `x` above 0. It takes out the power of two, then the
+/// middle of one of 32 cells, and sums the series of `ln(1 + r)` for the rest. The cells are laid so
+/// that 1 is the middle of one, which keeps levels near 0 dB exact.
+@inline(always)
 @overflow(wrap)
 priv fn log10(x: f64) -> f64 {
-    let from_root = x.to_bits() - SQRT_HALF_BITS
-    let whole = from_root.cast_signed() >> MANTISSA_BITS
+    let from_first = x.to_bits() - FIRST_CELL_BITS
+    let whole = from_first.cast_signed() >> MANTISSA_BITS
     let factor = std.f64.from_bits(x.to_bits() - (whole << MANTISSA_BITS).cast_unsigned())
-    let s = (factor - 1.0) / (factor + 1.0)
-    let z = s * s
-    let z2 = z * z
-    let a = 1.0 / 3.0 + 1.0 / 5.0 * z
-    let b = 1.0 / 7.0 + 1.0 / 9.0 * z
-    let c = 1.0 / 11.0 + 1.0 / 13.0 * z
-    let series = 2.0 * s * (1.0 + z * ((a + b * z2) + (c + 1.0 / 15.0 * z2) * (z2 * z2)))
-    whole.to_f64() * LOG10_2 + series * LOG10_E
+    let cell = (from_first >> CELL_SHIFT) & 31
+    let r = std.f64.fma(factor, CELL_INVERSES[cell], -1.0)
+    let r2 = r * r
+    let a = std.f64.fma(r, 1.0 / 3.0, -0.5)
+    let b = std.f64.fma(r, 0.2, -0.25)
+    let c = std.f64.fma(r, 1.0 / 7.0, -1.0 / 6.0)
+    let series = std.f64.fma(r2, std.f64.fma(r2, std.f64.fma(r2, c, b), a), r)
+    std.f64.fma(series, LOG10_E, std.f64.fma(whole.to_f64(), LOG10_2, CELL_LOGS[cell]))
+}
+
+/// `2^(step / 32)`.
+const STEP_GAINS: [f64; 32] = step_gains()
+/// One over the middle of each cell of `log10`, and the base-10 logarithm of that middle.
+const CELL_INVERSES: [f64; 32] = cell_inverses()
+const CELL_LOGS: [f64; 32] = cell_logs()
+
+priv fn step_gains() -> [f64; 32] {
+    let gains: [f64; 32] = [0.0; 32]
+    for step in 0..32 { gains[step] = std.f64.exp2(step.to_f64() / GAIN_STEPS) }
+    gains
+}
+
+/// The middle of cell `cell`. The cells below 1 are half as wide as the ones above it.
+@overflow(wrap)
+priv fn cell_middle(cell: u64) -> f64 {
+    let first = std.f64.from_bits(FIRST_CELL_BITS + (cell << CELL_SHIFT))
+    if first < 1.0 && first > 1.0 - 1.0 / 64.0 { return 1.0 }
+    (first + std.f64.from_bits(FIRST_CELL_BITS + ((cell + 1) << CELL_SHIFT))) / 2.0
+}
+
+priv fn cell_inverses() -> [f64; 32] {
+    let inverses: [f64; 32] = [0.0; 32]
+    for cell in 0..32 { inverses[cell] = 1.0 / cell_middle(cell) }
+    inverses
+}
+
+/// Of the inverse, because that is what the factor is multiplied with.
+priv fn cell_logs() -> [f64; 32] {
+    let logs: [f64; 32] = [0.0; 32]
+    for cell in 0..32 { logs[cell] = -std.f64.log10(1.0 / cell_middle(cell)) }
+    logs
 }

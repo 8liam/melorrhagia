@@ -1,0 +1,147 @@
+/// The crusher processor.
+///
+/// Per frame: a clock running at the target rate decides whether to take a
+/// new sample (both channels together) or hold the last one; each taken
+/// sample is quantized with optional dither. Then the smoothing low-pass,
+/// output gain and mix.
+namespace plugin.crusher
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.CRUSHER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.number_param(BITS, BITS_NAME, BITS_RANGE, BITS_DEFAULT),
+        kit.hz_param(RATE, RATE_NAME, RATE_RANGE, RATE_DEFAULT),
+        kit.percent_param(DITHER, DITHER_NAME, DITHER_RANGE, DITHER_DEFAULT),
+        kit.percent_param(JITTER, JITTER_NAME, JITTER_RANGE, JITTER_DEFAULT),
+        kit.hz_param(SMOOTH, SMOOTH_NAME, SMOOTH_RANGE, SMOOTH_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+    ]
+}
+
+/// The crusher as a processor.
+pub fn new() -> kit.EffectProcessor<Crusher> { kit.EffectProcessor.metered(Crusher.new()) }
+
+pub struct Crusher {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv bits: f64 = BITS_DEFAULT
+    priv target: f64 = RATE_DEFAULT
+    priv dither: f32
+    priv jitter: f64 = JITTER_DEFAULT
+    priv smooth: f64 = SMOOTH_DEFAULT
+    /// Quantization steps per unit.
+    priv levels: f32
+    /// Clock phase and the length of the current hold, in target periods.
+    priv phase: f64 = 1.0
+    priv period: f64 = 1.0
+    priv held_left: f32 = 0.0
+    priv held_right: f32 = 0.0
+    priv noise: dsp.WhiteNoise
+    priv left: dsp.Biquad
+    priv right: dsp.Biquad
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+}
+
+priv fn Crusher.new() -> Crusher {
+    Crusher {
+        dither: DITHER_DEFAULT.to_f32(),
+        levels: levels_of(BITS_DEFAULT).to_f32(),
+        noise: .new(NOISE_SEED),
+        left: .new(),
+        right: .new(),
+        output: .new(1.0),
+        mix: .new(MIX_DEFAULT.to_f32()),
+    }
+}
+
+/// Steps per unit at a depth of `bits`. Half the levels per side: 1 bit is just the sign.
+priv fn levels_of(bits: f64) -> f64 { std.f64.pow(2.0, bits - 1.0) }
+
+priv fn Crusher.update_filters(mut e: Crusher) {
+    let coeffs = dsp.Coeffs.low_pass(e.smooth.min(e.rate * SMOOTH_MAX_RATIO), SMOOTH_Q, e.rate)
+    e.left.set(coeffs)
+    e.right.set(coeffs)
+}
+
+@inline(always)
+priv fn dsp.WhiteNoise.quantize(mut noise: dsp.WhiteNoise, sample: f32, levels: f32, amount: f32) -> f32 {
+    // Triangular dither, up to one step either way.
+    let dither = if amount > 0.0 { (noise.next() + noise.next()) * 0.5 * amount } else { 0.0 }
+    (sample * levels + dither).round() / levels
+}
+
+impl kit.Effect for Crusher {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.rate = sample_rate
+        e.update_filters()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.phase = 1.0
+        e.period = 1.0
+        e.held_left = 0.0
+        e.held_right = 0.0
+        e.noise = .new(NOISE_SEED)
+        e.left.reset()
+        e.right.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            BITS => {
+                e.bits = kit.within(value, BITS_RANGE)
+                e.levels = levels_of(e.bits).to_f32()
+            }
+            RATE => e.target = kit.within(value, RATE_RANGE),
+            DITHER => e.dither = kit.within(value, DITHER_RANGE).to_f32(),
+            JITTER => e.jitter = kit.within(value, JITTER_RANGE),
+            SMOOTH => {
+                e.smooth = kit.within(value, SMOOTH_RANGE)
+                e.update_filters()
+            }
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let step = (e.target / e.rate).min(1.0)
+        let open = e.smooth >= SMOOTH_OPEN
+        let (levels, dither, swing) = (e.levels, e.dither, e.jitter * JITTER_SPAN)
+        let (phase, period, noise) = (e.phase, e.period, e.noise)
+        let (held_left, held_right) = (e.held_left, e.held_right)
+        let (outputs, mixes) = (e.output, e.mix)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        for frame in 0..block.frames {
+            let (dry_left, dry_right) = (in_left[frame], in_right[frame])
+            phase += step
+            if phase >= period {
+                phase -= period
+                period = 1.0 + swing * noise.next().to_f64()
+                held_left = noise.quantize(dry_left, levels, dither)
+                held_right = noise.quantize(dry_right, levels, dither)
+            }
+            let (output, mix) = (outputs.peek(frame), mixes.peek(frame))
+            let wet_left = if open { held_left } else { e.left.process(held_left) }
+            let wet_right = if open { held_right } else { e.right.process(held_right) }
+            left[frame] = dry_left * (1.0 - mix) + wet_left * output * mix
+            right[frame] = dry_right * (1.0 - mix) + wet_right * output * mix
+        }
+        e.phase = phase
+        e.period = period
+        e.noise = noise
+        e.held_left = held_left
+        e.held_right = held_right
+        e.output.advance(block.frames)
+        e.mix.advance(block.frames)
+    }
+}
