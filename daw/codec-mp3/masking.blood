@@ -1,0 +1,235 @@
+/// The psychoacoustic model: how much noise each scalefactor band hides.
+///
+/// It works on partitions of about a third of a critical band. Each one's energy spreads to its
+/// neighbours on the bark scale, and noise stays inaudible some way below that spread energy:
+/// closer under noise than under a tone. The threshold in quiet is the floor. Four signals go
+/// through at once, one per lane.
+namespace mp3
+
+priv const PARTITION_BARK: f64 = 0.33
+priv const MAX_PARTITIONS: u64 = 80
+/// How fast masking falls off below and above the masker, in dB per bark.
+priv const SLOPE_BELOW: f64 = 27.0
+priv const SLOPE_ABOVE: f64 = 12.0
+/// Spreading below this share of the masker is left out.
+priv const SPREAD_CUT_DB: f64 = -50.0
+/// Noise to masker ratios for a noise masker and a tone masker.
+priv const NOISE_MASKS_DB: f64 = -7.0
+priv const TONE_MASKS_DB: f64 = -29.0
+/// At low frequencies the ear hears noise beside any masker, and partitions there are too narrow
+/// to tell tones from noise. The ratio runs from this one at `STRICT_BARK` to the ones above at
+/// `LOOSE_BARK`.
+priv const LOW_MASKS_DB: f64 = -40.0
+/// The same for short windows, whose noise a listener has less time to pick out.
+priv const LOW_SHORT_MASKS_DB: f64 = -22.0
+priv const STRICT_BARK: f64 = 1.5
+priv const LOOSE_BARK: f64 = 16.0
+/// The level a full scale sine is taken to play at, in dB SPL.
+priv const FULL_SCALE_SPL: f64 = 96.0
+/// Energy of a full scale sine's largest line after the Hann window: `(1024 / 4)^2`.
+priv const FULL_SCALE_LINE: f64 = 65536.0
+/// A threshold may grow this much from one granule to the next, so noise stays out of the quiet
+/// before an onset.
+priv const GROWTH: f32 = 4.0
+priv const TINY: f32 = 1e-20
+
+/// Masking tables for one sample rate, and what the last granule left.
+priv struct Masking {
+    partitions: u64 = 0
+    /// First line of each partition, and the end.
+    starts: Vec<u64> = []
+    /// The spreading matrix by row, and the partitions `[from, to)` that reach each one.
+    spread: Vec<f32> = []
+    reach: Vec<(u64, u64)> = []
+    /// The most noise per masker that a partition allows.
+    ceiling: Vec<f32> = []
+    /// Threshold in quiet for a partition.
+    quiet: Vec<f32> = []
+    /// First and last line of each long band, as positions in the power spectrum.
+    band_lines: Vec<(u64, u64)> = []
+    /// The threshold in quiet for each long band, in energy of MDCT lines.
+    band_quiet: Vec<f32> = []
+    /// Noise per masker, and the threshold in quiet, for the bands of one short window.
+    short_ceiling: Vec<f32> = []
+    short_quiet: Vec<f32> = []
+    window: Vec<f32> = []
+    /// Partition of each line.
+    home: Vec<u64> = []
+    /// Last thresholds, both channels.
+    last: Vec<simd<f32, 4>> = []
+}
+
+/// Critical band rate of a frequency (Traunmueller 1990).
+priv fn bark(hertz: f64) -> f64 { 26.81 * hertz / (1960.0 + hertz) - 0.53 }
+
+/// Threshold in quiet in dB SPL (Terhardt 1979).
+priv fn quiet_spl(hertz: f64) -> f64 {
+    let khz = std.f64.max(hertz, 20.0) / 1000.0
+    let ear = std.f64.exp(-0.6 * (khz - 3.3) * (khz - 3.3))
+    3.64 * std.f64.pow(khz, -0.8) - 6.5 * ear + 0.001 * std.f64.pow(khz, 4.0)
+}
+
+priv fn from_db(db: f64) -> f64 { std.f64.pow(10.0, db / 10.0) }
+
+/// Share of a masker's energy that arrives `distance` bark above it.
+priv fn spreading(distance: f64) -> f64 {
+    let db = if distance < 0.0 { SLOPE_BELOW * distance } else { -SLOPE_ABOVE * distance }
+    if db < SPREAD_CUT_DB { 0.0 } else { from_db(db) }
+}
+
+/// The quietest that the threshold in quiet gets between two frequencies.
+priv fn lowest_quiet(from: f64, to: f64) -> f64 {
+    let lowest = std.f64.min(quiet_spl(from), quiet_spl(to))
+    for i in 1..8 { lowest = std.f64.min(lowest, quiet_spl(from + (to - from) * i.to_f64() / 8.0)) }
+    lowest
+}
+
+/// The threshold in quiet between two frequencies, as energy of MDCT lines.
+priv fn line_quiet(from: f64, to: f64) -> f32 {
+    (from_db(lowest_quiet(from, to) - FULL_SCALE_SPL) / 2.0).to_f32()
+}
+
+/// The most noise per masker at a place on the bark scale, where the lowest band allows `low` dB.
+priv fn masking_ceiling(place: f64, low: f64) -> f32 {
+    let way = std.f64.clamp((place - STRICT_BARK) / (LOOSE_BARK - STRICT_BARK), 0.0, 1.0)
+    from_db(low + (NOISE_MASKS_DB - low) * std.f64.sqrt(way)).to_f32()
+}
+
+priv fn new_masking(rate_index: u64) -> Masking {
+    let m = Masking {}
+    let rate = SAMPLE_RATES[rate_index].to_f64()
+    let line_hertz = rate / FFT_SAMPLES.to_f64()
+    let centers: Vec<f64> = []
+    let line: u64 = 0
+    while line < FFT_POINTS {
+        let start = line
+        m.starts.push(start)
+        let low = bark(start.to_f64() * line_hertz)
+        while line < FFT_POINTS && (line == start || bark(line.to_f64() * line_hertz) - low < PARTITION_BARK) {
+            m.home.push(m.partitions)
+            line += 1
+        }
+        centers.push(bark((start + line - 1).to_f64() / 2.0 * line_hertz))
+        m.ceiling.push(masking_ceiling(centers[m.partitions], LOW_MASKS_DB))
+        let spl = lowest_quiet(start.to_f64() * line_hertz, line.to_f64() * line_hertz)
+        m.quiet.push((from_db(spl - FULL_SCALE_SPL) * FULL_SCALE_LINE).to_f32())
+        m.partitions += 1
+    }
+    m.starts.push(FFT_POINTS)
+    for to in 0..m.partitions {
+        let first = m.partitions
+        let last: u64 = 0
+        for from in 0..m.partitions {
+            let share = spreading(centers[to] - centers[from])
+            m.spread.push(share.to_f32())
+            if share > 0.0 {
+                first = std.num.min(first, from)
+                last = from + 1
+            }
+        }
+        m.reach.push((first, last))
+    }
+    let hertz = rate / (2 * LINES).to_f64()
+    for band in 0..LONG_BANDS {
+        let from = band_edge(rate_index, .Long, band)
+        let to = band_edge(rate_index, .Long, band + 1)
+        m.band_lines.push((from * FFT_POINTS / LINES, (to * FFT_POINTS + LINES - 1) / LINES))
+        m.band_quiet.push(line_quiet(from.to_f64() * hertz, to.to_f64() * hertz))
+    }
+    for band in 0..SHORT_BANDS {
+        // Edges count all three windows, so a band covers as many hertz as those long lines do.
+        let from = band_edge(rate_index, .Short, 3 * band)
+        let to = band_edge(rate_index, .Short, 3 * band + 3)
+        let center = (from + to).to_f64() / 2.0 * hertz
+        m.short_ceiling.push(masking_ceiling(bark(center), LOW_SHORT_MASKS_DB))
+        m.short_quiet.push(line_quiet(from.to_f64() * hertz, to.to_f64() * hertz))
+    }
+    for i in 0..FFT_SAMPLES {
+        let phase = 2.0 * std.f64.PI * (i.to_f64() + 0.5) / FFT_SAMPLES.to_f64()
+        m.window.push((0.5 - 0.5 * std.f64.cos(phase)).to_f32())
+    }
+    m.last = Vec.filled<simd<f32, 4>>(m.partitions, std.simd.f32x4.splat(std.f32.MAX))
+    m
+}
+
+/// How much of each band's energy may be noise, for four signals whose windowed samples are in
+/// `points`. Lanes 0 and 1 are the two channels of one granule, lanes 2 and 3 those of the next.
+priv fn masking_ratios(mut m: Masking, mut points: [Point; 512]) -> [simd<f32, 4>; 22] {
+    let zero = std.simd.f32x4.splat(0.0)
+    let power: [simd<f32, 4>; 512] = [zero; 512]
+    power_spectrum(mut points, mut power)
+
+    let noise_masks = std.simd.f32x4.splat(NOISE_FACTOR)
+    let tone_masks = std.simd.f32x4.splat(TONE_FACTOR)
+    let tiny = std.simd.f32x4.splat(TINY)
+    let maskers: [simd<f32, 4>; 80] = [zero; 80]
+    let peaks: [simd<f32, 4>; 80] = [zero; 80]
+    let energies: [simd<f32, 4>; 80] = [zero; 80]
+    for p in 0..m.partitions {
+        let sum = zero
+        let peak = zero
+        for line in m.starts[p]..m.starts[p + 1] {
+            sum += power[line]
+            peak = std.simd.f32x4.max(peak, power[line])
+        }
+        energies[p] = sum
+        peaks[p] = peak
+    }
+    for p in 0..m.partitions {
+        // A tone puts nearly all the energy around it in one line. Noise spreads it evenly.
+        let from = if p == 0 { 0 } else { p - 1 }
+        let to = std.num.min(p + 2, m.partitions)
+        let sum = zero
+        let peak = zero
+        for near in from..to {
+            sum += energies[near]
+            peak = std.simd.f32x4.max(peak, peaks[near])
+        }
+        let lines = (m.starts[to] - m.starts[from]).to_f32()
+        // Hann windowed: a pure tone's top line has two thirds of its energy. The largest of `n`
+        // lines of noise has about `(ln n + 0.6) / n`.
+        let even = (std.f32.ln(lines) + 0.6) / lines
+        let share = peak / (sum + tiny)
+        let tonal = std.simd.f32x4.clamp(
+            (share - std.simd.f32x4.splat(even)) * std.simd.f32x4.splat(1.0 / (0.66 - std.f32.min(even, 0.5))),
+            0.0, 1.0,
+        )
+        let factor = noise_masks + (tone_masks - noise_masks) * tonal
+        maskers[p] = energies[p] * std.simd.f32x4.min(factor, std.simd.f32x4.splat(m.ceiling[p]))
+    }
+
+    let density: [simd<f32, 4>; 80] = [zero; 80]
+    let growth = std.simd.f32x4.splat(GROWTH)
+    for p in 0..m.partitions {
+        let (from, to) = m.reach[p]
+        let row = p * m.partitions
+        let sum = zero
+        for near in from..to {
+            sum = std.simd.f32x4.fma(maskers[near], std.simd.f32x4.splat(m.spread[row + near]), sum)
+        }
+        // Lanes 0 and 1 follow the granule before, lanes 2 and 3 follow lanes 0 and 1.
+        let last = std.simd.f32x4.to_array(m.last[p])
+        let now = std.simd.f32x4.to_array(sum)
+        let before = std.simd.f32x4.from_array([last[2], last[3], now[0], now[1]])
+        let limited = std.simd.f32x4.min(sum, before * growth)
+        m.last[p] = sum
+        let width = (m.starts[p + 1] - m.starts[p]).to_f32()
+        density[p] = std.simd.f32x4.max(limited, std.simd.f32x4.splat(m.quiet[p]))
+            * std.simd.f32x4.splat(1.0 / width)
+    }
+
+    let ratios: [simd<f32, 4>; 22] = [zero; 22]
+    for band in 0..LONG_BANDS {
+        let (from, to) = m.band_lines[band]
+        // The quantizer's noise is about flat across a band, so the band's lowest point rules.
+        let lowest = std.simd.f32x4.splat(std.f32.MAX)
+        let energy = zero
+        for line in from..to { energy += power[line] }
+        for p in m.home[from]..m.home[to - 1] + 1 { lowest = std.simd.f32x4.min(lowest, density[p]) }
+        ratios[band] = lowest * std.simd.f32x4.splat((to - from).to_f32()) / (energy + tiny)
+    }
+    ratios
+}
+
+priv const NOISE_FACTOR: f32 = from_db(NOISE_MASKS_DB).to_f32()
+priv const TONE_FACTOR: f32 = from_db(TONE_MASKS_DB).to_f32()
