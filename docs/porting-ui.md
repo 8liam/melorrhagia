@@ -134,11 +134,15 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 
 | From | Panel | From | Panel |
 | --- | --- | --- | --- |
+| 10 | pitch editor | 20 | audio editor |
+| 30 | automation editor | | |
 | 100 | toolbar | 600 | mixer |
 | 200 | free | 700 | browser |
 | 300 | channel rack | 800 | performance |
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
+
+The editors of a clip share the hundred from 0, ten families each.
 
 An editor window counts on its own, because it is a window of its own.
 

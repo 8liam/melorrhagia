@@ -86,6 +86,8 @@ daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
 daw/panels/*          one package for each panel: `toolbar`, `channel_rack`, and `parts` for what they share
 daw/editors           the playlist and the piano roll, and the timeline they share
+daw/editors/pitch     the pitch editor, and the worker that detects and renders
+daw/editors/strip     the small buttons and knobs of the clip editors' toolbars
 daw/editors/bench     pictures of both, and what their frames cost in a long song
 daw/app               the window, the loop, the keys and the commands
 daw/app/launcher      the small program that opens the library of the app
