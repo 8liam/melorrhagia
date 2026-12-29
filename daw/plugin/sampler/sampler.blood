@@ -1,0 +1,161 @@
+/// The Sampler processor. Reading and decoding the file finishes before it is made, on the UI
+/// thread, never on the audio thread.
+namespace plugin.sampler
+
+pub struct Sampler {
+    /// Silent without one.
+    priv sample: Option<kit.Sample>
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    priv voices: kit.Voices<Voice>
+    /// Live pitch bend, -1.0 to 1.0, added to the Pitch Bend parameter.
+    priv bend: f64 = 0.0
+}
+
+pub fn info() -> plugin.ProcessorInfo { kit.instrument_info(plugin.SAMPLER_ID, NAME) }
+pub fn params() -> Vec<plugin.ParamDescriptor> { kit.descriptors(SPECS) }
+
+/// A sampler that plays `sample`.
+pub fn new(move sample: Option<kit.Sample>) -> Sampler {
+    Sampler { sample, params: kit.defaults(SPECS), voices: kit.Voices.new() }
+}
+
+/// The file the state in `blob` plays: a path or a `pack:/` reference.
+pub fn file_of(blob: plugin.StateBlob) -> str fails { plugin.PluginError } {
+    if blob.is_empty() { return DEFAULT_SAMPLE.clone() }
+    blob.reference() ?? fail plugin.PluginError.InvalidState {
+        id: plugin.ProcessorId.new(plugin.SAMPLER_ID),
+        reason: "expected a UTF-8 sample path",
+    }
+}
+
+/// The sampler a project saved in `blob`, with its file taken from `files`. Fails without the file:
+/// the project would play without its sample, and nobody would know why.
+pub fn restored(blob: plugin.StateBlob, mut files: Vec<kit.SampleFile>) -> Sampler fails { plugin.PluginError } {
+    let reference = file_of(blob)?
+    let .Some(file) = kit.take_file(mut files, reference) else {
+        fail failed("$reference: the sample file is not loaded")
+    }
+    match move file.sample {
+        .Ok(sample) => new(.Some(sample)),
+        .Err(reason) => fail failed(reason),
+    }
+}
+
+priv fn failed(reason: str) -> plugin.PluginError {
+    .CreateFailed { id: plugin.ProcessorId.new(plugin.SAMPLER_ID), reason: reason.clone() }
+}
+
+/// Peaks of the sample for the editor's display.
+pub fn Sampler.overview(p: Sampler) -> Option<Vec<f32>> {
+    if p.sample is .Some(sample) { .Some(sample.overview(OVERVIEW_COLUMNS)) } else { .None }
+}
+
+impl kit.Segmented for Sampler {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => {
+                let length = if p.sample is .Some(sample) { sample.len() } else { return }
+                let at = p.voices.start(note, p.params[POLYPHONY].to_u64())
+                p.voices.slots[at].data.start(length, p.params[OFFSET], p.params[REVERSE] > 0.0)
+            }
+            .NoteOff(note) => p.voices.release(note),
+            .AllNotesOff => p.voices.release_all(),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(_) => {}
+            .PitchBend { value, .. } => p.bend = value.to_f64(),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let .Some(sample) = p.sample else { return }
+        let direction = if p.params[REVERSE] > 0.0 { -1.0 } else { 1.0 }
+        let source_step = direction * sample.rate / p.rate
+        let bend = (p.params[PITCH_BEND] + p.bend).clamp(-1.0, 1.0)
+        let resonance = p.params[RESONANCE]
+        let sound = Sound {
+            amp: kit.Adsr.new(p.params[ATTACK], p.params[DECAY], p.params[SUSTAIN], p.params[RELEASE], p.rate),
+            filter: kit.Filter.new(p.params[CUTOFF], DAMPING - resonance * DAMPING_FALL, p.rate),
+            mode: p.params[FILTER_TYPE].to_u64(),
+            looping: p.params[LOOP] > 0.0,
+        }
+        for i in 0..p.voices.slots.len() {
+            if !p.voices.slots[i].amp.active() { continue }
+            let .Some(note) = p.voices.slots[i].note else { continue }
+            let step = source_step * kit.ratio(note.pitch() - p.params[ROOT] + p.params[BEND_RANGE] * bend)
+            let gain = p.params[LEVEL] * note.velocity.clamp(0.0, 1.0).to_f64()
+            add_voice(mut p.voices.slots[i], sample.view_of(), sound, step, gain, mut left, mut right)
+        }
+        for n in 0..left.len() {
+            left[n] = kit.output(left[n].to_f64())
+            right[n] = kit.output(right[n].to_f64())
+        }
+    }
+}
+
+/// What every voice of one render shares.
+@derive(Copy)
+struct Sound {
+    amp: kit.Adsr
+    filter: kit.Filter
+    /// 0 is no filter, then low-pass, high-pass and band-pass.
+    mode: u64
+    looping: bool
+}
+
+/// Adds a voice that moves `step` source frames per frame at `gain`.
+priv fn add_voice(
+    mut slot: kit.Slot<Voice>,
+    sample: plugin.Stereo,
+    sound: Sound,
+    step: f64,
+    gain: f64,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let voice = slot.data
+    let amp = slot.amp
+    let mode = kit.FilterMode.of(sound.mode.saturating_sub(1))
+    for n in 0..left.len() {
+        if !amp.active() { break }
+        if voice.is_past() {
+            if !sound.looping {
+                amp = kit.Envelope.new()
+                break
+            }
+            voice.wrap()
+        }
+        let (near, far) = voice.read(sample, sound.looping, step)
+        if sound.mode > 0 {
+            near = voice.left.next(near, sound.filter, mode)
+            far = voice.right.next(far, sound.filter, mode)
+        }
+        let level = amp.next(sound.amp) * gain
+        left[n] += (near * level).to_f32()
+        right[n] += (far * level).to_f32()
+    }
+    slot.data = voice
+    slot.amp = amp
+}
+
+impl plugin.Processor for Sampler {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) { p.rate = std.num.max(setup.sample_rate, 1).to_f64() }
+
+    fn reset(mut p: Self) {
+        p.voices.reset()
+        p.bend = 0.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        kit.set(SPECS, mut p.params[..], id, value)
+        if id.raw.to_u64() != POLYPHONY { return }
+        for i in p.params[POLYPHONY].to_u64()..p.voices.slots.len() { p.voices.slots[i].amp.release() }
+    }
+}
