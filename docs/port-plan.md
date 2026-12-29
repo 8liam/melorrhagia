@@ -20,6 +20,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
 | `builtin/weave` | `daw/plugin/weave`, and `chain.blood` in `daw/plugin/builtins` | Done for chains of built-in processors. A chain cannot run a hosted plugin yet: that belongs to C2 |
+| `builtin/tideline` | `daw/plugin/tideline` | Done. It shares a partitioned convolution with the convolver, `daw/plugin/dsp/convolution.blood` |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
@@ -150,7 +151,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B5 | prism | 6,532 | 49 |
 | B6 | wavetable with its file reader, xenology | 7,348 | 45 |
 | B7 | atlas, stack | 7,147 | 41 |
-| B8 | weave, tideline | 4,933 | 45 |
+| B8, done | weave, tideline | 4,933 | 45 |
 | B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |

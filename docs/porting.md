@@ -336,6 +336,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Stereo | 1.7 | 0.9 | 0.51 | 0.75, high |
 | Synth, four notes | 12.5 | 11.9 | 0.96 | 0.96, low |
 | Tape | 35.0 | 23.9 | 0.68 | 0.70, low |
+| Tideline | 10.9 | 2.1 | 0.19 | 0.62, eight bands that all move |
 | Transient | 10.0 | 9.1 | 0.91 | 0.90, low |
 | Tremolo | 7.3 | 5.2 | 0.70 | 0.88, low |
 | Trisquash | 32.1 | 32.6 | 1.02 | 1.00, low |
@@ -484,6 +485,7 @@ Results so far:
 | Stereo | -114.4 dBFS at a peak of 24.3, one step of an `f32` there, from `sinf` and `pow(10, x)` |
 | Synth | bit equal |
 | Tape | -102.4 dBFS at a peak of 25.2, from `tanh` and `sinf` |
+| Tideline | bit equal in natural phase, -162.6 dBFS while it moves, from `sin_cos` and `pow(10, x)`; in linear phase -79.5 dBFS at a peak of 48.8, from the `f32` transform of `realfft` |
 | Transient | -126.4 dBFS, from `pow(10, x)` |
 | Tremolo | bit equal |
 | Trisquash | -72.2 dBFS at a peak of 3266, one step of an `f32` there, from `log10` and `pow(10, x)` |
@@ -499,12 +501,13 @@ Aim for bit equality. When a case is not equal, find the first frame that differ
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Twenty-five cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
+Twenty-seven cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - Ten cases of the chorus, the flanger and the phaser follow the sine of `dsp.Lfo`. Apple's `sinf` does not return the nearest `f32` for one input in 75, and is up to 0.56 ULP off. Blood's stays within 0.51. The sine moves the read position or the notches by a step, and feedback repeats it. With Blood's sine written into Rust's `Lfo::sine`, all 15 cases of the three are bit equal.
 - Nine cases of the doubler, grit, stereo, tape and trisquash miss it through `sinf`, `cosf`, `tanhf`, `powf` and `log10f`. With each of them worked out in 64 bits and rounded to `f32` in the Rust code, every case of the nine effects of B12 is bit equal. Several of these cases are loud besides: the limit is absolute, and one step of an `f32` at 3266 is already -72 dBFS.
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
+- Tideline in linear phase reaches -108.1 dBFS with everything high and -79.5 dBFS with mixed settings, where the output peaks at 12.8 and 48.8. Rust's transform counts in `f32`. With `RealFftPlanner<f64>` in the Rust code, Rust's own output moves by -108.4 and -79.3 dBFS. The Blood output is nearer to that one: -114.4 and -100.0 dBFS.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
 
 The songs of the `engine` part:
@@ -674,6 +677,7 @@ The tests that touch files or devices run every time, which is most of the last 
 - Rust reads a JSON number of 17 digits up to 1 ULP off, because `serde_json` is built without `float_roundtrip`. Blood reads it exactly.
 - `xs.view_of_mut()[a..b]` is read only. Take `xs.slice_mut(a, b)`.
 - A function stored in a field cannot fail or take an argument with `move`, and what it returns counts as a view of its arguments.
+- `let kernel = if fresh { x.a } else { x.b }` copies the one it picks when it owns memory, on the heap and without a message. Call the function in each branch, or `match` with one call per arm.
 - A `static` list has no counterpart. What Rust shares that way, such as the convolver's kernels, every instance owns.
 - `blood check` in a fresh worktree needs a `package.lock`. Run `blood pkg lock`, and do not commit the file.
 - `Dep { name: "utils.paths" }` is not enough for a package with capabilities. Grant them: `Dep { name: "utils.paths", caps: [.Env, .Fs] }`.

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::chains;
+use crate::extra;
 use crate::legacy;
 use serde::Serialize;
 use studio_plugin::builtin::kit_goldens::PIECES;
@@ -160,6 +161,7 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
         let (params, listens) = facts_of(&registry, &info.id)?;
         let mut cases = variations(&params);
         cases.extend(saved_projects(info.id.as_str()));
+        cases.extend(extra_cases(info.id.as_str()));
         if listens {
             cases.extend(keyed(&params));
         }
@@ -220,6 +222,7 @@ pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
         } else {
             let (_, settings, _) = variations(&params)
                 .into_iter()
+                .chain(extra_cases(name))
                 .find(|(each, ..)| *each == case)
                 .ok_or("no such case")?;
             config_of(name, &settings)
@@ -273,6 +276,17 @@ fn saved_projects(id: &str) -> Vec<Variation> {
         .map(|(_, name, values)| {
             let settings = values.iter().map(|&(id, value)| Setting { id, value });
             (*name, settings.collect(), Vec::new())
+        })
+        .collect()
+}
+
+/// The cases of `extra` for a processor.
+fn extra_cases(id: &str) -> Vec<Variation> {
+    extra::cases(id)
+        .into_iter()
+        .map(|(name, values)| {
+            let settings = values.into_iter().map(|(id, value)| Setting { id, value });
+            (name, settings.collect(), Vec::new())
         })
         .collect()
 }
