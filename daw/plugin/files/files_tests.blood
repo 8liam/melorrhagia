@@ -1,0 +1,294 @@
+/// Tests of the processors that play audio files, with real files: the packs in `assets` and WAV
+/// files written to a temporary folder. The rest of Rust's `instrument_tests.rs` is in
+/// `plugin.builtins`.
+///
+/// `file players survive empty and one frame files` has no row for the filament yet (task B2).
+namespace plugin.files
+
+/// The installed packs, as `library.packs.root` finds them in the source tree.
+const PACKS: str = "assets/packs"
+/// A pluck on C4, inside `PACKS`.
+const PLUCK: str = "Instruments/Synth/Pluck - Glass [C4].wav"
+const TEST_SETUP: plugin.ProcessSetup = plugin.ProcessSetup {
+    sample_rate: testkit.SAMPLE_RATE,
+    max_block_frames: testkit.BLOCK,
+}
+
+/// The packs folder with its links resolved.
+priv fn packs() -> Option<str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(PACKS) ?? return .None
+    .Some(real)
+}
+
+/// The absolute path of a file in the packs.
+priv fn pack_file(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(std.path.join(PACKS, name))?
+}
+
+priv fn saved(id: str, blob: plugin.StateBlob) -> plugin.ProcessorConfig {
+    let config = plugin.ProcessorConfig.new(id)
+    config.state.blob = blob.clone()
+    config
+}
+
+/// A rig that plays `id` as a project saved it.
+priv fn rig_of(id: str, blob: plugin.StateBlob, values: [(str, f64)]) -> testkit.Rig<plugin.builtins.AnyProcessor>
+    needs { std.sys.Fs } fails { plugin.PluginError } {
+    let instance = instantiate(saved(id, blob), packs(), TEST_SETUP)?
+    let rig = testkit.Rig.new(instance.processor, instance.params)
+    for (name, value) in values {
+        for param in instance.params { if param.name == name { rig.change(param.id.raw, value) } }
+    }
+    rig
+}
+
+/// Why `id` cannot be made from `blob`, empty when it can.
+priv fn refusal(id: str, blob: plugin.StateBlob) -> str needs { std.sys.Fs } {
+    try {
+        let _ = instantiate(saved(id, blob), packs(), TEST_SETUP)?
+        ""
+    } catch { error => "$error" }
+}
+
+/// Whether the pitch of `samples` is within 3 % of `expected`.
+priv fn has_pitch(samples: [f32], expected: f64) -> bool {
+    (testkit.pitch(samples, expected) / expected - 1.0).abs() < 0.03
+}
+
+priv fn bend(value: f32, frame: u32) -> plugin.Event {
+    plugin.Event { offset: frame, kind: .PitchBend { channel: 0, value } }
+}
+
+test "the sampler renders tuned musical defaults" {
+    provide { std.sys.Host } {
+        let rig = rig_of(plugin.SAMPLER_ID, plugin.StateBlob {}, [])?
+        let audio = rig.play(testkit.frames(0.32), [testkit.on(69, 31)])
+        assert testkit.peak(audio.left[..31]) == 0.0 && testkit.peak(audio.right[..31]) == 0.0
+        assert testkit.is_finite(audio.left) && testkit.is_finite(audio.right)
+        assert testkit.peak(audio.left) > 0.02 && testkit.peak(audio.left) < 1.0
+        assert testkit.rms(audio.left) > 0.002
+        assert has_pitch(audio.left[testkit.frames(0.12)..testkit.frames(0.25)], 440.0)
+        rig.reset()
+        assert testkit.peak(rig.play(256, []).left) == 0.0
+    }
+}
+
+test "sampler restores a path and plays a bent reverse loop" {
+    provide { std.sys.Host } {
+        let blob = plugin.StateBlob.of_reference(pack_file(PLUCK)?)
+        let instance = instantiate(saved(plugin.SAMPLER_ID, blob), packs(), TEST_SETUP)?
+        assert instance.blob == blob
+        let peaks = instance.overview ?? []
+        assert peaks.len() == plugin.sampler.OVERVIEW_COLUMNS && testkit.peak(peaks) > 0.1
+        let rig = rig_of(plugin.SAMPLER_ID, blob, [
+            ("Root Key (MIDI)", 60.0),
+            ("Start Offset", 0.5),
+            ("Loop", 1.0),
+            ("Reverse", 1.0),
+            ("Bend Range", 12.0),
+            ("Pitch Bend", 1.0),
+        ])?
+        let audio = rig.play(testkit.frames(0.4), [testkit.on(60, 0)])
+        assert has_pitch(audio.left[testkit.frames(0.03)..testkit.frames(0.1)], 523.251)
+        // The 285 ms loop runs at double speed, so it has wrapped by this window.
+        assert testkit.peak(audio.left[testkit.frames(0.31)..]) > 0.005
+
+        assert refusal(plugin.SAMPLER_ID, plugin.StateBlob { bytes: [0xff] }).contains("expected a UTF-8 sample path")
+        let missing = plugin.StateBlob.of_reference("no-such-sampler-fixture.wav")
+        assert refusal(plugin.SAMPLER_ID, missing).contains("could not be created: no-such-sampler-fixture.wav")
+    }
+}
+
+test "the sampler releases matching note ids at event offsets" {
+    provide { std.sys.Host } {
+        let rig = rig_of(plugin.SAMPLER_ID, plugin.StateBlob {}, [("Attack", 1.0), ("Release", 2.0)])?
+        let a = plugin.NoteEvent { key: 60, velocity: 1.0, note_id: .Some(1) }
+        let b = plugin.NoteEvent { key: 60, velocity: 1.0, note_id: .Some(2) }
+        let output = rig.play(2500, [
+            plugin.Event { offset: 0, kind: .NoteOn(a) },
+            plugin.Event { offset: 111, kind: .NoteOn(b) },
+            plugin.Event { offset: 1009, kind: .NoteOff(a) },
+            plugin.Event { offset: 2001, kind: .AllNotesOff },
+        ])
+        assert testkit.peak(output.left[1200..2000]) > 0.005
+        assert testkit.peak(output.left[2100..]) == 0.0
+    }
+}
+
+priv fn sampler_audio(blob: plugin.StateBlob) -> Vec<f32> needs { std.sys.Fs } fails { plugin.PluginError } {
+    let rig = rig_of(plugin.SAMPLER_ID, blob, [])?
+    let out = rig.play(testkit.frames(0.3), [testkit.on(57, 0)])
+    out.left
+}
+
+test "sampler plays the sample a pack reference names" {
+    provide { std.sys.Host } {
+        let kick = pack_file("Drums/Kicks/Kick - Deep.wav")?
+        // A file inside the packs root is stored as a portable reference.
+        let portable = reference(kick, packs())
+        assert portable == "pack:/Drums/Kicks/Kick - Deep.wav"
+        assert plugin.file_name(portable) == "Kick - Deep.wav"
+        assert plugin.file_name(plugin.sampler.DEFAULT_SAMPLE) == "Lead - Soft [A3].wav"
+        let by_reference = sampler_audio(plugin.StateBlob.of_reference(portable))?
+        assert testkit.peak(by_reference) > 0.01
+        assert by_reference == sampler_audio(plugin.StateBlob.of_reference(kick))?
+        assert by_reference != sampler_audio(plugin.StateBlob {})?
+        // A file outside the packs root keeps its absolute path.
+        assert reference("/elsewhere.wav", packs()) == "/elsewhere.wav"
+        assert reference(kick, .None) == kick
+        let missing = plugin.StateBlob.of_reference("pack:/Missing/none.wav")
+        assert refusal(plugin.SAMPLER_ID, missing).contains("pack:/Missing/none.wav: the sample pack file is missing")
+    }
+}
+
+test "live pitch bend adds to the sampler bend parameter" {
+    provide { std.sys.Host } {
+        let blob = plugin.StateBlob.of_reference(pack_file(PLUCK)?)
+        let rig = rig_of(plugin.SAMPLER_ID, blob, [("Root Key (MIDI)", 60.0), ("Bend Range", 2.0)])?
+        let audio = rig.play(testkit.frames(0.12), [bend(1.0, 0), testkit.on(60, 0)])
+        assert has_pitch(audio.left[testkit.frames(0.03)..testkit.frames(0.1)], 293.665)
+    }
+}
+
+/// The sampler's rows of the two tests in `plugin.builtins` that go through the instruments without
+/// files.
+test "fifty cents of fine pitch plays the sampler half a semitone up and nothing after it" {
+    provide { std.sys.Host } {
+        let (from, to) = (testkit.frames(0.1), testkit.frames(0.3))
+        let heard: Vec<Vec<f32>> = []
+        for note in [testkit.on(60, 0), testkit.detuned(60, 0.0, 0), testkit.detuned(60, 50.0, 0)] {
+            let rig = rig_of(plugin.SAMPLER_ID, plugin.StateBlob {}, [])?
+            heard.push(rig.play(to, [note]).left[from..].to_vec())
+        }
+        assert heard[0] == heard[1]
+        testkit.assert_half_semitone_up(heard[1], heard[2], 261.63)
+
+        let rig = rig_of(plugin.SAMPLER_ID, plugin.StateBlob {}, [])?
+        let both = rig.play(2 * to, [testkit.detuned(60, 50.0, 0), testkit.off(60, from), testkit.on(60, to)])
+        let later = testkit.pitch(both.left[to + from..], 261.63)
+        assert testkit.cents(later, testkit.pitch(heard[0], 261.63)).abs() < 2.0
+    }
+}
+
+/// The part of Rust's `kits round trip through the blob` that makes processors.
+test "a kit with a missing file still plays its other pads" {
+    provide { std.sys.Host } {
+        let kit = plugin.pads.PadKit.new()
+        kit.set_sample(1, .None, "/samples/snare.wav")?
+        let instance = instantiate(saved(plugin.PADS_ID, kit.blob()), packs(), TEST_SETUP)?
+        assert instance.blob == kit.blob()
+        let rig = testkit.Rig.new(instance.processor, instance.params)
+        assert testkit.peak(rig.play(1000, [testkit.on(37, 0)]).left) == 0.0
+        assert testkit.peak(rig.play(1000, [testkit.on(36, 0)]).left) > 0.01
+        assert refusal(plugin.PADS_ID, plugin.StateBlob {}) == ""
+        assert refusal(plugin.PADS_ID, plugin.StateBlob { bytes: ['{'] }).contains("drum pads JSON blob")
+    }
+}
+
+test "an empty slicer is silent and a loop blob plays" {
+    provide { std.sys.Host } {
+        let empty = rig_of(plugin.SLICER_ID, plugin.StateBlob {}, [])?
+        assert testkit.peak(empty.play(1000, [testkit.on(60, 0)]).left) == 0.0
+
+        let path = reference(pack_file("Loops/Break - 140 BPM.wav")?, packs())
+        let decoded = load(path, packs())?
+        let frames = decoded.len()
+        let cut = plugin.slicer.SlicerLoop.new(path, decoded.rate.to_u32(), frames, [0, frames / 2])
+        let instance = instantiate(saved(plugin.SLICER_ID, cut.blob()), packs(), TEST_SETUP)?
+        assert plugin.slicer.SlicerLoop.from_blob(instance.blob) == .Some(cut)
+        assert (instance.overview ?? []).len() == plugin.slicer.OVERVIEW_COLUMNS
+        let rig = testkit.Rig.new(instance.processor, instance.params)
+        assert testkit.peak(rig.play(testkit.frames(0.25), [testkit.on(61, 0)]).left) > 0.01
+
+        let broken = plugin.StateBlob { bytes: std.bytes.of_str("not json") }
+        assert refusal(plugin.SLICER_ID, broken).contains("expected a loop slicer JSON blob")
+    }
+}
+
+test "a convolver gets the impulse its state names" {
+    provide { std.sys.Host } {
+        let settings = plugin.convolver.ImpulseSettings { file: .Some(pack_file(PLUCK)?), stretch: 1.0 }
+        let instance = instantiate(saved(plugin.CONVOLVER_ID, settings.blob()), packs(), TEST_SETUP)?
+        let rig = testkit.Rig.new(instance.processor, instance.params)
+        rig.set(plugin.convolver.IMPULSE, 5.0)
+        assert testkit.peak(rig.mono(testkit.impulse(0, 4000))) > 0.01
+        let missing = plugin.convolver.ImpulseSettings { file: .Some("/no-such-space.wav"), stretch: 1.0 }
+        assert refusal(plugin.CONVOLVER_ID, missing.blob()).contains("/no-such-space.wav")
+    }
+}
+
+/// States that point each file player at `path`.
+priv fn file_states(path: str) -> Vec<(str, plugin.StateBlob)> {
+    let kit = plugin.pads.PadKit.new()
+    for pad in 0..kit.pads.len() { kit.pads[pad].layers = [path.clone()] }
+    let cut = plugin.slicer.SlicerLoop.new(path, testkit.SAMPLE_RATE, 0, [0, 5, 10])
+    let impulse = plugin.convolver.ImpulseSettings { file: .Some(path.clone()), stretch: 1.0 }
+    [
+        (plugin.SAMPLER_ID.clone(), plugin.StateBlob.of_reference(path)),
+        (plugin.PADS_ID.clone(), kit.blob()),
+        (plugin.SLICER_ID.clone(), cut.blob()),
+        (plugin.CONVOLVER_ID.clone(), impulse.blob()),
+    ]
+}
+
+test "file players survive empty and one frame files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("file-players")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let failures: Vec<str> = []
+        let played: Vec<str> = []
+        let loud = [1.0f32]
+        for (label, samples) in [("empty", 0u64), ("one frame", 1)] {
+            let path = std.path.join(dir.path(), "$label.wav")
+            std.sys.Fs.write(path, wav_of(loud[..samples]))?
+            for (id, blob) in file_states(path) {
+                // Refusing the file is fine; playing it must not break.
+                if refusal(id, blob) != "" { continue }
+                played.push("$id, $label")
+                let instance = instantiate(saved(id, blob), packs(), TEST_SETUP)?
+                let rig = testkit.Rig.new(instance.processor, instance.params)
+                let keys = [testkit.on(key, 0) for key in [36u8, 48, 60, 72]]
+                let input = testkit.noise(0.8, 4096, 7)
+                let sounds: Vec<Vec<f32>> = [rig.mono_events(input, keys)]
+                for param in instance.params { rig.change(param.id.raw, param.min) }
+                sounds.push(rig.mono_events(input, keys))
+                for param in instance.params { rig.change(param.id.raw, param.max) }
+                sounds.push(rig.mono_events(input, keys))
+                if !sounds.all({ sound => testkit.is_finite(sound) }) { failures.push("$id, $label") }
+            }
+        }
+        // Every player takes a one-frame file, so each case above ran.
+        assert played.len() >= 4
+        assert std.text.join(failures, ", ") == ""
+    }
+}
+
+/// `samples`, none below zero, as a 16-bit mono WAV file. The encoder refuses to write an empty one.
+priv fn wav_of(samples: [f32]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for sample in samples { push_little(mut data, (sample * 32_767.0).to_u32(), 2) }
+    let file = std.bytes.of_str("RIFF")
+    push_little(mut file, 36 + data.len().to_u32(), 4)
+    file.append_copy(std.bytes.of_str("WAVEfmt "))
+    // Header size, PCM, channels, rate, bytes per second, bytes per frame, bits.
+    for (value, size) in [
+        (16u32, 4u64),
+        (1, 2),
+        (1, 2),
+        (testkit.SAMPLE_RATE, 4),
+        (testkit.SAMPLE_RATE * 2, 4),
+        (2, 2),
+        (16, 2),
+    ] {
+        push_little(mut file, value, size)
+    }
+    file.append_copy(std.bytes.of_str("data"))
+    push_little(mut file, data.len().to_u32(), 4)
+    file.append_copy(data)
+    file
+}
+
+/// Appends the lowest `size` bytes of `value`, the lowest first.
+priv fn push_little(mut bytes: Vec<u8>, value: u32, size: u64) {
+    for byte in 0..size { bytes.push(((value >> (8 * byte).to_u32()) & 0xff).to_u8()) }
+}
