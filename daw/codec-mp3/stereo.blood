@@ -1,0 +1,125 @@
+/// Joint stereo: turns mid and side, or one channel and a position, back into left and right.
+namespace mp3
+
+priv const MPEG1_POSITIONS: u64 = 7
+
+/// Left and right gains of an intensity position.
+@derive(Copy)
+priv struct Pan {
+    left: f32
+    right: f32
+}
+
+/// `tan(position * pi / 12)` splits the level between the sides.
+priv fn mpeg1_pans() -> [Pan; 7] {
+    let pans: [Pan; 7] = [Pan { left: 1.0, right: 0.0 }; 7]
+    for i in 0..MPEG1_POSITIONS - 1 {
+        let ratio = std.f64.tan(i.to_f64() * std.f64.PI / 12.0)
+        let right = 1.0 / (1.0 + ratio)
+        pans[i] = Pan { left: (ratio * right).to_f32(), right: right.to_f32() }
+    }
+    pans
+}
+
+/// Odd positions turn the left side down and even ones the right, in steps that the low bit of
+/// `scalefac_compress` picks.
+priv fn lsf_pans() -> [[Pan; 32]; 2] {
+    let pans: [[Pan; 32]; 2] = [[Pan { left: 1.0, right: 1.0 }; 32]; 2]
+    for scale_bit in 0..2 {
+        let octaves = if scale_bit == 0 { 0.25 } else { 0.5 }
+        for i in 0u64..32 {
+            let gain = std.f64.pow(2.0, -octaves * ((i + 1) / 2).to_f64()).to_f32()
+            pans[scale_bit][i] = if i % 2 == 1 {
+                Pan { left: gain, right: 1.0 }
+            } else {
+                Pan { left: 1.0, right: gain }
+            }
+        }
+    }
+    pans
+}
+
+priv const MPEG1_PANS: [Pan; 7] = mpeg1_pans()
+priv const LSF_PANS: [[Pan; 32]; 2] = lsf_pans()
+
+/// Turns mid and side into left and right for lines `from` to `to`. `pair` holds the first channel's
+/// 576 lines and then the second's.
+priv fn rotate(mut pair: [f32], from: u64, to: u64) {
+    let half = std.f32.sqrt(0.5)
+    let halves = std.simd.f32x4.splat(half)
+    let i = from
+    while i + 4 <= to {
+        let mid = std.simd.f32x4.load_slice(pair, i)
+        let side = std.simd.f32x4.load_slice(pair, LINES + i)
+        std.simd.f32x4.store_slice((mid + side) * halves, mut pair, i)
+        std.simd.f32x4.store_slice((mid - side) * halves, mut pair, LINES + i)
+        i += 4
+    }
+    while i < to {
+        let mid = pair[i]
+        let side = pair[LINES + i]
+        pair[i] = (mid + side) * half
+        pair[LINES + i] = (mid - side) * half
+        i += 1
+    }
+}
+
+priv fn is_silent(lines: [f32]) -> bool {
+    for x in lines {
+        if x != 0.0 { return false }
+    }
+    true
+}
+
+/// The position of a band. The last band stores none and takes that of the band below it.
+priv fn position_of(factors: ScaleFactors, layout: Layout, count: u64, band: u64) -> u8 {
+    let last: u64 = if layout == Layout.Long { 1 } else { 3 }
+    factors.positions[if band >= count - last { band - last } else { band }]
+}
+
+/// Undoes joint stereo in place. `g` and `factors` belong to the right channel, `used` is the line
+/// where both spectra are zero from.
+priv fn undo_stereo(
+    h: FrameHeader, g: Granule, factors: ScaleFactors, used: u64, mut pair: [f32],
+) {
+    if !h.intensity {
+        if h.mid_side { rotate(mut pair, 0, used) }
+        return
+    }
+    let layout = layout_of(g)
+    let count = band_count(h.rate_index, layout)
+    let long = long_band_count(h.rate_index, layout)
+    // Intensity coding covers the bands above the last one with any right channel content. Short
+    // windows each have their own such band.
+    let open: [bool; 3] = [true; 3]
+    let band = count
+    while band > 0 {
+        band -= 1
+        if band + 1 == long && layout == Layout.Mixed {
+            let all = open[0] && open[1] && open[2]
+            open = [all; 3]
+        }
+        let window = if band >= long { (band - long) % 3 } else { 0 }
+        let from = band_edge(h.rate_index, layout, band)
+        let to = band_edge(h.rate_index, layout, band + 1)
+        open[window] = open[window] && is_silent(pair[LINES + from..LINES + to])
+        let position = if open[window] {
+            position_of(factors, layout, count, band)
+        } else {
+            NO_POSITION
+        }
+        if position == NO_POSITION {
+            if h.mid_side { rotate(mut pair, from, to) }
+            continue
+        }
+        let pan = if h.version == Version.Mpeg1 {
+            MPEG1_PANS[position.to_u64() % MPEG1_POSITIONS]
+        } else {
+            LSF_PANS[g.scalefac_compress & 1][position.to_u64()]
+        }
+        for i in from..to {
+            pair[LINES + i] = pair[i] * pan.right
+            pair[i] *= pan.left
+        }
+    }
+}

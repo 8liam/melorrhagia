@@ -128,7 +128,7 @@ pub(crate) fn face(color: Hsla, muted: bool, selected: bool, colors: ThemeColors
         colors.note_selected
     } else {
         Hsla {
-            l: color.l.max(CAPTION_LIGHTNESS),
+            l: color.l.clamp(CAPTION_LIGHTNESS.0, CAPTION_LIGHTNESS.1),
             ..color
         }
     };

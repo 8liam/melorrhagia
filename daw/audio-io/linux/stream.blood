@@ -1,0 +1,133 @@
+/// Opening and closing ALSA streams, and the layer that offers them as `AudioHost`.
+namespace audio_io
+
+/// Periods in the device's buffer: one plays while the app fills the other.
+priv const PERIODS: u64 = 2
+
+@derive(Copy)
+priv struct AlsaFormat { rate: u32, channels: u32, period: u64, buffer: u64 }
+
+/// Sets the format and the buffer, and returns what ALSA made of the request.
+priv fn set_format(pcm: u64, wanted: AlsaFormat) -> AlsaFormat needs { Alsa } fails { AudioError } {
+    let params: u64 = 0
+    let _ = alsa_check("snd_pcm_hw_params_malloc", Alsa.hw_new(mut params))?
+    defer Alsa.hw_free(params)
+    let got = wanted
+    let _ = alsa_check("snd_pcm_hw_params_any", Alsa.hw_any(pcm, params))?
+    let _ = alsa_check("resample", Alsa.hw_resample(pcm, params, 1))?
+    let _ = alsa_check("interleaved access", Alsa.hw_access(pcm, params, PCM_INTERLEAVED))?
+    let _ = alsa_check("32-bit float", Alsa.hw_format(pcm, params, PCM_FLOAT))?
+    let _ = alsa_check("channels", Alsa.hw_channels(pcm, params, got.channels))?
+    let _ = alsa_check("rate", Alsa.hw_rate(pcm, params, mut got.rate, 0))?
+    let _ = alsa_check("period", Alsa.hw_period(pcm, params, mut got.period, 0))?
+    got.buffer = got.period * PERIODS
+    let _ = alsa_check("buffer", Alsa.hw_buffer(pcm, params, mut got.buffer))?
+    let _ = alsa_check("snd_pcm_hw_params", Alsa.hw_apply(pcm, params))?
+    if got.period == 0 || got.buffer < got.period { fail system_error("period", got.period.to_i64()) }
+    got
+}
+
+/// Playback starts when every whole period is written, and the thread wakes for one period.
+priv fn set_wakeups(pcm: u64, format: AlsaFormat) needs { Alsa } fails { AudioError } {
+    let params: u64 = 0
+    let _ = alsa_check("snd_pcm_sw_params_malloc", Alsa.sw_new(mut params))?
+    defer Alsa.sw_free(params)
+    let _ = alsa_check("snd_pcm_sw_params_current", Alsa.sw_current(pcm, params))?
+    let _ = alsa_check("start threshold", Alsa.sw_start_at(pcm, params, format.buffer / format.period * format.period))?
+    let _ = alsa_check("wake threshold", Alsa.sw_wake_at(pcm, params, format.period))?
+    let _ = alsa_check("snd_pcm_sw_params", Alsa.sw_apply(pcm, params))?
+}
+
+/// Drops a stream that never got a thread. The caller closes the device.
+priv fn forget_alsa_stream(move stream: AlsaStream) {
+    let AlsaStream { caller, .. } = move stream
+    Caller.drop(move caller)
+}
+
+priv fn alsa_open(config: StreamConfig, direction: Direction, callback: u64, state: u64) -> Stream needs { Alsa, LinuxSystem, LinuxCallbacks } fails { AudioError } {
+    let id = alsa_id(config)
+    let input = direction is .Input
+    let unused: Vec<f64> = []
+    let channels = config.channels ?? (ask_range(id, direction, mut unused) ?? BUSY_RANGE).channels
+    let rate = config.rate ?? (if unused.len() == 0 || unused.contains(48_000.0) { 48_000.0 } else { unused[0] })
+    let pcm = open_pcm(id, direction)?
+    let format = {
+        errdefer { let _ = Alsa.close(pcm) }
+        let format = set_format(pcm, AlsaFormat { rate: rate.to_u32(), channels, period: std.num.max(config.buffer_frames, 1).to_u64(), buffer: 0 })?
+        set_wakeups(pcm, format)?
+        format
+    }
+    let info = StreamInfo {
+        device: id, rate: format.rate.to_f64(), channels, buffer_frames: format.period.to_u32()
+        latency_frames: if input { 0 } else { (format.buffer - format.period).to_u32() }
+    }
+    let status = std.sync.Shared.new(new_status())
+    let stream = AlsaStream {
+        pcm, input, samples: Vec.filled(format.period * channels.to_u64(), 0.0), clock: 0
+        caller: Caller.new(callback, state, info.rate, channels, status)
+    }
+    let context = match std.hot.try_box_new_shared(move stream) { .Ok(handle) => handle, .Err(back) => { forget_alsa_stream(move back); 0 } }
+    let thread: u64 = 0
+    let refused = if context == 0 { TOO_MANY_BOXES } else { LinuxSystem.create_thread(mut thread, .None, LinuxCallbacks.thread(), Address { raw: context }) }
+    if refused != 0 {
+        if std.hot.try_box_into_inner<AlsaStream>(context) is .Some(back) { forget_alsa_stream(move back) }
+        let _ = Alsa.close(pcm)
+        status.release()
+        fail system_error("pthread_create", refused.to_i64())
+    }
+    Stream { native: thread, device: 0, context, listeners: [0, 0], direction, status, info }
+}
+
+/// `ENOMEM`, for a full table of 65,535 `std.hot` boxes.
+priv const TOO_MANY_BOXES: i32 = 12
+
+/// The thread closes the device before it ends.
+priv fn alsa_close(move stream: Stream) needs { LinuxSystem } {
+    let Stream { native, status, .. } = move stream
+    status.with { s => s.stop.store(true, .Release) }
+    let _ = LinuxSystem.join_thread(Address { raw: native }, .None)
+    status.release()
+}
+
+/// Adds the folder where the kernel makes a node for every sound device. Adding it twice is the
+/// same as once. `false` when it does not exist, which is so until the first card appears.
+priv fn watch_nodes(fd: i32) -> bool needs { LinuxSystem } { LinuxSystem.notify_add(fd, std.ffi.cstr_static("/dev/snd"), NODE_CHANGES) >= 0 }
+
+/// A new default inside PipeWire or PulseAudio does not show here. Their `default` moves the
+/// stream by itself.
+priv fn alsa_watch() -> DeviceWatch needs { LinuxSystem } fails { AudioError } {
+    let fd = LinuxSystem.notify_new(NOTIFY_FLAGS)
+    if fd < 0 { fail system_error("inotify_init1", fd.to_i64()) }
+    if !watch_nodes(fd) { let _ = LinuxSystem.notify_add(fd, std.ffi.cstr_static("/dev"), NODE_CHANGES) }
+    DeviceWatch { native: fd.to_u64(), stop: 0, listener: 0, status: std.sync.Shared.new(new_status()) }
+}
+
+priv fn alsa_changed(watch: DeviceWatch) -> bool needs { LinuxSystem } {
+    let fd = watch.native.to_i32()
+    let changed = false
+    let events: [u8; 4096] = [0; 4096]
+    while LinuxSystem.read(fd, mut events) > 0 { changed = true }
+    if changed { let _ = watch_nodes(fd) }
+    changed
+}
+
+priv fn alsa_unwatch(move watch: DeviceWatch) needs { LinuxSystem } {
+    let DeviceWatch { native, status, .. } = move watch
+    let _ = LinuxSystem.close(native.to_i32())
+    status.release()
+}
+
+/// Linux audio through ALSA, which PipeWire and PulseAudio also answer to.
+pub layer AlsaHost: AudioHost needs { Alsa, LinuxSystem, LinuxCallbacks } {
+    fn devices() -> Vec<Device> fails { AudioError } { alsa_devices()? }
+    fn open_output(config: StreamConfig, callback: std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        alsa_open(config, .Output, callback.raw(), state)?
+    }
+    fn open_input(config: StreamConfig, callback: std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        alsa_open(config, .Input, callback.raw(), state)?
+    }
+    fn close(move stream: Stream) { alsa_close(move stream) }
+    fn watch() -> DeviceWatch fails { AudioError } { alsa_watch()? }
+    fn changed(watch: DeviceWatch) -> bool { alsa_changed(watch) }
+    fn unwatch(move watch: DeviceWatch) { alsa_unwatch(move watch) }
+}

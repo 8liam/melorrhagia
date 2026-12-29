@@ -1,0 +1,171 @@
+/// Bit allocation: finds how far above or below its allowance the noise of a frame has to be to
+/// fit the bitrate.
+///
+/// One offset moves the gains of all bands of a frame together, so noise keeps the shape that the
+/// masking model gave it. The offset stays nearly the same from frame to frame, and the bit
+/// reservoir takes up the difference between what each frame needs and what the bitrate gives.
+namespace mp3
+
+/// The longest `part2_3_length` can say.
+priv const MOST_GRANULE_BITS: u64 = 4095
+/// Bytes in the decoder's buffer that encoders may count on: one frame at 320 kbps and 32 kHz.
+priv const BUFFER_BYTES: u64 = 1440
+/// How full to keep the reservoir, as a share of its size.
+priv const RESERVOIR_LEVEL: f32 = 0.6
+/// Quarter octaves of gain between an empty and a full reservoir.
+priv const RESERVOIR_PULL: f32 = 2.0
+/// Share of a frame's correction that later frames keep.
+priv const OFFSET_MEMORY: f32 = 0.04
+/// Offsets tried: noise from 45 dB below its allowance to well above it.
+priv const LOWEST_OFFSET: f32 = -40.0
+priv const HIGHEST_OFFSET: f32 = 80.0
+/// Bits that one unit of offset saves per line, for the first guess of the search.
+priv const BITS_PER_LINE: f32 = 0.19
+priv const MOST_TRIES: u64 = 8
+/// How near the search has to come, as a share of the limit.
+priv const FIT_SLACK: f32 = 0.03
+/// Rounds of measuring the noise and moving the gains.
+priv const REFINEMENTS: u64 = 2
+/// Offset added at a time to a granule that is over `MOST_GRANULE_BITS`.
+priv const GRANULE_STEP: f32 = 1.0
+
+@derive(Copy)
+priv struct Allocator {
+    offset: f32 = 0.0
+    /// The offset comes from a frame of this stream and not from a guess.
+    settled: bool = false
+    /// Bytes that `main_data_begin` may reach back at this bitrate.
+    most_back: u64
+}
+
+priv fn new_allocator(h: FrameHeader) -> Allocator {
+    let field: u64 = if h.version == Version.Mpeg1 { 511 } else { 255 }
+    // Every frame may have a padding byte.
+    let frame = frame_bytes(h) + 1
+    let room = if frame < BUFFER_BYTES { BUFFER_BYTES - frame } else { 0 }
+    Allocator { most_back: std.num.min(field, room) }
+}
+
+/// Quantizes a frame's granules to fit `frame` bytes and what is `free` in the frames before it.
+priv fn allocate(
+    mut a: Allocator, h: FrameHeader, mut codings: Vec<Coding>, free: u64, frame: u64,
+) -> SideInfo {
+    let room = frame - side_info_at(h) - side_info_bytes(h)
+    let most = (free + room) * 8
+    // What does not go into the reservoir has to be used, or it is lost.
+    let least = if free + room > a.most_back { (free + room - a.most_back) * 8 } else { 0 }
+    let fill = if a.most_back > 0 { free.to_f32() / a.most_back.to_f32() } else { 0.0 }
+    let pull = if a.most_back > 0 { (RESERVOIR_LEVEL - fill) * RESERVOIR_PULL } else { 0.0 }
+
+    let offset = std.f32.clamp(a.offset + pull, LOWEST_OFFSET, HIGHEST_OFFSET)
+    for c in 0..codings.len() {
+        start_gains(mut codings[c])
+        for _ in 0..REFINEMENTS { refine_gains(mut codings[c], h.rate_index, offset) }
+    }
+    let bits = fit_all(mut codings, h, offset)
+    let low = if a.settled { least } else { std.num.max(least, std.num.min(room * 8, most) * 9 / 10) }
+    let high = if a.settled { most } else { std.num.min(room * 8, most) }
+    let used = offset
+    if bits > high || (bits < low && offset > LOWEST_OFFSET) {
+        used = search_offset(mut codings, h, offset, bits, low, high)
+    }
+    // Silence says nothing about the frames to come.
+    if used > LOWEST_OFFSET {
+        a.offset = if a.settled { a.offset + (used - a.offset) * OFFSET_MEMORY } else { used }
+        a.settled = true
+    }
+    share_factors(h, mut codings)
+    let side = SideInfo { main_data_begin: free }
+    for c in 0..codings.len() {
+        let granule = c / channel_count(h)
+        let channel = c % channel_count(h)
+        side.granules[granule][channel] = codings[c].granule
+        if granule == 1 { side.shared[channel] = codings[c].shared }
+    }
+    side
+}
+
+/// Quantizes all granules at one offset and returns the bits they take together.
+priv fn fit_all(mut codings: Vec<Coding>, h: FrameHeader, offset: f32) -> u64 {
+    let total: u64 = 0
+    for c in 0..codings.len() {
+        let own = offset
+        let bits = fit_offset(mut codings[c], h, own)
+        while bits > MOST_GRANULE_BITS {
+            own += GRANULE_STEP
+            bits = fit_offset(mut codings[c], h, own)
+        }
+        total += bits
+    }
+    total
+}
+
+/// Finds an offset that takes from `low` to `high` bits, starting from one that takes `bits`. When
+/// none does, it stays below `high`.
+priv fn search_offset(
+    mut codings: Vec<Coding>, h: FrameHeader, start: f32, start_bits: u64, low: u64, high: u64,
+) -> f32 {
+    let lines = (codings.len() * LINES).to_f32()
+    let slope = BITS_PER_LINE * lines / 2.0
+    // Aim a little inside the limit that was missed.
+    let slack = (high.to_f32() * FIT_SLACK).to_u64()
+    let goal = if start_bits > high {
+        std.num.max(high - slack, std.num.min(low, high)).to_f32()
+    } else {
+        std.num.min(low + slack, high).to_f32()
+    }
+    let offset = start
+    let bits = start_bits
+    // The tightest offsets known to be too low and too high.
+    let below = LOWEST_OFFSET
+    let above = HIGHEST_OFFSET
+    let fits = HIGHEST_OFFSET
+    for _ in 0..MOST_TRIES {
+        if bits > high { below = offset } else { fits = std.f32.min(fits, offset) }
+        if bits < low { above = offset }
+        let next = offset + (bits.to_f32() - goal) / slope
+        // Keep inside the bracket, and halve it when the slope points outside.
+        if next <= below || next >= above { next = 0.5 * (below + above) }
+        if above - below < 0.05 || next == offset { break }
+        let last = offset
+        offset = next
+        let last_bits = bits
+        bits = fit_all(mut codings, h, offset)
+        if bits >= low && bits <= high { return offset }
+        let measured = (last_bits.to_f32() - bits.to_f32()) / (offset - last)
+        if measured > 0.0 { slope = std.f32.clamp(measured, 0.02 * lines, lines) }
+    }
+    if bits <= high { return offset }
+    offset = fits
+    bits = fit_all(mut codings, h, offset)
+    while bits > high && offset < HIGHEST_OFFSET * 2.0 {
+        offset += GRANULE_STEP
+        bits = fit_all(mut codings, h, offset)
+    }
+    offset
+}
+
+/// Lets the second granule take over scalefactors that are the same in the first.
+priv fn share_factors(h: FrameHeader, mut codings: Vec<Coding>) {
+    if h.version != Version.Mpeg1 { return }
+    let channels = channel_count(h)
+    for channel in 0..channels {
+        let second = channels + channel
+        if codings[channel].granule.block == Block.Short { continue }
+        if codings[second].granule.block == Block.Short { continue }
+        let shared: [bool; 4] = [true; 4]
+        for group in 0..4 {
+            for band in SHARED_GROUPS[group]..SHARED_GROUPS[group + 1] {
+                if codings[channel].factors.values[band] != codings[second].factors.values[band] {
+                    shared[group] = false
+                }
+            }
+        }
+        let g = codings[second].granule
+        let before = plan_factors(h, mut g, codings[second].factors, [false; 4])
+        let after = plan_factors(h, mut g, codings[second].factors, shared)
+        g.part2_3_bits -= before - after
+        codings[second].granule = g
+        codings[second].shared = shared
+    }
+}

@@ -1,0 +1,316 @@
+/// The encoder: takes samples as they come and gives back finished frames.
+namespace mp3
+
+/// Samples kept from before the frame being coded.
+priv const PCM_HISTORY: u64 = 1152
+/// First sample of the spectrum that the masking model takes, counted back from a granule's start.
+/// It puts the middle of the spectrum on the middle of the granule's window.
+priv const SPECTRUM_LEAD: u64 = 752
+/// Samples of silence the encoder puts first, by the convention that leaves out the decoder's own.
+priv const ENCODER_DELAY: u64 = 528
+/// The loudest sample taken. Louder ones are cut to it.
+priv const LOUDEST: f32 = 8.0
+/// Frames of audio written at the least. Many players need two to recognize a file.
+priv const LEAST_FRAMES: u64 = 2
+
+/// Encodes a stream at a constant bitrate.
+///
+/// Feed it audio, call `finish` once, and collect the file with `take` at any time in between. The
+/// first frame says how long the stream is, which nobody knows at first: write what
+/// `Encoder.first_frame` returns over the start of the file at the end. `encode` does it all.
+pub struct Encoder {
+    priv header: FrameHeader
+    priv kbps: u64
+    priv masking: Masking
+    priv allocator: Allocator
+    priv output: FrameWriter
+    /// Samples by channel: history, the frame being coded and what is waiting.
+    priv pcm: Vec<Vec<f32>> = []
+    /// Subband samples of the last granule by channel.
+    priv last: Vec<Vec<f32>> = []
+    priv levels: [f32; 2] = [0.0; 2]
+    priv block: Block = Block.Normal
+    /// The next granule has an onset.
+    priv attack: bool = false
+    priv codings: Vec<Coding> = []
+    /// First line above the lowpass.
+    priv cutoff: u64
+    /// Samples fed, frames written and the length of the first frame.
+    priv samples: u64 = 0
+    priv frames: u64 = 0
+    priv first_bytes: u64 = 0
+    /// Remainder of the frame length, which decides on padding.
+    priv remainder: u64 = 0
+    priv finished: bool = false
+}
+
+/// The bitrates a sample rate can have, in kbps. Empty for a rate that MP3 does not have.
+pub fn bitrates(sample_rate: u32) -> Vec<u32> {
+    let rates: Vec<u32> = []
+    let .Some(row) = rate_row(sample_rate) else { return rates }
+    let table = kbps_table(version_of_row(row))
+    for i in 1..table.len() { rates.push(table[i]) }
+    rates
+}
+
+priv fn rate_row(sample_rate: u32) -> Option<u64> {
+    for row in 0..SAMPLE_RATES.len() {
+        if SAMPLE_RATES[row] == sample_rate { return .Some(row) }
+    }
+    .None
+}
+
+priv fn version_of_row(row: u64) -> Version {
+    match row / RATES_PER_VERSION {
+        0 => Version.Mpeg1,
+        1 => Version.Mpeg2,
+        _ => Version.Mpeg25,
+    }
+}
+
+/// Row of `kbps` in the bitrate table, or of the nearest one there. The higher of two as near wins.
+priv fn nearest_bitrate(version: Version, kbps: u32) -> u64 {
+    let table = kbps_table(version)
+    let best: u64 = 1
+    for i in 2..table.len() {
+        let gap = std.num.max(table[i], kbps) - std.num.min(table[i], kbps)
+        let least = std.num.max(table[best], kbps) - std.num.min(table[best], kbps)
+        if gap <= least { best = i }
+    }
+    best
+}
+
+/// Starts a stream at the legal bitrate nearest to `kbps`. Fails `InvalidInput` for a sample rate
+/// that MP3 does not have or for anything but one or two channels.
+pub fn Encoder.new(format: Format, kbps: u32) -> Encoder fails { Error } {
+    if format.channels < 1 || format.channels > 2 { fail .InvalidInput }
+    let .Some(row) = rate_row(format.sample_rate) else { fail .InvalidInput }
+    let version = version_of_row(row)
+    let header = FrameHeader {
+        version,
+        rate_index: row,
+        bitrate_index: nearest_bitrate(version, kbps),
+        padding: false,
+        has_crc: false,
+        mode: if format.channels == 1 { Mode.Mono } else { Mode.Joint },
+    }
+    let rate = kbps_table(version)[header.bitrate_index].to_u64()
+    let e = Encoder {
+        header,
+        kbps: rate,
+        masking: new_masking(row),
+        allocator: new_allocator(header),
+        output: FrameWriter {},
+        cutoff: cutoff_line(format, rate),
+    }
+    for _ in 0..format.channels {
+        e.pcm.push(Vec.filled<f32>(PCM_HISTORY, 0.0))
+        e.last.push(Vec.filled<f32>(LINES, 0.0))
+    }
+    for _ in 0..granule_count(header) * format.channels { e.codings.push(new_coding()) }
+    let placeholder = e.first_frame()
+    e.first_bytes = placeholder.len()
+    e.output.bytes.push_bytes(placeholder)
+    e
+}
+
+/// The line where the lowpass starts: what a bitrate can carry without hurting the rest.
+priv fn cutoff_line(format: Format, kbps: u64) -> u64 {
+    let share = kbps / format.channels
+    // Fewer samples a second leave more bits for each.
+    let hertz = LOWPASS_TOP_HERTZ
+    for step in LOWPASS {
+        if share <= step.kbps {
+            hertz = step.hertz
+            break
+        }
+    }
+    std.num.min(hertz * 2 * LINES / format.sample_rate.to_u64(), LINES)
+}
+
+/// Adds audio, one buffer per channel and all of one length. Fails `InvalidInput` when the channels
+/// do not fit the format, when a sample is not finite, or after `finish`.
+pub fn Encoder.feed(mut e: Encoder, channels: Vec<Vec<f32>>) fails { Error } {
+    if e.finished || channels.len() != e.pcm.len() { fail .InvalidInput }
+    for channel in channels {
+        if channel.len() != channels[0].len() { fail .InvalidInput }
+        for x in channel {
+            if !std.f32.is_finite(x) { fail .InvalidInput }
+        }
+    }
+    // Work in pieces of a frame, so the buffers stay small.
+    let count = channels[0].len()
+    let from: u64 = 0
+    while from < count {
+        let to = std.num.min(from + frame_samples(e.header), count)
+        for channel in 0..channels.len() { append_limited(mut e.pcm[channel], channels[channel][from..to]) }
+        encode_ready(mut e)
+        from = to
+    }
+    e.samples += count
+}
+
+priv fn append_limited(mut to: Vec<f32>, samples: [f32]) {
+    for x in samples { to.push(std.f32.clamp(x, -LOUDEST, LOUDEST)) }
+}
+
+/// Encodes what is left, with silence to push the last samples through. The rest of the file is
+/// then ready to `take`.
+pub fn Encoder.finish(mut e: Encoder) {
+    if e.finished { return }
+    e.finished = true
+    let frames = total_frames(e)
+    let silence = Vec.filled<f32>(frame_samples(e.header), 0.0)
+    while e.frames < frames {
+        for channel in 0..e.pcm.len() { append_samples(mut e.pcm[channel], silence) }
+        while e.frames < frames && is_ready(e) { encode_frame(mut e) }
+    }
+    close_writer(mut e.output)
+}
+
+/// Frames of audio in a finished stream: enough to bring the last sample out of a decoder.
+priv fn total_frames(e: Encoder) -> u64 {
+    let size = frame_samples(e.header)
+    let needed = e.samples + ENCODER_DELAY + DECODER_DELAY
+    std.num.max((needed + size - 1) / size, LEAST_FRAMES)
+}
+
+/// The bytes of the file that are done and were not taken before.
+pub fn Encoder.take(mut e: Encoder) -> Vec<u8> { take_written(mut e.output) }
+
+/// The information frame at the start of the file, with the length and the gapless trim as they are
+/// now. It never changes size.
+pub fn Encoder.first_frame(e: Encoder) -> Vec<u8> {
+    let frames = if e.finished { e.frames } else { 0 }
+    let padding = if e.finished {
+        frames * frame_samples(e.header) - e.samples - ENCODER_DELAY
+    } else {
+        0
+    }
+    let length = e.output.written + e.output.bytes.len()
+    information_frame(e.header, StreamLength { frames, bytes: length, delay: ENCODER_DELAY, padding }, e.kbps)
+}
+
+/// Encodes whole signals, at the legal bitrate nearest to `kbps`.
+pub fn encode(audio: Audio, kbps: u32) -> Vec<u8> fails { Error } {
+    let e = Encoder.new(audio.format, kbps)?
+    e.feed(audio.channels)?
+    e.finish()
+    let file = e.take()
+    std.slice.copy_from(mut file[..e.first_bytes], e.first_frame())
+    file
+}
+
+priv fn is_ready(e: Encoder) -> bool {
+    e.pcm[0].len() >= PCM_HISTORY + frame_samples(e.header) + LOOKAHEAD
+}
+
+priv fn encode_ready(mut e: Encoder) {
+    while is_ready(e) { encode_frame(mut e) }
+}
+
+/// Encodes the frame at the front of the buffers and drops it from them.
+priv fn encode_frame(mut e: Encoder) {
+    let h = e.header
+    for granule in 0..granule_count(h) {
+        let start = PCM_HISTORY + granule * LINES
+        let attack = e.attack
+        e.attack = false
+        for channel in 0..e.pcm.len() {
+            let ahead = start + LINES - ATTACK_LEAD
+            if has_attack(e.pcm[channel], ahead, mut e.levels[channel]) { e.attack = true }
+        }
+        e.block = next_block(e.block, attack, e.attack)
+        for channel in 0..e.pcm.len() {
+            transform_granule(mut e, granule, channel, start)
+        }
+    }
+    set_allowed_noise(mut e)
+    let mid_side = channel_count(h) == 2 && prefers_mid_side(e)
+    if mid_side { turn_to_mid_side(mut e) }
+
+    let size = 144_000 / (3 - granule_count(h)) * e.kbps + e.remainder
+    let rate = sample_rate_of(h).to_u64()
+    let bytes = size / rate
+    e.remainder = size % rate
+    let header = h
+    header.padding = bytes > frame_bytes(h)
+    header.mid_side = mid_side
+    let side = allocate(mut e.allocator, header, mut e.codings, e.output.free, bytes)
+    write_frame(mut e.output, header, side, e.codings, bytes, e.allocator.most_back)
+    e.frames += 1
+    for channel in 0..e.pcm.len() {
+        let kept = e.pcm[channel].len() - frame_samples(h)
+        e.pcm[channel].copy_within(0, frame_samples(h), kept)
+        e.pcm[channel].truncate(kept)
+    }
+}
+
+/// Runs the filterbank for one granule of one channel.
+priv fn transform_granule(mut e: Encoder, granule: u64, channel: u64, start: u64) {
+    let at = granule * e.pcm.len() + channel
+    let slots = Vec.filled<f32>(LINES, 0.0)
+    analyze(e.pcm[channel], start, mut slots)
+    e.codings[at].granule = Granule { block: e.block }
+    forward_mdct(e.block, e.last[channel], slots, mut e.codings[at].lines)
+    std.slice.fill(mut e.codings[at].lines[e.cutoff..], 0.0)
+    if e.block == Block.Short { group_windows(e.header.rate_index, mut e.codings[at].lines) }
+    e.last[channel] = move slots
+    measure_lines(mut e.codings[at], e.header.rate_index)
+}
+
+/// Runs the masking model on the frame and notes how much noise each band may have.
+priv fn set_allowed_noise(mut e: Encoder) {
+    let channels = e.pcm.len()
+    let granules = granule_count(e.header)
+    let zero = std.simd.f32x4.splat(0.0)
+    let points: [Point; 512] = [Point { re: zero, im: zero }; 512]
+    // One granule fills the lanes of two, so the model's memory of the last one stays right.
+    let starts: [u64; 2] = [
+        PCM_HISTORY - SPECTRUM_LEAD, PCM_HISTORY - SPECTRUM_LEAD + (granules - 1) * LINES,
+    ]
+    let right = channels - 1
+    for i in 0..FFT_POINTS {
+        points[i] = Point {
+            re: spectrum_samples(e, starts, right, 2 * i),
+            im: spectrum_samples(e, starts, right, 2 * i + 1),
+        }
+    }
+    let ratios = masking_ratios(mut e.masking, mut points)
+    for granule in 0..granules {
+        for channel in 0..channels {
+            let at = granule * channels + channel
+            if e.codings[at].granule.block == Block.Short {
+                allow_short_noise(e.masking, mut e.codings[at])
+                continue
+            }
+            for band in 0..LONG_BANDS {
+                let ratio = std.simd.f32x4.lane(ratios[band], granule * 2 + channel)
+                let masked = e.codings[at].energies[band] * ratio
+                e.codings[at].allowed[band] = std.f32.max(masked, e.masking.band_quiet[band])
+            }
+        }
+    }
+}
+
+/// Windowed sample `i` of the four spectra: both channels of the first granule, then the second's.
+@inline
+priv fn spectrum_samples(e: Encoder, starts: [u64; 2], right: u64, i: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        e.pcm[0][starts[0] + i], e.pcm[right][starts[0] + i],
+        e.pcm[0][starts[1] + i], e.pcm[right][starts[1] + i],
+    ]) * std.simd.f32x4.splat(e.masking.window[i])
+}
+
+/// Onsets are noisy, so each band of a short window hides noise by a fixed share of its energy, and
+/// a little in the band above it.
+priv fn allow_short_noise(m: Masking, mut c: Coding) {
+    for band in 0..c.bands {
+        let below = if band >= 3 { c.energies[band - 3] * SHORT_SPREAD } else { 0.0 }
+        let masked = std.f32.max(c.energies[band], below) * m.short_ceiling[band / 3]
+        c.allowed[band] = std.f32.max(masked, m.short_quiet[band / 3])
+    }
+}
+
+/// Share of a band's energy that masks the next band in a short window.
+priv const SHORT_SPREAD: f32 = 0.05

@@ -1,0 +1,143 @@
+/// Opening and closing CoreAudio streams, and the layer that offers them as `AudioHost`.
+namespace audio_io
+
+/// A HAL unit for one direction, with its device and format set. Not initialised yet.
+priv fn new_unit(device: u32, direction: Direction, format: StreamFormat) -> AudioUnit needs { CoreAudio } fails { AudioError } {
+    let component = CoreAudio.find_component(0, ComponentDescription { kind: KIND_OUTPUT, subtype: SUBTYPE_HAL, maker: MAKER_APPLE })
+    if component == 0 { fail system_error("AudioComponentFindNext", 0) }
+    let raw: u64 = 0
+    check("AudioComponentInstanceNew", CoreAudio.new_instance(component, mut raw))?
+    let unit = AudioUnit { raw }
+    errdefer { let _ = CoreAudio.dispose(unit) }
+    let input = direction is .Input
+    if input {
+        // Bus 1 is the microphone side, bus 0 the speaker side.
+        check("enable input", CoreAudio.set_word(unit, UNIT_ENABLE_IO, UNIT_INPUT, 1, Word { v: 1 }, 4))?
+        check("disable output", CoreAudio.set_word(unit, UNIT_ENABLE_IO, UNIT_OUTPUT, 0, Word { v: 0 }, 4))?
+    }
+    check("current device", CoreAudio.set_word(unit, UNIT_CURRENT_DEVICE, UNIT_GLOBAL, 0, Word { v: device }, 4))?
+    let (scope, bus): (u32, u32) = if input { (UNIT_OUTPUT, 1) } else { (UNIT_INPUT, 0) }
+    check("stream format", CoreAudio.set_format(unit, UNIT_FORMAT, scope, bus, format, 40))?
+    unit
+}
+
+/// Asks for a buffer size and returns the one in use. It belongs to this process, so other apps
+/// keep theirs.
+priv fn set_buffer(device: u32, wanted: u32) -> u32 needs { CoreAudio } fails { AudioError } {
+    let (low, high) = buffer_range(device)?
+    let address = PropertyAddress { selector: HAL_BUFFER_FRAMES }
+    let frames = std.num.max(low, std.num.min(high, wanted))
+    check("buffer frames", CoreAudio.set_u32(device, address, 0, 0, 4, Word { v: frames }))?
+    hal_u32("buffer frames", device, address)?
+}
+
+priv fn stream_info(device: u32, direction: Direction, rate: f64, channels: u32, buffer_frames: u32) -> StreamInfo needs { CoreAudio } fails { AudioError } {
+    let scope = if direction is .Input { SCOPE_INPUT } else { SCOPE_OUTPUT }
+    let latency = hal_u32("latency", device, PropertyAddress { selector: HAL_LATENCY, scope }) ?? 0
+    let safety = hal_u32("safety offset", device, PropertyAddress { selector: HAL_SAFETY_OFFSET, scope }) ?? 0
+    StreamInfo { device: hal_string("device id", device, HAL_UID)?, rate, channels, buffer_frames, latency_frames: latency + safety }
+}
+
+/// What a stream listens to: the object and the property.
+priv fn stream_topics(device: u32, direction: Direction) -> [(u32, PropertyAddress); 4] {
+    let default_selector = if direction is .Input { HAL_DEFAULT_INPUT } else { HAL_DEFAULT_OUTPUT }
+    [
+        (device, PropertyAddress { selector: HAL_ALIVE })
+        (device, PropertyAddress { selector: HAL_RATE })
+        (device, PropertyAddress { selector: HAL_BUFFER_FRAMES })
+        (SYSTEM_OBJECT, PropertyAddress { selector: default_selector })
+    ]
+}
+
+priv const WATCH_TOPICS: [u32; 3] = [HAL_DEVICES, HAL_DEFAULT_OUTPUT, HAL_DEFAULT_INPUT]
+
+priv fn stop_unit(unit: AudioUnit) needs { CoreAudio } {
+    let _ = CoreAudio.stop(unit)
+    let _ = CoreAudio.uninitialize(unit)
+    let _ = CoreAudio.dispose(unit)
+}
+
+priv fn mac_open(config: StreamConfig, direction: Direction, callback: u64, state: u64) -> Stream needs { CoreAudio, MacCallbacks } fails { AudioError } {
+    let device = find_device(config, direction)?
+    let input = direction is .Input
+    let available = channels(device, if input { SCOPE_INPUT } else { SCOPE_OUTPUT })?
+    if available == 0 { fail AudioError.WrongDirection }
+    let wide = config.channels ?? available
+    // The output unit converts rates. An input unit does not.
+    let own = device_rate(device)?
+    let rate = if input { own } else { config.rate ?? own }
+    let frames = set_buffer(device, config.buffer_frames)?
+    let info = stream_info(device, direction, rate, wide, frames)?
+    let unit = new_unit(device, direction, interleaved_f32(rate, wide))?
+    let status = std.sync.Shared.new(new_status())
+    let context = box_stream(MacStream { unit: unit.raw, thread: 0, caller: Caller.new(callback, state, rate, wide, status) })
+    let started = try {
+        let id = if input { UNIT_INPUT_CALLBACK } else { UNIT_RENDER_CALLBACK }
+        let scope = if input { UNIT_GLOBAL } else { UNIT_INPUT }
+        let proc = if input { MacCallbacks.input() } else { MacCallbacks.render() }
+        check("callback", CoreAudio.set_callback(unit, id, scope, 0, UnitCallback { proc, context }, 16))?
+        check("AudioUnitInitialize", CoreAudio.initialize(unit))?
+        check("AudioOutputUnitStart", CoreAudio.start(unit))?
+    }
+    if started is .Err(e) {
+        stop_unit(unit)
+        free_stream(context)
+        status.release()
+        fail e
+    }
+    // The overload notice comes from the audio thread and the others from a CoreAudio queue. Each
+    // has its own box, so one never finds the other's box in use.
+    let listeners: [u64; 2] = [box_status(status), box_status(status)]
+    for (object, address) in stream_topics(device, direction) { let _ = CoreAudio.listen(object, address, MacCallbacks.changed(), listeners[0]) }
+    let _ = CoreAudio.listen(device, PropertyAddress { selector: HAL_OVERLOAD }, MacCallbacks.changed(), listeners[1])
+    Stream { native: unit.raw, device: device.to_u64(), context, listeners, direction, status, info }
+}
+
+priv fn mac_close(move stream: Stream) needs { CoreAudio, MacCallbacks } {
+    let Stream { native, device, context, listeners, direction, status, .. } = move stream
+    let device = device.to_u32()
+    for (object, address) in stream_topics(device, direction) { let _ = CoreAudio.unlisten(object, address, MacCallbacks.changed(), listeners[0]) }
+    let _ = CoreAudio.unlisten(device, PropertyAddress { selector: HAL_OVERLOAD }, MacCallbacks.changed(), listeners[1])
+    // AudioOutputUnitStop waits for a running callback, so the box is free after it.
+    stop_unit(AudioUnit { raw: native })
+    free_stream(context)
+    free_status(listeners[0])
+    free_status(listeners[1])
+    status.release()
+}
+
+priv fn mac_watch() -> DeviceWatch needs { CoreAudio, MacCallbacks } fails { AudioError } {
+    let status = std.sync.Shared.new(new_status())
+    let listener = box_status(status)
+    let refused: i32 = 0
+    for selector in WATCH_TOPICS {
+        let answer = CoreAudio.listen(SYSTEM_OBJECT, PropertyAddress { selector }, MacCallbacks.changed(), listener)
+        if answer != 0 { refused = answer }
+    }
+    let watch = DeviceWatch { native: 0, stop: 0, listener, status }
+    if refused == 0 { return watch }
+    mac_unwatch(move watch)
+    fail system_error("AudioObjectAddPropertyListener", refused.to_i64())
+}
+
+priv fn mac_unwatch(move watch: DeviceWatch) needs { CoreAudio, MacCallbacks } {
+    let DeviceWatch { listener, status, .. } = move watch
+    for selector in WATCH_TOPICS { let _ = CoreAudio.unlisten(SYSTEM_OBJECT, PropertyAddress { selector }, MacCallbacks.changed(), listener) }
+    free_status(listener)
+    status.release()
+}
+
+/// macOS audio through the HAL output unit.
+pub layer CoreAudioHost: AudioHost needs { CoreAudio, MacCallbacks } {
+    fn devices() -> Vec<Device> fails { AudioError } { mac_devices()? }
+    fn open_output(config: StreamConfig, callback: std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        mac_open(config, .Output, callback.raw(), state)?
+    }
+    fn open_input(config: StreamConfig, callback: std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        mac_open(config, .Input, callback.raw(), state)?
+    }
+    fn close(move stream: Stream) { mac_close(move stream) }
+    fn watch() -> DeviceWatch fails { AudioError } { mac_watch()? }
+    fn changed(watch: DeviceWatch) -> bool { watch.take_change() }
+    fn unwatch(move watch: DeviceWatch) { mac_unwatch(move watch) }
+}

@@ -10,9 +10,13 @@ export const footer: FooterContent = {
     docs,
     { label: "MIT license", href: repo + "/blob/main/LICENSE" },
   ],
+  origin: {
+    text: "Melorrhagia is a fork of",
+    link: { label: "FeatherDAW", href: "https://github.com/8liam/featherdaw" },
+  },
   legal: "Free and open source.",
   licenses: [
-    { label: "Inter license", href: "/inter-license.txt" },
     { label: "Icon license", href: "/fontawesome-license.txt" },
+    { label: "Inter license", href: "/inter-license.txt" },
   ],
 };

@@ -1,0 +1,206 @@
+/// Quantization of one granule of one channel, and the gains that give a wanted amount of noise.
+namespace mp3
+
+/// Added before rounding down. Less than a half, because the power law makes a step's values
+/// denser at its low end.
+priv const ROUNDING: f32 = 0.45
+/// The same between zero and one, where rounding down more often saves more bits than it costs.
+priv const ROUNDING_TO_ZERO: f32 = 0.33
+/// Adding 2^23 to a float leaves its integer part in the low bits.
+priv const INTEGER_BIAS: f32 = 8388608.0
+priv const INTEGER_MASK: u32 = 0x7f_ffff
+/// Quarter octaves of gain for a factor of two in noise energy: noise follows the step to 3/2.
+priv const GAIN_PER_OCTAVE: f32 = 8.0 / 3.0
+/// Noise of a band is `step^(3/2) / NOISE_SHARE` times the sum of the square roots of its lines.
+priv const NOISE_SHARE: f32 = 6.75
+
+/// One channel of one granule on its way to the bitstream.
+priv struct Coding {
+    /// Spectral lines in bitstream order.
+    lines: Vec<f32>
+    /// `|x|^(3/4)` of each line.
+    powers: Vec<f32>
+    quantized: Vec<u32>
+    /// Bands, counting each window of a short band.
+    bands: u64 = 0
+    energies: [f32; 40] = [0.0; 40]
+    /// Sum of `sqrt(|x|)` in each band.
+    roots: [f32; 40] = [0.0; 40]
+    /// Noise energy each band may carry before anyone hears it.
+    allowed: [f32; 40] = [0.0; 40]
+    /// Gain that gives just the allowed noise.
+    gains: [f32; 40] = [0.0; 40]
+    granule: Granule = Granule {}
+    factors: ScaleFactors = ScaleFactors {}
+    shared: [bool; 4] = [false; 4]
+    /// The largest line, which sets the finest step that still fits the code tables.
+    peak: f32 = 0.0
+}
+
+priv fn new_coding() -> Coding {
+    Coding {
+        lines: Vec.filled<f32>(LINES, 0.0),
+        powers: Vec.filled<f32>(LINES, 0.0),
+        quantized: Vec.filled<u32>(LINES, 0),
+    }
+}
+
+/// `2^(-3 (i - 210) / 16)`, the scale of `|x|^(3/4)` before rounding, for each gain `i`.
+priv fn fine_scales() -> [f32; 256] {
+    let table: [f32; 256] = [0.0; 256]
+    for i in 0..256 {
+        let exponent = -3.0 * (i.to_f64() - UNITY_GAIN.to_f64()) / 16.0
+        table[i] = std.f64.pow(2.0, exponent).to_f32()
+    }
+    table
+}
+
+priv const FINE_SCALE: [f32; 256] = fine_scales()
+
+/// The layout of the bands an encoder granule has. It never mixes window lengths.
+priv fn coding_layout(g: Granule) -> Layout { if g.block == Block.Short { Layout.Short } else { Layout.Long } }
+
+/// Fills in what follows from the lines alone.
+priv fn measure_lines(mut c: Coding, rate_index: u64) {
+    let i: u64 = 0
+    let most = std.simd.f32x8.splat(0.0)
+    let roots: [f32; 576] = [0.0; 576]
+    while i < LINES {
+        let x = std.simd.f32x8.abs(std.simd.f32x8.load_slice(c.lines, i))
+        let root = std.simd.f32x8.sqrt(x)
+        most = std.simd.f32x8.max(most, x)
+        std.simd.f32x8.store_slice(root, mut roots, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(x * root), mut c.powers, i)
+        i += 8
+    }
+    c.peak = std.simd.f32x8.reduce_max(most)
+    let layout = coding_layout(c.granule)
+    c.bands = band_count(rate_index, layout)
+    for band in 0..c.bands {
+        let energy: f32 = 0.0
+        let sum: f32 = 0.0
+        for line in band_edge(rate_index, layout, band)..band_edge(rate_index, layout, band + 1) {
+            let x = c.lines[line]
+            energy += x * x
+            sum += roots[line]
+        }
+        c.energies[band] = energy
+        c.roots[band] = sum
+    }
+}
+
+/// The smallest gain at which the largest line still fits the escape codes.
+priv fn lowest_gain(peak: f32) -> f32 {
+    if peak <= 0.0 { return 0.0 }
+    let steps = 4.0 * std.f32.log2(peak) - 16.0 / 3.0 * std.f32.log2(MAX_QUANTIZED.to_f32() - 1.0)
+    std.f32.max(UNITY_GAIN.to_f32() + std.f32.ceil(steps), 0.0)
+}
+
+/// Sets each band's gain from its allowed noise by the high rate formula.
+priv fn start_gains(mut c: Coding) {
+    for band in 0..c.bands {
+        c.gains[band] = if c.energies[band] <= 0.0 {
+            IDLE
+        } else {
+            let step = NOISE_SHARE * c.allowed[band] / c.roots[band]
+            UNITY_GAIN.to_f32() + GAIN_PER_OCTAVE * std.f32.log2(std.f32.max(step, TINY))
+        }
+    }
+}
+
+/// Gain that band `band` really gets.
+@inline
+priv fn band_gain(g: Granule, factors: ScaleFactors, band: u64) -> u64 {
+    let short = g.block == Block.Short
+    let boost = if g.preflag { PRETAB[band].to_u64() } else { 0 }
+    let window = if short { g.subblock_gain[band % 3] } else { 0 }
+    let index = gain_index(g, factors.values[band].to_u64() + boost, window)
+    // Only a signal far below hearing gets under gain zero.
+    if index > GAIN_BELOW - UNITY_GAIN { index + UNITY_GAIN - GAIN_BELOW } else { 0 }
+}
+
+@inline
+priv fn quantize_band(powers: [f32], mut quantized: [u32], from: u64, to: u64, gain: u64) {
+    let scale = FINE_SCALE[gain]
+    let limit = MAX_QUANTIZED.to_f32()
+    // The bias rounds to nearest, so half a step comes off.
+    let near_zero = ROUNDING_TO_ZERO - 0.5
+    let offset = ROUNDING - 0.5
+    for i in from..to {
+        let x = powers[i] * scale
+        let moved = x + (if x < 1.0 { near_zero } else { offset })
+        let kept = std.f32.min(std.f32.max(moved, 0.0), limit)
+        quantized[i] = (kept + INTEGER_BIAS).to_bits() & INTEGER_MASK
+    }
+}
+
+/// Quantizes every band with the gains in `granule`. Bands marked `IDLE` in `wanted` come out zero.
+priv fn quantize_all(mut c: Coding, rate_index: u64, wanted: [f32]) {
+    let layout = coding_layout(c.granule)
+    for band in 0..c.bands {
+        let from = band_edge(rate_index, layout, band)
+        let to = band_edge(rate_index, layout, band + 1)
+        if wanted[band] == IDLE {
+            for i in from..to { c.quantized[i] = 0 }
+        } else {
+            quantize_band(c.powers, mut c.quantized, from, to, band_gain(c.granule, c.factors, band))
+        }
+    }
+}
+
+/// Noise energy in a band after quantizing it with `gain`.
+priv fn band_noise(c: Coding, from: u64, to: u64, gain: u64) -> f32 {
+    let step = GAIN[gain + GAIN_BELOW - UNITY_GAIN]
+    let noise: f32 = 0.0
+    for i in from..to {
+        let miss = std.f32.abs(c.lines[i]) - POWER[c.quantized[i]] * step
+        noise += miss * miss
+    }
+    noise
+}
+
+/// The gains of `c` moved by `offset`, with `IDLE` where the noise may be as loud as the band.
+priv fn wanted_gains(c: Coding, offset: f32) -> [f32; 40] {
+    let wanted: [f32; 40] = [IDLE; 40]
+    let lowest = lowest_gain(c.peak)
+    let share = std.f32.exp2(offset / GAIN_PER_OCTAVE)
+    for band in 0..c.bands {
+        if c.gains[band] == IDLE || c.allowed[band] * share >= c.energies[band] { continue }
+        wanted[band] = std.f32.clamp(c.gains[band] + offset, lowest, MAX_GLOBAL_GAIN)
+    }
+    wanted
+}
+
+/// Moves the gains to where each band's noise, as measured, is its allowed noise at `offset`. The
+/// formula behind `start_gains` is off where most lines round to zero or one.
+priv fn refine_gains(mut c: Coding, rate_index: u64, offset: f32) {
+    let layout = coding_layout(c.granule)
+    let wanted = wanted_gains(c, offset)
+    let share = std.f32.exp2(offset / GAIN_PER_OCTAVE)
+    for band in 0..c.bands {
+        if wanted[band] == IDLE { continue }
+        let from = band_edge(rate_index, layout, band)
+        let to = band_edge(rate_index, layout, band + 1)
+        let gain = std.f32.round(wanted[band]).to_u64()
+        quantize_band(c.powers, mut c.quantized, from, to, gain)
+        let noise = std.f32.max(band_noise(c, from, to, gain), TINY)
+        let miss = GAIN_PER_OCTAVE * std.f32.log2(c.allowed[band] * share / noise)
+        // Past the point where all lines are zero, more gain changes nothing.
+        c.gains[band] += std.f32.clamp(miss, -REFINE_REACH, REFINE_REACH) + gain.to_f32() - wanted[band]
+    }
+}
+
+/// The most that one refinement moves a gain.
+priv const REFINE_REACH: f32 = 4.0
+
+/// Quantizes and plans the codes with every gain moved by `offset`. Returns the bits it takes.
+priv fn fit_offset(mut c: Coding, h: FrameHeader, offset: f32) -> u64 {
+    let wanted = wanted_gains(c, offset)
+    choose_factors(h, wanted[..c.bands], mut c.granule, mut c.factors)
+    quantize_all(mut c, h.rate_index, wanted)
+    let factor_bits = plan_factors(h, mut c.granule, c.factors, [false; 4])
+    c.shared = [false; 4]
+    let bits = factor_bits + plan_spectrum(h, mut c.granule, c.quantized)
+    c.granule.part2_3_bits = bits
+    bits
+}

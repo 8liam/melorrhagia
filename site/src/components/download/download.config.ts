@@ -10,6 +10,11 @@ export const downloadSection = {
     label: "Read the known limitations",
     href: repo + "#known-limitations",
   },
+  unreleased: {
+    text: "There is no release yet, so these commands stop with an error and install nothing. Until the first one is out,",
+    label: "build it from source",
+    href: repo + "#get-started",
+  },
   archives: {
     text: "Prefer an archive?",
     label: "Releases page",

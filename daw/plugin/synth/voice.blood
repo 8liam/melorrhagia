@@ -1,0 +1,207 @@
+/// One synth voice: oscillator, envelope and filter.
+namespace plugin.synth
+
+/// Oscillator shape.
+@derive(Copy, Eq, Show)
+enum Wave { Saw, Square, Sine }
+
+/// Waves in parameter value order, matching `WAVE_LABELS`.
+priv const WAVES: [Wave; 3] = [.Saw, .Square, .Sine]
+
+/// Envelope segment lengths in frames, and the sustain level.
+@derive(Copy, Default)
+struct EnvelopeTimes {
+    attack: f64
+    decay: f64
+    sustain: f64
+    release: f64
+}
+
+@derive(Copy, Eq)
+enum Stage { Idle, Attack, Decay, Sustain, Release }
+
+/// Linear ADSR.
+@derive(Copy)
+struct Envelope {
+    stage: Stage = .Idle
+    level: f64 = 0.0
+    release_step: f64 = 0.0
+}
+
+priv fn Envelope.next(mut envelope: Envelope, times: EnvelopeTimes) -> f64 {
+    match envelope.stage {
+        .Idle => envelope.level = 0.0,
+        .Attack => {
+            envelope.level += 1.0 / times.attack
+            if envelope.level >= 1.0 { envelope.reach(1.0, .Decay) }
+        }
+        .Decay => {
+            envelope.level -= (1.0 - times.sustain) / times.decay
+            if envelope.level <= times.sustain { envelope.reach(times.sustain, .Sustain) }
+        }
+        .Sustain => envelope.level = times.sustain,
+        .Release => {
+            envelope.level -= envelope.release_step
+            if envelope.level <= 0.0 { envelope.reach(0.0, .Idle) }
+        }
+    }
+    envelope.level
+}
+
+/// Ends a segment exactly on `level` and moves on to `stage`.
+priv fn Envelope.reach(mut envelope: Envelope, level: f64, stage: Stage) {
+    envelope.level = level
+    envelope.stage = stage
+}
+
+/// Coefficients of a state-variable low-pass filter (topology-preserving form).
+@derive(Copy, Default)
+struct FilterCoefficients {
+    a1: f64
+    a2: f64
+    a3: f64
+}
+
+/// For a cutoff in hertz and a damping from 2.0 (none) toward 0 (self-oscillation).
+fn FilterCoefficients.new(cutoff: f64, damping: f64, sample_rate: f64) -> FilterCoefficients {
+    let g = (std.f64.PI * cutoff / sample_rate).tan()
+    let a1 = 1.0 / (1.0 + g * (g + damping))
+    let a2 = g * a1
+    FilterCoefficients { a1, a2, a3: g * a2 }
+}
+
+/// What every voice of one render shares.
+@derive(Copy)
+struct Tone {
+    wave: Wave
+    times: EnvelopeTimes
+    /// Pitch bend as a frequency ratio.
+    bend: f64
+}
+
+/// A playing note.
+struct Voice {
+    note: Option<plugin.NoteEvent> = .None
+    expression: kit.VoiceExpression = kit.VoiceExpression.new()
+    /// Lower is older, for stealing.
+    age: u64 = 0
+    velocity: f64 = 0.0
+    phase: f64 = 0.0
+    step: f64 = 0.0
+    /// Pitch factor of a portamento or slide, 1.0 once it has arrived.
+    glide: f64 = 0.0
+    /// Factor `glide` is multiplied by each frame.
+    glide_rate: f64 = 0.0
+    glide_left: u32 = 0
+    envelope: Envelope = Envelope {}
+    /// Filter memory.
+    low: f64 = 0.0
+    band: f64 = 0.0
+}
+
+fn Voice.is_idle(voice: Voice) -> bool { voice.envelope.stage == .Idle }
+
+fn Voice.is_released(voice: Voice) -> bool {
+    voice.envelope.stage is .Release | .Idle
+}
+
+/// Starts a note. A stolen voice keeps its level, so the attack does not
+/// click. A portamento note starts at its `from` key and glides.
+fn Voice.start(mut voice: Voice, note: plugin.NoteEvent, age: u64, sample_rate: f64) {
+    voice.note = .Some(note)
+    voice.expression = kit.VoiceExpression.new()
+    voice.age = age
+    voice.velocity = note.velocity.clamp(0.0, 1.0).to_f64()
+    voice.step = step_for(note.pitch(), sample_rate)
+    voice.glide_left = 0
+    voice.glide = 1.0
+    if note.glide is .Portamento { from, frames } {
+        voice.glide_from(step_for(from.to_f64(), sample_rate), frames)
+    }
+    if voice.is_idle() {
+        voice.phase = 0.0
+        voice.low = 0.0
+        voice.band = 0.0
+    }
+    voice.envelope.stage = .Attack
+}
+
+/// Bends this voice to `pitch` over `frames` without restarting it; its
+/// note, and so its note off, stays.
+fn Voice.slide(mut voice: Voice, pitch: f64, frames: u32, sample_rate: f64) {
+    let current = voice.step * voice.glide
+    voice.step = step_for(pitch, sample_rate)
+    voice.glide_left = 0
+    voice.glide = 1.0
+    voice.glide_from(current, frames)
+}
+
+/// Starts a glide from `step` to the voice's own step over `frames`,
+/// even in log frequency.
+priv fn Voice.glide_from(mut voice: Voice, step: f64, frames: u32) {
+    if frames == 0 || step <= 0.0 || voice.step <= 0.0 { return }
+    voice.glide = step / voice.step
+    voice.glide_rate = std.f64.pow(1.0 / voice.glide, 1.0 / frames.to_f64())
+    voice.glide_left = frames
+}
+
+/// The glide factor for this frame, then one frame on.
+priv fn Voice.next_glide(mut voice: Voice) -> f64 {
+    let factor = voice.glide
+    if voice.glide_left > 0 {
+        voice.glide_left -= 1
+        voice.glide = if voice.glide_left == 0 { 1.0 } else { voice.glide * voice.glide_rate }
+    }
+    factor
+}
+
+fn Voice.release(mut voice: Voice, times: EnvelopeTimes) {
+    if voice.is_released() { return }
+    voice.envelope.stage = .Release
+    voice.envelope.release_step = voice.envelope.level.max(std.f64.EPSILON) / times.release
+}
+
+fn Voice.silence(mut voice: Voice) { voice = Voice {} }
+
+priv fn oscillator(wave: Wave, phase: f64, step: f64) -> f64 {
+    match wave {
+        .Saw => 2.0 * phase - 1.0 - kit.blep(phase, step),
+        .Square => {
+            let raw = if phase < 0.5 { 1.0 } else { -1.0 }
+            raw + kit.blep(phase, step) - kit.blep((phase + 0.5).fract(), step)
+        }
+        .Sine => (std.f64.TAU * phase).sin(),
+    }
+}
+
+/// Adds this voice into `out`. The loop works on local copies of what changes each frame, which the
+/// compiler can keep in registers: a third faster than changing `voice` itself.
+fn Voice.render(mut voice: Voice, mut out: [f32], tone: Tone, filter: FilterCoefficients) {
+    if voice.is_idle() { return }
+    let bend = tone.bend * kit.ratio(voice.expression.bend())
+    let envelope = voice.envelope
+    let expression = voice.expression
+    let (phase, low, band) = (voice.phase, voice.low, voice.band)
+    for i in 0..out.len() {
+        if envelope.stage == .Idle { break }
+        let step = voice.step * bend * voice.next_glide()
+        let level = envelope.next(tone.times) * voice.velocity * expression.next_gain()
+        let drive = oscillator(tone.wave, phase, step) - low
+        phase = (phase + step).fract()
+        let new_band = filter.a1 * band + filter.a2 * drive
+        let new_low = low + filter.a2 * band + filter.a3 * drive
+        band = 2.0 * new_band - band
+        low = 2.0 * new_low - low
+        out[i] += (new_low * level).to_f32()
+    }
+    voice.envelope = envelope
+    voice.expression = expression
+    voice.phase = phase
+    voice.low = low
+    voice.band = band
+}
+
+/// Phase step per frame of a pitch in fractional keys.
+priv fn step_for(pitch: f64, sample_rate: f64) -> f64 {
+    A4_HZ * std.f64.pow(2.0, (pitch - A4_KEY) / SEMITONES_PER_OCTAVE) / sample_rate
+}

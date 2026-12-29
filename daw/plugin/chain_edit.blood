@@ -1,0 +1,311 @@
+/// Checked changes to a chain. Each leaves the chain as it was on an error.
+namespace plugin
+
+/// Why a chain cannot be changed as asked.
+@derive(Eq)
+pub enum ChainError {
+    UnknownNode(NodeId),
+    DuplicateNode(NodeId),
+    /// The input and output stay.
+    FixedNode,
+    /// The change needs a plugin node.
+    NotAPlugin(NodeId),
+    /// The change needs a note filter.
+    NotKeys(NodeId),
+    /// A chain inside a chain.
+    Nested,
+    /// Too many nodes, cables or links.
+    Full {
+        what: str
+        limit: u64
+    },
+    /// The ports do not exist on those nodes or carry different signals.
+    BadPorts(CableEnds),
+    /// The cable would feed a node its own output.
+    Cycle {
+        from: NodeId
+        to: NodeId
+    },
+    UnknownCable {
+        from: NodeId
+        to: NodeId
+    },
+    /// A macro number, from 1, that no chain has.
+    BadMacro(u64),
+    /// The macro, numbered from 1, does not move that parameter.
+    UnknownLink {
+        knob: u64
+        node: NodeId
+        param: u32
+    },
+    /// Cable gain outside its range.
+    BadGain(f32),
+    /// A share outside 0 to 1.
+    BadShare {
+        what: str
+        value: f64
+    },
+    /// Keys outside the keyboard or out of order, or too much transposition.
+    BadKeys(KeyRange),
+}
+
+impl Show for ChainError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .UnknownNode(id) => s.push("the chain has no node ${id.raw}"),
+            .DuplicateNode(id) => s.push("the chain already has a node ${id.raw}"),
+            .FixedNode => s.push("the chain's input and output cannot be removed or replaced"),
+            .NotAPlugin(id) => s.push("node ${id.raw} is not a plugin"),
+            .NotKeys(id) => s.push("node ${id.raw} is not a keys node"),
+            .Nested => s.push("a chain cannot hold another chain"),
+            .Full { what, limit } => s.push("a chain holds at most $limit $what"),
+            .BadPorts(ends) => s.push(
+                "no cable runs from ${ends.from_port} of node ${ends.from.raw} to ${ends.to_port} of node ${ends.to.raw}",
+            ),
+            .Cycle { from, to } => s.push("a cable from node ${from.raw} to node ${to.raw} would close a loop"),
+            .UnknownCable { from, to } => s.push("no such cable from node ${from.raw} to node ${to.raw}"),
+            .BadMacro(number) => s.push("macro $number is outside 1 to $MACRO_COUNT"),
+            .UnknownLink { knob, node, param } =>
+                s.push("macro $knob does not move parameter $param of node ${node.raw}"),
+            .BadGain(gain) => s.push("cable gain $gain dB is outside $CABLE_GAIN_MIN_DB to $CABLE_GAIN_MAX_DB"),
+            .BadShare { what, value } => s.push("$what $value is outside 0 to 1"),
+            .BadKeys(keys) =>
+                s.push("keys ${keys.low} to ${keys.high} transposed by ${keys.transpose} are not a key range"),
+        }
+    }
+}
+
+priv fn check_share(what: str, value: f64) fails { ChainError } {
+    if !(value >= 0.0 && value <= 1.0) { fail .BadShare { what: what.clone(), value } }
+}
+
+priv fn clamp_place(at: [f32; 2]) -> [f32; 2] {
+    let held = [0.0f32, 0.0]
+    for axis in 0..2 {
+        if at[axis].is_finite() { held[axis] = at[axis].clamp(0.0, NODE_POSITION_MAX[axis]) }
+    }
+    held
+}
+
+priv fn check_kind(kind: NodeKind) fails { ChainError } {
+    match kind {
+        .Input | .Output => fail .FixedNode,
+        .Plugin(plugin) => {
+            if is_chain_host(plugin.config.processor) { fail .Nested }
+            check_share("mix", plugin.mix.to_f64())?
+        }
+        .Keys(keys) => {
+            let whole = keys.low <= keys.high && keys.high <= MIDI_KEY_MAX
+            let near = keys.transpose >= -KEYS_TRANSPOSE_MAX && keys.transpose <= KEYS_TRANSPOSE_MAX
+            if !whole || !near { fail .BadKeys(keys) }
+        }
+    }
+}
+
+/// Whether this processor plays a chain.
+pub fn is_chain_host(id: ProcessorId) -> bool { id.text == WEAVE_ID || id.text == WEAVE_SYNTH_ID }
+
+/// The chain a chain processor plays: the saved one, or the one it starts with.
+pub fn chain_of(id: ProcessorId, state: ProcessorState) -> Option<Chain> {
+    if !is_chain_host(id) { return .None }
+    if state.chain is .Some(chain) { return .Some(chain.view().sanitized()) }
+    .Some(if id.text == WEAVE_SYNTH_ID { Chain.instrument(ProcessorConfig.new(SYNTH_ID)) } else { Chain.through() })
+}
+
+/// The input and the output, with nothing between them.
+pub fn Chain.empty() -> Chain {
+    Chain {
+        nodes: [
+            ChainNode { id: INPUT_NODE, at: INPUT_AT, kind: .Input },
+            ChainNode { id: OUTPUT_NODE, at: OUTPUT_AT, kind: .Output },
+        ],
+    }
+}
+
+/// The audio input wired straight to the output.
+pub fn Chain.through() -> Chain {
+    let chain = Chain.empty()
+    chain.cables.push(Cable { ends: CableEnds.audio(INPUT_NODE, OUTPUT_NODE), gain_db: 0.0 })
+    chain
+}
+
+/// The notes played on one instrument.
+pub fn Chain.instrument(config: ProcessorConfig) -> Chain {
+    let chain = Chain.empty()
+    // An empty chain has room, and the wiring cannot loop.
+    let node = chain.add_plugin(config, MIDDLE_AT) ?? return chain
+    chain.connect(CableEnds.notes(INPUT_NODE, node), 0.0) ?? ()
+    chain.connect(CableEnds.audio(node, OUTPUT_NODE), 0.0) ?? ()
+    chain
+}
+
+/// The same chain with everything a file may get wrong left out: missing
+/// fixed nodes come back, repeated nodes, chains in chains, loose or
+/// looping cables and dead links go, and values are held to their range.
+pub fn Chain.sanitized(chain: Chain) -> Chain {
+    let clean = Chain.empty()
+    for fixed in mut clean.nodes {
+        if chain.node(fixed.id) is .Some(saved) { fixed.at = clamp_place(saved.at) }
+    }
+    for node in chain.nodes { clean.insert(node.id, held_kind(node.kind), node.at) ?? () }
+    for cable in chain.cables {
+        let gain = if cable.gain_db.is_finite() {
+            cable.gain_db.clamp(CABLE_GAIN_MIN_DB, CABLE_GAIN_MAX_DB)
+        } else {
+            0.0
+        }
+        clean.connect(cable.ends, gain) ?? ()
+    }
+    for link in chain.links { clean.link_macro(link) ?? () }
+    for index in 0..MACRO_COUNT { clean.name_macro(index, chain.macro_names.names[index]) ?? () }
+    clean
+}
+
+/// `kind` with the values of a plugin held to their range.
+priv fn held_kind(kind: NodeKind) -> NodeKind {
+    let .Plugin(plugin) = kind else { return kind.clone() }
+    let held = plugin.clone()
+    held.mix = if plugin.mix.is_finite() { plugin.mix.clamp(0.0, 1.0) } else { 1.0 }
+    held.config.state.normalize()
+    .Plugin(held)
+}
+
+/// The lowest id no node has.
+pub fn Chain.free_id(chain: Chain) -> NodeId {
+    let id = NodeId { raw: OUTPUT_NODE.raw + 1 }
+    while chain.index_of(id) is .Some(_) { id.raw += 1 }
+    id
+}
+
+/// Adds a node under a given id, without cables.
+pub fn Chain.insert(mut chain: Chain, id: NodeId, kind: NodeKind, at: [f32; 2]) fails { ChainError } {
+    check_kind(kind)?
+    if chain.index_of(id) is .Some(_) { fail .DuplicateNode(id) }
+    if id.is_fixed() { fail .FixedNode }
+    if chain.nodes.len() >= MAX_CHAIN_NODES { fail .Full { what: "nodes", limit: MAX_CHAIN_NODES } }
+    chain.nodes.push(ChainNode { id, at: clamp_place(at), kind: kind.clone() })
+}
+
+/// Adds a plugin at full wet, without cables.
+pub fn Chain.add_plugin(mut chain: Chain, config: ProcessorConfig, at: [f32; 2]) -> NodeId fails { ChainError } {
+    let id = chain.free_id()
+    chain.insert(id, .Plugin(PluginNode { config: config.clone(), enabled: true, mix: 1.0 }), at)?
+    id
+}
+
+priv fn Chain.known(chain: Chain, id: NodeId) -> u64 fails { ChainError } {
+    let .Some(at) = chain.index_of(id) else { fail .UnknownNode(id) }
+    at
+}
+
+/// Removes a node with its cables and macro links.
+pub fn Chain.remove(mut chain: Chain, id: NodeId) fails { ChainError } {
+    if id.is_fixed() { fail .FixedNode }
+    let _ = chain.known(id)?
+    chain.nodes.retain { node => node.id != id }
+    chain.cables.retain { cable => cable.ends.from != id && cable.ends.to != id }
+    chain.links.retain { link => link.node != id }
+}
+
+/// Moves a node in the graph editor.
+pub fn Chain.place(mut chain: Chain, id: NodeId, at: [f32; 2]) fails { ChainError } {
+    let index = chain.known(id)?
+    chain.nodes[index].at = clamp_place(at)
+}
+
+/// Changes a plugin's wet share and on/off switch. `.None` keeps a value.
+pub fn Chain.set_plugin(mut chain: Chain, id: NodeId, mix: Option<f32>, on: Option<bool>) fails { ChainError } {
+    let index = chain.known(id)?
+    let .Plugin(plugin) = chain.nodes[index].kind else { fail .NotAPlugin(id) }
+    let changed = plugin.clone()
+    if mix is .Some(value) {
+        check_share("mix", value.to_f64())?
+        changed.mix = value
+    }
+    if on is .Some(value) { changed.enabled = value }
+    chain.nodes[index].kind = .Plugin(changed)
+}
+
+/// Replaces the processor of a plugin node.
+pub fn Chain.set_processor(mut chain: Chain, id: NodeId, config: ProcessorConfig) fails { ChainError } {
+    let index = chain.known(id)?
+    let .Plugin(plugin) = chain.nodes[index].kind else { fail .NotAPlugin(id) }
+    chain.nodes[index].kind = .Plugin(PluginNode { config: config.clone(), ..plugin.clone() })
+}
+
+/// Changes the range and transposition of a keys node.
+pub fn Chain.set_keys(mut chain: Chain, id: NodeId, keys: KeyRange) fails { ChainError } {
+    let index = chain.known(id)?
+    if !(chain.nodes[index].kind is .Keys(_)) { fail .NotKeys(id) }
+    check_kind(.Keys(keys))?
+    chain.nodes[index].kind = .Keys(keys)
+}
+
+/// Runs a cable, or sets the gain of the one already there. A cable that
+/// would close a loop is refused.
+pub fn Chain.connect(mut chain: Chain, ends: CableEnds, gain_db: f32) fails { ChainError } {
+    if !(gain_db >= CABLE_GAIN_MIN_DB && gain_db <= CABLE_GAIN_MAX_DB) { fail .BadGain(gain_db) }
+    let source = chain.known(ends.from)?
+    let target = chain.known(ends.to)?
+    let open = chain.nodes[source].kind.has_output(ends.from_port) && chain.nodes[target].kind.has_input(ends.to_port)
+    if !open || (ends.from_port == .Notes) != (ends.to_port == .Notes) { fail .BadPorts(ends) }
+    if chain.cables.find_index({ cable => cable.ends == ends }) is .Some(at) {
+        chain.cables[at].gain_db = gain_db
+        return
+    }
+    if chain.reaches(ends.to, ends.from) { fail .Cycle { from: ends.from, to: ends.to } }
+    if chain.cables.len() >= MAX_CHAIN_CABLES { fail .Full { what: "cables", limit: MAX_CHAIN_CABLES } }
+    chain.cables.push(Cable { ends, gain_db })
+}
+
+/// Removes a cable.
+pub fn Chain.disconnect(mut chain: Chain, ends: CableEnds) fails { ChainError } {
+    let .Some(at) = chain.cables.find_index({ cable => cable.ends == ends }) else {
+        fail .UnknownCable { from: ends.from, to: ends.to }
+    }
+    let _ = chain.cables.try_remove(at)
+}
+
+/// Links a parameter to a macro, replacing the link it had.
+pub fn Chain.link_macro(mut chain: Chain, link: MacroLink) fails { ChainError } {
+    if link.knob.to_u64() >= MACRO_COUNT { fail .BadMacro(link.knob.to_u64() + 1) }
+    check_share("range start", link.min)?
+    check_share("range end", link.max)?
+    let rounded = MacroLink { min: round_share(link.min), max: round_share(link.max), ..link }
+    let index = chain.known(link.node)?
+    if !(chain.nodes[index].kind is .Plugin(_)) { fail .NotAPlugin(link.node) }
+    if chain.links.find_index({ old => old.node == link.node && old.param == link.param }) is .Some(at) {
+        chain.links[at] = rounded
+        return
+    }
+    if chain.links.len() >= MAX_CHAIN_LINKS { fail .Full { what: "macro links", limit: MAX_CHAIN_LINKS } }
+    chain.links.push(rounded)
+}
+
+/// Few enough digits to read back from a file as the same number.
+priv fn round_share(value: f64) -> f64 { (value * LINK_RANGE_STEPS).round() / LINK_RANGE_STEPS }
+
+/// Frees a parameter from macro `knob`, counted from 0, that moves it.
+pub fn Chain.unlink_macro(mut chain: Chain, knob: u64, node: NodeId, param: ParamId) fails { ChainError } {
+    let linked = chain.links.find_index { link =>
+        link.knob.to_u64() == knob && link.node == node && link.param == param
+    }
+    let .Some(at) = linked else { fail .UnknownLink { knob: knob + 1, node, param: param.raw } }
+    let _ = chain.links.try_remove(at)
+}
+
+/// Names macro `index`, from 0. An empty name shows its number again.
+pub fn Chain.name_macro(mut chain: Chain, index: u64, name: str) fails { ChainError } {
+    if index >= MACRO_COUNT { fail .BadMacro(index + 1) }
+    chain.macro_names.names[index] = first_chars(name.trim(), MAX_MACRO_NAME_CHARS)
+}
+
+/// The first `count` characters of `text`.
+priv fn first_chars(text: str, count: u64) -> str {
+    let at = 0u64
+    for _ in 0..count {
+        if at >= text.len() { break }
+        at += std.text.decode_char(text, at).len
+    }
+    text[..at].clone()
+}

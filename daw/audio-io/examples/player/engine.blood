@@ -1,0 +1,128 @@
+/// The audio thread's state, and what one callback does with it. No device here: tests drive
+/// `Engine.process` directly.
+namespace rtaudio
+
+/// Histogram buckets of one microsecond. The last one also holds everything longer.
+pub const TIME_BUCKETS: u64 = 4096
+
+/// Queues both threads hold.
+pub struct Links {
+    pub commands: realtime.Spsc
+    /// Boxes the audio thread is done with, for the main thread to free.
+    pub garbage: realtime.Spsc
+    pub state: realtime.Latest
+}
+
+pub fn Links.new() -> Links {
+    Links {
+        commands: realtime.Spsc.new(1024), garbage: realtime.Spsc.new(1024), state: realtime.Latest.new()
+    }
+}
+
+/// Counters the audio thread keeps for itself. Read after the stream stopped.
+pub struct Stats {
+    pub histogram: Vec<u32>
+    pub callbacks: u64 = 0
+    pub frames: u64 = 0
+    pub max_ns: u64 = 0
+    pub over_budget: u64 = 0
+    pub gaps: u64 = 0
+    pub allocs: u64 = 0
+    pub copies: u64 = 0
+    pub commands: u64 = 0
+    pub swaps: u64 = 0
+    pub peak: f32 = 0.0
+    pub min_block: u64 = 0xFFFF_FFFF
+    pub max_block: u64 = 0
+}
+
+pub linear struct Engine {
+    pub synth: Synth
+    pub stats: Stats
+    priv links: std.sync.Shared<Links>
+    priv writer: realtime.LatestWriter
+}
+
+pub fn Engine.new(sample_rate: f32, move links: std.sync.Shared<Links>) -> Engine {
+    Engine {
+        synth: Synth.new(sample_rate)
+        stats: Stats { histogram: Vec.filled(TIME_BUCKETS, 0) }
+        links
+        writer: realtime.LatestWriter.new()
+    }
+}
+
+/// Frees everything and gives the counters back.
+pub fn Engine.close(move e: Engine) -> Stats {
+    let Engine { stats, links, .. } = move e
+    links.release()
+    stats
+}
+
+/// Exchange the table without touching the heap: the box's cell stays where it is.
+priv fn swap_table(mut synth: Synth, handle: u64) -> bool {
+    match std.hot.try_box_claim<Vec<f32>>(handle) {
+        .Claimed(fresh) => {
+            let old = std.mem.replace(mut synth.table, move fresh)
+            std.hot.try_box_put(handle, move old) is .None
+        }
+        .Busy | .Invalid => false
+    }
+}
+
+priv fn trap_on_purpose(kind: u64) {
+    let small: Vec<u64> = std.Vec.new()
+    if kind == 0 { let _ = small[kind.black_box()].black_box() }
+    let max = std.u64.MAX.black_box()
+    let _ = (max + kind).black_box()
+}
+
+priv fn apply(mut e: Engine, command: Command) {
+    match command {
+        .NoteOn { voice, hz } => e.synth.note_on(voice, hz)
+        .NoteOff { voice } => e.synth.note_off(voice)
+        .Cutoff { hz } => e.synth.set_cutoff(hz)
+        .Gain { linear } => e.synth.set_gain(linear)
+        .ReverbSend { linear } => e.synth.set_send(linear)
+        .SwapTable { handle } => {
+            if swap_table(mut e.synth, handle) { e.stats.swaps += 1 }
+            let _ = e.links.with { l => l.garbage.push([handle, 0, 0, 0]) }
+        }
+        .Trap { kind } => trap_on_purpose(kind)
+    }
+}
+
+/// One callback's work: fills `out` with interleaved stereo.
+pub fn Engine.process(mut e: Engine, mut out: [f32]) {
+    while (e.links.with { l => l.commands.pop() }) is .Some(words) {
+        if Command.from_words(words) is .Some(command) { apply(mut e, command) }
+        e.stats.commands += 1
+    }
+    let peak = e.synth.render(mut out)
+    if peak > e.stats.peak { e.stats.peak = peak }
+    e.stats.callbacks += 1
+    e.stats.frames += out.len() / 2
+    let snapshot = [e.stats.callbacks, e.stats.frames, std.f32.to_bits(peak).to_u64(), e.synth.active_voices(), e.stats.max_ns, 0, 0, e.stats.callbacks]
+    let writer = e.writer
+    e.links.with { l => writer.publish(l.state, snapshot) }
+    e.writer = writer
+}
+
+/// Record one callback's time.
+pub fn Stats.record(mut s: Stats, elapsed_ns: u64, budget_ns: u64) {
+    let bucket = std.num.min(elapsed_ns / 1000, TIME_BUCKETS - 1)
+    s.histogram[bucket] += 1
+    if elapsed_ns > s.max_ns { s.max_ns = elapsed_ns }
+    if elapsed_ns > budget_ns { s.over_budget += 1 }
+}
+
+/// The time in microseconds that `per_mille` of the callbacks stayed under.
+pub fn Stats.quantile_us(s: Stats, per_mille: u64) -> u64 {
+    let want = s.callbacks * per_mille / 1000
+    let seen: u64 = 0
+    for i in 0..s.histogram.len() {
+        seen += s.histogram[i].to_u64()
+        if seen >= want { return i + 1 }
+    }
+    TIME_BUCKETS
+}

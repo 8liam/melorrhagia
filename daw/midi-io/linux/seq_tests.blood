@@ -1,0 +1,130 @@
+/// The Linux host against the kernel's real sequencer, with ports made by the tests. Without
+/// `snd-seq` in the kernel there is nothing to test, and the tests only check the refusal.
+namespace midi_io
+
+@target(os: "linux")
+extern service TestSystem {
+    fn sleep(microseconds: u32) -> i32 = "usleep"
+}
+
+priv fn wait_events(input: MidiInput, count: u64) -> Vec<MidiEvent> needs { TestSystem } {
+    let got: Vec<MidiEvent> = []
+    for _ in 0..200 {
+        while input.next() is .Some(e) { got.push(e) }
+        if got.len() >= count { break }
+        let _ = TestSystem.sleep(5000)
+    }
+    got
+}
+
+priv fn wait_change(mut input: MidiInput) -> bool needs { MidiHost, TestSystem } {
+    for _ in 0..200 {
+        if MidiHost.ports_changed(mut input) { return true }
+        let _ = TestSystem.sleep(5000)
+    }
+    false
+}
+
+/// A client with one port that others can listen and send to: a keyboard, as far as ALSA knows.
+priv fn fake_device() -> (u64, i32) needs { Seq } fails { MidiError } {
+    let seq = open_seq(SEQ_BOTH)?
+    let _ = Seq.set_name(seq, std.ffi.cstr_static("Blood keys"))
+    let port = seq_check("port", Seq.new_port(seq, std.ffi.cstr_static("Port 1"), CAN_LISTEN | CAN_SEND, PORT_KIND))?
+    (seq, port)
+}
+
+priv fn has_sequencer() -> bool needs { Seq } {
+    match try open_seq(SEQ_BOTH) {
+        .Ok(seq) => { let _ = Seq.close(seq); true }
+        .Err(e) => { dbg(e); false }
+    }
+}
+
+@target(os: "linux")
+test "an ALSA port appears, plays in order with times, and disappears" {
+    provide { Seq, SeqSystem, SeqCallbacks, TestSystem } {
+        provide { AlsaMidiHost } {
+            if !has_sequencer() { return }
+            let input = MidiHost.open(1024)?
+            defer MidiHost.close(move input)
+            let _ = MidiHost.ports_changed(mut input)
+            let (device, port) = fake_device()?
+            assert wait_change(mut input)
+            let id = ""
+            for p in MidiHost.inputs()? { if p.name == "Blood keys Port 1" { id = p.id.clone() } }
+            assert id == "Blood keys:Port 1"
+            let tag = MidiHost.connect(mut input, id)?
+            // The fake device sends through the same code as an output does.
+            let coder: u64 = 0
+            let _ = seq_check("coder", Seq.new_coder(ENCODE_BYTES, mut coder))?
+            let sender = MidiOutput { client: device, port: port.to_u64(), target: 0, coder }
+            let before = std.perf.now_ns()
+            for note in 0..32u8 { assert seq_send(sender, [0x90, note, 100]) }
+            assert seq_send(sender, [0xF0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xF7])
+            assert seq_send(sender, [0xE3, 0, 64])
+            let got = wait_events(input, 35)
+            assert got.len() == 35
+            for i in 0..32 {
+                assert got[i].bytes == 0x640090 | (i << 8) && got[i].source == tag
+                assert got[i].time_ns >= before && got[i].time_ns <= std.perf.now_ns()
+            }
+            assert got[32].kind is .SysEx && got[33].kind is .SysExEnd && got[34].bytes == 0x4000E3
+            assert input.dropped() == 0
+            // Another connection after this one gets another number, and the old one is silent.
+            MidiHost.disconnect(mut input, tag)
+            assert seq_send(sender, [0x90, 1, 1])
+            let second = MidiHost.connect(mut input, id) ?? 0
+            assert second != 0 && second != tag
+            assert seq_send(sender, [0x90, 2, 2])
+            let after = wait_events(input, 1)
+            assert after.len() == 1 && after[0].bytes == 0x020290 && after[0].source == second
+            let _ = MidiHost.ports_changed(mut input)
+            seq_close_output(move sender)
+            assert wait_change(mut input)
+            for p in MidiHost.inputs()? { assert p.id != id }
+        }
+    }
+}
+
+@target(os: "linux")
+test "what an ALSA output sends arrives whole, long messages too" {
+    provide { Seq, SeqSystem, SeqCallbacks, TestSystem } {
+        provide { AlsaMidiHost } {
+            if !has_sequencer() { return }
+            // Our own input listens to a port that passes on what it is sent: the kernel's
+            // loopback `Midi Through`, or nothing when it is not loaded.
+            let id = ""
+            for p in MidiHost.outputs()? { if p.name.contains("Midi Through") { id = p.id.clone() } }
+            if id == "" { dbg("no Midi Through port"); return }
+            let input = MidiHost.open(1024)?
+            defer MidiHost.close(move input)
+            let tag = MidiHost.connect(mut input, id)?
+            let output = MidiHost.open_output(id)?
+            defer MidiHost.close_output(move output)
+            assert MidiHost.send(mut output, [0xB0, 7, 100, 0xC1, 5])
+            let long: Vec<u8> = Vec.filled(1000, 0x22)
+            long[0] = 0xF0
+            long[999] = 0xF7
+            assert MidiHost.send(mut output, long)
+            let got = wait_events(input, 127)
+            assert got.len() == 127
+            assert got[0].bytes == 0x6407B0 && got[1].bytes == 0x05C1 && got[1].source == tag
+            for i in 2..126 { assert got[i].kind is .SysEx && got[i].length == 8 }
+            assert got[126].kind is .SysExEnd
+            assert !MidiHost.send(mut output, [0x90, 60])
+        }
+    }
+}
+
+@target(os: "linux")
+test "an ALSA port that is not there is refused" {
+    provide { Seq, SeqSystem, SeqCallbacks } {
+        provide { AlsaMidiHost } {
+            let refused = match try MidiHost.open_output("nobody:nothing") {
+                .Ok(o) => { MidiHost.close_output(move o); false }
+                .Err(_) => true
+            }
+            assert refused
+        }
+    }
+}

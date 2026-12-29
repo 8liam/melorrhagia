@@ -1,0 +1,188 @@
+/// The synth processor.
+namespace plugin.synth
+
+/// Parameter values in their plain units.
+@derive(Copy)
+struct Settings {
+    wave: Wave = .Saw
+    attack_ms: f64 = ATTACK_DEFAULT
+    decay_ms: f64 = DECAY_DEFAULT
+    sustain: f64 = SUSTAIN_DEFAULT
+    release_ms: f64 = RELEASE_DEFAULT
+    resonance: f64 = RESONANCE_DEFAULT
+}
+
+pub struct Synth {
+    priv sample_rate: f64
+    priv settings: Settings = Settings {}
+    priv times: EnvelopeTimes
+    priv filter: FilterCoefficients
+    /// Cutoff in hertz, ramped so sweeps do not step.
+    priv cutoff: dsp.SmoothedParam
+    priv gain: dsp.SmoothedParam
+    /// Always `VOICES` long.
+    priv voices: Vec<Voice>
+    priv started: u64 = 0
+    /// Pitch bend as a frequency ratio.
+    priv bend: f64 = 1.0
+}
+
+pub fn new() -> Synth {
+    let synth = Synth {
+        sample_rate: DEFAULT_RATE.to_f64(),
+        times: EnvelopeTimes.default(),
+        filter: FilterCoefficients.default(),
+        cutoff: .new(CUTOFF_DEFAULT.to_f32()),
+        gain: .new(utils.db_to_linear(GAIN_DEFAULT.to_f32())),
+        voices: [Voice {} for _ in 0..VOICES],
+    }
+    synth.update()
+    synth
+}
+
+/// Recomputes what depends on the settings and the sample rate.
+priv fn Synth.update(mut p: Synth) {
+    p.times = EnvelopeTimes {
+        attack: p.frames(p.settings.attack_ms),
+        decay: p.frames(p.settings.decay_ms),
+        sustain: p.settings.sustain,
+        release: p.frames(p.settings.release_ms),
+    }
+    p.filter = p.filter_at(p.cutoff.current().to_f64())
+}
+
+/// An envelope segment of `ms` in frames.
+priv fn Synth.frames(p: Synth, ms: f64) -> f64 { (ms / MS_PER_SECOND * p.sample_rate).max(MIN_SEGMENT_FRAMES) }
+
+/// The filter for `cutoff` hertz and the current resonance.
+priv fn Synth.filter_at(p: Synth, cutoff: f64) -> FilterCoefficients {
+    let damping = DAMPING_MIN_RESONANCE + (DAMPING_MAX_RESONANCE - DAMPING_MIN_RESONANCE) * p.settings.resonance
+    FilterCoefficients.new(cutoff.min(p.sample_rate * MAX_CUTOFF_RATIO), damping, p.sample_rate)
+}
+
+priv fn Synth.note_on(mut p: Synth, note: plugin.NoteEvent) {
+    // A slide bends the newest sounding voice instead of starting one.
+    if note.glide is .Slide { frames } && p.newest_held() is .Some(at) {
+        p.voices[at].slide(note.pitch(), frames, p.sample_rate)
+        return
+    }
+    p.started += 1
+    let slot = p.slot_for_note()
+    p.voices[slot].start(note, p.started, p.sample_rate)
+}
+
+/// The voice started last among those still held.
+priv fn Synth.newest_held(p: Synth) -> Option<u64> {
+    let newest: Option<u64> = .None
+    for i in 0..p.voices.len() {
+        if p.voices[i].is_released() { continue }
+        if newest is .Some(best) && p.voices[best].age > p.voices[i].age { continue }
+        newest = .Some(i)
+    }
+    newest
+}
+
+/// The first idle voice, else the oldest released voice, else the oldest.
+priv fn Synth.slot_for_note(p: Synth) -> u64 {
+    let oldest = 0
+    for i in 0..p.voices.len() {
+        if p.voices[i].is_idle() { return i }
+        if (!p.voices[i].is_released(), p.voices[i].age) < (!p.voices[oldest].is_released(), p.voices[oldest].age) {
+            oldest = i
+        }
+    }
+    oldest
+}
+
+/// Releases the voices of the note that `end` ends, or every voice.
+priv fn Synth.release(mut p: Synth, end: Option<plugin.NoteEvent>) {
+    for i in 0..p.voices.len() {
+        if end is .Some(off) && !(p.voices[i].note is .Some(start) && start.is_ended_by(off)) { continue }
+        p.voices[i].release(p.times)
+    }
+}
+
+impl kit.Segmented for Synth {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.note_on(note),
+            .NoteOff(note) => p.release(.Some(note)),
+            .AllNotesOff => p.release(.None),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(event) => {
+                for i in 0..p.voices.len() {
+                    if p.voices[i].is_released() { continue }
+                    if p.voices[i].note is .Some(note) && event.is_for(note) { p.voices[i].expression.apply(event) }
+                }
+            }
+            .PitchBend { value, .. } => p.bend = kit.bend_ratio(value),
+        }
+    }
+
+    fn render(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        let tone = Tone { wave: p.settings.wave, times: p.times, bend: p.bend }
+        let start = 0
+        while start < block.frames {
+            let ramping = p.cutoff.is_ramping()
+            let len = dsp.control_block(block.frames - start, ramping)
+            let cutoff = p.cutoff.current().to_f64()
+            if ramping {
+                cutoff = p.cutoff.peek(len - 1).to_f64()
+                p.filter = p.filter_at(cutoff)
+                p.cutoff.advance(len)
+            }
+            for i in 0..p.voices.len() {
+                let brightness = p.voices[i].expression.brightness()
+                let filter = if brightness == 0.0 { p.filter } else { p.filter_at(cutoff * kit.ratio(brightness)) }
+                p.voices[i].render(mut left[start..start + len], tone, filter)
+            }
+            start += len
+        }
+        for frame in 0..block.frames {
+            left[frame] *= p.gain.peek(frame)
+            right[frame] = left[frame]
+        }
+        p.gain.advance(block.frames)
+    }
+}
+
+impl plugin.Processor for Synth {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.sample_rate = std.num.max(setup.sample_rate, 1).to_f64()
+        p.cutoff.set_rate(p.sample_rate)
+        p.cutoff.snap()
+        p.gain.set_rate(p.sample_rate)
+        p.gain.snap()
+        p.update()
+    }
+
+    fn reset(mut p: Self) {
+        for i in 0..p.voices.len() { p.voices[i].silence() }
+        p.bend = 1.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        // NaN passes every clamp below and would poison the voices.
+        if value.is_nan() { return }
+        match id.raw {
+            WAVE => {
+                let index = value.round().max(0.0).to_u64()
+                p.settings.wave = if index < WAVES.len() { WAVES[index] } else { .Saw }
+            }
+            ATTACK => p.settings.attack_ms = value,
+            DECAY => p.settings.decay_ms = value,
+            SUSTAIN => p.settings.sustain = kit.within(value, UNIT_RANGE),
+            RELEASE => p.settings.release_ms = value,
+            CUTOFF => return p.cutoff.set(value.to_f32()),
+            RESONANCE => p.settings.resonance = kit.within(value, UNIT_RANGE),
+            GAIN => return p.gain.set(utils.db_to_linear(value.to_f32())),
+            _ => return,
+        }
+        p.update()
+    }
+}

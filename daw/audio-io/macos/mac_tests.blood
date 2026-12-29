@@ -1,0 +1,197 @@
+/// The macOS host against the real CoreAudio. Output streams are silent, no microphone is opened,
+/// and the devices made here are private to the test process.
+namespace audio_io
+
+@target(os: "macos")
+extern service TestCallbacks {
+    @c_symbol("audio_io_test_ramp")
+    fn ramp() -> std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>
+    @c_symbol("audio_io_test_quit")
+    fn quit() -> std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>
+    @c_symbol("audio_io_test_collect")
+    fn collect() -> std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>
+}
+
+@target(os: "macos")
+extern service TestDevices {
+    fn data(allocator: u64, @ptr bytes: [u8], length: i64) -> u64 = "CFDataCreate"
+    fn plist(allocator: u64, data: u64, options: u64, format: u64, error: u64) -> u64 = "CFPropertyListCreateWithData"
+    fn create(description: u64, mut out: u32) -> i32 = "AudioHardwareCreateAggregateDevice"
+    fn destroy(device: u32) -> i32 = "AudioHardwareDestroyAggregateDevice"
+}
+
+/// Writes 0, 1, 2 .. so that a missing or repeated sample shows.
+@target(os: "macos")
+@c_fn("audio_io_test_ramp")
+pub fn test_ramp(_state: u64, mut out: [f32], info: BlockInfo) -> u32 {
+    let first = info.sample_time.to_u64() * info.channels.to_u64()
+    for i in 0..out.len() { out[i] = (first + i).to_f32() }
+    1
+}
+
+/// Leaves noise in the buffer and gives up.
+@target(os: "macos")
+@c_fn("audio_io_test_quit")
+pub fn test_quit(_state: u64, mut out: [f32], _info: BlockInfo) -> u32 {
+    for x in mut out { x = 1.0 }
+    0
+}
+
+@target(os: "macos")
+@c_fn("audio_io_test_collect")
+pub fn test_collect(state: u64, samples: [f32], _info: BlockInfo) -> u32 {
+    let wrote = std.hot.try_with_box<std.sync.Shared<realtime.SampleRing>, u64>(state) { ring => ring.with { r => r.write(samples) } }
+    if wrote is .Some(_) { 1 } else { 0 }
+}
+
+priv const TEST_FRAMES: u32 = 64
+priv const SUBTYPE_GENERIC: u32 = 0x6765_6E72 // genr
+
+priv fn test_stream(unit: u64, callback: u64, state: u64, status: std.sync.Shared<StreamStatus>) -> u64 {
+    box_stream(MacStream { unit, thread: 0, caller: Caller.new(callback, state, 48_000.0, 2, status) })
+}
+
+/// A generic output unit renders on the calling thread when asked, so it stands in for hardware.
+priv fn generic_unit(context: u64) -> AudioUnit needs { CoreAudio, MacCallbacks } fails { AudioError } {
+    let component = CoreAudio.find_component(0, ComponentDescription { kind: KIND_OUTPUT, subtype: SUBTYPE_GENERIC, maker: MAKER_APPLE })
+    let raw: u64 = 0
+    check("new", CoreAudio.new_instance(component, mut raw))?
+    let unit = AudioUnit { raw }
+    let format = interleaved_f32(48_000.0, 2)
+    check("in", CoreAudio.set_format(unit, UNIT_FORMAT, UNIT_INPUT, 0, format, 40))?
+    check("out", CoreAudio.set_format(unit, UNIT_FORMAT, UNIT_OUTPUT, 0, format, 40))?
+    check("callback", CoreAudio.set_callback(unit, UNIT_RENDER_CALLBACK, UNIT_INPUT, 0, UnitCallback { proc: MacCallbacks.render(), context }, 16))?
+    check("init", CoreAudio.initialize(unit))?
+    unit
+}
+
+priv fn test_time(block: u64) -> TimeStamp { TimeStamp { sample_time: (block * TEST_FRAMES.to_u64()).to_f64(), host_time: 0, flags: 1 } }
+
+@target(os: "macos")
+test "both callbacks carry every sample from an output app callback to an input app callback" {
+    provide { CoreAudio, MacCallbacks, TestCallbacks } {
+        let status = std.sync.Shared.new(new_status())
+        defer status.release()
+        let ring = std.sync.Shared.new(realtime.SampleRing.new(65_536))
+        defer ring.release()
+        let sink = match std.hot.try_box_new_shared(ring.share()) { .Ok(h) => h, .Err(r) => { r.release(); 0 } }
+        let output = test_stream(0, TestCallbacks.ramp().raw(), 0, status)
+        let unit = generic_unit(output)?
+        let input = test_stream(unit.raw, TestCallbacks.collect().raw(), sink, status)
+        for block in 0..200 { assert mac_input(input, .None, test_time(block), 0, TEST_FRAMES, .None) == 0 }
+        // The first block warms the thread up, on both sides, and reaches no app callback.
+        let got: Vec<f32> = Vec.filled(200 * 128, -1.0)
+        assert ring.with { r => r.read(mut got) } == 199 * 128
+        for i in 0..199 * 128 { assert got[i] == (i + 128).to_f32() }
+        assert status.with { s => s.callbacks.load(.Relaxed) } == 398
+        assert status.with { s => s.flags.load(.Relaxed) } == 0
+        stop_unit(unit)
+        free_stream(output)
+        free_stream(input)
+        match std.hot.try_box_into_inner<std.sync.Shared<realtime.SampleRing>>(sink) { .Some(r) => r.release(), .None => {} }
+    }
+}
+
+@target(os: "macos")
+test "a callback that gives up is silenced and never called again" {
+    provide { CoreAudio, MacCallbacks, TestCallbacks } {
+        let status = std.sync.Shared.new(new_status())
+        defer status.release()
+        let ring = std.sync.Shared.new(realtime.SampleRing.new(1024))
+        defer ring.release()
+        let sink = match std.hot.try_box_new_shared(ring.share()) { .Ok(h) => h, .Err(r) => { r.release(); 0 } }
+        let output = test_stream(0, TestCallbacks.quit().raw(), 0, status)
+        let unit = generic_unit(output)?
+        let input = test_stream(unit.raw, TestCallbacks.collect().raw(), sink, status)
+        for block in 0..4 { let _ = mac_input(input, .None, test_time(block), 0, TEST_FRAMES, .None) }
+        let got: Vec<f32> = Vec.filled(384, -1.0)
+        assert ring.with { r => r.read(mut got) } == 384
+        for x in got { assert x == 0.0 }
+        assert status.with { s => s.flags.load(.Relaxed) } == CALLBACK_FAILED
+        // Three from the input side, one from the output side.
+        assert status.with { s => s.callbacks.load(.Relaxed) } == 4
+        stop_unit(unit)
+        free_stream(output)
+        free_stream(input)
+        match std.hot.try_box_into_inner<std.sync.Shared<realtime.SampleRing>>(sink) { .Some(r) => r.release(), .None => {} }
+    }
+}
+
+@target(os: "macos")
+test "a stale handle is refused by every callback" {
+    provide { CoreAudio } {
+        let status = std.sync.Shared.new(new_status())
+        let stream = test_stream(0, 0, 0, status)
+        free_stream(stream)
+        assert mac_input(stream, .None, test_time(0), 0, TEST_FRAMES, .None) == 0
+        assert mac_input(std.u64.MAX, .None, test_time(0), 0, TEST_FRAMES, .None) == 0
+        assert status.with { s => s.callbacks.load(.Relaxed) } == 0
+        status.release()
+    }
+}
+
+/// An aggregate device over `part` that only this process can see.
+priv fn private_device(id: str, part: str) -> u32 needs { TestDevices, CoreAudio } fails { AudioError } {
+    let text = "<plist version=\"1.0\"><dict><key>uid</key><string>$id</string><key>name</key><string>Blood test device</string><key>private</key><integer>1</integer><key>subdevices</key><array><dict><key>uid</key><string>$part</string></dict></array></dict></plist>"
+    let data = TestDevices.data(0, text, text.len().to_i64())
+    defer CoreAudio.release(data)
+    let description = TestDevices.plist(0, data, 0, 0, 0)
+    defer CoreAudio.release(description)
+    let device: u32 = 0
+    check("AudioHardwareCreateAggregateDevice", TestDevices.create(description, mut device))?
+    device
+}
+
+/// Waits up to two seconds for `ready`.
+priv fn wait_until(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..200 {
+        if ready() { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@target(os: "macos")
+test "a stream plays, sees its device vanish, and the watch sees both changes" {
+    provide { CoreAudio, MacCallbacks, TestCallbacks, TestDevices, std.sys.Clock.Live } {
+        provide { CoreAudioHost } {
+            let all = AudioHost.devices()?
+            let speaker: Option<str> = .None
+            for d in all { if d.output_channels > 0 && d.default_output { speaker = .Some(d.id.clone()) } }
+            // A machine without sound has nothing to test here.
+            let .Some(speaker) = speaker else { return }
+            let watch = AudioHost.watch()?
+            defer AudioHost.unwatch(move watch)
+            let id = "melorrhagia-blood-test"
+            let made = private_device(id, speaker)?
+            assert wait_until { => AudioHost.changed(watch) }
+            let listed = false
+            for d in AudioHost.devices()? { if d.id == id { listed = true } }
+            assert listed
+            // The app callback only writes silence: handle 0 is refused, so nothing sounds.
+            let stream = AudioHost.open_output(StreamConfig { device: .Some(id.clone()), buffer_frames: 128 }, TestCallbacks.quit(), 0)?
+            assert stream.info.device == id && stream.info.buffer_frames == 128 && stream.info.rate > 0.0
+            assert wait_until { => stream.callbacks() > 0 }
+            assert stream.events().callback_failed
+            let _ = AudioHost.changed(watch)
+            assert TestDevices.destroy(made) == 0
+            assert wait_until { => stream.events().device_lost }
+            assert wait_until { => AudioHost.changed(watch) }
+            AudioHost.close(move stream)
+        }
+    }
+}
+
+@target(os: "macos")
+test "opening a device that is not there says so" {
+    provide { CoreAudio, MacCallbacks, TestCallbacks } {
+        provide { CoreAudioHost } {
+            let opened = try AudioHost.open_output(StreamConfig { device: .Some("no such device") }, TestCallbacks.quit(), 0)
+            let refused = match opened {
+                .Ok(stream) => { AudioHost.close(move stream); false }
+                .Err(e) => e is .NoDevice
+            }
+            assert refused
+        }
+    }
+}

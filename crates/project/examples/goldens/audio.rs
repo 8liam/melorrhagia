@@ -1,0 +1,435 @@
+//! Renders of every built-in processor. Each case is a JSON file that says what to play, next to
+//! the audio Rust made of it as raw little-endian `f32`, the left channel first.
+
+use std::error::Error;
+use std::f32::consts::TAU;
+use std::fs;
+use std::hint::black_box;
+use std::path::Path;
+use std::time::Instant;
+
+use serde::Serialize;
+use studio_plugin::{
+    Event, EventKind, ExpressionKind, NoteEvent, NoteExpressionEvent, NoteGlide, ParamDescriptor,
+    ParamId, ParamKind, ProcessBlock, ProcessSetup, Processor, ProcessorConfig, ProcessorId,
+    ProcessorKind, Registry, TransportInfo,
+};
+
+const SAMPLE_RATE: u32 = 48_000;
+/// Not a divisor of the event frames, so events land inside blocks.
+const BLOCK: usize = 480;
+const FRAMES: usize = 24_000;
+const TEMPO: f64 = 128.0;
+/// The effects' input, shared by every case.
+const INPUT_FILE: &str = "input.f32";
+/// Frames rendered for one speed measurement: ten seconds.
+const SPEED_FRAMES: usize = SAMPLE_RATE as usize * 10;
+const SPEED_RUNS: usize = 21;
+
+type Audio = [Vec<f32>; 2];
+
+#[derive(Serialize)]
+struct Case {
+    processor: String,
+    sample_rate: u32,
+    block_frames: usize,
+    frames: usize,
+    tempo: f64,
+    /// Whether the processor hears `input.f32` or silence.
+    has_input: bool,
+    params: Vec<Setting>,
+    events: Vec<Timed>,
+}
+
+#[derive(Serialize)]
+struct Setting {
+    id: u32,
+    value: f64,
+}
+
+#[derive(Serialize)]
+struct Timed {
+    at: usize,
+    play: Play,
+}
+
+#[derive(Serialize, Clone, Copy)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Play {
+    On {
+        key: u8,
+        velocity: f32,
+        fine_pitch: f32,
+    },
+    Porta {
+        key: u8,
+        from: u8,
+        frames: u32,
+    },
+    Slide {
+        key: u8,
+        frames: u32,
+    },
+    Off {
+        key: u8,
+    },
+    AllOff,
+    Bend {
+        value: f32,
+    },
+    Pressure {
+        key: u8,
+        value: f32,
+    },
+    Timbre {
+        key: u8,
+        value: f32,
+    },
+    Param {
+        id: u32,
+        value: f64,
+    },
+}
+
+impl Play {
+    fn kind(self) -> EventKind {
+        let note = |key, velocity, glide, fine_pitch| NoteEvent {
+            key,
+            velocity,
+            channel: 0,
+            note_id: None,
+            glide,
+            fine_pitch,
+        };
+        let expression = |key, kind, value| {
+            EventKind::NoteExpression(NoteExpressionEvent {
+                key,
+                channel: 0,
+                note_id: None,
+                kind,
+                value,
+            })
+        };
+        match self {
+            Self::On {
+                key,
+                velocity,
+                fine_pitch,
+            } => EventKind::NoteOn(note(key, velocity, NoteGlide::Off, fine_pitch)),
+            Self::Porta { key, from, frames } => {
+                EventKind::NoteOn(note(key, 0.8, NoteGlide::Portamento { from, frames }, 0.0))
+            }
+            Self::Slide { key, frames } => {
+                EventKind::NoteOn(note(key, 0.8, NoteGlide::Slide { frames }, 0.0))
+            }
+            Self::Off { key } => EventKind::NoteOff(note(key, 0.0, NoteGlide::Off, 0.0)),
+            Self::AllOff => EventKind::AllNotesOff,
+            Self::Bend { value } => EventKind::PitchBend { channel: 0, value },
+            Self::Pressure { key, value } => expression(key, ExpressionKind::Pressure, value),
+            Self::Timbre { key, value } => expression(key, ExpressionKind::Timbre, value),
+            Self::Param { id, value } => EventKind::Param {
+                id: ParamId(id),
+                value,
+            },
+        }
+    }
+}
+
+/// Writes the cases of every built-in processor into `folder`.
+pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(folder)?;
+    let input = program(FRAMES);
+    fs::write(folder.join(INPUT_FILE), bytes(&input))?;
+    let registry = Registry::with_builtins();
+    let mut written = 0;
+    for info in registry.list() {
+        let params = params_of(&registry, &info.id)?;
+        for (name, settings, moves) in variations(&params) {
+            let case = Case {
+                processor: info.id.as_str().to_owned(),
+                sample_rate: SAMPLE_RATE,
+                block_frames: BLOCK,
+                frames: FRAMES,
+                tempo: TEMPO,
+                has_input: info.kind == ProcessorKind::Effect,
+                params: settings,
+                events: merged(performance(), moves),
+            };
+            let output = render(&registry, &case, &input)?;
+            let stem = format!("{}.{name}", case.processor);
+            fs::write(
+                folder.join(format!("{stem}.json")),
+                serde_json::to_vec_pretty(&case)?,
+            )?;
+            fs::write(folder.join(format!("{stem}.f32")), bytes(&output))?;
+            written += 1;
+        }
+    }
+    println!("{written} audio cases in {}", folder.display());
+    Ok(())
+}
+
+/// Prints the time each processor in `ids` takes per frame, with its default parameters: the
+/// fastest of several runs, which other work on the machine disturbs least. `daw/parity` measures the Blood code the same way.
+pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
+    let registry = Registry::with_builtins();
+    let input = program(SPEED_FRAMES);
+    for id in ids {
+        let config = ProcessorConfig::new(ProcessorId::new(id));
+        let mut processor = registry.instantiate(&config, &setup(128))?.processor;
+        let events: Vec<Event> = chord().iter().map(|timed| event(timed, 0)).collect();
+        let fastest = (0..SPEED_RUNS)
+            .map(|_| {
+                processor.reset();
+                let start = Instant::now();
+                black_box(play(processor.as_mut(), &input, 128, &events, 0.0));
+                start.elapsed().as_nanos() as f64 / SPEED_FRAMES as f64
+            })
+            .fold(f64::INFINITY, f64::min);
+        println!("{id} {fastest:.2} ns/frame");
+    }
+    Ok(())
+}
+
+fn setup(max_block_frames: usize) -> ProcessSetup {
+    ProcessSetup {
+        sample_rate: SAMPLE_RATE,
+        max_block_frames,
+    }
+}
+
+fn params_of(
+    registry: &Registry,
+    id: &ProcessorId,
+) -> Result<Vec<ParamDescriptor>, Box<dyn Error>> {
+    let instance = registry.instantiate(&ProcessorConfig::new(id.clone()), &setup(BLOCK))?;
+    Ok(instance.controller.params().to_vec())
+}
+
+/// The parameter sets each processor is played with, and the parameter moves while it plays.
+fn variations(params: &[ParamDescriptor]) -> Vec<(&'static str, Vec<Setting>, Vec<Timed>)> {
+    let all = |value: &dyn Fn(&ParamDescriptor) -> f64| {
+        params
+            .iter()
+            .map(|param| Setting {
+                id: param.id.0,
+                value: value(param),
+            })
+            .collect()
+    };
+    let mut random = Random(0x9e37_79b9);
+    let mixed = params
+        .iter()
+        .map(|param| Setting {
+            id: param.id.0,
+            value: random.value(param),
+        })
+        .collect();
+    let moves = params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| Timed {
+            at: 1_700 + index * 1_013 % 20_000,
+            play: Play::Param {
+                id: param.id.0,
+                value: random.value(param),
+            },
+        })
+        .collect();
+    vec![
+        ("default", Vec::new(), Vec::new()),
+        ("low", all(&|param| param.min), Vec::new()),
+        ("high", all(&|param| param.max), Vec::new()),
+        ("mixed", mixed, Vec::new()),
+        ("moving", Vec::new(), moves),
+    ]
+}
+
+/// Notes that use every event kind.
+fn performance() -> Vec<Timed> {
+    let at = |at, play| Timed { at, play };
+    let on = |key, velocity, fine_pitch| Play::On {
+        key,
+        velocity,
+        fine_pitch,
+    };
+    vec![
+        at(0, on(48, 1.0, 0.0)),
+        at(37, on(55, 0.7, 12.5)),
+        at(3_000, on(64, 0.4, 0.0)),
+        at(4_500, Play::Off { key: 48 }),
+        at(6_001, Play::Bend { value: 0.35 }),
+        at(
+            7_000,
+            Play::Pressure {
+                key: 55,
+                value: 0.8,
+            },
+        ),
+        at(
+            8_000,
+            Play::Timbre {
+                key: 64,
+                value: 0.9,
+            },
+        ),
+        at(
+            9_000,
+            Play::Porta {
+                key: 60,
+                from: 52,
+                frames: 2_400,
+            },
+        ),
+        at(12_345, Play::Bend { value: 0.0 }),
+        at(
+            13_000,
+            Play::Slide {
+                key: 67,
+                frames: 960,
+            },
+        ),
+        at(15_000, Play::Off { key: 64 }),
+        at(16_000, on(36, 0.9, -30.0)),
+        at(20_000, Play::AllOff),
+    ]
+}
+
+/// What the speed runs hold for their whole length.
+fn chord() -> Vec<Timed> {
+    [48, 55, 60, 64]
+        .map(|key| Timed {
+            at: 0,
+            play: Play::On {
+                key,
+                velocity: 0.8,
+                fine_pitch: 0.0,
+            },
+        })
+        .into()
+}
+
+fn merged(mut events: Vec<Timed>, moves: Vec<Timed>) -> Vec<Timed> {
+    events.extend(moves);
+    events.sort_by_key(|event| event.at);
+    events
+}
+
+fn event(timed: &Timed, start: usize) -> Event {
+    Event {
+        offset: (timed.at - start) as u32,
+        kind: timed.play.kind(),
+    }
+}
+
+fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<dyn Error>> {
+    let mut config = ProcessorConfig::new(ProcessorId::new(&case.processor));
+    for setting in &case.params {
+        config
+            .state
+            .set_param(ParamId(setting.id), Some(setting.value));
+    }
+    let mut instance = registry.instantiate(&config, &setup(case.block_frames))?;
+    let silence = [vec![0.0; case.frames], vec![0.0; case.frames]];
+    let input = if case.has_input { input } else { &silence };
+    let events: Vec<Event> = case.events.iter().map(|timed| event(timed, 0)).collect();
+    Ok(play(
+        instance.processor.as_mut(),
+        input,
+        case.block_frames,
+        &events,
+        case.tempo,
+    ))
+}
+
+/// Renders `input` in blocks, with `events` at frames from its start. The song plays from the
+/// start when there is a tempo.
+fn play(
+    processor: &mut dyn Processor,
+    input: &Audio,
+    block_frames: usize,
+    events: &[Event],
+    tempo: f64,
+) -> Audio {
+    let frames = input[0].len();
+    let mut output = [vec![0.0; frames], vec![0.0; frames]];
+    let [out_left, out_right] = &mut output;
+    for start in (0..frames).step_by(block_frames) {
+        let end = (start + block_frames).min(frames);
+        let due: Vec<Event> = events
+            .iter()
+            .filter(|event| (start..end).contains(&(event.offset as usize)))
+            .map(|event| Event {
+                offset: event.offset - start as u32,
+                kind: event.kind,
+            })
+            .collect();
+        processor.process(&mut ProcessBlock {
+            frames: end - start,
+            inputs: [&input[0][start..end], &input[1][start..end]],
+            outputs: [&mut out_left[start..end], &mut out_right[start..end]],
+            sidechain: None,
+            events: &due,
+            transport: TransportInfo {
+                playing: tempo > 0.0,
+                tempo,
+                position_beats: start as f64 / f64::from(SAMPLE_RATE) * tempo / 60.0,
+                beats_per_bar: 4,
+            },
+        });
+    }
+    output
+}
+
+/// Tone bursts over a quiet noise floor on the left, a rising sine on the right, and a silent
+/// gap, so attacks, tails and stereo differences all show.
+fn program(frames: usize) -> Audio {
+    let mut random = Random(5);
+    let seconds = |n: usize| n as f32 / SAMPLE_RATE as f32;
+    let left = (0..frames)
+        .map(|n| {
+            if (14_000..18_000).contains(&(n % 24_000)) {
+                return 0.0;
+            }
+            let t = seconds(n % 6_000);
+            let burst = 0.8 * (TAU * 180.0 * t).sin() * (-t * 30.0).exp();
+            burst + 0.05 * (random.unit() as f32 * 2.0 - 1.0)
+        })
+        .collect();
+    let right = (0..frames)
+        .map(|n| {
+            let t = seconds(n % 24_000);
+            0.5 * (TAU * (100.0 + 4_000.0 * t) * t).sin()
+        })
+        .collect();
+    [left, right]
+}
+
+fn bytes(audio: &Audio) -> Vec<u8> {
+    audio
+        .iter()
+        .flatten()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect()
+}
+
+/// A small repeatable random generator.
+struct Random(u32);
+
+impl Random {
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        f64::from(self.0) / f64::from(u32::MAX)
+    }
+
+    /// A value `param` can take.
+    fn value(&mut self, param: &ParamDescriptor) -> f64 {
+        let value = param.min + self.unit() * (param.max - param.min);
+        match param.kind {
+            ParamKind::Continuous { .. } => value,
+            _ => value.round(),
+        }
+    }
+}
