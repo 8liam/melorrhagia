@@ -48,7 +48,6 @@ struct Pace {
 
 @derive(Copy)
 struct Voice {
-    noise: kit.Noise = kit.Noise.new()
     phase: f64 = 0.0
     pitch: f64 = 0.0
     target: f64 = 0.0
@@ -94,45 +93,144 @@ fn Voice.pace(voice: Voice, sound: Sound) -> Pace {
     Pace { step: voice.step(sound), fall: kit.decay(decay_ms, sound.rate) }
 }
 
-/// The next frame at `level`.
-@inline
-fn Voice.next(mut voice: Voice, sound: Sound, mut pace: Pace, level: f64) -> f32 {
-    if voice.sliding {
-        voice.pitch += (voice.target - voice.pitch) * sound.glide
-        pace.step = voice.step(sound)
+/// The next frames at `level`, any number of them.
+fn Voice.render(mut voice: Voice, sound: Sound, pace: Pace, level: f64, mut out: [f32]) {
+    let start = 0u64
+    while start < out.len() {
+        let end = std.num.min(start + CHUNK, out.len())
+        voice.chunk(sound, pace, level, mut out[start..end])
+        start = end
     }
-    voice.amp = if voice.gate { (voice.amp + sound.attack).min(1.0) } else { (voice.amp - sound.release).max(0.0) }
-    if voice.amp == 0.0 {
-        voice.ladder = [0.0; 4]
-        voice.feedback = 0.0
-        voice.dc.reset()
-        return 0.0
-    }
+}
+
+/// The next frames, at most `CHUNK`. Each piece of maths has a loop of its own, so that the pieces
+/// without memory run on several frames at once.
+priv fn Voice.chunk(mut voice: Voice, sound: Sound, pace: Pace, level: f64, mut out: [f32]) {
+    let steps: [f64; 32] = [pace.step; 32]
+    if voice.sliding { voice.slide(sound, mut steps[..out.len()]) }
+    let amps: [f64; 32] = [0.0; 32]
+    let sounding = voice.envelope(sound, mut amps[..out.len()])
+    let waves: [f64; 32] = [0.0; 32]
+    voice.oscillate(sound.wave, steps[..sounding], mut waves[..sounding])
+    let coefficients: [f64; 32] = [0.0; 32]
+    voice.sweep(sound, pace, mut coefficients[..sounding])
+    voice.filter(sound, coefficients[..sounding], mut waves)
     // The saturating ladder and output stage turn the asymmetric saw into an offset. The blocker removes
     // it before the amp envelope, so a released note still ends in exact silence. Removing the offset
     // can push a clipped wave past full scale.
-    let shaped = voice.dc.process(kit.output(voice.filtered(sound, pace) * level)).clamp(-1.0, 1.0)
-    shaped * voice.amp.to_f32()
+    let gain = 1.0 + FEEDBACK_MAKEUP * sound.resonance
+    let accent = 1.0 + voice.accent * ACCENT_LEVEL
+    let dc = voice.dc
+    for n in 0..sounding {
+        let shaped = dc.process(kit.output(waves[n] * gain * accent * OUTPUT_GAIN * level))
+        let low = if shaped < -1.0 { -1.0 } else { shaped }
+        out[n] = (if low > 1.0 { 1.0 } else { low }) * amps[n].to_f32()
+    }
+    voice.dc = dc
+    if sounding < out.len() {
+        voice.ladder = [0.0; 4]
+        voice.feedback = 0.0
+        voice.dc.reset()
+        for n in sounding..out.len() { out[n] = 0.0 }
+    }
 }
 
-/// The oscillator through the ladder.
-@inline
-priv fn Voice.filtered(mut voice: Voice, sound: Sound, pace: Pace) -> f64 {
-    let raw = kit.oscillator(sound.wave, voice.phase, pace.step, mut voice.noise)
-    voice.phase = (voice.phase + pace.step).fract()
-    voice.filter_env *= pace.fall
-    if voice.filter_env < FLUSH { voice.filter_env = 0.0 }
-    let sweep = sound.sweep + voice.accent * ACCENT_SWEEP
-    let cutoff = (sound.cutoff * kit.ratio(voice.filter_env * sweep)).clamp(MIN_CUTOFF, MAX_CUTOFF * sound.rate)
-    let g = (std.f64.PI * cutoff / sound.rate).tan()
-    let coefficient = g / (1.0 + g)
-    let signal = (raw * sound.drive - sound.resonance * voice.feedback).tanh()
-    for pole in 0..voice.ladder.len() {
-        let moved = (signal - voice.ladder[pole]) * coefficient
-        signal = moved + voice.ladder[pole]
-        let state = signal + moved
-        voice.ladder[pole] = if state.abs() < FLUSH { 0.0 } else { state }
+/// Moves the pitch towards its target and writes the phase step of each frame.
+@inline(never)
+priv fn Voice.slide(mut voice: Voice, sound: Sound, mut steps: [f64]) {
+    let pitch = voice.pitch
+    for n in 0..steps.len() {
+        pitch += (voice.target - pitch) * sound.glide
+        let step = kit.hz_near(pitch + sound.bend) / sound.rate
+        steps[n] = if step > MAX_STEP { MAX_STEP } else { step }
     }
-    voice.feedback = signal
-    signal * (1.0 + FEEDBACK_MAKEUP * sound.resonance) * (1.0 + voice.accent * ACCENT_LEVEL) * OUTPUT_GAIN
+    voice.pitch = pitch
+}
+
+/// Writes the amp envelope and returns the number of frames before it ends. An envelope that has
+/// ended stays so until the next note.
+priv fn Voice.envelope(mut voice: Voice, sound: Sound, mut amps: [f64]) -> u64 {
+    let amp = voice.amp
+    let sounding = amps.len()
+    if voice.gate {
+        for n in 0..amps.len() {
+            amp += sound.attack
+            if amp > 1.0 { amp = 1.0 }
+            amps[n] = amp
+        }
+    } else {
+        for n in 0..amps.len() {
+            amp -= sound.release
+            if amp <= 0.0 {
+                amp = 0.0
+                sounding = n
+                break
+            }
+            amps[n] = amp
+        }
+    }
+    voice.amp = amp
+    sounding
+}
+
+/// Moves the phase on and writes its wave.
+priv fn Voice.oscillate(mut voice: Voice, wave: u64, steps: [f64], mut waves: [f64]) {
+    let phases: [f64; 32] = [0.0; 32]
+    let phase = voice.phase
+    for n in 0..steps.len() {
+        phases[n] = phase
+        phase = (phase + steps[n]).fract()
+    }
+    voice.phase = phase
+    kit.fill_wave(wave, phases[..steps.len()], steps, mut waves)
+}
+
+/// Moves the filter envelope on and writes the coefficient of the ladder at each frame.
+priv fn Voice.sweep(mut voice: Voice, sound: Sound, pace: Pace, mut coefficients: [f64]) {
+    let env = voice.filter_env
+    let sweep = sound.sweep + voice.accent * ACCENT_SWEEP
+    for n in 0..coefficients.len() {
+        env *= pace.fall
+        if env < FLUSH { env = 0.0 }
+        coefficients[n] = env * sweep
+    }
+    voice.filter_env = env
+    let highest = MAX_CUTOFF * sound.rate
+    for n in 0..coefficients.len() {
+        let swept = sound.cutoff * kit.ratio_near(coefficients[n])
+        let low = if swept < MIN_CUTOFF { MIN_CUTOFF } else { swept }
+        coefficients[n] = if low > highest { highest } else { low }
+    }
+    for n in 0..coefficients.len() {
+        let g = dsp.tan_near(std.f64.PI * coefficients[n] / sound.rate)
+        coefficients[n] = g / (1.0 + g)
+    }
+}
+
+/// Runs the waves through the ladder.
+priv fn Voice.filter(mut voice: Voice, sound: Sound, coefficients: [f64], mut waves: [f64; 32]) {
+    let ladder = voice.ladder
+    let (first, second, third, fourth) = (ladder[0], ladder[1], ladder[2], ladder[3])
+    let feedback = voice.feedback
+    for n in 0..coefficients.len() {
+        let coefficient = coefficients[n]
+        let signal = kit.fast_tanh(waves[n] * sound.drive - sound.resonance * feedback)
+        signal = pole(mut first, signal, coefficient)
+        signal = pole(mut second, signal, coefficient)
+        signal = pole(mut third, signal, coefficient)
+        feedback = pole(mut fourth, signal, coefficient)
+        waves[n] = feedback
+    }
+    voice.ladder = [first, second, third, fourth]
+    voice.feedback = feedback
+}
+
+/// One pole of the ladder.
+@inline(always)
+priv fn pole(mut place: f64, signal: f64, coefficient: f64) -> f64 {
+    let moved = (signal - place) * coefficient
+    let low = moved + place
+    let state = low + moved
+    place = if state.abs() < FLUSH { 0.0 } else { state }
+    low
 }
