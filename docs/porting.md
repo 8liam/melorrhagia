@@ -487,6 +487,15 @@ What brought the engine from 20% behind to this:
 | Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
 | `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
 
+The same command times presets and MIDI files, in ms:
+
+| Work | Rust | Blood |
+|---|---:|---:|
+| Read all 543 factory presets | 8.4 | 9.4 |
+| List the presets of the Wavetable again, with the files known | 1.76 | 1.38 |
+| Write `night-drive` as a MIDI file, 50 times | 1.52 | 1.35 |
+| Read that file, 50 times | 1.78 | 1.74 |
+
 The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. Envelopes are slower because Rust shares the points of an envelope between its clips, and here each clip gets a copy, 19 MB in this project.
 
 ## Tests
