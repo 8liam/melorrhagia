@@ -219,35 +219,105 @@ Tests that compared with a literal within a tolerance keep the tolerance. Do not
 - Data for the audio thread arrives by `try_recv` or `drain` on a channel. What it replaces goes back over another one and is freed on the UI thread.
 - An index out of range, an overflow and a failed `requires` stop the program in release builds too. Clamp values from files and from the host before they become an index.
 
-Speed comes close to Rust when the loop is written with care. The synth took 23.8 ns per frame at first and 15.1 ns after one change: state that moves with every frame is copied to locals before the loop and written back after it. Behind a `mut` parameter it is stored and loaded each time. Slices whose length the compiler can see (`let out = left[0..frames]`) also help.
+## Fast loops
 
-The compressor went from 24 to 10 ns with three more changes, and the metered delay from 7.4 to 5.8:
+Every ported processor runs within 11 % of the Rust code or faster than it. These rules got them there. The numbers are nanoseconds per frame on an Apple M6, before and after that change alone.
 
-- `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches. In a loop over frames use `dsp.larger(a, b)`, and `dsp.louder(left, right)` for the level of a frame.
-- `dsp.db_to_lin` and `dsp.lin_to_db` skip most of the work of `std.f32.pow` and `log10`, and round to the same `f32` for all but a few of 200,000 inputs.
-- Mark small functions that run per frame `@inline`. Without the mark the compiler decides by the number of callers: the synth lost a third of its speed when other packages began to use the same helpers.
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Copy state that moves with every frame to locals before the loop, and back after it | synth | 23.8 | 15.1 |
+| Take maths from `dsp`, not from `std` | `kit.voices` | 47.5 | 33.0 |
+| Leave no call in the loop, not even on a path that never runs | compressor | 6.5 | 5.9 |
+| Call a closure in one place only, and pass lengths as constants | soft clipper | 22.3 | 16.7 |
+| Mark small helpers `@inline(always)`, and keep the chain of them short | allpass | 6.8 | 6.1 |
+| Build with `--lto thin` | allpass | 5.4 | 4.0 |
+| Do not read a small array as a whole right after writing its elements | band engine | 73.5 | 63.5 |
+| Do not make one frame wait for the one before it | oversampler | 71.5 | 39.0 |
+| Give loops slices, not a `Vec` inside a `mut` struct | pitch detector | 102.7 | 84.8 |
+| Write wide sums with `std.simd` | oversampler | 39.5 | 31.8 |
+| Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
 
-The reverbs added these:
+**Maths.** `dsp.sin`, `sin_cos`, `tan`, `tanh`, `exp2`, `log2` and `pow` use a table and `std.f64.fma`. They stay within a few units in the last place of an `f64`, so nearly every `f32` made from one is the same as before: no null level in the parity report changed. Each names the range it takes. `dsp.db_to_lin` and `dsp.lin_to_db` work the same way. Nanoseconds per call in a loop, where the loop itself takes 0.55:
 
-- Filters that run side by side, such as eight combs, fit in one `f32x8`. Fill it from an array literal: a loop that writes an array first sends every sample through memory. Add the lanes one by one in Rust's order and the result stays bit equal.
-- Mark a function that only moves an index in a ring `@overflow(wrap)`. The bounds check of the slice stays.
-- A `sin` in `f32` costs about 9 ns. The undertow skips its two when the swing is zero, so it is level with Rust at its defaults and about a third slower with wow or flutter on.
+| | `std.f64` | Apple's library | `dsp` |
+|---|---:|---:|---:|
+| sin | 2.8 | 1.5 | 1.5 |
+| tan | 7.0 | 2.3 | 1.8 |
+| tanh | 8.5 | 2.4 | 1.2 |
+| exp2 | 3.2 | 1.5 | 1.3 |
+| pow | 8.0 | 4.5 | 2.4 |
 
-Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the fastest of 21 runs for both languages. Keep the binary from before your change and run the two in turn, because other work on the machine moves the numbers by a fifth.
+**Calls.** `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches: 2.5 ns against 0.5 for `dsp.larger`. `std.num.clamp` checks its bounds and calls a function when they are wrong. A call that never happens still costs, because the compiler keeps the registers free for it and loads every constant again in each frame. Write two compares. Maths on a path that is not taken costs the same way: `dsp.sin` in the voice loop of the synth slowed its saw from 12.9 to 16.2 ns, so that sine still calls `std`. Where the wave is fixed for a block, choose it outside the loop.
 
-| Processor, defaults | Rust, ns per frame | Blood |
-|---|---:|---:|
-| Compressor | 6.1 | 10.5 |
-| Convolver | 64.7 | 74.0 |
-| Delay | 5.8 | 5.3 |
-| Plate | 36.3 | 35.4 |
-| Reverb | 34.5 | 30.4 |
-| Shimmer | 92.7 | 97.1 |
-| Synth, four notes | 13.9 | 14.7 |
-| Soft Clipper | 21.1 | 25.8 |
-| Spring | 159.9 | 165.0 |
-| Undertow | 47.1 | 45.0 |
-| `kit.voices` | 13.0 | 15.8 |
+**Inlining.** `@inline` is a hint. `@inline(always)` is a promise only for a function that the loop calls directly. The compiler gives all chains of such functions in one part of the program a common budget, and past it calls them without a word: the band engine made 24 calls of `Biquad.process` per frame although every function on the way was marked. So force the small functions at the bottom, and leave a big one that runs once per frame (`BandSplitter.split`) unmarked. Forcing everything made the soft clipper slower, 16.7 to 21.3 ns, because it used up the budget. Thin link-time optimisation inlines after that step and brought it back to 17.4, so `daw/parity.sh` builds with it and the app should too. Linux needs `ld.lld` for it. It is not free: `kit.voices` lost 6 %.
+
+**Waiting.** The processor reads a value from a write that has not reached the cache yet, but not four values at once from four writes. `let heard = split` on a `[f32; 5]` that was filled one by one costs 10 ns. For the same reason a sum that needs the result of the last frame should not share a vector with one that does not: then no two frames can overlap.
+
+**Vectors.** The compiler does not reorder additions, and neither may you when the output has to be bit equal. Two sums that use the same factors can still run side by side in one vector, and so can the multiplications of one sum. A meter needs no equal bits, so `Meter.record` sums in four lanes: 0.7 ns less for every effect.
+
+**Blocks.** `DelayLine.run` does the work of `push` and `read` for a block, and `dsp.loudest` finds the peak of one.
+
+Measure with `daw/parity.sh speed openstudio.delay kit.voices`. Both programs take turns of one second of audio, 12 each, and the fastest turn counts, so other work on the machine does little harm. Set `ROUNDS` for more turns. Keep the program from before your change (`cp target/parity target/before`) and pass `BEFORE=target/before` to see both side by side. Measure each change alone. Forcing the helpers of the compressor inline looked right in the machine code and changed nothing.
+
+| Processor, defaults | Rust, ns per frame | Before | Blood | Blood / Rust |
+|---|---:|---:|---:|---:|
+| Compressor | 5.4 | 9.4 | 6.0 | 1.10 |
+| Convolver | 54.9 | 60.5 | 56.0 | 1.02 |
+| Delay | 5.2 | 4.7 | 5.0 | 0.95 |
+| Plate | 35.2 | 35.4 | 28.8 | 0.82 |
+| Reverb | 29.3 | 25.0 | 20.6 | 0.70 |
+| Shimmer | 74.3 | 86.8 | 75.1 | 1.01 |
+| Soft Clipper | 18.8 | 22.1 | 16.0 | 0.85 |
+| Spring | 173.1 | 169.2 | 159.6 | 0.92 |
+| Synth, four notes | 12.5 | 13.4 | 12.9 | 1.03 |
+| Undertow | 40.6 | 39.8 | 38.4 | 0.95 |
+
+| Piece of the kit | Rust | Before | Blood | Blood / Rust |
+|---|---:|---:|---:|---:|
+| `allpass` | 4.4 | 6.7 | 4.2 | 0.96 |
+| `band-engine` | 57.2 | 88.9 | 58.7 | 1.03 |
+| `band-engine-keyed` | 90.5 | 108.8 | 87.1 | 0.96 |
+| `band-splitter` | 42.4 | 46.5 | 42.6 | 1.00 |
+| `biquads` | 8.5 | 8.2 | 8.1 | 0.95 |
+| `fast-maths` | 4.7 | 5.4 | 2.8 | 0.60 |
+| `follower` | 2.7 | 4.4 | 3.0 | 1.12 |
+| `formant` | 140.3 | 481.9 | 156.5 | 1.12 |
+| `formant-adaptive` | 152.2 | 496.9 | 164.1 | 1.08 |
+| `formant-tilted` | 133.7 | 513.4 | 146.5 | 1.10 |
+| `libm-maths` | 5.6 | 10.3 | 10.4 | 1.85 |
+| `oscillators` | 8.1 | 8.1 | 8.1 | 1.00 |
+| `oversampler` | 29.3 | 36.5 | 34.1 | 1.16 |
+| `peak-limiter` | 6.1 | 5.8 | 5.9 | 0.98 |
+| `pitch-detector` | 87.9 | 143.6 | 89.6 | 1.02 |
+| `spectrum` | 0.34 | 0.72 | 0.47 | 1.38 |
+| `tap-shifter` | 13.6 | 24.0 | 11.7 | 0.86 |
+| `voices` | 31.0 | 48.0 | 32.1 | 1.04 |
+
+`libm-maths` calls the functions of `std` on purpose, for tests. `spectrum` runs on the UI thread, once per picture, and plans its transform each time. `oversampler` moves between 1.07 and 1.5 from one build or run to the next, and no cause is proven. The soft clipper, which uses it, stays below Rust.
+
+### What only the compiler can fix
+
+Seen with Blood 0.0.26. The compiler already runs `clang -O3` for the same processor as Rust, so flags and the CPU target are not the reason: `--opt 3` and `BLOOD_CPU=native` changed nothing.
+
+1. `@inline(always)` is dropped without a warning once the chains below depth one exceed 768 weighted operations in a part of the program (`DIRECT_SHARD_AI_CHAIN_MAX_WOPS`). A small program never gets there. To see it, build with `--emit ir` and look for a `declare` of a function that is marked:
+
+   ```sh
+   blood build parity.main --release --emit ir -o target/ir
+   grep -h '^declare.*blood$dsp_dsp' target/ir/*.ll
+   ```
+
+2. A closure that an inlined function calls in two places is refused with `block_expand`, and without `@inline` it is called through a pointer:
+
+   ```blood
+   @inline
+   fn twice(x: f32, shape: f32 -> f32) -> f32 { shape(x) + shape(-x) }
+   ```
+
+3. `std.f64.tan`, `tanh`, `exp2`, `pow` and `sin` take between 1.8 and 3.5 times as long as Apple's, see the table above. Minimal case: `for n in 0..1000u64 { sum += (n.to_f64() * 0.0015).tanh() }`.
+
+4. `f32.max` in a loop is five times slower than a compare: `for x in samples { most = most.max(x) }` takes 2.5 ns per sample, `if x > most { most = x }` 0.5.
+
+5. A mutable part of a slice cannot get a name. `let out = left[0..n]` and then `out[i] = 0.0` is refused with `cannot_mutate_immutable_borrow`, so a loop with a known length has to become a function that takes `mut left[0..n]`.
 
 ## Tests
 
