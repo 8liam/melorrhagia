@@ -1,0 +1,247 @@
+/// One node of the graph the audio thread runs, and what it hands to later ones.
+namespace plugin.weave
+
+/// Where a cable gets its signal.
+@derive(Copy, Eq, Show)
+enum Source {
+    /// The chain's audio input or its notes.
+    Input,
+    /// The chain's sidechain input.
+    Key,
+    /// An earlier stage.
+    Stage(u64),
+}
+
+/// An audio cable at the input it feeds.
+struct Feed {
+    ends: plugin.CableEnds
+    from: Source
+    gain: Ramp
+    align: Align
+}
+
+/// What a plugin node has and a note filter leaves unused.
+struct Unit<P> {
+    /// The processor. Empty until the audio thread moves it over from the running graph, and for a
+    /// node that could not be made. A list, because a value inside an option cannot be changed in
+    /// place.
+    processor: Vec<P>
+    instrument: bool = false
+    /// Wet share, 0 while disabled.
+    wet: Ramp
+    /// Lines the dry signal up with the plugin's output.
+    dry: Align
+    /// Whether the plugin is skipped, since nothing of it is heard.
+    resting: bool = false
+    enabled: bool = true
+}
+
+/// One node, ready to run.
+struct Stage<P> {
+    id: plugin.NodeId
+    /// The filter of a keys node. `.None` for a plugin.
+    keys: Option<plugin.KeyRange>
+    unit: Unit<P>
+    audio: Vec<Feed> = []
+    key: Vec<Feed> = []
+    notes: Vec<Source> = []
+    /// Whether the node reaches the output. Others keep their settings and
+    /// do not run.
+    heard: bool
+    /// Events waiting for the latent paths into this node; offsets count
+    /// from the start of the block.
+    queue: Vec<plugin.Event>
+    /// A release was lost to a full queue, so every note ends instead.
+    flush: bool = false
+    /// A parameter changed, so the latency may have too.
+    stale: bool = true
+}
+
+/// What a stage hands on. The graph keeps these beside the stages, so that one can run while it
+/// reads the others.
+struct Sent {
+    /// The events of this block.
+    events: plugin.EventList
+    left: Vec<f32> = []
+    right: Vec<f32> = []
+    /// Frames its input runs behind the chain's input.
+    arrival: u64 = 0
+    latency: u64 = 0
+}
+
+/// What every node of a block shares.
+@derive(Copy)
+struct Context {
+    frames: u64
+    input: plugin.Stereo
+    key: Option<plugin.Stereo>
+    notes: [plugin.Event]
+    transport: plugin.TransportInfo
+    sample_rate: u32
+    deadline: Option<u64>
+}
+
+/// Buffers the nodes take turns with.
+struct Scratch {
+    in_left: Vec<f32> = []
+    in_right: Vec<f32> = []
+    key_left: Vec<f32> = []
+    key_right: Vec<f32> = []
+    /// One cable's signal on its way through a delay.
+    late_left: Vec<f32> = []
+    late_right: Vec<f32> = []
+}
+
+fn Scratch.new(frames: u64) -> Scratch {
+    Scratch {
+        in_left: Vec.filled(frames, 0.0),
+        in_right: Vec.filled(frames, 0.0),
+        key_left: Vec.filled(frames, 0.0),
+        key_right: Vec.filled(frames, 0.0),
+        late_left: Vec.filled(frames, 0.0),
+        late_right: Vec.filled(frames, 0.0),
+    }
+}
+
+/// What a keys node has in its place.
+fn Unit.none<P>() -> Unit<P> { Unit { processor: [], wet: Ramp.new(0.0), dry: Align.none() } }
+
+fn Stage.new<P>(
+    id: plugin.NodeId,
+    keys: Option<plugin.KeyRange>,
+    move unit: Unit<P>,
+    heard: bool,
+) -> Stage<P> {
+    Stage { id, keys, unit, heard, queue: Vec.with_capacity(QUEUE_CAPACITY) }
+}
+
+/// Holds an event back until its frame.
+fn Stage.push<P: plugin.Processor>(mut stage: Stage<P>, event: plugin.Event) {
+    if stage.queue.len() < QUEUE_CAPACITY { stage.queue.push(event) } else { stage.lose(event.kind) }
+}
+
+/// What is left of an event there was no room for.
+fn Stage.lose<P: plugin.Processor>(mut stage: Stage<P>, kind: plugin.EventKind) {
+    match kind {
+        .Param { id, value } => stage.set_param(id, value),
+        _ => if ends_notes(kind) { stage.flush = true },
+    }
+}
+
+fn Stage.set_param<P: plugin.Processor>(mut stage: Stage<P>, id: plugin.ParamId, value: f64) {
+    if stage.unit.processor.is_empty() { return }
+    P.set_param(mut stage.unit.processor[0], id, value)
+    stage.stale = true
+}
+
+/// Queues the notes `events` that left another node, `late` frames later.
+fn Stage.receive<P: plugin.Processor>(mut stage: Stage<P>, events: [plugin.Event], late: u64) {
+    for event in events {
+        stage.push(plugin.Event { offset: event.offset.saturating_add(late.to_u32()), kind: event.kind })
+    }
+}
+
+/// Moves the events due in this block from the queue to `events`.
+fn Stage.collect_events<P: plugin.Processor>(mut stage: Stage<P>, frames: u64, mut events: plugin.EventList) {
+    events.clear()
+    if stage.flush {
+        stage.flush = false
+        let _ = events.push(plugin.Event { offset: 0, kind: .AllNotesOff })
+    }
+    let kept: u64 = 0
+    for index in 0..stage.queue.len() {
+        let event = stage.queue[index]
+        if event.offset.to_u64() >= frames {
+            stage.queue[kept] = plugin.Event { offset: event.offset - frames.to_u32(), kind: event.kind }
+            kept += 1
+            continue
+        }
+        let due: Option<plugin.EventKind> = if stage.keys is .Some(keys) { pass(keys, event.kind) } else { .Some(event.kind) }
+        if due is .Some(kind) {
+            if !events.push(plugin.Event { offset: event.offset, kind }) { stage.lose(kind) }
+        }
+    }
+    stage.queue.truncate(kept)
+}
+
+/// Keeps the parameters of a node that does not run up to date.
+fn Stage.settle<P: plugin.Processor>(mut stage: Stage<P>) {
+    for index in 0..stage.queue.len() {
+        if stage.queue[index].kind is .Param { id, value } { stage.set_param(id, value) }
+    }
+    stage.queue.clear()
+    stage.flush = false
+}
+
+/// Renders the plugin from the inputs in `scratch` into `sent`. `keyed` says that cables run into
+/// its sidechain. Returns whether it ran out of time.
+fn Stage.render<P: plugin.Processor>(
+    mut stage: Stage<P>,
+    context: Context,
+    keyed: bool,
+    mut scratch: Scratch,
+    mut sent: Sent,
+) -> bool {
+    let frames = context.frames
+    let silent = !stage.unit.enabled && stage.unit.wet.is_silent()
+    let made = !stage.unit.processor.is_empty()
+    let missed = false
+    if made && silent {
+        if !stage.unit.resting { P.reset(mut stage.unit.processor[0]) }
+        for event in sent.events.view_of() {
+            if event.kind is .Param { id, value } { P.set_param(mut stage.unit.processor[0], id, value) }
+        }
+    } else if made {
+        if context.deadline is .Some(at) { P.set_deadline(mut stage.unit.processor[0], at) }
+        let key = plugin.Stereo { left: scratch.key_left[0..frames], right: scratch.key_right[0..frames] }
+        let listens = keyed && P.sidechain_input(stage.unit.processor[0])
+        let block = plugin.Block {
+            frames,
+            input: plugin.Stereo { left: scratch.in_left[0..frames], right: scratch.in_right[0..frames] },
+            sidechain: if listens { .Some(key) } else { .None },
+            events: sent.events.view_of(),
+            // The song position of the audio the node is given.
+            transport: context.transport.behind(sent.arrival, context.sample_rate),
+        }
+        P.process(mut stage.unit.processor[0], block, mut sent.left[0..frames], mut sent.right[0..frames])
+        missed = P.missed_deadline(stage.unit.processor[0])
+    }
+    if made { stage.unit.resting = silent }
+    stage.unit.mix(made && !silent, frames, mut scratch, mut sent)
+    if sent.events.view_of().any({ event => !is_note(event.kind) }) { stage.stale = true }
+    missed
+}
+
+/// Mixes the dry signal in `scratch` with what the plugin played, if it is `working`.
+priv fn Unit.mix<P>(mut unit: Unit<P>, working: bool, frames: u64, mut scratch: Scratch, mut sent: Sent) {
+    // Instruments take no audio, so they have no dry signal.
+    if unit.instrument {
+        clear(mut scratch.in_left[0..frames])
+        clear(mut scratch.in_right[0..frames])
+    } else {
+        unit.dry.run(mut scratch.in_left[0..frames], mut scratch.in_right[0..frames])
+    }
+    if working {
+        let dry = plugin.Stereo { left: scratch.in_left[0..frames], right: scratch.in_right[0..frames] }
+        blend(dry, mut unit.wet, mut sent.left[0..frames], mut sent.right[0..frames])
+        silence_broken(mut sent.left[0..frames], mut sent.right[0..frames])
+        return
+    }
+    for _ in 0..frames { let _ = unit.wet.tick() }
+    let _ = std.slice.copy_from(mut sent.left[0..frames], scratch.in_left[0..frames])
+    let _ = std.slice.copy_from(mut sent.right[0..frames], scratch.in_right[0..frames])
+}
+
+/// Silences frames that are not numbers: one plugin's bad sample must not stay in another's memory.
+/// A sum of `x * 0` is a number exactly when every sample is.
+priv fn silence_broken(mut left: [f32], mut right: [f32]) requires left.len() == right.len() {
+    let probe = 0.0f32
+    for n in 0..left.len() { probe += left[n] * 0.0 + right[n] * 0.0 }
+    if probe == 0.0 { return }
+    for n in 0..left.len() {
+        if !left[n].is_finite() || !right[n].is_finite() {
+            left[n] = 0.0
+            right[n] = 0.0
+        }
+    }
+}

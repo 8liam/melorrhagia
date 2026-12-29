@@ -1,0 +1,408 @@
+/// Tests of Weave with real processors as nodes. They are here because its package does not know any.
+///
+/// `a chain saves as a preset` and `factory chains have named macros that move something` wait for
+/// presets (B14).
+namespace plugin.builtins
+
+const CHAIN_FRAMES: u64 = 4_800
+/// Frames of 10 ms of compressor lookahead.
+const LATE_FRAMES: u64 = 480
+const CHAIN_SETUP: plugin.ProcessSetup = plugin.ProcessSetup {
+    sample_rate: testkit.SAMPLE_RATE,
+    max_block_frames: testkit.BLOCK,
+}
+const INPUT: plugin.NodeId = plugin.INPUT_NODE
+const OUT: plugin.NodeId = plugin.OUTPUT_NODE
+const CORNER: [f32; 2] = [0.0, 0.0]
+
+/// The parameter list of a built-in.
+priv fn params_of(id: str) -> Vec<plugin.ParamDescriptor> {
+    for entry in catalog() { if (entry.info)().id.text == id { return (entry.params)() } }
+    []
+}
+
+priv fn param_called(id: str, name: str) -> plugin.ParamDescriptor {
+    let all = params_of(id)
+    let at = all.find_index({ param => param.name == name }) ?? all.len()
+    all[at].clone()
+}
+
+/// A processor with some parameters set.
+priv fn configured(id: str, values: [(str, f64)]) -> plugin.ProcessorConfig {
+    let config = plugin.ProcessorConfig.new(id)
+    for (name, value) in values { config.state.set_param(param_called(id, name).id, .Some(value)) }
+    config
+}
+
+/// A compressor that never compresses and answers `lookahead` ms late.
+priv fn late(lookahead: f64) -> plugin.ProcessorConfig {
+    configured(plugin.COMPRESSOR_ID, [("Threshold", 0.0), ("Ratio", 1.0), ("Lookahead", lookahead)])
+}
+
+priv fn state_of(chain: plugin.Chain) -> plugin.ProcessorState {
+    plugin.ProcessorState { chain: .Some(Box.new(chain.clone())) }
+}
+
+/// A rig that plays a chain, with the controller of the chain.
+struct ChainRig {
+    rig: testkit.Rig<AnyProcessor>
+    controller: plugin.weave.ChainController<AnyProcessor>
+}
+
+priv fn chain_rig(id: str, chain: plugin.Chain, saved: [(u32, f64)]) -> ChainRig {
+    let config = plugin.ProcessorConfig { processor: plugin.ProcessorId.new(id), state: state_of(chain) }
+    for (param, value) in saved { config.state.set_param(plugin.ParamId { raw: param }, .Some(value)) }
+    let pair = plugin.weave.pair_of(config.processor, chain.clone(), config.state, CHAIN_SETUP, mut (ChainNodes {}))
+    let plugin.weave.Pair { processor, controller } = move pair
+    let params = controller.params.clone()
+    ChainRig { rig: testkit.Rig.with_state(.Weave(Box.new(processor)), params, saved), controller }
+}
+
+/// `chain_rig` on a mixer track, with the parameters of a new one.
+priv fn effect_rig(chain: plugin.Chain) -> ChainRig { chain_rig(plugin.WEAVE_ID, chain, []) }
+
+priv fn ChainRig.update(mut x: ChainRig, chain: plugin.Chain) -> bool {
+    x.controller.update(mut (ChainNodes {}), state_of(chain))
+}
+
+priv fn wire(mut chain: plugin.Chain, cables: [(plugin.NodeId, plugin.NodeId)]) fails { plugin.ChainError } {
+    for (from, to) in cables { chain.connect(plugin.CableEnds.audio(from, to), 0.0)? }
+}
+
+/// The dry signal next to a late copy of it.
+priv fn split_chain(lookahead: f64) -> (plugin.Chain, plugin.NodeId) fails { plugin.ChainError } {
+    let chain = plugin.Chain.through()
+    let slow = chain.add_plugin(late(lookahead), CORNER)?
+    wire(mut chain, [(INPUT, slow), (slow, OUT)])?
+    (chain, slow)
+}
+
+/// The one sample above silence, with its value.
+priv fn single_peak(samples: [f32]) -> (u64, f32) {
+    let loud: Vec<(u64, f32)> = []
+    for n in 0..samples.len() { if samples[n].abs() > 1.0e-4 { loud.push((n, samples[n])) } }
+    assert loud.len() == 1
+    loud[0]
+}
+
+test "a new chain passes audio" {
+    let rig = testkit.Rig.new(plain_chain(plugin.WEAVE_ID), params_of(plugin.WEAVE_ID))
+    let input = testkit.noise(0.5, CHAIN_FRAMES, 3)
+    assert rig.mono(input) == input
+    assert rig.latency() == 0
+}
+
+test "a new synth chain plays notes" {
+    let rig = testkit.Rig.new(plain_chain(plugin.WEAVE_SYNTH_ID), params_of(plugin.WEAVE_SYNTH_ID))
+    let output = rig.mono_events(testkit.silence(CHAIN_FRAMES), [testkit.on(60, 0)])
+    assert testkit.peak(output) > 0.01
+}
+
+test "parallel paths add up in time" {
+    let (chain, _) = split_chain(10.0)?
+    let playing = effect_rig(chain)
+    assert playing.rig.latency().to_u64() == LATE_FRAMES
+    let (at, level) = single_peak(playing.rig.mono(testkit.impulse(100, CHAIN_FRAMES)))
+    assert at == 100 + LATE_FRAMES
+    assert (level - 2.0).abs() < 1.0e-3
+}
+
+/// A tremolo that follows the song, behind a late node or not.
+priv fn pulses(late_first: bool) -> Vec<f32> fails { plugin.ChainError } {
+    let chain = plugin.Chain.through()
+    let from = INPUT
+    if late_first {
+        from = chain.add_plugin(late(10.0), CORNER)?
+        wire(mut chain, [(INPUT, from)])?
+    }
+    let pulse = chain.add_plugin(configured(plugin.TREMOLO_ID, [("Depth", 100.0)]), CORNER)?
+    wire(mut chain, [(from, pulse), (pulse, OUT)])?
+    chain.disconnect(plugin.CableEnds.audio(INPUT, OUT))?
+    let playing = effect_rig(chain)
+    playing.rig.transport = plugin.TransportInfo { playing: true, tempo: 120.0, position_beats: 1.0, beats_per_bar: 4 }
+    let steady: Vec<f32> = Vec.filled(CHAIN_FRAMES * 4, 0.5)
+    playing.rig.mono(steady)
+}
+
+test "a synced node follows the song behind a late one" {
+    let (plain, delayed) = (pulses(false)?, pulses(true)?)
+    // The same pulse, `LATE_FRAMES` later. The start still smooths.
+    for frame in CHAIN_FRAMES..CHAIN_FRAMES * 4 - LATE_FRAMES {
+        assert (plain[frame] - delayed[frame + LATE_FRAMES]).abs() < 1.0e-3
+    }
+}
+
+test "paths of different lengths meet at the slowest" {
+    // Input to a, a to b, a to the output and b to the output, with the dry signal besides: three
+    // arrivals at 0, 5 and 15 ms.
+    let chain = plugin.Chain.through()
+    let a = chain.add_plugin(late(5.0), CORNER)?
+    let b = chain.add_plugin(late(10.0), CORNER)?
+    wire(mut chain, [(INPUT, a), (a, b), (a, OUT), (b, OUT)])?
+    let playing = effect_rig(chain)
+    let behind = LATE_FRAMES * 3 / 2
+    assert playing.rig.latency().to_u64() == behind
+    let (at, level) = single_peak(playing.rig.mono(testkit.impulse(7, CHAIN_FRAMES)))
+    assert at == 7 + behind
+    assert (level - 3.0).abs() < 1.0e-3
+}
+
+test "dry shares line up with the late signal" {
+    let (chain, slow) = split_chain(10.0)?
+    chain.disconnect(plugin.CableEnds.audio(INPUT, OUT))?
+    chain.set_plugin(slow, .Some(0.5), .None)?
+    let playing = chain_rig(plugin.WEAVE_ID, chain, [(plugin.weave.MIX, 0.5)])
+    let (at, level) = single_peak(playing.rig.mono(testkit.impulse(50, CHAIN_FRAMES)))
+    assert at == 50 + LATE_FRAMES
+    assert (level - 1.0).abs() < 1.0e-3
+}
+
+test "cable gain scales one path" {
+    let chain = plugin.Chain.through()
+    let input = testkit.noise(0.2, CHAIN_FRAMES, 9)
+    for (gain, wanted) in [(-6.0f32, 0.501f32), (12.0, 3.981), (-60.0, 0.0)] {
+        chain.connect(plugin.CableEnds.audio(INPUT, OUT), gain)?
+        let playing = effect_rig(chain)
+        let ratio = testkit.rms(playing.rig.mono(input)) / testkit.rms(input)
+        assert (ratio - wanted).abs() < 0.01
+    }
+}
+
+test "a sidechain cable keys its node in time" {
+    // The key runs through a late node, so the audio waits for it.
+    let chain = plugin.Chain.empty()
+    let key = chain.add_plugin(late(10.0), CORNER)?
+    let keyed = configured(plugin.COMPRESSOR_ID, [("Threshold", -40.0), ("Ratio", 20.0), ("Sidechain", 1.0)])
+    let squash = chain.add_plugin(keyed, CORNER)?
+    chain.connect(plugin.CableEnds { from: INPUT, from_port: .Sidechain, to: key, to_port: .Audio }, 0.0)?
+    chain.connect(plugin.CableEnds { from: key, from_port: .Audio, to: squash, to_port: .Sidechain }, 0.0)?
+    wire(mut chain, [(INPUT, squash), (squash, OUT)])?
+    let playing = effect_rig(chain)
+    assert plugin.Processor.sidechain_input(playing.rig.processor)
+    assert playing.rig.latency().to_u64() == LATE_FRAMES
+    let input = testkit.sine(440.0, 0.5, CHAIN_FRAMES * 4)
+    let quiet = playing.rig.mono_keyed(input, testkit.silence(input.len()))
+    let ducked = playing.rig.mono_keyed(input, testkit.sine(100.0, 0.9, input.len()))
+    assert testkit.gain_db(quiet[CHAIN_FRAMES * 2..], ducked[CHAIN_FRAMES * 2..]) < -20.0
+}
+
+/// The macro `gain_macro` uses, from 0.
+const PUSH: u32 = 2
+
+/// Links a macro to the gain of a utility node.
+priv fn gain_macro(curve: plugin.MacroCurve) -> (plugin.Chain, plugin.NodeId, plugin.ParamId)
+    fails { plugin.ChainError } {
+    let chain = plugin.Chain.empty()
+    let gain = chain.add_plugin(configured(plugin.TRANSIENT_ID, []), CORNER)?
+    wire(mut chain, [(INPUT, gain), (gain, OUT)])?
+    let param = param_called(plugin.TRANSIENT_ID, "Output")
+    chain.link_macro(plugin.MacroLink {
+        knob: PUSH.to_u8(),
+        node: gain,
+        param: param.id,
+        min: param.to_normalized(-20.0),
+        max: param.to_normalized(0.0),
+        curve,
+    })?
+    (chain, gain, param.id)
+}
+
+/// The level a macro at `position` gives, saved in the project or moved while it plays.
+priv fn macro_level(curve: plugin.MacroCurve, position: f64, live: bool) -> f32 fails { plugin.ChainError } {
+    let (chain, _, _) = gain_macro(curve)?
+    let input = testkit.sine(500.0, 0.5, CHAIN_FRAMES * 2)
+    let turn = plugin.Event { offset: 0, kind: .Param { id: plugin.ParamId { raw: PUSH }, value: position } }
+    let playing = if live { effect_rig(chain) } else { chain_rig(plugin.WEAVE_ID, chain, [(PUSH, position)]) }
+    let events = [turn]
+    let output = playing.rig.mono_events(input, if live { events[..] } else { events[..0] })
+    testkit.gain_db(input[CHAIN_FRAMES..], output[CHAIN_FRAMES..])
+}
+
+test "macros move inner parameters over their range" {
+    let cases: Vec<(plugin.MacroCurve, f64, f32)> = [
+        (.Linear, 0.0, -20.0),
+        (.Linear, 0.5, -10.0),
+        (.Linear, 1.0, 0.0),
+        (.SlowStart, 0.5, -15.0),
+    ]
+    for live in [false, true] {
+        for (curve, position, wanted) in cases { assert (macro_level(curve, position, live)? - wanted).abs() < 0.2 }
+    }
+}
+
+/// How much the running chain changes a sine once it has settled, in dB.
+priv fn ChainRig.level(mut x: ChainRig) -> f32 {
+    let input = testkit.sine(500.0, 0.5, CHAIN_FRAMES * 2)
+    let output = x.rig.mono(input)
+    testkit.gain_db(input[CHAIN_FRAMES..], output[CHAIN_FRAMES..])
+}
+
+test "a macro holds its parameter until it is unlinked" {
+    let (chain, gain, id) = gain_macro(.Linear)?
+    let playing = effect_rig(chain)
+    assert (playing.level() + 20.0).abs() < 0.2
+    // The stored value and a dragged knob do not reach a held parameter.
+    playing.controller.set_node_param(gain, id, 0.0)
+    assert (playing.level() + 20.0).abs() < 0.2
+    chain.unlink_macro(PUSH.to_u64(), gain, id)?
+    assert playing.update(chain)
+    assert playing.level().abs() < 0.2
+    playing.controller.set_node_param(gain, id, -6.0)
+    assert (playing.level() + 6.0).abs() < 0.2
+}
+
+test "a disabled node passes its input" {
+    let (chain, gain, _) = gain_macro(.Linear)?
+    let input = testkit.noise(0.4, CHAIN_FRAMES, 5)
+    let playing = effect_rig(chain)
+    assert testkit.rms(playing.rig.mono(input)) < testkit.rms(input) * 0.2
+    chain.set_plugin(gain, .None, .Some(false))?
+    assert playing.update(chain)
+    let _ = playing.rig.mono(input)
+    assert playing.rig.mono(input) == input
+}
+
+/// What a new Weave Synth plays, and its one node.
+priv fn synth_chain() -> (plugin.Chain, plugin.NodeId) {
+    let chain = plugin.Chain.instrument(plugin.ProcessorConfig.new(plugin.SYNTH_ID))
+    let synth = chain.nodes[2].id
+    (chain, synth)
+}
+
+test "rewiring keeps the sound of nodes that stay" {
+    let (chain, synth) = synth_chain()
+    let playing = chain_rig(plugin.WEAVE_SYNTH_ID, chain, [])
+    let quiet = testkit.silence(CHAIN_FRAMES)
+    let _ = playing.rig.mono_events(quiet, [testkit.on(60, 0)])
+    // An effect joins next to the running synth, which holds its note.
+    let slow = chain.add_plugin(late(10.0), CORNER)?
+    wire(mut chain, [(synth, slow), (slow, OUT)])?
+    assert playing.update(chain)
+    let held = playing.rig.mono(quiet)
+    assert testkit.rms(held[CHAIN_FRAMES / 2..]) > 0.01
+    assert playing.rig.latency().to_u64() == LATE_FRAMES
+    assert plugin.Processor.take_latency_change(mut playing.rig.processor)
+    assert !plugin.Processor.take_latency_change(mut playing.rig.processor)
+    // Nothing jumps: neighbouring samples stay close through the change.
+    let step = 0.0f32
+    for n in 1..held.len() { step = step.max((held[n] - held[n - 1]).abs()) }
+    assert step < 0.5
+    // The graph it replaced is freed here, on the UI thread.
+    playing.controller.idle()
+}
+
+test "taking the note cable away ends held notes" {
+    let (chain, synth) = synth_chain()
+    let playing = chain_rig(plugin.WEAVE_SYNTH_ID, chain, [])
+    let quiet = testkit.silence(testkit.SAMPLE_RATE.to_u64())
+    let _ = playing.rig.mono_events(quiet, [testkit.on(60, 0)])
+    chain.disconnect(plugin.CableEnds.notes(INPUT, synth))?
+    assert playing.update(chain)
+    let _ = playing.rig.mono(quiet)
+    assert testkit.peak(playing.rig.mono(quiet)) < 1.0e-3
+}
+
+/// A chain with one key filter and nothing else.
+priv fn filtered(range: plugin.KeyRange) -> (plugin.Chain, plugin.NodeId) fails { plugin.ChainError } {
+    let chain = plugin.Chain.empty()
+    let keys = chain.free_id()
+    chain.insert(keys, .Keys(range), CORNER)?
+    chain.connect(plugin.CableEnds.notes(INPUT, keys), 0.0)?
+    (chain, keys)
+}
+
+test "a keys node filters and transposes" {
+    let (chain, keys) = filtered(plugin.KeyRange { low: 48, high: 59, transpose: 12 })?
+    let synth = chain.add_plugin(configured(plugin.SYNTH_ID, [("Wave", 2.0)]), CORNER)?
+    chain.connect(plugin.CableEnds.notes(keys, synth), 0.0)?
+    wire(mut chain, [(synth, OUT)])?
+    let quiet = testkit.silence(CHAIN_FRAMES * 4)
+    for key in [47u8, 60] {
+        let playing = chain_rig(plugin.WEAVE_SYNTH_ID, chain, [])
+        assert testkit.peak(playing.rig.mono_events(quiet, [testkit.on(key, 0)])) == 0.0
+    }
+    // A3 sounds an octave up, at 440 Hz.
+    let playing = chain_rig(plugin.WEAVE_SYNTH_ID, chain, [])
+    let output = playing.rig.mono_events(quiet, [testkit.on(57, 0)])
+    assert (testkit.peak_frequency(output[CHAIN_FRAMES..], 440.0, 50) - 440.0).abs() < 2.0
+}
+
+test "notes wait for a late path into the same node" {
+    // The synth's sidechain is late, so its notes are as well.
+    let chain = plugin.Chain.empty()
+    let slow = chain.add_plugin(late(10.0), CORNER)?
+    let synth = chain.add_plugin(configured(plugin.SYNTH_ID, []), CORNER)?
+    wire(mut chain, [(INPUT, slow)])?
+    chain.connect(plugin.CableEnds { from: slow, from_port: .Audio, to: synth, to_port: .Sidechain }, 0.0)?
+    chain.connect(plugin.CableEnds.notes(INPUT, synth), 0.0)?
+    wire(mut chain, [(synth, OUT)])?
+    let playing = chain_rig(plugin.WEAVE_SYNTH_ID, chain, [])
+    assert playing.rig.latency().to_u64() == LATE_FRAMES
+    let output = playing.rig.mono_events(testkit.silence(CHAIN_FRAMES), [testkit.on(60, 33)])
+    let start = output.find_index({ sample => sample != 0.0 }).get()?
+    assert start >= 33 + LATE_FRAMES && start < 40 + LATE_FRAMES
+}
+
+test "notes wired to the output leave the chain" {
+    let (chain, keys) = filtered(plugin.KeyRange { low: 0, high: 127, transpose: 7 })?
+    chain.connect(plugin.CableEnds.notes(keys, OUT), 0.0)?
+    let playing = chain_rig(plugin.WEAVE_SYNTH_ID, chain, [])
+    let _ = playing.rig.mono_events(testkit.silence(testkit.BLOCK), [testkit.on(60, 5)])
+    let sent = plugin.EventList.new()
+    assert plugin.Processor.note_output(playing.rig.processor, mut sent)
+    assert sent.view_of().len() == 1
+    assert sent.view_of()[0] == testkit.on(67, 5)
+    // Without that cable the host forwards what the channel plays itself.
+    assert !plugin.Processor.note_output(plain_chain(plugin.WEAVE_SYNTH_ID), mut sent)
+}
+
+test "a missing plugin passes audio and says why" {
+    let chain = plugin.Chain.empty()
+    let gone = chain.add_plugin(plugin.ProcessorConfig.new("clap:gone"), CORNER)?
+    wire(mut chain, [(INPUT, gone), (gone, OUT)])?
+    let playing = effect_rig(chain)
+    let input = testkit.noise(0.5, CHAIN_FRAMES, 11)
+    assert playing.rig.mono(input) == input
+    assert playing.controller.node(gone) is .Some(node) && node.error is .Some(_)
+    assert !playing.controller.needs_update(ChainNodes {})
+    playing.controller.retry_failed()
+    assert playing.controller.needs_update(ChainNodes {})
+}
+
+test "a chain without a running processor is created again" {
+    let (chain, _) = split_chain(0.0)?
+    let config = plugin.ProcessorConfig { processor: plugin.ProcessorId.new(plugin.WEAVE_ID), state: state_of(chain) }
+    let made = instantiate(config, CHAIN_SETUP)?
+    let .Some(controller) = made.chain else { fail plugin.PluginError.NoEditor }
+    made.processor.close()
+    let editing = controller
+    assert !editing.update(mut (ChainNodes {}), state_of(chain))
+    editing.close()
+}
+
+test "macro names show in the parameter list" {
+    let (chain, _, _) = gain_macro(.Linear)?
+    chain.name_macro(PUSH.to_u64(), "Push")?
+    let playing = effect_rig(chain)
+    let before = [param.name.clone() for param in playing.controller.params]
+    assert before.len() == 10
+    assert before[1..4] == ["Macro 2", "M3 Push", "Macro 4"]
+    chain.name_macro(PUSH.to_u64(), "")?
+    assert playing.update(chain)
+    assert playing.controller.params[2].name == "Macro 3"
+}
+
+/// Not in Rust: there the convolver of a chain reads its file itself.
+test "a node plays the file its host decoded for it" {
+    let chain = plugin.Chain.empty()
+    let config = configured(plugin.CONVOLVER_ID, [("Impulse", 5.0)])
+    config.state.blob = (plugin.convolver.ImpulseSettings { file: .Some("space.wav"), stretch: 1.0 }).blob()
+    let node = chain.add_plugin(config, CORNER)?
+    wire(mut chain, [(INPUT, node), (node, OUT)])?
+    let whole = plugin.ProcessorConfig { processor: plugin.ProcessorId.new(plugin.WEAVE_ID), state: state_of(chain) }
+    let without = instantiate(whole, CHAIN_SETUP)?
+    assert without.chain is .Some(controller) && controller.nodes[0].error is .Some(_)
+    let file = plugin.convolver.FileImpulse.of_samples(48_000, 1, [1.0])?
+    let made = instantiate_chain(whole, mut (ChainNodes { files: [NodeFile { node, file }] }), CHAIN_SETUP)?
+    assert made.chain is .Some(controller) && controller.nodes[0].error is .None
+}
