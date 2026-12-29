@@ -43,7 +43,7 @@ const DEMOS: [&str; 2] = ["night-drive", "black-ice"];
 const SWING: f32 = 0.6;
 /// The built-ins that `daw/plugin/builtins` has. Add each one that is ported, and the demos sound
 /// more like themselves. Other instruments become the synth, other effects are left out.
-const PORTED: [&str; 55] = [
+const PORTED: [&str; 59] = [
     builtin::SYNTH_ID,
     builtin::DELAY_ID,
     builtin::COMPRESSOR_ID,
@@ -88,6 +88,10 @@ const PORTED: [&str; 55] = [
     builtin::TRIOSC_ID,
     builtin::WEAVE_ID,
     builtin::WEAVE_SYNTH_ID,
+    builtin::SLACKLINE_ID,
+    builtin::DRAWBAR_ID,
+    builtin::BELLWOOD_ID,
+    builtin::TINES_ID,
     builtin::EQ_ID,
     builtin::FILTER_ID,
     builtin::FILAMENT_ID,
