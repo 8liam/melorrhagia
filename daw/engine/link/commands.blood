@@ -1,0 +1,324 @@
+/// The plain messages from the UI thread to the audio thread, and their form in the queue. What
+/// brings memory along travels as a cell instead, see `cells.blood`.
+namespace engine
+
+/// A message from the UI thread to the audio thread. Songs, processors, samples, live input and
+/// print captures go through methods of [[EngineHandle]].
+@derive(Copy, Eq, Show)
+pub enum EngineCommand {
+    /// Start the transport.
+    Play,
+    /// Start recording, optionally counting in before playback.
+    StartRecording {
+        /// Bars to count in when starting from a stopped transport; 0 for none.
+        count_in_bars: u8,
+        /// Keep looping over the song's time selection while recording, so each pass can become a
+        /// take. Song playback otherwise plays straight through while it records.
+        loop_song: bool,
+    },
+    /// Disarm while continuing to play.
+    EndRecording,
+    /// Stop and return to the start.
+    Stop,
+    /// Stop and keep the position.
+    Pause,
+    /// Move the playhead.
+    SetPosition(core.Tick),
+    /// Pattern or song playback.
+    SetPlayMode(core.PlayMode),
+    /// Pattern index looped in pattern mode.
+    SetCurrentPattern(u32),
+    /// Change tempo.
+    SetTempo(core.Bpm),
+    /// Toggle the metronome.
+    SetMetronome(bool),
+    /// Live channel change.
+    SetChannelParam {
+        /// Channel index.
+        channel: u32,
+        param: ChannelParam,
+        /// New value. Booleans are 0.0 or 1.0.
+        value: f32,
+    },
+    /// Live mixer change.
+    SetMixerParam {
+        /// Mixer track index.
+        track: u16,
+        param: MixerParam,
+        /// New value. Booleans are 0.0 or 1.0.
+        value: f32,
+    },
+    /// Live send level. A send that does not exist is ignored.
+    SetMixerSendLevel {
+        /// Source mixer track index.
+        track: u16,
+        /// Destination mixer track index.
+        to: u16,
+        /// Linear gain.
+        level: f32,
+    },
+    /// Press a slot or scene. Starts a stopped transport. Ignored unless performance mode is on.
+    Launch {
+        target: core.LaunchTarget,
+        /// When it takes effect. `.None` uses the project's setting.
+        quantize: Option<core.LaunchQuantize>,
+    },
+    /// Let go of a slot or scene. Only gate slots react, at once.
+    ReleaseLaunch(core.LaunchTarget),
+    /// Stop launched clips.
+    StopLaunches {
+        /// The track to stop, or `.None` for all.
+        track: Option<core.PlaylistTrackId>,
+        /// When it takes effect. `.None` uses the project's setting.
+        quantize: Option<core.LaunchQuantize>,
+    },
+    /// Start an audition note.
+    NoteOn {
+        /// Channel index.
+        channel: u32,
+        /// MIDI key.
+        key: u8,
+        /// 0.0 to 1.0.
+        velocity: f32,
+    },
+    /// End an audition note.
+    NoteOff {
+        channel: u32,
+        key: u8,
+    },
+    /// Live pitch bend from a MIDI controller, for every note of a channel. Instruments get it as
+    /// an event; sampler channels bend their voices.
+    PitchBend {
+        channel: u32,
+        /// -1.0 (full down) to 1.0 (full up); 0.0 is centered.
+        value: f32,
+    },
+    /// Live expression of one held audition note, from an MPE controller. Only instruments follow
+    /// it.
+    NoteExpression {
+        channel: u32,
+        /// MIDI key of the held note.
+        key: u8,
+        kind: plugin.ExpressionKind,
+        /// Semitones for bend, 0.0 to 1.0 for the rest.
+        value: f32,
+    },
+    /// Play a browser preview of a loaded sample.
+    Preview {
+        sample: core.SampleSlot,
+        /// Longest length to play. `.None` plays to the end.
+        max_frames: Option<u64>,
+    },
+    /// Stop the preview.
+    StopPreview,
+    /// Silence everything.
+    Panic,
+    /// Live parameter change, delivered as an event at the start of the next block.
+    SetProcessorParam {
+        /// Engine slot.
+        slot: u32,
+        param: plugin.ParamId,
+        /// Plain value.
+        value: f64,
+    },
+}
+
+/// A live channel value.
+@derive(Copy, Eq, Show)
+pub enum ChannelParam {
+    /// Linear gain.
+    Volume,
+    /// Stereo position.
+    Pan,
+    /// Mute state.
+    Mute,
+}
+
+/// A live mixer value.
+@derive(Copy, Eq, Show)
+pub enum MixerParam {
+    /// Linear gain.
+    Volume,
+    /// Stereo position.
+    Pan,
+    /// Mute state.
+    Mute,
+    /// Solo state.
+    Solo,
+}
+
+/// Marks a word that holds a value. No id or scene comes near it.
+priv const PRESENT: u64 = 1 << 32
+
+priv fn bits(value: f32) -> u64 { std.f32.to_bits(value).to_u64() }
+priv fn float(word: u64) -> f32 { std.f32.from_bits(word.to_u32()) }
+priv fn flag(value: bool) -> u64 { if value { 1 } else { 0 } }
+
+priv fn channel_param_word(param: ChannelParam) -> u64 {
+    match param {
+        .Volume => 0,
+        .Pan => 1,
+        .Mute => 2,
+    }
+}
+
+priv fn mixer_param_word(param: MixerParam) -> u64 {
+    match param {
+        .Volume => 0,
+        .Pan => 1,
+        .Mute => 2,
+        .Solo => 3,
+    }
+}
+
+priv fn expression_word(kind: plugin.ExpressionKind) -> u64 {
+    match kind {
+        .Bend => 0,
+        .Pressure => 1,
+        .Timbre => 2,
+    }
+}
+
+priv fn quantize_word(quantize: Option<core.LaunchQuantize>) -> u64 {
+    let .Some(grid) = quantize else { return 0 }
+    PRESENT | match grid {
+        .Off => 0,
+        .Beat => 1,
+        .Bar => 2,
+        .TwoBars => 3,
+        .FourBars => 4,
+    }
+}
+
+priv fn quantize_of(word: u64) -> Option<core.LaunchQuantize> {
+    if word & PRESENT == 0 { .None } else { .Some(core.LaunchQuantize.ALL[(word ^ PRESENT) % 5]) }
+}
+
+/// Two words: the track, if the target names one, and the scene.
+priv fn target_words(target: core.LaunchTarget) -> (u64, u64) {
+    match target {
+        .Slot { track, scene } => (PRESENT | track.raw.to_u64(), scene.to_u64()),
+        .Scene(scene) => (0, scene.to_u64()),
+    }
+}
+
+priv fn target_of(track: u64, scene: u64) -> core.LaunchTarget {
+    if track & PRESENT == 0 {
+        .Scene(scene.to_u8())
+    } else {
+        .Slot { track: core.PlaylistTrackId { raw: track.to_u32() }, scene: scene.to_u8() }
+    }
+}
+
+/// The command as queue words. The first one is at least `FIRST_COMMAND`.
+fn EngineCommand.to_words(command: EngineCommand) -> [u64; 4] {
+    match command {
+        .Play => [16, 0, 0, 0],
+        .StartRecording { count_in_bars, loop_song } => [17, count_in_bars.to_u64(), flag(loop_song), 0],
+        .EndRecording => [18, 0, 0, 0],
+        .Stop => [19, 0, 0, 0],
+        .Pause => [20, 0, 0, 0],
+        .SetPosition(tick) => [21, tick.raw, 0, 0],
+        .SetPlayMode(mode) => [22, flag(mode == .Song), 0, 0],
+        .SetCurrentPattern(pattern) => [23, pattern.to_u64(), 0, 0],
+        .SetTempo(tempo) => [24, std.f64.to_bits(tempo.raw), 0, 0],
+        .SetMetronome(on) => [25, flag(on), 0, 0],
+        .SetChannelParam { channel, param, value } => {
+            [26, channel.to_u64(), channel_param_word(param), bits(value)]
+        }
+        .SetMixerParam { track, param, value } => [27, track.to_u64(), mixer_param_word(param), bits(value)],
+        .SetMixerSendLevel { track, to, level } => [28, track.to_u64(), to.to_u64(), bits(level)],
+        .Launch { target, quantize } => {
+            let (track, scene) = target_words(target)
+            [29, track, scene, quantize_word(quantize)]
+        }
+        .ReleaseLaunch(target) => {
+            let (track, scene) = target_words(target)
+            [30, track, scene, 0]
+        }
+        .StopLaunches { track, quantize } => {
+            [31, if track is .Some(id) { PRESENT | id.raw.to_u64() } else { 0 }, quantize_word(quantize), 0]
+        }
+        .NoteOn { channel, key, velocity } => [32, channel.to_u64(), key.to_u64(), bits(velocity)],
+        .NoteOff { channel, key } => [33, channel.to_u64(), key.to_u64(), 0],
+        .PitchBend { channel, value } => [34, channel.to_u64(), bits(value), 0],
+        .NoteExpression { channel, key, kind, value } => {
+            [35, channel.to_u64(), (expression_word(kind) << 8) | key.to_u64(), bits(value)]
+        }
+        .Preview { sample, max_frames } => [36, sample.raw.to_u64(), flag(max_frames is .Some(_)), max_frames ?? 0],
+        .StopPreview => [37, 0, 0, 0],
+        .Panic => [38, 0, 0, 0],
+        .SetProcessorParam { slot, param, value } => {
+            [39, slot.to_u64(), param.raw.to_u64(), std.f64.to_bits(value)]
+        }
+    }
+}
+
+/// The command in queue words, or `.None` for words that hold no command.
+fn EngineCommand.from_words(words: [u64; 4]) -> Option<EngineCommand> {
+    let (kind, a, b, c) = (words[0], words[1], words[2], words[3])
+    let command: EngineCommand = match kind {
+        16 => .Play,
+        17 => .StartRecording { count_in_bars: a.to_u8(), loop_song: b != 0 },
+        18 => .EndRecording,
+        19 => .Stop,
+        20 => .Pause,
+        21 => .SetPosition(core.Tick { raw: a }),
+        22 => .SetPlayMode(if a != 0 { .Song } else { .Pattern }),
+        23 => .SetCurrentPattern(a.to_u32()),
+        24 => .SetTempo(core.Bpm { raw: std.f64.from_bits(a) }),
+        25 => .SetMetronome(a != 0),
+        26 => .SetChannelParam {
+            channel: a.to_u32(),
+            param: match b {
+                0 => .Volume,
+                1 => .Pan,
+                _ => .Mute,
+            },
+            value: float(c),
+        },
+        27 => .SetMixerParam {
+            track: a.to_u16(),
+            param: match b {
+                0 => .Volume,
+                1 => .Pan,
+                2 => .Mute,
+                _ => .Solo,
+            },
+            value: float(c),
+        },
+        28 => .SetMixerSendLevel { track: a.to_u16(), to: b.to_u16(), level: float(c) },
+        29 => .Launch { target: target_of(a, b), quantize: quantize_of(c) },
+        30 => .ReleaseLaunch(target_of(a, b)),
+        31 => .StopLaunches {
+            track: if a & PRESENT == 0 { .None } else { .Some(core.PlaylistTrackId { raw: a.to_u32() }) },
+            quantize: quantize_of(b),
+        },
+        32 => .NoteOn { channel: a.to_u32(), key: b.to_u8(), velocity: float(c) },
+        33 => .NoteOff { channel: a.to_u32(), key: b.to_u8() },
+        34 => .PitchBend { channel: a.to_u32(), value: float(b) },
+        35 => .NoteExpression {
+            channel: a.to_u32(),
+            key: b.to_u8(),
+            kind: match b >> 8 {
+                0 => .Bend,
+                1 => .Pressure,
+                _ => .Timbre,
+            },
+            value: float(c),
+        },
+        36 => .Preview {
+            sample: core.SampleSlot { raw: a.to_u32() },
+            max_frames: if b != 0 { .Some(c) } else { .None },
+        },
+        37 => .StopPreview,
+        38 => .Panic,
+        39 => .SetProcessorParam {
+            slot: a.to_u32(),
+            param: plugin.ParamId { raw: b.to_u32() },
+            value: std.f64.from_bits(c),
+        },
+        _ => return .None,
+    }
+    .Some(command)
+}

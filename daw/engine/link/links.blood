@@ -1,0 +1,92 @@
+/// Everything the renderer and its handle share.
+namespace engine
+
+/// Queues, snapshots and flags between the UI and audio threads. Each queue has one writer and one
+/// reader.
+struct Links {
+    commands: realtime.Spsc
+    /// Boxes on their way back to the UI thread.
+    garbage: realtime.Spsc
+    state: realtime.LatestBlock
+    delays: DelayExchange
+    /// Whether a processor ever put out something that is not a number.
+    non_finite_output: Atomic<bool>
+    /// Underruns the device reported.
+    device_xruns: Atomic<u64>
+}
+
+fn Links.new(delays: PoolSize) -> Links {
+    Links {
+        commands: realtime.Spsc.new(COMMAND_QUEUE_CAPACITY),
+        garbage: realtime.Spsc.new(GARBAGE_QUEUE_CAPACITY),
+        state: realtime.LatestBlock.new(STATE_WORDS),
+        delays: DelayExchange.new(delays),
+        non_finite_output: Atomic.new(false),
+        device_xruns: Atomic.new(0),
+    }
+}
+
+/// Gives up one side's share. The last one frees what is still under way.
+fn release_links(move links: std.sync.Shared<Links>) needs { Guests } {
+    links.release_with { move last =>
+        while last.commands.pop() is .Some(words) {
+            if words[0] <= LAST_CELL { let _ = free_cell(words[0], words[1]) }
+        }
+        while last.garbage.pop() is .Some(words) { let _ = free_cell(words[0], words[1]) }
+        last.delays.drain()
+    }
+}
+
+/// Used boxes that wait for room in the queue to the UI thread. Nothing is ever dropped here.
+@derive(Copy)
+struct Held {
+    /// `GARBAGE_HOLD_SLOTS` messages.
+    priv messages: [Option<[u64; 4]>; 4] = [.None; 4]
+}
+
+/// Whether one more box can be sent. Ask before taking one in.
+fn Held.has_room(held: Held) -> bool {
+    for message in held.messages { if message is .None { return true } }
+    false
+}
+
+/// Sends a box back. Call only after `has_room`.
+fn Held.discard(mut held: Held, shared: std.sync.Shared<Links>, message: [u64; 4]) {
+    if shared.with({ links => links.garbage.push(message) }) { return }
+    for i in 0..GARBAGE_HOLD_SLOTS {
+        if held.messages[i] is .None {
+            held.messages[i] = .Some(message)
+            return
+        }
+    }
+}
+
+/// Moves waiting boxes into the queue as room appears.
+fn Held.flush(mut held: Held, shared: std.sync.Shared<Links>) {
+    for i in 0..GARBAGE_HOLD_SLOTS {
+        if held.messages[i] is .Some(message) {
+            if !shared.with({ links => links.garbage.push(message) }) { return }
+            held.messages[i] = .None
+        }
+    }
+}
+
+/// Audio thread: takes delay memory the UI thread allocated into `lines`. Returns whether it did.
+fn adopt_delays(shared: std.sync.Shared<Links>, mut lines: DelayLines) -> bool {
+    shared.with { links => links.delays.adopt(mut lines) }
+}
+
+/// Audio thread: publishes the state in `words`.
+fn publish_words(shared: std.sync.Shared<Links>, mut writer: realtime.LatestWriter, words: [u64]) {
+    shared.with { links => writer.publish_block(links.state, words) }
+}
+
+/// UI thread: reads the newest state into `words`. False when there is none.
+fn take_words(shared: std.sync.Shared<Links>, mut reader: realtime.LatestReader, mut words: [u64]) -> bool {
+    shared.with { links => reader.take_block(links.state, mut words) }
+}
+
+/// UI thread: frees and allocates delay memory as the audio thread asks.
+fn service_delays(shared: std.sync.Shared<Links>, mut feeder: DelayFeeder) {
+    shared.with { links => feeder.service(links.delays) }
+}

@@ -1,0 +1,368 @@
+/// Everything the audio thread owns.
+namespace engine
+
+/// Renders the song one block at a time. The audio thread owns it.
+pub linear struct Renderer {
+    priv sample_rate: u32
+    priv max_block: u64
+    song: core.RenderSong
+    transport: Transport
+    scheduler: Scheduler
+    recording: Option<Recording> = .None
+    /// Voices, processors, note rules and the metronome.
+    stage: Stage
+    mixer: Mixer
+    bank: SampleBank
+    automated: Vec<AppliedAutomation>
+    /// What each internal controller remembers between stretches.
+    controller_state: Vec<ControllerState>
+    /// Seconds rendered since the engine started, for formula controllers.
+    clock: f64 = 0.0
+    preview: Preview
+    /// Live input and the tracks that hear it.
+    monitor: Monitor
+    /// Mono click bus, added after the master strip and its latency.
+    clicks: Vec<f32>
+    /// Live pitch bend of each sampler channel, in semitones.
+    bends: Vec<f32>
+    /// Peak per channel in the current block.
+    block_activity: Vec<f32>
+    activity: Vec<f32>
+    cpu_load: f32 = 0.0
+    /// Underruns seen in the callback timing.
+    xruns: u32 = 0
+    /// Calls to `render` so far, published as `EngineState.callbacks`.
+    callbacks: u64 = 0
+    /// Start of the previous callback in nanoseconds and its length in seconds. Empty after one that
+    /// took too long, so its underrun is not counted again when the next callback comes late.
+    previous: Option<(u64, f64)> = .None
+    links: std.sync.Shared<Links>
+    /// A command that waits until its used box can be sent back.
+    waiting: Option<[u64; 4]> = .None
+    held: Held = Held {}
+    state: realtime.LatestWriter
+    state_words: Vec<u64>
+}
+
+/// Creates a renderer and the handle that controls it. Needs no device.
+pub fn Renderer.new(sample_rate: u32, max_block_frames: u64) -> (Renderer, EngineHandle) {
+    let sample_rate = std.num.max(sample_rate, 1)
+    let max_block = std.num.clamp(max_block_frames, 1, MAX_BLOCK_FRAMES)
+    let mixer = Mixer.new(sample_rate, max_block)
+    let links = std.sync.Shared.new(Links.new(mixer.delays.memory.size))
+    let handle = EngineHandle.new(links.share(), DelayFeeder.new(mixer.delays.memory.size, max_block))
+    let stage = Stage {
+        voices: VoicePool.new(sample_rate),
+        processors: ProcessorRack.new(sample_rate, max_block),
+        rules: VoiceRules.new(),
+        metronome: Metronome.new(sample_rate),
+        rates: SampleRates.new(),
+        sample_rate,
+    }
+    let renderer = Renderer {
+        sample_rate,
+        max_block,
+        song: core.RenderSong.default(),
+        transport: Transport.new(sample_rate),
+        scheduler: Scheduler.new(),
+        stage,
+        mixer,
+        bank: SampleBank.new(),
+        automated: Vec.with_capacity(MAX_AUTOMATED_TARGETS),
+        controller_state: Vec.filled(core.MAX_PEAK_CONTROLLERS, ControllerState {}),
+        preview: Preview.new(sample_rate),
+        monitor: Monitor.new(max_block),
+        clicks: Vec.filled(max_block, 0.0f32),
+        bends: Vec.filled(core.MAX_CHANNELS, 0.0f32),
+        block_activity: Vec.filled(core.MAX_CHANNELS, 0.0f32),
+        activity: Vec.filled(core.MAX_CHANNELS, 0.0f32),
+        links,
+        state: realtime.LatestWriter.new(),
+        state_words: Vec.filled(STATE_WORDS, 0u64),
+    }
+    (renderer, handle)
+}
+
+/// Frees everything. Not for the audio thread.
+pub fn Renderer.close(move renderer: Renderer) needs { Guests } {
+    let Renderer { stage, bank, monitor, links, waiting, held, .. } = move renderer
+    if waiting is .Some(words) { let _ = free_cell(words[0], words[1]) }
+    for message in held.messages {
+        if message is .Some(words) { let _ = free_cell(words[0], words[1]) }
+    }
+    for entry in bank.retiring { let _ = free_cell(SAMPLE_CELL, entry.cell) }
+    stage.processors.close()
+    monitor.close()
+    bank.close()
+    release_links(links)
+}
+
+/// Fills `out` with interleaved stereo. The only function the callback calls. It takes no memory,
+/// no lock and never waits.
+pub fn Renderer.render(mut renderer: Renderer, mut out: [f32]) needs { Guests } {
+    let _ = renderer.render_blocks_at(mut out, std.perf.now_ns())
+}
+
+/// Renders a block that is heard at `playback`, in nanoseconds of `std.perf.now_ns`.
+pub fn Renderer.render_at(mut renderer: Renderer, mut out: [f32], playback: u64) needs { Guests } {
+    let _ = renderer.render_blocks_at(mut out, playback)
+}
+
+/// Renders an offline block and reports the frame where the arrangement ended.
+fn Renderer.render_export_block(mut renderer: Renderer, mut out: [f32]) -> Option<u64> needs { Guests } {
+    renderer.render_blocks_at(mut out, std.perf.now_ns())
+}
+
+/// Applies queued commands and sizes the delay lines for them on this thread. For offline rendering,
+/// where allocating is allowed.
+fn Renderer.settle_offline(mut renderer: Renderer) needs { Guests } {
+    renderer.flush_held()
+    renderer.drain_commands()
+    renderer.mixer.fit_delays(renderer.stage.processors)
+}
+
+/// Frames the output trails the song because of plugin latency, as of the last block.
+fn Renderer.output_latency(renderer: Renderer) -> u64 { renderer.mixer.latency }
+
+/// Nanoseconds that `frames` last.
+fn Renderer.nanos(renderer: Renderer, frames: u64) -> u64 {
+    (frames.to_f64() / renderer.sample_rate.to_f64() * NANOS_PER_SECOND).round().to_u64()
+}
+
+priv fn Renderer.flush_held(mut renderer: Renderer) {
+    renderer.held.flush(renderer.links)
+}
+
+priv fn Renderer.render_blocks_at(mut renderer: Renderer, mut out: [f32], playback: u64) -> Option<u64>
+    needs { Guests } {
+    let started = std.perf.now_ns()
+    let frames = out.len() / OUTPUT_CHANNELS
+    clear_samples(mut out[frames * OUTPUT_CHANNELS..])
+    // One deadline for all, so waits cannot add up past it.
+    let share = (renderer.nanos(frames).to_f64() * plugin.DEADLINE_SHARE).to_u64()
+    renderer.stage.processors.deadline = .Some(started.saturating_add(share))
+    renderer.stage.processors.missed_deadline = false
+
+    renderer.flush_held()
+    renderer.adopt_delays()
+    renderer.reap()
+    renderer.drain_commands()
+    let song_end: Option<u64> = .None
+    let offset: u64 = 0
+    while offset < frames {
+        let length = std.num.min(frames - offset, renderer.max_block)
+        let heard = playback.saturating_add(renderer.nanos(offset))
+        let block = renderer.render_block(mut out[offset * OUTPUT_CHANNELS..(offset + length) * OUTPUT_CHANNELS], heard)
+        if block is .Some(end) { song_end = .Some(offset + end) }
+        offset += length
+    }
+    renderer.measure(started, frames)
+    renderer.callbacks = renderer.callbacks.wrapping_add(1)
+    renderer.publish()
+    renderer.return_loans()
+    song_end
+}
+
+/// Takes delay memory the UI thread allocated.
+priv fn Renderer.adopt_delays(mut renderer: Renderer) {
+    if adopt_delays(renderer.links, mut renderer.mixer.delays) { renderer.mixer.compensated = .None }
+}
+
+priv fn Renderer.render_block(mut renderer: Renderer, mut out: [f32], playback: u64) -> Option<u64> needs { Guests } {
+    let frames = out.len() / OUTPUT_CHANNELS
+    renderer.mixer.clear(frames)
+    clear_samples(mut renderer.clicks[0..frames])
+    clear_samples(mut renderer.block_activity[..])
+    renderer.stage.processors.transport = renderer.transport_info()
+
+    let split_gains = renderer.split_gain_automation()
+    let song_end: Option<u64> = .None
+    let offset: u64 = 0
+    renderer.monitor.print_from = 0
+    while offset < frames {
+        let length = frames - offset
+        if renderer.recording is .Some(_) {
+            let position = playback.saturating_add(renderer.nanos(offset))
+            length = renderer.advance_count_in(length, position)
+            renderer.start_print(offset, position)
+        }
+        renderer.stage.offset = if split_gains { 0 } else { offset }
+        if renderer.automating() {
+            renderer.automate()
+            length = std.num.min(length, renderer.automation_interval())
+        }
+        if split_gains { renderer.stage.processors.transport = renderer.transport_info() }
+        if renderer.loop_due() { renderer.loop_back() }
+        if renderer.transport.playing {
+            let action = renderer.scheduler.take_marker(renderer.transport, renderer.song)
+            if action is .Some(reached) { renderer.at_marker(reached) }
+        }
+        if renderer.transport.playing {
+            if !renderer.start_events(mut length) { song_end = .Some(offset) }
+        }
+        renderer.play_segment(offset, length)
+        if split_gains { renderer.mix(mut out[offset * OUTPUT_CHANNELS..(offset + length) * OUTPUT_CHANNELS], offset) }
+        renderer.reap()
+        offset += length
+    }
+
+    if !split_gains { renderer.mix(mut out, 0) }
+    let decay = decay_over(frames, renderer.sample_rate)
+    for i in 0..renderer.activity.len() {
+        renderer.activity[i] = fall(renderer.activity[i], renderer.block_activity[i], decay)
+    }
+    song_end
+}
+
+/// Starts what is due at the playhead and shortens `length` to the next event. Returns false when
+/// the song has ended.
+priv fn Renderer.start_events(mut renderer: Renderer, mut length: u64) -> bool {
+    renderer.stage.processors.release_due(renderer.stage.offset)
+    if !renderer.scheduler.dispatch(mut renderer.transport, renderer.song, mut renderer.stage) {
+        // Notes end with their clips, so voices are left to finish.
+        renderer.stage.rules.reset()
+        renderer.transport.playing = false
+        renderer.transport.seek(0.0)
+        return false
+    }
+    length = std.num.min(length, renderer.scheduler.next_event_in(renderer.transport, renderer.song))
+    renderer.stage.fire_arps(renderer.song, renderer.transport.frames_per_tick)
+    if renderer.stage.rules.arps.next_in() is .Some(next) { length = std.num.min(length, std.num.max(next, 1)) }
+    true
+}
+
+/// Plays voices, preview and metronome for a stretch without events and moves everything on.
+priv fn Renderer.play_segment(mut renderer: Renderer, offset: u64, length: u64) {
+    renderer.stage.voices.render(
+        renderer.song,
+        renderer.bends,
+        renderer.bank,
+        mut renderer.mixer,
+        offset,
+        length,
+        mut renderer.block_activity,
+    )
+    renderer.preview.render(renderer.bank, mut renderer.mixer, offset, length)
+    renderer.stage.metronome.render(mut renderer.clicks[offset..offset + length])
+    if renderer.transport.playing { renderer.transport.advance(length) }
+    let event_offset = renderer.stage.offset
+    let frames_per_tick = renderer.transport.frames_per_tick
+    renderer.stage.processors.follow_curves(event_offset, length, frames_per_tick, renderer.song.curves)
+    renderer.stage.processors.advance_held(event_offset, length)
+    renderer.stage.rules.arps.advance(length)
+}
+
+/// Mixes a stretch that has all its voices and events.
+priv fn Renderer.mix(mut renderer: Renderer, mut out: [f32], offset: u64) needs { Guests } {
+    let frames = out.len() / OUTPUT_CHANNELS
+    renderer.mixer.prepare(offset, frames, renderer.stage.processors)
+    renderer.render_instruments(offset, frames)
+    renderer.add_monitor(offset, frames)
+    renderer.mixer.process(mut out, renderer.clicks[offset..offset + frames], offset, mut renderer.stage.processors)
+    renderer.push_print(offset, frames)
+    renderer.stage.processors.finish_block()
+    renderer.follow_controllers(frames)
+}
+
+/// Runs every instrument channel's processor into its mixer bus.
+priv fn Renderer.render_instruments(mut renderer: Renderer, offset: u64, frames: u64) needs { Guests } {
+    for index in 0..renderer.song.channels.len() {
+        if renderer.mixer.instrument(index) is .None { continue }
+        let forward: Option<u64> = .None
+        if renderer.song.channels[index].voice.note_target is .Some(track) { forward = .Some(track.raw.to_u64()) }
+        let peak = renderer.mixer.run_instrument(index, forward, offset, frames, mut renderer.stage.processors)
+        if index < renderer.block_activity.len() {
+            renderer.block_activity[index] = renderer.block_activity[index].max(peak.left).max(peak.right)
+        }
+    }
+}
+
+fn Renderer.transport_info(renderer: Renderer) -> plugin.TransportInfo {
+    plugin.TransportInfo {
+        playing: renderer.transport.playing,
+        tempo: renderer.transport.tempo.raw,
+        position_beats: exact_playhead(renderer.transport, renderer.song) / core.PPQ.to_f64(),
+        beats_per_bar: renderer.song.time_signature.numerator,
+    }
+}
+
+/// Seconds to the playhead. Song mode follows the tempo map; pattern mode ignores automation, so it
+/// uses the current tempo.
+priv fn Renderer.position_seconds(renderer: Renderer, playhead: core.Tick) -> f64 {
+    if renderer.plays_arrangement() && renderer.song.tempo_map.is_automated() {
+        renderer.song.tempo_map.seconds_at(renderer.transport.position())
+    } else {
+        core.TempoMap.constant(renderer.transport.tempo).seconds_at_tick(playhead)
+    }
+}
+
+/// Frees the slots of finished voices and hands back samples nothing plays any more.
+priv fn Renderer.reap(mut renderer: Renderer) {
+    renderer.stage.voices.reap()
+    let index: u64 = 0
+    while index < renderer.bank.retiring.len() {
+        let entry = renderer.bank.retiring[index]
+        let used = renderer.stage.voices.plays_buffer(entry.slot) || renderer.preview.plays_buffer(entry.slot)
+        if used || !renderer.held.has_room() {
+            index += 1
+            continue
+        }
+        trade_cell<Option<std.sync.Shared<core.SampleBuffer>>>(entry.cell) { move empty =>
+            renderer.bank.replace(entry.slot, empty)
+        }
+        renderer.discard([SAMPLE_CELL, entry.cell, entry.slot.to_u64(), 0])
+        renderer.bank.retiring.swap_remove(index) ?? continue
+    }
+}
+
+/// Sends a used box back.
+fn Renderer.discard(mut renderer: Renderer, message: [u64; 4]) {
+    renderer.held.discard(renderer.links, message)
+}
+
+/// Gives the boxes of open editors back.
+priv fn Renderer.return_loans(mut renderer: Renderer) {
+    while renderer.held.has_room() {
+        let .Some(loan) = renderer.stage.processors.loans.take() else { return }
+        renderer.discard([LIVE_CELL, loan.cell, loan.slot.to_u64(), 0])
+    }
+}
+
+priv fn Renderer.measure(mut renderer: Renderer, started: u64, frames: u64) {
+    let budget = frames.to_f64() / renderer.sample_rate.to_f64()
+    if budget <= 0.0 { return }
+    let spent = std.perf.now_ns().saturating_sub(started).to_f64() / NANOS_PER_SECOND
+    let late = false
+    if renderer.previous is .Some(before) {
+        late = started.saturating_sub(before.0).to_f64() / NANOS_PER_SECOND > before.1 * XRUN_GAP_FACTOR
+    }
+    let overran = spent > budget || renderer.stage.processors.missed_deadline
+    if late || overran { renderer.xruns = renderer.xruns.saturating_add(1) }
+    renderer.previous = if overran { .None } else { .Some((started, budget)) }
+    let load = (spent / budget).to_f32()
+    renderer.cpu_load += (load - renderer.cpu_load) * CPU_LOAD_SMOOTHING
+}
+
+priv fn Renderer.publish(mut renderer: Renderer) {
+    let at = playhead(renderer.transport, renderer.song)
+    let device_xruns = renderer.links.with { links => links.device_xruns.load(.Relaxed) }
+    let head = StateHead {
+        playing: renderer.transport.playing,
+        mode: renderer.transport.mode,
+        playhead: at,
+        position_seconds: renderer.position_seconds(at),
+        tempo: renderer.transport.tempo,
+        recording: renderer.recording_position(),
+        cpu_load: renderer.cpu_load,
+        // The device may report the underruns the timing shows. The larger count holds either way,
+        // and none counts twice.
+        xruns: std.num.max(renderer.xruns, std.num.min(device_xruns, 0xFFFF_FFFF).to_u32()),
+        callbacks: renderer.callbacks,
+        loudness: renderer.mixer.momentary_loudness(),
+    }
+    write_state(head, renderer.mixer, renderer.activity, renderer.scheduler.launcher, mut renderer.state_words)
+    publish_words(renderer.links, mut renderer.state, renderer.state_words)
+    if renderer.stage.processors.non_finite_output {
+        renderer.links.with { links => links.non_finite_output.store(true, .Relaxed) }
+    }
+}

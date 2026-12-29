@@ -1,0 +1,191 @@
+/// Applying a new song, live notes and live changes to channels and strips.
+namespace engine
+
+/// Plays the song in a box from now on and leaves the old one there.
+fn Renderer.swap_song(mut renderer: Renderer, cell: u64) {
+    // With nothing sounding there is nothing to ramp from.
+    let idle = !renderer.transport.playing
+    renderer.keep_processor_automation()
+    trade_cell<core.RenderSong>(cell) { move song =>
+        if song.performance.enabled != renderer.song.performance.enabled { renderer.release_scheduled() }
+        let old = std.mem.replace(mut renderer.song, move song)
+        renderer.release_rerouted(old)
+        old
+    }
+    // Channel indices and arpeggiator settings may have changed.
+    renderer.stage.rules.reset()
+    renderer.change_tempo(renderer.song.tempo)
+    renderer.mixer.load(renderer.song.mixer, renderer.song.channels, idle)
+    renderer.refresh_gains(idle)
+    renderer.release_removed_clips()
+    renderer.restart_automation()
+    renderer.reschedule()
+}
+
+/// A live note off names a channel index, so it reaches whatever plays that index now. Live notes a
+/// swap leaves out of reach of the index they started on (a deleted or moved channel, a changed
+/// instrument or layer) end here, or their note off would never arrive.
+priv fn Renderer.release_rerouted(mut renderer: Renderer, old: core.RenderSong) {
+    for slot in 0..renderer.stage.processors.slot_count() {
+        if !renderer.stage.processors.has_live(slot) { continue }
+        let reachable = false
+        for index in 0..old.channels.len() {
+            if plays_slot(old, index, slot) && plays_slot(renderer.song, index, slot) { reachable = true }
+        }
+        if !reachable { renderer.stage.processors.release_live_slot(slot, 0) }
+    }
+    let channels = renderer.song.channels.view_of()
+    renderer.stage.voices.release_where { voice =>
+        let index = voice.channel.to_u64()
+        let same = index < channels.len() && channels[index].sample == .Some(core.SampleSlot { raw: voice.buffer })
+        voice.origin == .Live && !same
+    }
+}
+
+/// Whether a live note on channel `index` of `song` reaches `slot`.
+priv fn plays_slot(song: core.RenderSong, index: u64, slot: u32) -> bool {
+    if index >= song.channels.len() { return false }
+    let channel = song.channels[index]
+    if channel.children.is_empty() { return channel.instrument == .Some(slot) }
+    for child in channel.children {
+        if child.to_u64() < song.channels.len() && song.channels[child.to_u64()].instrument == .Some(slot) {
+            return true
+        }
+    }
+    false
+}
+
+/// Notes play out after a swap, but a deleted or moved audio clip must not.
+priv fn Renderer.release_removed_clips(mut renderer: Renderer) {
+    let clips = renderer.song.clips.view_of()
+    renderer.stage.voices.release_where { voice =>
+        // The launcher looks after its own.
+        voice.owner is .None && voice.origin is .Clip { .. } && !has_clip(clips, voice)
+    }
+}
+
+/// Whether the clip that started `voice` is among `clips`.
+priv fn has_clip(clips: [core.RenderClip], voice: Voice) -> bool {
+    let .Clip { start, offset_frames, audio } = voice.origin else { return false }
+    let at = clips.partition_point { clip => clip.start.raw < start }
+    while at < clips.len() && clips[at].start.raw == start {
+        if clips[at].kind is .Audio { channel, offset_frames: offset, audio: other } {
+            if channel == voice.channel && offset == offset_frames && other.identity() == audio { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+/// Points instrument gains at their channels' settings.
+fn Renderer.refresh_instrument_gains(mut renderer: Renderer, snap: bool) {
+    for channel in renderer.song.channels {
+        if channel.instrument is .Some(slot) { renderer.stage.processors.set_gains(slot, channel, snap) }
+    }
+}
+
+fn Renderer.set_channel(mut renderer: Renderer, channel: u32, param: ChannelParam, value: f32) {
+    let automated: Option<core.RenderAutomationTarget> = match param {
+        .Volume => .Some(.ChannelVolume(channel)),
+        .Pan => .Some(.ChannelPan(channel)),
+        .Mute => .None,
+    }
+    if automated is .Some(target) { if renderer.edit_automated(target, value.to_f64()) { return } }
+    let index = channel.to_u64()
+    if index >= renderer.song.channels.len() { return }
+    match param {
+        .Volume => renderer.song.channels[index].volume = value,
+        .Pan => renderer.song.channels[index].pan = value,
+        .Mute => renderer.song.channels[index].muted = value > TRUE_THRESHOLD,
+    }
+    renderer.refresh_gains(false)
+}
+
+fn Renderer.set_mixer(mut renderer: Renderer, track: u16, param: MixerParam, value: f32) {
+    let automated: Option<core.RenderAutomationTarget> = match param {
+        .Volume => .Some(.MixerVolume(track)),
+        .Pan => .Some(.MixerPan(track)),
+        _ => .None,
+    }
+    if automated is .Some(target) { if renderer.edit_automated(target, value.to_f64()) { return } }
+    renderer.mixer.edit(track.to_u64()) { mut strip =>
+        match param {
+            .Volume => strip.volume = value,
+            .Pan => strip.pan = value,
+            .Mute => strip.muted = value > TRUE_THRESHOLD,
+            .Solo => strip.solo = value > TRUE_THRESHOLD,
+        }
+    }
+}
+
+fn Renderer.pitch_bend(mut renderer: Renderer, channel: u32, value: f32) {
+    let bend: f32 = if value.is_finite() { value.clamp(-1.0, 1.0) } else { 0.0 }
+    let index = channel.to_u64()
+    if renderer.instrument_of(channel) is .Some(slot) {
+        renderer.stage.processors.queue(slot, 0, .PitchBend { channel: 0, value: bend })
+    } else if index < renderer.bends.len() {
+        renderer.bends[index] = bend * plugin.PITCH_BEND_RANGE_SEMITONES.to_f32()
+    }
+}
+
+priv fn Renderer.instrument_of(renderer: Renderer, channel: u32) -> Option<u32> {
+    if channel.to_u64() < renderer.song.channels.len() {
+        renderer.song.channels[channel.to_u64()].instrument
+    } else {
+        .None
+    }
+}
+
+/// How many channels a live event on channel `index` reaches: its children for a layer, or itself.
+priv fn Renderer.fan_out(renderer: Renderer, index: u32) -> u64 {
+    if index.to_u64() >= renderer.song.channels.len() { return 0 }
+    std.num.max(renderer.song.channels[index.to_u64()].children.len(), 1)
+}
+
+/// The channel number `at` a live event on channel `index` reaches.
+priv fn Renderer.reached(renderer: Renderer, index: u32, at: u64) -> u32 {
+    let channel = renderer.song.channels[index.to_u64()]
+    if channel.children.is_empty() { index } else { channel.children[at] }
+}
+
+/// Starts a live note on a channel, or on each child of a layer.
+fn Renderer.note_on(mut renderer: Renderer, index: u32, key: u8, velocity: f32) {
+    if index.to_u64() >= renderer.song.channels.len() { return }
+    for at in 0..renderer.fan_out(index) {
+        let channel = renderer.reached(index, at)
+        renderer.stage.play(renderer.song, NotePlay { channel, key, velocity, offset: 0 })
+    }
+    // Controllers may follow the layer itself.
+    if !renderer.song.channels[index.to_u64()].children.is_empty() {
+        renderer.stage.rules.tap(index, key, velocity, .None)
+    }
+}
+
+/// Expression of a live note on a channel, or on each child of a layer.
+fn Renderer.note_expression(
+    mut renderer: Renderer,
+    index: u32,
+    key: u8,
+    kind: plugin.ExpressionKind,
+    value: f32,
+) {
+    for at in 0..renderer.fan_out(index) {
+        if renderer.instrument_of(renderer.reached(index, at)) is .Some(slot) {
+            renderer.stage.processors.express_live(slot, key, kind, value)
+        }
+    }
+}
+
+/// Ends a live note on a channel, or on each child of a layer.
+fn Renderer.note_off(mut renderer: Renderer, index: u32, key: u8) {
+    if index.to_u64() >= renderer.song.channels.len() { return }
+    renderer.stage.rules.release_tap(index, key)
+    for at in 0..renderer.fan_out(index) {
+        let target = renderer.reached(index, at)
+        renderer.stage.rules.release_tap(target, key)
+        if renderer.instrument_of(target) is .Some(slot) { renderer.stage.processors.note_off(slot, key) }
+        renderer.stage.voices.release_where { voice =>
+            voice.origin == .Live && voice.channel == target && voice.key == key
+        }
+    }
+}
