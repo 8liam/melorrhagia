@@ -1,0 +1,330 @@
+/// The vocoder.
+///
+/// The input (the modulator, usually a voice), summed to mono, is split
+/// into log-spaced bands and each band's level is followed. The carrier, an
+/// internal oscillator chord or noise, the sidechain key (a synth sent to
+/// this track's sidechain), or up to eight internal voices playing the notes
+/// routed to this track (MIDI mode), goes through matching bands,
+/// optionally shifted, and each band is scaled by the level the input has
+/// there. A high band of the input can be mixed back in so consonants
+/// stay clear. The result is the same on both channels.
+namespace plugin.vocoder
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.VOCODER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        .choice(BANDS, BANDS_NAME, BANDS_LABELS, BANDS_DEFAULT),
+        .choice(CARRIER, CARRIER_NAME, CARRIER_LABELS, CARRIER_DEFAULT),
+        .stepped(PITCH, PITCH_NAME, PITCH_RANGE, PITCH_DEFAULT),
+        .choice(CHORD, CHORD_NAME, CHORD_LABELS, CHORD_DEFAULT),
+        kit.hz_param(LOW, LOW_NAME, LOW_RANGE, LOW_DEFAULT),
+        kit.hz_param(HIGH, HIGH_NAME, HIGH_RANGE, HIGH_DEFAULT),
+        kit.number_param(SHIFT, SHIFT_NAME, SHIFT_RANGE, SHIFT_DEFAULT),
+        kit.number_param(WIDTH, WIDTH_NAME, WIDTH_RANGE, WIDTH_DEFAULT),
+        kit.ms_param(ATTACK, ATTACK_NAME, ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.ms_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        .choice(SOURCE, SOURCE_NAME, SOURCE_LABELS, SOURCE_DEFAULT),
+        kit.percent_param(SIBILANCE, SIBILANCE_NAME, SIBILANCE_RANGE, SIBILANCE_DEFAULT),
+        kit.ms_linear_param(GLIDE, GLIDE_NAME, GLIDE_RANGE, GLIDE_DEFAULT),
+        kit.ms_param(NOTE_RELEASE, NOTE_RELEASE_NAME, NOTE_RELEASE_RANGE, NOTE_RELEASE_DEFAULT),
+        kit.percent_param(DETUNE, DETUNE_NAME, DETUNE_RANGE, DETUNE_DEFAULT),
+    ]
+}
+
+/// The vocoder as a processor.
+pub fn new() -> kit.EffectProcessor<Vocoder> { kit.EffectProcessor.metered(Vocoder.new()) }
+
+/// `base` to the power `exponent` in the order Rust's `powi` multiplies.
+fn power(base: f64, exponent: u64) -> f64 {
+    let (result, square, left) = (1.0f64, base, exponent)
+    while true {
+        if left % 2 == 1 { result *= square }
+        left /= 2
+        if left == 0 { return result }
+        square *= square
+    }
+    result
+}
+
+/// Deterministic white noise in -1..1.
+@derive(Copy)
+struct Noise { state: u32 }
+
+@inline(always)
+priv fn Noise.next(mut noise: Noise) -> f32 {
+    noise.state ^= noise.state << 13
+    noise.state ^= noise.state >> 17
+    noise.state ^= noise.state << 5
+    noise.state.to_f32() / std.u32.MAX.to_f32() * 2.0 - 1.0
+}
+
+pub struct Vocoder {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv bands: u64 = 16
+    priv carrier: u64 = CARRIER_DEFAULT
+    priv source: u64 = SOURCE_DEFAULT
+    priv pitch: f64 = PITCH_DEFAULT
+    priv chord: u64 = CHORD_DEFAULT
+    priv low: f64 = LOW_DEFAULT
+    priv high: f64 = HIGH_DEFAULT
+    priv shift: f64 = SHIFT_DEFAULT
+    priv width: f64 = WIDTH_DEFAULT
+    priv attack: f64 = ATTACK_DEFAULT
+    priv release: f64 = RELEASE_DEFAULT
+    priv attack_coef: f32 = 0.0
+    priv release_coef: f32 = 0.0
+    priv makeup: f32 = 1.0
+    priv filters: [Band; 32]
+    priv voices: [Osc; 4]
+    /// The MIDI mode voices, their timing and the supersaw detune.
+    priv notes: NotePool
+    priv timing: PoolTiming
+    priv glide: f64 = GLIDE_DEFAULT
+    priv note_release: f64 = NOTE_RELEASE_DEFAULT
+    priv ratios: [f64; 5]
+    priv noise: Noise
+    priv sibilance_filters: (BandPass, BandPass)
+    priv sibilance: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    /// Bands the last block played, for the editor.
+    priv shown: u64 = 0
+}
+
+priv fn Vocoder.new() -> Vocoder {
+    let e = Vocoder {
+        filters: [Band.new(); 32],
+        voices: [Osc.new(); 4],
+        notes: .new(),
+        timing: PoolTiming {},
+        ratios: spread(DETUNE_DEFAULT),
+        noise: Noise { state: NOISE_SEED },
+        sibilance_filters: (BandPass {}, BandPass {}),
+        sibilance: .new(SIBILANCE_DEFAULT.to_f32()),
+        output: .new(1.0),
+        mix: .new(MIX_DEFAULT.to_f32()),
+    }
+    e.tune_bands()
+    e.tune_voices()
+    e.tune_envelopes()
+    e
+}
+
+priv fn Vocoder.tune_bands(mut e: Vocoder) {
+    let top = e.rate * MAX_BAND_RATIO
+    let ratio = dsp.pow(e.high / e.low, 1.0 / (e.bands - 1).to_f64())
+    let q = ratio.sqrt() / (ratio - 1.0) / e.width
+    let shift = kit.ratio(e.shift)
+    e.makeup = (MAKEUP * dsp.pow(e.bands.to_f64() / MAKEUP_BANDS, MAKEUP_POWER)).to_f32()
+    for index in 0..std.num.min(e.bands, MAX_BANDS) {
+        let centre = (e.low * power(ratio, index)).min(top)
+        e.filters[index].tune(centre, (centre * shift).min(top), q, e.rate)
+    }
+    let corner = SIBILANCE_HZ.min(top)
+    e.sibilance_filters.0.tune(corner, SIBILANCE_Q, e.rate)
+    e.sibilance_filters.1.tune(corner, SIBILANCE_Q, e.rate)
+}
+
+/// Switches to `count` bands. Bands that start playing again begin from
+/// silence, so their stale filter memory cannot click.
+priv fn Vocoder.set_band_count(mut e: Vocoder, count: u64) {
+    for index in e.bands..count { e.filters[index].reset() }
+    e.bands = count
+    e.tune_bands()
+}
+
+priv fn Vocoder.tune_voices(mut e: Vocoder) {
+    for index in 0..MAX_VOICES {
+        e.voices[index].tune(hertz(e.pitch + CHORDS[e.chord].offsets[index]), e.rate)
+    }
+}
+
+priv fn Vocoder.tune_envelopes(mut e: Vocoder) {
+    e.attack_coef = dsp.time_coef(e.attack, e.rate)
+    e.release_coef = dsp.time_coef(e.release, e.rate)
+    e.timing = PoolTiming {
+        rate: e.rate,
+        attack_coef: dsp.time_coef(NOTE_ATTACK_MS, e.rate),
+        release_coef: dsp.time_coef(e.note_release, e.rate),
+        glide_frames: (e.glide * e.rate / dsp.MS_PER_SECOND).round().to_u32(),
+    }
+}
+
+/// The next frame of the carrier the vocoder makes itself.
+priv fn Vocoder.next_carrier(mut e: Vocoder) -> f32 {
+    let wave: Wave = match e.carrier {
+        PULSE => .Pulse,
+        SUPERSAW => .Supersaw,
+        _ => .Saw,
+    }
+    let (sum, gate) = (0.0f64, 1.0f32)
+    if e.source == SOURCE_MIDI {
+        let played = e.notes.next(wave, e.ratios, e.timing)
+        sum = played.0
+        gate = played.1
+    } else if e.carrier != NOISE {
+        let voices = CHORDS[e.chord].notes
+        for index in 0..std.num.min(voices, MAX_VOICES) { sum += e.voices[index].next(wave, e.ratios) }
+        sum /= voices.to_f64()
+    }
+    let tone = sum.to_f32()
+    match e.carrier {
+        NOISE => e.noise.next() * gate,
+        SAW_NOISE => tone * (1.0 - NOISE_BLEND) + e.noise.next() * NOISE_BLEND * gate,
+        _ => tone,
+    }
+}
+
+/// `sample`, or silence for one that is not finite: it would poison every band's memory for good.
+@inline(always)
+priv fn sound(sample: f32) -> f32 { if sample.is_finite() { sample } else { 0.0 } }
+
+impl kit.Effect for Vocoder {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.sibilance.set_rate(sample_rate)
+        e.sibilance.snap()
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.rate = sample_rate
+        e.tune_bands()
+        e.tune_voices()
+        e.tune_envelopes()
+        e.notes.retune(sample_rate)
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        for index in 0..MAX_BANDS { e.filters[index].reset() }
+        e.sibilance_filters.0.reset()
+        e.sibilance_filters.1.reset()
+        for index in 0..MAX_VOICES { e.voices[index].restart() }
+        e.notes.clear()
+        e.noise.state = NOISE_SEED
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            BANDS => e.set_band_count(BAND_COUNTS[kit.choice_of(value, BAND_COUNTS.len())]),
+            SOURCE => {
+                let source = kit.choice_of(value, SOURCE_LABELS.len())
+                if source != e.source && e.source == SOURCE_MIDI { e.notes.release_all() }
+                e.source = source
+            }
+            GLIDE => {
+                e.glide = kit.within(value, GLIDE_RANGE)
+                e.tune_envelopes()
+            }
+            NOTE_RELEASE => {
+                e.note_release = kit.within(value, NOTE_RELEASE_RANGE)
+                e.tune_envelopes()
+            }
+            DETUNE => e.ratios = spread(kit.within(value, DETUNE_RANGE)),
+            SIBILANCE => e.sibilance.set(kit.within(value, SIBILANCE_RANGE).to_f32()),
+            CARRIER => e.carrier = kit.choice_of(value, CARRIER_LABELS.len()),
+            PITCH => {
+                e.pitch = kit.within(value, PITCH_RANGE).round()
+                e.tune_voices()
+            }
+            CHORD => {
+                e.chord = kit.choice_of(value, CHORDS.len())
+                e.tune_voices()
+            }
+            LOW => {
+                e.low = kit.within(value, LOW_RANGE)
+                e.tune_bands()
+            }
+            HIGH => {
+                e.high = kit.within(value, HIGH_RANGE)
+                e.tune_bands()
+            }
+            SHIFT => {
+                e.shift = kit.within(value, SHIFT_RANGE)
+                e.tune_bands()
+            }
+            WIDTH => {
+                e.width = kit.within(value, WIDTH_RANGE)
+                e.tune_bands()
+            }
+            ATTACK => {
+                e.attack = kit.within(value, ATTACK_RANGE)
+                e.tune_envelopes()
+            }
+            RELEASE => {
+                e.release = kit.within(value, RELEASE_RANGE)
+                e.tune_envelopes()
+            }
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => {}
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let start = 0u64
+        while start < block.frames {
+            let count = std.num.min(block.frames - start, CHUNK)
+            let voice = [0.0f32; 32]
+            let carrier = [0.0f32; 32]
+            let wet = [0.0f32; 32]
+            for i in 0..count {
+                let at = start + i
+                voice[i] = sound((block.input.left[at] + block.input.right[at]) * 0.5)
+            }
+            if e.source != SOURCE_SIDECHAIN {
+                for i in 0..count { carrier[i] = sound(e.next_carrier()) }
+            } else if block.sidechain is .Some(key) {
+                for i in 0..count { carrier[i] = sound((key.left[start + i] + key.right[start + i]) * 0.5) }
+            }
+            // Every band count is even.
+            for pair in 0..std.num.min(e.bands, MAX_BANDS) / 2 {
+                run_pair(mut e.filters, 2 * pair, voice, carrier, count, (e.attack_coef, e.release_coef), mut wet)
+            }
+            let (first, second) = e.sibilance_filters
+            for i in 0..count {
+                let at = start + i
+                let hiss = second.high(first.high(voice[i]))
+                let both = wet[i] * e.makeup + hiss * SIBILANCE_GAIN * e.sibilance.peek(at)
+                let loud = both * e.output.peek(at)
+                let mix = e.mix.peek(at)
+                left[at] = block.input.left[at] * (1.0 - mix) + loud * mix
+                right[at] = block.input.right[at] * (1.0 - mix) + loud * mix
+            }
+            e.sibilance_filters = (first, second)
+            start += count
+        }
+        e.sibilance.advance(block.frames)
+        e.output.advance(block.frames)
+        e.mix.advance(block.frames)
+        e.shown = e.bands
+    }
+
+    fn sidechain_input(_e: Self) -> bool { true }
+
+    /// Always true, so notes routed to the track reach the vocoder; only
+    /// MIDI mode plays them.
+    fn accepts_notes(_e: Self) -> bool { true }
+
+    fn note(mut e: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => {
+                if e.source == SOURCE_MIDI { e.notes.press(note, CHORDS[e.chord], e.timing) }
+            }
+            .NoteOff(note) => e.notes.release(note.key),
+            .AllNotesOff => e.notes.release_all(),
+            .PitchBend { value, .. } => {
+                e.notes.set_bend(value)
+                e.notes.retune(e.rate)
+            }
+            _ => {}
+        }
+    }
+
+    /// The input's band levels, drawn as bars behind the filter bank.
+    fn report(e: Self, mut live: plugin.Live) { bars(e.filters[..e.shown], mut live.backdrop) }
+}

@@ -1,0 +1,359 @@
+/// Descant: up to four voices that follow a monophonic lead.
+///
+/// A YIN detector follows the pitch of the mono sum. Each analysis finds the
+/// lead's note in the key and scale, and from it the shift of every voice:
+/// an interval above or below the lead, or the way to a held MIDI note. The
+/// voices read the mono sum through tap shifters fitted to its period, so a sung
+/// note crossfades in phase, and then through a formant stage that puts the
+/// spectral envelope back or moves it. Two voices share each stereo stage.
+///
+/// The lead stays stereo. With no correction it is only delayed; otherwise a
+/// shifter of its own moves it part or all of the way to its note, and the
+/// voices move with it, so the chord stays in tune with itself.
+///
+/// The latency is half the shifter window plus the formant stage, whatever
+/// the settings, so nothing jumps in time while a song plays.
+namespace plugin.descant
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.DESCANT_ID, NAME, .Effect) }
+
+/// Descant as a processor.
+pub fn new() -> kit.EffectProcessor<Descant> { kit.EffectProcessor.new(Descant.new()) }
+
+/// Pairs of voices. Each shares one stereo formant stage.
+priv const PAIRS: u64 = 2
+
+/// What the editor shows while nothing sings.
+priv const SILENT: plugin.HarmonyReading = plugin.HarmonyReading { lead: .None, voices: [.None; 4] }
+
+pub struct Descant {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv midi: bool
+    priv key: u64 = KEY_DEFAULT
+    priv scale: u64 = SCALE_DEFAULT
+    /// The notes the key and scale allow.
+    priv mask: [bool; 12]
+    priv reference: f64 = REFERENCE_DEFAULT
+    priv correction: f64 = CORRECTION_DEFAULT
+    priv glide_ms: f64 = GLIDE_DEFAULT
+    priv harmony_level: f64 = HARMONY_LEVEL_DEFAULT
+
+    priv detector: dsp.PitchDetector
+    /// Frames since the last analysis.
+    priv since: u64 = 0
+    /// Pitch the last analysis heard, in MIDI keys.
+    priv heard: Option<f64> = .None
+    /// Analyses in a row without a pitch.
+    priv misses: u32 = 0
+    /// The latest lead pitch and its slow average, in MIDI keys. Both stay
+    /// through consonants and breaths.
+    priv pitch: Option<f64> = .None
+    priv slow: f64 = 0.0
+    /// The lead's note in the scale.
+    priv note: Option<i32> = .None
+    priv held: Chord
+
+    /// Mono sum of the input, which every voice reads.
+    priv source: dsp.DelayLine
+    /// `plugin.HARMONY_VOICES` of them.
+    priv voices: Vec<Voice>
+    /// One for each pair of voices.
+    priv formants: Vec<dsp.FormantWarp>
+    /// Whether each formant stage holds anything.
+    priv running: [bool; 2]
+
+    priv lead_in: (dsp.DelayLine, dsp.DelayLine)
+    /// The shifted lead, waiting as long as the formant stage takes.
+    priv lead_out: (dsp.DelayLine, dsp.DelayLine)
+    priv lead_taps: dsp.TapShifter
+    priv lead_target: f64 = 0.0
+    priv lead_shift: f64 = 0.0
+    /// Blend from the plain lead to the corrected one.
+    priv corrected: dsp.SmoothedParam
+    priv lead_gain: dsp.SmoothedParam
+
+    /// Per-frame glide coefficient.
+    priv glide: f64 = 0.0
+    /// Per-analysis coefficient of the slow pitch.
+    priv settle: f64 = 0.0
+    /// The pitches the editor shows.
+    priv reading: plugin.HarmonyReading
+}
+
+priv fn Descant.new() -> Descant {
+    let e = Descant {
+        midi: SOURCE_DEFAULT == SOURCE_MIDI,
+        mask: [true; 12],
+        detector: .new(),
+        held: .new(),
+        source: .new(),
+        voices: [Voice.new(defaults) for defaults in VOICE_DEFAULTS],
+        formants: [.new(), .new()],
+        running: [false; 2],
+        lead_in: (.new(), .new()),
+        lead_out: (.new(), .new()),
+        lead_taps: .new(),
+        corrected: .new(0.0),
+        lead_gain: .new(level_gain(LEAD_LEVEL_DEFAULT)),
+        reading: SILENT,
+    }
+    e.update()
+    e
+}
+
+/// Recomputes what follows the parameters.
+priv fn Descant.update(mut e: Descant) {
+    e.glide = dsp.time_coef(e.glide_ms, e.rate).to_f64()
+    e.settle = dsp.time_coef(SLOW_PITCH_MS, e.rate / DETECT_HOP.to_f64()).to_f64()
+    e.corrected.set(if e.correction > 0.0 { 1.0 } else { 0.0 })
+    e.mask = plugin.pitch_corrector.scale_mask(e.key, e.scale, [false; 12])
+    let master = level_gain(e.harmony_level)
+    for i in 0..e.voices.len() { e.voices[i].update_gains(master) }
+    e.held.assign(e.enabled())
+    e.retarget()
+}
+
+priv fn Descant.enabled(e: Descant) -> [bool; 4] {
+    [e.voices[0].on, e.voices[1].on, e.voices[2].on, e.voices[3].on]
+}
+
+priv fn Descant.formant_latency(e: Descant) -> u64 { e.formants[0].latency() }
+
+/// Fits every shifter to the lead's period, in frames.
+priv fn Descant.set_period(mut e: Descant, period: Option<f64>) {
+    e.lead_taps.set_period(period)
+    for i in 0..e.voices.len() { e.voices[i].taps.set_period(period) }
+}
+
+/// Takes in the detector's latest analysis.
+priv fn Descant.analysed(mut e: Descant) {
+    let found = match e.detector.latest() {
+        .Some(found) => found,
+        .None => {
+            e.heard = .None
+            e.set_period(.None)
+            e.misses = e.misses.saturating_add(1)
+            e.retarget()
+            if e.misses == HOLD_ANALYSES { e.reading = SILENT }
+            return
+        }
+    }
+    e.misses = 0
+    let pitch = dsp.REFERENCE_KEY + dsp.SEMITONES_PER_OCTAVE * dsp.log2(found.frequency / e.reference)
+    let steady = !(e.pitch is .None) && (pitch - e.slow).abs() < VIBRATO_SPAN
+    e.slow = if steady { pitch + (e.slow - pitch) * e.settle } else { pitch }
+    e.heard = .Some(pitch)
+    e.pitch = .Some(pitch)
+    e.set_period(.Some(e.rate / found.frequency))
+    e.retarget()
+    e.show(pitch, found.frequency)
+}
+
+/// Works out every shift from the lead, the settings and the held notes.
+priv fn Descant.retarget(mut e: Descant) {
+    if e.pitch is .Some(pitch) { e.note = dsp.nearest_note(e.mask, pitch, e.note) } else { e.note = .None }
+    // How far the lead is pulled. Consonants are not.
+    let pull = 0.0f64
+    if e.heard is .Some(pitch) && e.note is .Some(note) { pull = e.correction * (note.to_f64() - pitch) }
+    e.lead_target = pull
+    let note = e.note ?? dsp.nearest_note(e.mask, FIRST_NOTE.to_f64(), .None) ?? FIRST_NOTE
+    for i in 0..e.voices.len() {
+        if !e.midi {
+            e.voices[i].target = e.voices[i].interval(e.mask, note) + pull
+            e.voices[i].sing(e.voices[i].on)
+            continue
+        }
+        let sings = false
+        if e.held.voice(i) is .Some(key) && e.pitch is .Some(pitch) {
+            // Aimed from the slow pitch the voice keeps the lead's vibrato;
+            // correction takes it out.
+            e.voices[i].target = key - (e.slow + e.correction * (pitch - e.slow))
+            sings = true
+        }
+        e.voices[i].sing(sings)
+    }
+}
+
+/// Shows the lead at `pitch` and what each voice makes of it.
+priv fn Descant.show(mut e: Descant, pitch: f64, frequency: f64) {
+    e.reading.lead = .Some(plugin.PitchReading.of(frequency.to_f32(), pitch.to_f32()))
+    for i in 0..e.voices.len() {
+        e.reading.voices[i] = if e.voices[i].pitch(pitch) is .Some(sung) {
+            .Some(plugin.PitchReading.of((frequency * kit.ratio(sung - pitch)).to_f32(), sung.to_f32()))
+        } else {
+            .None
+        }
+    }
+}
+
+/// Works out which formant stages run, and empties one that stops.
+priv fn Descant.wake(mut e: Descant) {
+    let after = e.formant_latency()
+    for pair in 0..PAIRS {
+        let first = e.voices[2 * pair].is_active(after)
+        let second = e.voices[2 * pair + 1].is_active(after)
+        let active = first || second
+        if e.running[pair] && !active {
+            e.formants[pair].reset()
+            e.voices[2 * pair].clear()
+            e.voices[2 * pair + 1].clear()
+        }
+        e.running[pair] = active
+    }
+}
+
+/// Renders frames up to the next analysis. Returns whether it is due.
+priv fn Descant.stretch(mut e: Descant, input: plugin.Stereo, mut left: [f32], mut right: [f32]) -> bool {
+    let frames = input.left.len()
+    // An uncorrected lead reads one tap, so the blend starts clean.
+    if e.corrected.current() == 0.0 && !e.corrected.is_ramping() {
+        e.lead_taps.reset()
+        e.lead_shift = 0.0
+    }
+    e.wake()
+    let due = false
+    for frame in 0..frames {
+        let mono = 0.5 * (input.left[frame] + input.right[frame])
+        e.source.push(mono)
+        if e.detector.push(mono) { due = true }
+        let out = e.lead(input.left[frame], input.right[frame], frame)
+        for pair in 0..PAIRS {
+            if !e.running[pair] { continue }
+            let (one, two) = (2 * pair, 2 * pair + 1)
+            let first = e.voices[one].shifted(e.source, frame, e.glide)
+            let second = e.voices[two].shifted(e.source, frame, e.glide)
+            let shaped = e.formants[pair].tick_each(first.0, second.0, (first.1, second.1))
+            let (a, b) = (e.voices[one].place(shaped.0, frame), e.voices[two].place(shaped.1, frame))
+            out = (out.0 + a.0 + b.0, out.1 + a.1 + b.1)
+        }
+        left[frame] = out.0
+        right[frame] = out.1
+    }
+    for i in 0..e.voices.len() { e.voices[i].advance(frames) }
+    e.corrected.advance(frames)
+    e.lead_gain.advance(frames)
+    due
+}
+
+/// The lead `latency` frames back, corrected as far as asked.
+@inline(always)
+priv fn Descant.lead(mut e: Descant, left: f32, right: f32, frame: u64) -> (f32, f32) {
+    e.lead_shift = e.lead_target + (e.lead_shift - e.lead_target) * e.glide
+    let wait = e.formant_latency()
+    let behind = e.lead_taps.half() + wait
+    let taps = e.lead_taps.taps()
+    let plain = (e.lead_in.0.delayed(left, behind), e.lead_in.1.delayed(right, behind))
+    let tuned = (
+        e.lead_out.0.delayed(taps.read(e.lead_in.0), wait),
+        e.lead_out.1.delayed(taps.read(e.lead_in.1), wait),
+    )
+    e.lead_taps.advance(e.lead_taps.speed(kit.ratio(e.lead_shift)))
+    let (corrected, gain) = (e.corrected.peek(frame), e.lead_gain.peek(frame))
+    ((plain.0 + (tuned.0 - plain.0) * corrected) * gain, (plain.1 + (tuned.1 - plain.1) * corrected) * gain)
+}
+
+impl kit.Effect for Descant {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.detector.allocate(sample_rate, DETECT_HOP)
+        for pair in 0..PAIRS { e.formants[pair].allocate_adaptive(sample_rate, dsp.FORMANT_FRAME_SECONDS) }
+        let window = dsp.ms_to_frames(SHIFT_WINDOW_MS, sample_rate)
+        // A tap reads up to a window back.
+        let reach = window + 4
+        let wait = e.formant_latency()
+        let longest = std.num.max(reach, window / 2 + wait + 4)
+        e.source.allocate(reach)
+        e.lead_in.0.allocate(longest)
+        e.lead_in.1.allocate(longest)
+        e.lead_out.0.allocate(wait + 4)
+        e.lead_out.1.allocate(wait + 4)
+        e.lead_taps.set_half(window / 2)
+        let master = level_gain(e.harmony_level)
+        for i in 0..e.voices.len() {
+            e.voices[i].update_gains(master)
+            e.voices[i].prepare(sample_rate, window / 2)
+        }
+        e.corrected.set_rate(sample_rate)
+        e.lead_gain.set_rate(sample_rate)
+        kit.Effect.reset(mut e)
+        e.corrected.snap()
+        e.lead_gain.snap()
+    }
+
+    fn reset(mut e: Self) {
+        e.detector.clear()
+        e.since = 0
+        e.source.clear()
+        e.lead_in.0.clear()
+        e.lead_in.1.clear()
+        e.lead_out.0.clear()
+        e.lead_out.1.clear()
+        for pair in 0..PAIRS { e.formants[pair].reset() }
+        for i in 0..e.voices.len() { e.voices[i].clear() }
+        e.running = [false; 2]
+        e.lead_taps.reset()
+        e.lead_shift = 0.0
+        e.heard = .None
+        e.set_period(.None)
+        e.misses = 0
+        e.pitch = .None
+        e.note = .None
+        e.held.clear()
+        e.reading = SILENT
+        e.update()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            SOURCE => e.midi = kit.choice_of(value, SOURCES.len()) == SOURCE_MIDI,
+            KEY => e.key = kit.choice_of(value, dsp.PITCH_CLASSES),
+            SCALE => e.scale = kit.choice_of(value, plugin.pitch_corrector.CUSTOM_SCALE),
+            REFERENCE => e.reference = kit.within(value, REFERENCE_RANGE),
+            CORRECTION => e.correction = kit.within(value, CORRECTION_RANGE),
+            GLIDE => e.glide_ms = kit.within(value, GLIDE_RANGE),
+            LEAD_LEVEL => {
+                e.lead_gain.set(level_gain(kit.within(value, LEVEL_RANGE)))
+                return
+            }
+            HARMONY_LEVEL => e.harmony_level = kit.within(value, LEVEL_RANGE),
+            _ => {
+                if id < VOICE_BASE { return }
+                let index = ((id - VOICE_BASE) / VOICE_STRIDE).to_u64()
+                if index >= e.voices.len() { return }
+                e.voices[index].set_param((id - VOICE_BASE) % VOICE_STRIDE, value)
+            }
+        }
+        e.update()
+    }
+
+    fn accepts_notes(_e: Self) -> bool { true }
+
+    fn note(mut e: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => e.held.press(note, e.enabled()),
+            .NoteOff(note) => e.held.release(note, e.enabled()),
+            .AllNotesOff => e.held.clear(),
+            _ => return,
+        }
+        e.retarget()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let start = 0u64
+        // An analysis changes ramps, so a stretch ends where one is due.
+        while start < block.frames {
+            let end = std.num.min(block.frames, start + DETECT_HOP - e.since)
+            let due = e.stretch(block.input.part(start, end), mut left[start..end], mut right[start..end])
+            e.since += end - start
+            if due {
+                e.since = 0
+                e.analysed()
+            }
+            start = end
+        }
+    }
+
+    fn latency(e: Self) -> u32 { (e.lead_taps.half() + e.formant_latency()).to_u32() }
+
+    fn report(e: Self, mut live: plugin.Live) { live.readout = .Some(.Harmony(e.reading)) }
+}

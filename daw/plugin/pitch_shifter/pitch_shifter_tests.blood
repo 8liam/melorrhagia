@@ -1,0 +1,130 @@
+/// Tests of the pitch shifter.
+namespace plugin.pitch_shifter
+
+const SECOND: u64 = 48_000
+
+/// The output of a fresh shifter set up by `saved`.
+priv fn shifted(saved: [(u32, f64)], input: [f32]) -> Vec<f32> {
+    let rig = testkit.Rig.with_state(new(), params(), saved)
+    rig.mono(input)
+}
+
+/// The largest difference between `input` and `output` read `latency` frames later.
+priv fn far_from(input: [f32], output: [f32], latency: u64) -> f32 {
+    let most = 0.0f32
+    for frame in 0..output.len() - latency { most = most.max((input[frame] - output[latency + frame]).abs()) }
+    most
+}
+
+test "no shift passes the input after the latency" {
+    let rig = testkit.Rig.new(new(), params())
+    let latency = rig.latency().to_u64()
+    assert latency == SECOND * 50 / 1000 / 2
+    let input = testkit.noise(0.5, 8000, 3)
+    let output = rig.mono(input)
+    assert testkit.peak(output[..latency]) == 0.0
+    assert far_from(input, output, latency) < 1.0e-6
+}
+
+test "the latency follows the window" {
+    let rig = testkit.Rig.new(new(), params())
+    rig.change(WINDOW, 100.0)
+    assert rig.latency().to_u64() == SECOND / 10 / 2
+}
+
+test "octaves move a tone up and down" {
+    let input = testkit.sine(440.0, 0.5, SECOND)
+    for (semitones, target) in [(12.0f64, 880.0f64), (-12.0, 220.0), (7.0, 659.26)] {
+        let output = shifted([(PITCH, semitones)], input)
+        let tail = output[SECOND / 4..]
+        assert testkit.tone_power(tail, target) > testkit.tone_power(tail, 440.0) * 20.0
+    }
+}
+
+test "fine tuning adds cents" {
+    // 11 semitones and 100 cents are an octave.
+    let output = shifted([(PITCH, 11.0), (FINE, 100.0)], testkit.sine(440.0, 0.5, SECOND))
+    let tail = output[SECOND / 4..]
+    assert testkit.tone_power(tail, 880.0) > testkit.tone_power(tail, 830.6) * 10.0
+}
+
+test "the dry path lines up with the latency" {
+    let rig = testkit.Rig.with_state(new(), params(), [(PITCH, 5.0), (MIX, 0.0)])
+    let input = testkit.noise(0.5, 4000, 4)
+    assert far_from(input, rig.mono(input), rig.latency().to_u64()) < 1.0e-6
+}
+
+test "live changes do not allocate and stay finite" {
+    let rig = testkit.Rig.new(new(), params())
+    rig.change(PITCH, -24.0)
+    rig.change(WINDOW, 10.0)
+    assert testkit.is_finite(rig.mono(testkit.noise(0.5, 4096, 5)))
+    rig.change(PITCH, 24.0)
+    rig.change(WINDOW, 120.0)
+    let second = rig.mono(testkit.noise(0.5, 4096, 6))
+    assert testkit.is_finite(second)
+    assert testkit.peak(second) < 1.5
+}
+
+/// Harmonics of `fundamental` up to 4 kHz, shaped by one broad formant at `formant` Hz.
+priv fn voiced(fundamental: f64, formant: f64, frames: u64) -> Vec<f32> {
+    let harmonics = (4000.0 / fundamental).to_u64()
+    let sum: Vec<f64> = Vec.filled(frames, 0.0)
+    for harmonic in 1..harmonics + 1 {
+        let freq = fundamental * harmonic.to_f64()
+        let off = (freq - formant) / 400.0
+        let height = 0.1 * ((-(off * off)).exp() + 0.02)
+        let step = std.f64.TAU * freq / SECOND.to_f64()
+        for frame in 0..frames { sum[frame] += height * (step * frame.to_f64()).sin() }
+    }
+    [sample.to_f32() for sample in sum]
+}
+
+/// Spacing of the frequencies `centroid` probes, in Hz. Finer than the probe's resolution, so
+/// sidebands of the shifter's crossfade count too.
+const PROBE_STEP: u64 = 5
+
+/// The power-weighted mean frequency of `samples` below 4 kHz: where the envelope sits.
+priv fn centroid(samples: [f32]) -> f64 {
+    let (weighted, total) = (0.0f64, 0.0f64)
+    for step in 1..4000 / PROBE_STEP {
+        let freq = (step * PROBE_STEP).to_f64()
+        let power = testkit.tone_power(samples, freq)
+        weighted += freq * power
+        total += power
+    }
+    weighted / total
+}
+
+test "a formant shift moves the envelope and keeps the pitch" {
+    let input = voiced(150.0, 900.0, SECOND)
+    let before = centroid(input[SECOND / 2..])
+    assert before >= 850.0
+    assert before <= 1000.0
+    // Up a fifth: the formant moves up by about half.
+    let output = shifted([(KEEP_FORMANTS, 1.0), (FORMANT, 7.0)], input)
+    let tail = output[SECOND / 2..]
+    assert centroid(tail) / before > 1.3
+    // The harmonics stay on 150 Hz.
+    assert testkit.cents(testkit.peak_frequency(tail, 150.0, 50), 150.0).abs() < 3.0
+    assert testkit.tone_power(tail, 150.0) > testkit.tone_power(tail, 225.0) * 100.0
+}
+
+test "kept formants stay put while the pitch moves" {
+    let input = voiced(150.0, 900.0, SECOND)
+    let before = centroid(input[SECOND / 2..])
+    // Formants follow the pitch by default, up by a third.
+    let plain = shifted([(PITCH, 5.0)], input)
+    assert centroid(plain[SECOND / 2..]) / before > 1.2
+    // Kept, they stay where they were on the new harmonics.
+    let kept = shifted([(PITCH, 5.0), (KEEP_FORMANTS, 1.0)], input)
+    assert (centroid(kept[SECOND / 2..]) / before - 1.0).abs() < 0.08
+}
+
+test "kept formants with no shift pass the input after the latency" {
+    let rig = testkit.Rig.with_state(new(), params(), [(KEEP_FORMANTS, 1.0)])
+    let latency = rig.latency().to_u64()
+    assert latency > SECOND * 50 / 1000 / 2
+    let input = testkit.noise(0.5, 16_000, 8)
+    assert far_from(input, rig.mono(input), latency) < 1.0e-4
+}
