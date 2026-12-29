@@ -1,0 +1,145 @@
+/// Threads the hosts need beside Blood's own: an audio thread with a device's scheduling, and what
+/// a thread or a process is.
+namespace native
+
+@repr(C) @derive(Copy)
+priv struct Timebase { numer: u32, denom: u32 }
+
+@repr(C) @derive(Copy)
+priv struct TimeConstraint { period: u32, computation: u32, constraint: u32, preemptible: i32 }
+
+@repr(C) @derive(Copy)
+priv struct SchedParam { priority: i32 }
+
+/// `siginfo_t`, of which nothing but the process number is read.
+@repr(C) @derive(Copy)
+priv struct SignalInfo { words: [i32; 32] }
+
+pub shareable extern service Threads {
+    priv fn own() -> u64 = "pthread_self"
+    priv fn own_windows() -> u32 = "GetCurrentThreadId"
+    priv fn create(mut thread: u64, attributes: u64, start: u64, context: u64) -> i32 = "pthread_create"
+    priv fn join(thread: u64, result: u64) -> i32 = "pthread_join"
+    priv fn create_windows(security: u64, stack: u64, start: u64, context: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    priv fn wait_one(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    priv fn own_handle() -> u64 = "GetCurrentThread"
+    priv fn set_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority"
+    priv fn sleep(time: TimeSpec, left: u64) -> i32 = "nanosleep"
+    priv fn sleep_windows(milliseconds: u32) = "Sleep"
+    priv fn timebase(mut base: Timebase) -> i32 = "mach_timebase_info"
+    priv fn mach_thread(thread: u64) -> u32 = "pthread_mach_thread_np"
+    priv fn thread_policy(thread: u32, flavor: i32, policy: TimeConstraint, count: u32) -> i32 = "thread_policy_set"
+    priv fn set_scheduler(thread: u64, policy: i32, param: SchedParam) -> i32 = "pthread_setschedparam"
+    priv fn least_priority(policy: i32) -> i32 = "sched_get_priority_min"
+    priv fn own_path(@ptr mut path: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath"
+    priv fn read_link(path: std.ffi.CStr, @ptr mut to: [u8], size: u64) -> i64 = "readlink"
+    priv fn module_path(module: u64, to: u64, size: u32) -> u32 = "GetModuleFileNameW"
+    priv fn wait_id(kind: i32, id: u32, mut info: SignalInfo, options: i32) -> i32 = "waitid"
+    priv fn open_process(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess"
+}
+
+const TIME_CONSTRAINT_POLICY: i32 = 2
+const SCHED_FIFO: i32 = 1
+const TIME_CRITICAL: i32 = 15
+const WAIT_FOREVER: u32 = 0xFFFF_FFFF
+const PATH_BYTES: u64 = 4096
+const P_PID: i32 = 1
+/// `WNOHANG | WEXITED | WNOWAIT`: look, and leave the exit status for whoever owns the child.
+const MAC_LOOK: i32 = 0x1 | 0x4 | 0x20
+const LINUX_LOOK: i32 = 0x1 | 0x4 | 0x0100_0000
+const SYNCHRONIZE: u32 = 0x0010_0000
+
+/// A number for the calling thread that no other running thread has.
+pub fn thread_id() -> u64 needs { Threads } {
+    if std.os.target() is .Windows { Threads.own_windows().to_u64() } else { Threads.own() }
+}
+
+/// A thread of the system. Blood's own threads belong to its scheduler, which may move work between
+/// them, and an audio thread must stay itself.
+pub linear struct Thread { priv handle: u64 }
+
+/// Runs `start(context)` on a new thread. `start` is a `@c_fn` that takes and answers a `u64`.
+pub fn Thread.start(start: std.ffi.CFn<fn(u64) -> u64>, context: u64) -> Thread needs { Threads } fails { HostError } {
+    let handle: u64 = 0
+    if std.os.target() is .Windows {
+        handle = Threads.create_windows(0, 0, start.raw(), context, 0, 0)
+        if handle == 0 { fail HostError { reason: "could not start a thread" } }
+    } else if Threads.create(mut handle, 0, start.raw(), context) != 0 {
+        fail HostError { reason: "could not start a thread" }
+    }
+    Thread { handle }
+}
+
+pub fn Thread.join(move t: Thread) needs { Threads } {
+    let Thread { handle } = move t
+    if std.os.target() is .Windows {
+        let _ = Threads.wait_one(handle, WAIT_FOREVER)
+        let _ = Threads.close_handle(handle)
+    } else {
+        let _ = Threads.join(handle, 0)
+    }
+}
+
+pub fn sleep_ns(nanos: u64) needs { Threads } {
+    if std.os.target() is .Windows { Threads.sleep_windows((nanos / 1_000_000).to_u32()) } else { let _ = Threads.sleep(TimeSpec.of(nanos), 0) }
+}
+
+/// Sleeps until `std.perf.now_ns()` is at least `due`, as a device would wait for its next block.
+pub fn sleep_until(due: u64) needs { Threads } {
+    let now = std.perf.now_ns()
+    if now < due { sleep_ns(due - now) }
+}
+
+/// Asks for the scheduling an audio device gives its thread, for one block every `period_ns`. Linux
+/// refuses it to users without the right to ask, and the thread then stays an ordinary one.
+pub fn request_realtime(period_ns: u64) -> bool needs { Threads } {
+    if std.os.target() is .MacOs {
+        let base = Timebase { numer: 0, denom: 0 }
+        if Threads.timebase(mut base) != 0 || base.numer == 0 { return false }
+        let ticks = std.num.min(period_ns, NANOS) * base.denom.to_u64() / base.numer.to_u64()
+        let period = ticks.to_u32()
+        let policy = TimeConstraint { period, computation: period / 2, constraint: period, preemptible: 1 }
+        let count = (std.mem.size_of<TimeConstraint>() / 4).to_u32()
+        return Threads.thread_policy(Threads.mach_thread(Threads.own()), TIME_CONSTRAINT_POLICY, policy, count) == 0
+    }
+    if std.os.target() is .Linux { return Threads.set_scheduler(Threads.own(), SCHED_FIFO, SchedParam { priority: Threads.least_priority(SCHED_FIFO) }) == 0 }
+    if std.os.target() is .Windows { return Threads.set_priority(Threads.own_handle(), TIME_CRITICAL) != 0 }
+    false
+}
+
+/// The file this process runs, or nothing when the system does not say.
+pub fn executable_path() -> str needs { Memory, Threads, std.Unsafe } {
+    let path: [u8; 4096] = [0; 4096]
+    if std.os.target() is .MacOs {
+        let size = PATH_BYTES.to_u32()
+        return if Threads.own_path(mut path, mut size) == 0 { text_in(path) } else { "" }
+    }
+    if std.os.target() is .Linux { return if Threads.read_link(c"/proc/self/exe", mut path, PATH_BYTES - 1) > 0 { text_in(path) } else { "" } }
+    if std.os.target() is .Windows {
+        let pool = Pool.new()
+        defer { let _ = pool.free() }
+        let at = pool.array<u16>(PATH_BYTES)
+        let length = Threads.module_path(0, at, PATH_BYTES.to_u32())
+        let units = [read_at<u16>(at, i) for i in 0..std.num.min(length.to_u64(), PATH_BYTES)]
+        return std.sys.utf16_slice_to_utf8(units) ?? ""
+    }
+    ""
+}
+
+/// Whether the child `id` of this process has ended. Its exit status stays for its owner.
+pub fn process_ended(id: u32) -> bool needs { Threads } {
+    if std.os.target() is .Windows {
+        let handle = Threads.open_process(SYNCHRONIZE, 0, id)
+        if handle == 0 { return true }
+        let ended = Threads.wait_one(handle, 0) == 0
+        let _ = Threads.close_handle(handle)
+        return ended
+    }
+    let info = SignalInfo { words: [0; 32] }
+    let look = if std.os.target() is .MacOs { MAC_LOOK } else { LINUX_LOOK }
+    Threads.wait_id(P_PID, id, mut info, look) != 0 || info.words[0] != 0
+}
+
+/// Everything in this package that comes from the system. `main` provides it once.
+pub layer System = { Memory, Loader, SharedMemory, Waiter, Threads, com.Com }

@@ -1,0 +1,103 @@
+/// A word in shared memory that one side waits on while the other raises it.
+namespace native
+
+pub shareable extern service Waiter {
+    priv fn ulock_wait(kind: u32, word: u64, seen: u64, timeout_us: u32) -> i32 = "__ulock_wait"
+    priv fn ulock_wake(kind: u32, word: u64, value: u64) -> i32 = "__ulock_wake"
+    priv fn futex(number: i64, word: u64, does: i64, value: u64, time: TimeSpec, unused: u64, mask: u64) -> i64 = "syscall"
+    priv fn futex_wake(number: i64, word: u64, does: i64, value: u64) -> i64 = "syscall"
+    priv fn create_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    priv fn set_event(event: u64) -> i32 = "SetEvent"
+    priv fn wait_one(event: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    priv fn close_event(event: u64) -> i32 = "CloseHandle"
+}
+
+@repr(C) @derive(Copy)
+pub struct TimeSpec { pub seconds: i64, pub nanos: i64 }
+
+pub fn TimeSpec.of(nanos: u64) -> TimeSpec { TimeSpec { seconds: (nanos / NANOS).to_i64(), nanos: (nanos % NANOS).to_i64() } }
+
+/// Compare a 32-bit word in memory processes share, and answer errors instead of setting `errno`.
+const COMPARE_SHARED: u32 = 3 | 0x0100_0000
+/// `SYS_futex` on the two processors Linux runs on here.
+const FUTEX_X86: i64 = 202
+const FUTEX_ARM: i64 = 98
+/// Without `FUTEX_PRIVATE_FLAG`, since two processes use the word.
+const FUTEX_WAIT: i64 = 0
+const FUTEX_WAKE: i64 = 1
+/// Looks at the word between two looks at the clock.
+const SPINS: u64 = 64
+pub const NANOS: u64 = 1_000_000_000
+
+/// Bytes of one signal: a number that only grows, and whether the other side sleeps on it. A signal
+/// has a cache line of its own on every processor here.
+pub const SIGNAL_BYTES: u64 = 128
+const SLEEPING: u64 = 4
+
+/// A signal and, on Windows, the event that wakes across processes, which an address cannot do there.
+@derive(Copy)
+pub struct Signal { priv at: u64, priv event: u64 }
+
+/// The signal at `at`, zeroed memory both sides see. `name` is unique to the signal and the same on
+/// both sides.
+pub fn Signal.open(at: u64, name: str) -> Signal needs { Memory, Waiter, std.Unsafe } fails { HostError } {
+    if std.os.target() is .Windows {
+        let pool = Pool.new()
+        defer { let _ = pool.free() }
+        let event = Waiter.create_event(0, 0, 0, wide(pool, windows_name(name)))
+        if event == 0 { fail HostError { reason: "could not create an event" } }
+        return Signal { at, event }
+    }
+    Signal { at, event: 0 }
+}
+
+pub fn Signal.close(s: Signal) needs { Waiter } { if std.os.target() is .Windows { let _ = Waiter.close_event(s.event) } }
+
+/// How often the signal was raised, wrapping.
+pub fn Signal.count(s: Signal) -> u32 needs { Memory, std.Unsafe } { load(s.at) }
+
+/// Raises the signal and wakes the other side if it sleeps.
+pub fn Signal.raise(s: Signal) needs { Memory, Waiter, std.Unsafe } {
+    let _ = add(s.at, 1)
+    // Adding nothing is a sequentially consistent load. With a plain acquire load the waiter could go to
+    // sleep on the old number while this reads the old flag.
+    if add(s.at + SLEEPING, 0) == 0 { return }
+    if std.os.target() is .MacOs { let _ = Waiter.ulock_wake(COMPARE_SHARED, s.at, 0) }
+    if std.os.target() is .Linux { let _ = Waiter.futex_wake(futex_number(), s.at, FUTEX_WAKE, 1) }
+    if std.os.target() is .Windows { let _ = Waiter.set_event(s.event) }
+}
+
+/// Waits until the count is not `seen`. Spins for `spin_ns`, then sleeps, up to `timeout_ns` in all.
+/// Answers whether it changed.
+pub fn Signal.wait(s: Signal, seen: u32, spin_ns: u64, timeout_ns: u64) -> bool needs { Memory, Waiter, std.Unsafe } {
+    let started = std.perf.now_ns()
+    let spent: u64 = 0
+    while spent < std.num.min(spin_ns, timeout_ns) {
+        for _ in 0..SPINS { if load(s.at) != seen { return true } }
+        spent = std.perf.now_ns() - started
+    }
+    while load(s.at) == seen {
+        spent = std.perf.now_ns() - started
+        if spent >= timeout_ns { return false }
+        let _ = swap(s.at + SLEEPING, 1)
+        // Every system compares the number again before it sleeps, so a raise before this line is not
+        // missed.
+        s.sleep(seen, timeout_ns - spent)
+        let _ = swap(s.at + SLEEPING, 0)
+    }
+    true
+}
+
+priv fn Signal.sleep(s: Signal, seen: u32, left_ns: u64) needs { Memory, Waiter, std.Unsafe } {
+    if std.os.target() is .MacOs {
+        // Zero would wait forever.
+        let _ = Waiter.ulock_wait(COMPARE_SHARED, s.at, seen.to_u64(), std.num.clamp(left_ns / 1000, 1, 0xFFFF_FFFF).to_u32())
+    }
+    if std.os.target() is .Linux { let _ = Waiter.futex(futex_number(), s.at, FUTEX_WAIT, seen.to_u64(), TimeSpec.of(left_ns), 0, 0) }
+    if std.os.target() is .Windows {
+        // An event stays set until a wait takes it, so a raise after this look still ends the wait.
+        if load(s.at) == seen { let _ = Waiter.wait_one(s.event, std.num.clamp(left_ns / 1_000_000, 1, 0x7FFF_FFFF).to_u32()) }
+    }
+}
+
+priv fn futex_number() -> i64 { if std.os.host_arch_raw() == .Some(.Aarch64) { FUTEX_ARM } else { FUTEX_X86 } }
