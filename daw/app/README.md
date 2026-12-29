@@ -51,7 +51,7 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 | `key CODE [MODS]` | presses a key |
 | `play` | shows the levels and the place of a song that plays |
 | `shot FILE` | saves a picture |
-| `bench FRAMES` | measures frames in which every level and the playhead move, then frames at rest |
+| `bench FRAMES` | measures frames in which every level and the playhead move, then frames drawn after Stop |
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
