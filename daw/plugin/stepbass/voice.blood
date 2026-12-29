@@ -1,0 +1,138 @@
+/// The voice of Step Bass: an oscillator into a four-pole ladder.
+namespace plugin.stepbass
+
+/// What follows the parameters, worked out once per segment.
+@derive(Copy)
+struct Sound {
+    rate: f64
+    wave: u64
+    /// Pitch bend in semitones.
+    bend: f64
+    /// Share of the way to the target covered per frame of a slide.
+    glide: f64
+    attack: f64
+    release: f64
+    decay_ms: f64
+    cutoff: f64
+    sweep: f64
+    resonance: f64
+    drive: f64
+}
+
+fn Sound.new(params: [f64], bend: f64, rate: f64) -> Sound {
+    let time = params[SLIDE] * 0.001 * rate
+    Sound {
+        rate,
+        // The saw and the square among the waves of `kit.oscillator`.
+        wave: if params[WAVE].to_u64() == 0 { 2 } else { 3 },
+        bend,
+        glide: 1.0 - (-1.0 / time.max(1.0)).exp(),
+        attack: 1.0 / (AMP_ATTACK_MS * 0.001 * rate).max(1.0),
+        release: 1.0 / (AMP_RELEASE_MS * 0.001 * rate).max(1.0),
+        decay_ms: params[DECAY],
+        cutoff: params[CUTOFF],
+        sweep: params[ENV_MOD] * ENV_RANGE,
+        resonance: params[RESONANCE] * MAX_FEEDBACK,
+        drive: 1.0 + params[DRIVE] * DRIVE_RANGE,
+    }
+}
+
+/// What changes only when a note starts or slides.
+@derive(Copy)
+struct Pace {
+    /// Phase step per frame.
+    step: f64
+    /// Fall of the filter envelope per frame.
+    fall: f64
+}
+
+@derive(Copy)
+struct Voice {
+    noise: kit.Noise = kit.Noise.new()
+    phase: f64 = 0.0
+    pitch: f64 = 0.0
+    target: f64 = 0.0
+    sliding: bool = false
+    gate: bool = false
+    amp: f64 = 0.0
+    filter_env: f64 = 0.0
+    accent: f64 = 0.0
+    ladder: [f64; 4] = [0.0; 4]
+    feedback: f64 = 0.0
+    /// Removes the offset that the saturating ladder leaves on a saw.
+    dc: dsp.DcBlocker
+}
+
+fn Voice.new(rate: f64) -> Voice {
+    let dc = dsp.DcBlocker.default()
+    dc.set_rate(rate)
+    Voice { dc }
+}
+
+/// Starts a note at `pitch`, or glides to it without retriggering when `slide` and a note is already
+/// sounding.
+fn Voice.trigger(mut voice: Voice, pitch: f64, accent: f64, slide: bool) {
+    voice.target = pitch
+    if slide && voice.gate {
+        voice.sliding = true
+        return
+    }
+    voice.sliding = false
+    voice.pitch = pitch
+    voice.gate = true
+    voice.filter_env = 1.0
+    voice.accent = accent
+}
+
+@inline
+priv fn Voice.step(voice: Voice, sound: Sound) -> f64 {
+    (kit.hz(voice.pitch + sound.bend) / sound.rate).min(MAX_STEP)
+}
+
+fn Voice.pace(voice: Voice, sound: Sound) -> Pace {
+    let decay_ms = sound.decay_ms * (1.0 - ACCENT_DECAY * voice.accent)
+    Pace { step: voice.step(sound), fall: kit.decay(decay_ms, sound.rate) }
+}
+
+/// The next frame at `level`.
+@inline
+fn Voice.next(mut voice: Voice, sound: Sound, mut pace: Pace, level: f64) -> f32 {
+    if voice.sliding {
+        voice.pitch += (voice.target - voice.pitch) * sound.glide
+        pace.step = voice.step(sound)
+    }
+    voice.amp = if voice.gate { (voice.amp + sound.attack).min(1.0) } else { (voice.amp - sound.release).max(0.0) }
+    if voice.amp == 0.0 {
+        voice.ladder = [0.0; 4]
+        voice.feedback = 0.0
+        voice.dc.reset()
+        return 0.0
+    }
+    // The saturating ladder and output stage turn the asymmetric saw into an offset. The blocker removes
+    // it before the amp envelope, so a released note still ends in exact silence. Removing the offset
+    // can push a clipped wave past full scale.
+    let shaped = voice.dc.process(kit.output(voice.filtered(sound, pace) * level)).clamp(-1.0, 1.0)
+    shaped * voice.amp.to_f32()
+}
+
+/// The oscillator through the ladder.
+@inline
+priv fn Voice.filtered(mut voice: Voice, sound: Sound, pace: Pace) -> f64 {
+    let raw = kit.oscillator(sound.wave, voice.phase, pace.step, mut voice.noise)
+    voice.phase = (voice.phase + pace.step).fract()
+    voice.filter_env *= pace.fall
+    if voice.filter_env < FLUSH { voice.filter_env = 0.0 }
+    let sweep = sound.sweep + voice.accent * ACCENT_SWEEP
+    let cutoff = (sound.cutoff * kit.ratio(voice.filter_env * sweep)).clamp(MIN_CUTOFF, MAX_CUTOFF * sound.rate)
+    let g = (std.f64.PI * cutoff / sound.rate).tan()
+    let coefficient = g / (1.0 + g)
+    let signal = (raw * sound.drive - sound.resonance * voice.feedback).tanh()
+    for pole in 0..voice.ladder.len() {
+        let moved = (signal - voice.ladder[pole]) * coefficient
+        signal = moved + voice.ladder[pole]
+        let state = signal + moved
+        voice.ladder[pole] = if state.abs() < FLUSH { 0.0 } else { state }
+    }
+    voice.feedback = signal
+    signal * (1.0 + FEEDBACK_MAKEUP * sound.resonance) * (1.0 + voice.accent * ACCENT_LEVEL) * OUTPUT_GAIN
+}
