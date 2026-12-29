@@ -1,0 +1,144 @@
+/// The oscillators' loops for one control period. Rust makes a frame of both oscillators at a time. Here
+/// every unison copy runs through the whole period on its own, which keeps the loops small. The copies
+/// are added in the same order, so the sums are the same to the last bit.
+namespace plugin.wavetable
+
+/// Room for every unison copy of one oscillator over a period: `MAX_UNISON * FAST_FRAMES`.
+priv const COPIES_ROOM: u64 = 256
+
+/// Adds the first `unison` of `copies` to `left` and `right`, `cycle` read straight through.
+fn add_plain(
+    cycle: Cycle,
+    copies: Copies,
+    unison: u64,
+    mut phases: [f64; 8],
+    mut left: [f64],
+    mut right: [f64],
+) {
+    for copy in 0..unison {
+        let gains = (copies.left[copy], copies.right[copy])
+        phases[copy] = add_copy(cycle, phases[copy], copies.steps[copy], gains, mut left, mut right)
+    }
+}
+
+/// Adds one copy, starting at `from`, and returns where its phase ends.
+priv fn add_copy(cycle: Cycle, from: f64, step: f64, gains: (f64, f64), mut left: [f64], mut right: [f64]) -> f64 {
+    let phase = from
+    for n in 0..left.len() {
+        let value = cycle.read(phase)
+        left[n] += value * gains.0
+        right[n] += value * gains.1
+        phase = next_phase(phase, step)
+    }
+    phase
+}
+
+@inline(always)
+priv fn next_phase(phase: f64, step: f64) -> f64 {
+    let next = phase + step
+    if next >= 1.0 { next - 1.0 } else { next }
+}
+
+/// Writes both oscillators through their warps to `left` and `right`. `last` holds the last sample of each,
+/// for the other's FM.
+///
+/// In a frame oscillator 1 hears the last frame of oscillator 2, and oscillator 2 this frame of 1. Two that
+/// bend each other would be a feedback loop, which turns to noise, so each hears the other before its FM
+/// instead: that is `OscControl.separate`. One of them can therefore always run first.
+fn run_warped(
+    controls: [OscControl],
+    mut phases: [[f64; 8]; 2],
+    mut last: [f64; 2],
+    mut left: [f64],
+    mut right: [f64],
+) {
+    let count = left.len()
+    let values: [[f64; 256]; 2] = [[0.0; 256]; 2]
+    // What each lends the other's FM, a frame late for oscillator 1: place 0 is the frame before.
+    let lent: [[f64; 33]; 2] = [[last[0]; 33], [last[1]; 33]]
+    for osc in 0..OSCILLATORS {
+        if controls[osc].on && controls[osc].separate {
+            lend(controls[osc], phases[osc], mut lent[osc][1..count + 1])
+        }
+    }
+    // Oscillator 2 goes first when 1 waits for what it plays.
+    let second_first = controls[0].warp is .Fm(_) && controls[1].on && !controls[1].separate
+    for turn in 0..OSCILLATORS {
+        let osc = if second_first { 1 - turn } else { turn }
+        if !controls[osc].on { continue }
+        let room = controls[osc].unison * count
+        if osc == 0 {
+            play(controls[0], lent[1][0..count], mut phases[0], mut values[0][0..room])
+        } else {
+            play(controls[1], lent[0][1..count + 1], mut phases[1], mut values[1][0..room])
+        }
+        if !controls[osc].separate {
+            average(values[osc][0..room], controls[osc].unison, mut lent[osc][1..count + 1])
+        }
+    }
+    std.slice.fill(mut left, 0.0)
+    std.slice.fill(mut right, 0.0)
+    for osc in 0..OSCILLATORS {
+        if !controls[osc].on { continue }
+        last[osc] = lent[osc][count]
+        for copy in 0..controls[osc].unison {
+            let part = values[osc][copy * count..(copy + 1) * count]
+            add_scaled(part, controls[osc].copies.left[copy], mut left)
+            add_scaled(part, controls[osc].copies.right[copy], mut right)
+        }
+    }
+}
+
+priv fn add_scaled(values: [f64], gain: f64, mut out: [f64]) {
+    for n in 0..out.len() { out[n] += values[n] * gain }
+}
+
+/// The mean of the copies in `values`, one after the other.
+priv fn average(values: [f64], unison: u64, mut out: [f64]) {
+    let count = out.len()
+    std.slice.fill(mut out, 0.0)
+    for copy in 0..unison { add_scaled(values[copy * count..(copy + 1) * count], 1.0, mut out) }
+    if unison == 1 { return }
+    for n in 0..count { out[n] /= unison.to_f64() }
+}
+
+/// Writes what an oscillator lends the other's FM: its narrower copy, before its own FM.
+priv fn lend(control: OscControl, phases: [f64; 8], mut out: [f64]) {
+    let warp = if control.warp is .Fm(_) { Warp.Off } else { control.warp }
+    let narrow = OscControl { cycle: control.modulation, warp, ..control }
+    let values: [f64; 256] = [0.0; 256]
+    let moved = phases
+    let room = control.unison * out.len()
+    // The warps left read no other oscillator.
+    play(narrow, out, mut moved, mut values[0..room])
+    average(values[0..room], control.unison, mut out)
+}
+
+/// Writes every unison copy of an oscillator, one after the other, and moves the phases on. `other` is the
+/// other oscillator.
+priv fn play(control: OscControl, other: [f64], mut phases: [f64; 8], mut values: [f64]) {
+    let count = other.len()
+    for copy in 0..control.unison {
+        let (from, step) = (phases[copy], control.copies.steps[copy])
+        let start = copy * count
+        // Naming each warp here gives it a loop of its own.
+        phases[copy] = match control.warp {
+            .Off => run_copy(control, .Off, from, step, other, mut values[start..start + count]),
+            .Bend(depth) => run_copy(control, .Bend(depth), from, step, other, mut values[start..start + count]),
+            .Mirror(amount) => run_copy(control, .Mirror(amount), from, step, other, mut values[start..start + count]),
+            .Fm(depth) => run_copy(control, .Fm(depth), from, step, other, mut values[start..start + count]),
+            .Sync(ratio) => run_copy(control, .Sync(ratio), from, step, other, mut values[start..start + count]),
+        }
+    }
+}
+
+@inline(always)
+priv fn run_copy(control: OscControl, warp: Warp, from: f64, step: f64, other: [f64], mut out: [f64]) -> f64 {
+    let (cycle, folded) = (control.cycle, control.folded)
+    let phase = from
+    for n in 0..out.len() {
+        out[n] = warp.sample(cycle, folded, phase, step, other[n])
+        phase = next_phase(phase, step)
+    }
+    phase
+}

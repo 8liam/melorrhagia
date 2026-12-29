@@ -1,0 +1,183 @@
+/// A tempo-synced step arpeggiator. It holds the keys being pressed and decides, on the exact frame, when to
+/// start and release the notes it plays.
+namespace plugin.stack
+
+/// Patterns, in `ARP_MODES` order.
+priv const ARP_UP: u64 = 0
+priv const ARP_DOWN: u64 = 1
+priv const ARP_UP_DOWN: u64 = 2
+priv const ARP_CHORD: u64 = 4
+
+/// Settings read from the parameters for one block.
+@derive(Copy)
+struct ArpSettings {
+    /// A position in `ARP_MODES`.
+    mode: u64
+    /// Step length in beats.
+    step: f64
+    octaves: u64
+    /// Share of the step the note sounds, 0 to 1.
+    gate: f64
+    /// 0 to 1; delays every second step by up to `ARP_SWING_MAX` of a step.
+    swing: f64
+}
+
+/// What the arpeggiator needs next.
+@derive(Copy, Eq, Show)
+enum Poll {
+    /// Nothing to play.
+    Idle,
+    /// Release the sounding notes now.
+    Release,
+    /// Start the next step now.
+    Fire,
+    /// Nothing happens for this many frames.
+    Wait(u64),
+}
+
+/// Up to `ARP_MAX_HELD` notes.
+@derive(Copy)
+struct NoteList {
+    notes: [plugin.NoteEvent; 16] = [plugin.NoteEvent { key: 0, velocity: 0.0 }; 16]
+    count: u64 = 0
+}
+
+fn NoteList.new() -> NoteList { NoteList {} }
+
+/// Puts `note` at `at` and moves the later ones down. A full list loses its first note.
+priv fn NoteList.insert(mut list: NoteList, at: u64, note: plugin.NoteEvent) {
+    for i in 0..list.count - at { list.notes[list.count - i] = list.notes[list.count - i - 1] }
+    list.notes[at] = note
+    list.count += 1
+}
+
+/// Takes out the note at `at` and moves the later ones up.
+priv fn NoteList.remove(mut list: NoteList, at: u64) {
+    for i in at + 1..list.count { list.notes[i - 1] = list.notes[i] }
+    list.count -= 1
+}
+
+struct Arp {
+    /// Held keys, sorted by key.
+    held: NoteList = NoteList.new()
+    /// The notes it plays now, so it can release them.
+    priv sounding: NoteList = NoteList.new()
+    /// Position in beats.
+    beats: f64 = 0.0
+    /// Index of the last step fired. Without one the current step fires at once.
+    priv last_step: Option<i64> = .None
+    priv gate_open: bool = false
+    priv sequence: u64 = 0
+    priv random: u32 = ARP_RANDOM_SEED
+}
+
+fn Arp.new() -> Arp { Arp {} }
+
+/// Adds a key. The first key of a new chord starts a step at once; when the transport is stopped the pattern
+/// also restarts from its first step.
+fn Arp.press(mut arp: Arp, note: plugin.NoteEvent, playing: bool) {
+    if arp.held.count == 0 {
+        arp.sequence = 0
+        arp.last_step = .None
+        if !playing { arp.beats = 0.0 }
+    }
+    for at in 0..arp.held.count { if arp.held.notes[at].key == note.key { return } }
+    if arp.held.count == ARP_MAX_HELD { arp.held.remove(0) }
+    let at = 0
+    while at < arp.held.count && arp.held.notes[at].key < note.key { at += 1 }
+    arp.held.insert(at, note)
+}
+
+fn Arp.lift(mut arp: Arp, key: u8) {
+    for at in 0..arp.held.count {
+        if arp.held.notes[at].key == key {
+            arp.held.remove(at)
+            return
+        }
+    }
+}
+
+/// Forgets held keys and hands back the notes still sounding.
+fn Arp.clear(mut arp: Arp) -> NoteList {
+    arp.held.count = 0
+    arp.last_step = .None
+    arp.release()
+}
+
+/// Step index, start and length in beats at `beats`.
+priv fn located(beats: f64, settings: ArpSettings) -> (i64, f64, f64) {
+    let pair = 2.0 * settings.step
+    let shift = settings.swing.clamp(0.0, 1.0) * ARP_SWING_MAX * settings.step
+    let index = (beats / pair).floor()
+    let start = index * pair
+    let first = 2 * index.to_i64()
+    if beats - start < settings.step + shift { return (first, start, settings.step + shift) }
+    (first + 1, start + settings.step + shift, settings.step - shift)
+}
+
+/// What happens next, given `beats_per_frame`.
+fn Arp.poll(arp: Arp, settings: ArpSettings, beats_per_frame: f64) -> Poll {
+    if arp.held.count == 0 { return if arp.sounding.count > 0 { .Release } else { .Idle } }
+    let (step, start, length) = located(arp.beats + ARP_EPSILON, settings)
+    if arp.last_step != .Some(step) { return .Fire }
+    let gate_end = start + length * settings.gate.clamp(0.0, 1.0)
+    if arp.gate_open && arp.beats + ARP_EPSILON >= gate_end { return .Release }
+    let target = if arp.gate_open { gate_end } else { start + length }
+    let frames = ((target - arp.beats) / beats_per_frame.max(std.f64.MIN_POSITIVE)).ceil()
+    .Wait(frames.clamp(1.0, ARP_MAX_WAIT).to_u64())
+}
+
+/// Hands back the sounding notes for release and marks the gate closed.
+fn Arp.release(mut arp: Arp) -> NoteList {
+    let sounding = arp.sounding
+    arp.sounding.count = 0
+    arp.gate_open = false
+    sounding
+}
+
+/// Starts the current step: returns the notes to release, then records and returns the notes to start.
+fn Arp.fire(mut arp: Arp, settings: ArpSettings) -> (NoteList, NoteList) {
+    let ended = arp.release()
+    arp.last_step = .Some(located(arp.beats + ARP_EPSILON, settings).0)
+    let started = NoteList.new()
+    let count = arp.held.count
+    if count == 0 { return (ended, started) }
+    let octaves = std.num.max(settings.octaves, 1)
+    if settings.mode == ARP_CHORD {
+        for at in 0..count { started.play(arp.held.notes[at], arp.sequence % octaves) }
+    } else {
+        let index = arp.next_index(settings.mode, count * octaves)
+        started.play(arp.held.notes[index % count], index / count)
+    }
+    arp.sequence += 1
+    arp.sounding = started
+    arp.gate_open = true
+    (ended, started)
+}
+
+/// Adds `note` moved up by `octave` octaves, if there is such a key.
+priv fn NoteList.play(mut list: NoteList, note: plugin.NoteEvent, octave: u64) {
+    let key = note.key.to_u64() + octave * OCTAVE
+    if key > MAX_KEY || list.count == ARP_MAX_HELD { return }
+    list.notes[list.count] = plugin.NoteEvent { key: key.to_u8(), note_id: .None, ..note }
+    list.count += 1
+}
+
+/// Which of `span` notes a pattern plays now.
+priv fn Arp.next_index(mut arp: Arp, mode: u64, span: u64) -> u64 {
+    match mode {
+        ARP_UP => arp.sequence % span,
+        ARP_DOWN => span - 1 - arp.sequence % span,
+        ARP_UP_DOWN => {
+            if span < 2 { return 0 }
+            let at = arp.sequence % (2 * span - 2)
+            if at < span { at } else { 2 * span - 2 - at }
+        }
+        _ => {
+            arp.random ^= arp.random << 13
+            arp.random ^= arp.random >> 17
+            arp.random ^= arp.random << 5
+            arp.random.to_u64() % span
+        }
+    }
+}
