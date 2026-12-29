@@ -1,0 +1,282 @@
+/// The Slackline processor. The time envelope moves a read head through the
+/// record buffer and the volume envelope shapes what it plays. Both follow
+/// one clock but pick their slots on their own, from a parameter or from
+/// MIDI notes routed to the slot. Every jump of the read head leaves the old
+/// head fading out under the new one, and the volume always moves on from
+/// where it is, so neither can click.
+namespace plugin.slackline
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.SLACKLINE_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let slots = ["${slot + 1}" for slot in 0..SLOT_COUNT]
+    [
+        .choice(TIME_SLOT, TIME_SLOT_NAME, slots, 0),
+        .choice(VOLUME_SLOT, VOLUME_SLOT_NAME, slots, 0),
+        .choice(LENGTH, LENGTH_NAME, [length.0.clone() for length in LENGTHS], LENGTH_DEFAULT),
+        .choice(TRIGGER, TRIGGER_NAME, TRIGGERS, TRIGGER_BAR),
+        kit.percent_param(TIME_MIX, TIME_MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.percent_param(VOLUME_MIX, VOLUME_MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+        kit.ms_linear_param(CROSSFADE, CROSSFADE_NAME, CROSSFADE_RANGE, CROSSFADE_DEFAULT),
+        kit.ms_linear_param(ATTACK, ATTACK_NAME, ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.ms_linear_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+        .stepped(TIME_KEY, TIME_KEY_NAME, KEY_RANGE, TIME_KEY_DEFAULT),
+        .stepped(VOLUME_KEY, VOLUME_KEY_NAME, KEY_RANGE, VOLUME_KEY_DEFAULT),
+        .choice(HOLD, HOLD_NAME, HOLDS, HOLD_FOLLOW),
+        .toggle(LATCH, LATCH_NAME, false),
+        .toggle(VELOCITY, VELOCITY_NAME, false),
+    ]
+}
+
+/// Slackline with the curves of `bank` as a processor.
+pub fn new(bank: SlacklineBank) -> kit.EffectProcessor<Slackline> {
+    kit.EffectProcessor.metered(Slackline.new(bank))
+}
+
+/// Slackline with the curves saved in `blob`.
+pub fn restored(blob: plugin.StateBlob) -> kit.EffectProcessor<Slackline> fails { plugin.PluginError } {
+    new(SlacklineBank.from_blob(blob)?)
+}
+
+pub struct Slackline {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv length: u64 = LENGTH_DEFAULT
+    priv trigger: u64 = TRIGGER_BAR
+    priv hold: u64 = HOLD_FOLLOW
+    priv latch: bool = false
+    priv velocity_mix: bool = false
+    priv time_mix: f32
+    priv volume_mix: f32
+    priv crossfade_ms: f64 = CROSSFADE_DEFAULT
+    priv attack_ms: f64 = ATTACK_DEFAULT
+    priv release_ms: f64 = RELEASE_DEFAULT
+    /// Crossfade of a jump and of a switch, in frames.
+    priv crossfade: u64 = 0
+    priv switch_fade: u64 = 1
+    /// Most the gain rises, falls or moves after a switch in one frame.
+    priv rise: f32 = 0.0
+    priv fall: f32 = 0.0
+    priv switch_slew: f32 = 0.0
+    priv mix_slew: f32 = 0.0
+    priv held: dsp.HeldNotes
+    priv clock: dsp.CycleClock
+    priv time: Envelope
+    priv volume: Envelope
+    priv history: History = History {}
+    priv heads: Heads = Heads {}
+    priv gain: f32 = 1.0
+    /// Frames left in which the gain moves no faster than `switch_slew`.
+    priv switching: u64 = 0
+}
+
+priv fn Slackline.new(bank: SlacklineBank) -> Slackline {
+    let e = Slackline {
+        time_mix: MIX_DEFAULT.to_f32(),
+        volume_mix: MIX_DEFAULT.to_f32(),
+        held: .new(),
+        clock: dsp.CycleClock.default(),
+        time: .new(bank.slots(.Time), TIME_KEY_DEFAULT),
+        volume: .new(bank.slots(.Volume), VOLUME_KEY_DEFAULT),
+    }
+    e.update()
+    e.settle()
+    e
+}
+
+/// Puts a curve that was drawn while the song plays into the running
+/// processor, on the audio thread and without the heap. What it recorded
+/// stays, and the change fades in like a switch of slots. Slackline is the
+/// only built-in with this: for others an editor makes a new processor.
+pub fn Slackline.redraw(mut e: Slackline, change: CurveChange) {
+    match change.lane {
+        .Time => e.time.redraw(change.slot, change.curve),
+        .Volume => e.volume.redraw(change.slot, change.curve),
+    }
+}
+
+priv fn Slackline.update(mut e: Slackline) {
+    e.crossfade = dsp.ms_to_frames(e.crossfade_ms, e.rate)
+    e.switch_fade = std.num.max(dsp.ms_to_frames(SWITCH_FADE_MS, e.rate), 1)
+    e.switch_slew = 1.0 / e.switch_fade.to_f32()
+    e.rise = slew(e.attack_ms, e.rate)
+    e.fall = slew(e.release_ms, e.rate)
+    e.mix_slew = slew(MIX_SLEW_MS, e.rate)
+}
+
+/// Change per frame that crosses the full range in `ms`.
+priv fn slew(ms: f64, rate: f64) -> f32 {
+    let frames = dsp.ms_to_frames(ms, rate)
+    if frames == 0 { std.f32.INFINITY } else { 1.0 / frames.to_f32() }
+}
+
+/// `from` moved towards `to` by at most `step`, landing on it exactly.
+@inline(always)
+priv fn approach(from: f32, to: f32, step: f32) -> f32 {
+    if (to - from).abs() <= step { return to }
+    if to > from { from + step } else { from - step }
+}
+
+priv fn Slackline.retarget(mut e: Slackline) {
+    e.time.retarget(e.held, e.latch, e.velocity_mix)
+    e.volume.retarget(e.held, e.latch, e.velocity_mix)
+}
+
+/// Puts every moving part where the parameters say, with no fades: at
+/// the start there is nothing to fade from.
+priv fn Slackline.settle(mut e: Slackline) {
+    e.retarget()
+    e.time.switched = false
+    e.volume.switched = false
+    e.heads = Heads { mix: e.time_mix * e.time.velocity }
+    e.gain = e.target(0.0)
+    e.switching = 0
+}
+
+/// The gain the volume envelope asks for at `phase`.
+@inline(always)
+priv fn Slackline.target(mut e: Slackline, phase: f64) -> f32 {
+    let depth = e.volume_mix * e.volume.velocity
+    1.0 - (1.0 - e.volume.value(phase).to_f32()) * depth
+}
+
+priv fn Slackline.press(mut e: Slackline, note: plugin.NoteEvent) {
+    e.held.press(note.key, note.velocity)
+    press_on(mut e.time, note, e.hold, e.clock.beat)
+    press_on(mut e.volume, note, e.hold, e.clock.beat)
+}
+
+/// Latches `note` if it is in the envelope's range, and restarts its cycle at `beat` when Hold says so.
+priv fn press_on(mut envelope: Envelope, note: plugin.NoteEvent, hold: u64, beat: f64) {
+    if envelope.slot_of(note.key) is .None { return }
+    envelope.latched = .Some((note.key, note.velocity))
+    if hold == HOLD_RESTART {
+        envelope.origin = beat
+        envelope.switched = true
+    }
+}
+
+/// The next gain, moving at most as fast as Attack and Release allow.
+@inline(always)
+priv fn Slackline.next_gain(mut e: Slackline, phase: f64) -> f32 {
+    let target = e.target(phase)
+    let step = if target > e.gain { e.rise } else { e.fall }
+    if e.volume.switched {
+        e.volume.switched = false
+        e.switching = e.switch_fade
+    }
+    if e.switching > 0 {
+        e.switching -= 1
+        step = step.min(e.switch_slew)
+    }
+    e.gain = approach(e.gain, target, step)
+    e.gain
+}
+
+/// `value` as the key that plays slot 1.
+priv fn key_of(value: f64) -> u64 { kit.within(value.round(), KEY_RANGE).to_u64() }
+
+impl kit.Effect for Slackline {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.history.allocate((WINDOW_SECONDS * sample_rate).ceil().to_u64())
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.history.clear()
+        e.clock = dsp.CycleClock.default()
+        e.held.clear()
+        e.time.latched = .None
+        e.time.origin = 0.0
+        e.volume.latched = .None
+        e.volume.origin = 0.0
+        e.settle()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            TIME_SLOT => e.time.param_slot = kit.choice_of(value, SLOT_COUNT),
+            VOLUME_SLOT => e.volume.param_slot = kit.choice_of(value, SLOT_COUNT),
+            LENGTH => {
+                e.length = kit.choice_of(value, LENGTHS.len())
+                e.time.switched = true
+                e.volume.switched = true
+            }
+            TRIGGER => e.trigger = kit.choice_of(value, TRIGGERS.len()),
+            TIME_MIX => e.time_mix = kit.within(value, MIX_RANGE).to_f32(),
+            VOLUME_MIX => {
+                e.volume_mix = kit.within(value, MIX_RANGE).to_f32()
+                e.volume.switched = true
+            }
+            CROSSFADE => e.crossfade_ms = kit.within(value, CROSSFADE_RANGE),
+            ATTACK => e.attack_ms = kit.within(value, ATTACK_RANGE),
+            RELEASE => e.release_ms = kit.within(value, RELEASE_RANGE),
+            TIME_KEY => e.time.base_key = key_of(value),
+            VOLUME_KEY => e.volume.base_key = key_of(value),
+            HOLD => e.hold = kit.choice_of(value, HOLDS.len()),
+            LATCH => e.latch = kit.is_on(value),
+            VELOCITY => e.velocity_mix = kit.is_on(value),
+            _ => return,
+        }
+        e.update()
+        e.retarget()
+    }
+
+    fn accepts_notes(_e: Self) -> bool { true }
+
+    fn note(mut e: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => e.press(note),
+            .NoteOff(note) => e.held.release(note.key),
+            .AllNotesOff => {
+                e.held.clear()
+                e.time.latched = .None
+                e.volume.latched = .None
+            }
+            .PitchBend { .. } | .NoteExpression(_) | .Param { .. } => return,
+        }
+        e.retarget()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let transport = block.transport
+        let source = if e.trigger == TRIGGER_FREE { dsp.ClockSource.Free } else { dsp.ClockSource.Host }
+        e.clock.sync(transport.playing, transport.position_beats, source)
+        let tempo = dsp.positive_or(transport.tempo, FALLBACK_TEMPO)
+        let bar = if transport.beats_per_bar > 0 { transport.beats_per_bar } else { FALLBACK_BEATS_PER_BAR }
+        let frames_per_beat = e.rate * SECONDS_PER_MINUTE / tempo
+        let cycle_beats = LENGTHS[e.length].1 * bar.to_f64()
+        let cycle_frames = cycle_beats * frames_per_beat
+        let furthest = cycle_frames.min(e.history.window().to_f64())
+        let beats_per_frame = 1.0 / frames_per_beat
+        let mix = e.time_mix * e.time.velocity
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let beat = e.clock.beat
+        for frame in 0..block.frames {
+            let input = [dsp.finite(in_left[frame]), dsp.finite(in_right[frame])]
+            e.history.push(input)
+            let behind = (1.0 - e.time.value(e.time.phase(beat, cycle_beats))) * cycle_frames
+            let switch: Option<u64> = if e.time.switched { .Some(e.switch_fade) } else { .None }
+            e.time.switched = false
+            e.heads.advance(behind.clamp(0.0, furthest), switch, e.crossfade)
+            e.heads.mix = if switch is .Some(_) { mix } else { approach(e.heads.mix, mix, e.mix_slew) }
+            let gain = e.next_gain(e.volume.phase(beat, cycle_beats))
+            let out = e.heads.read(e.history, input)
+            left[frame] = out[0] * gain
+            right[frame] = out[1] * gain
+            beat += beats_per_frame
+        }
+        e.clock.beat = beat
+        e.time.shown = e.time.phase(beat, cycle_beats).to_f32()
+        e.volume.shown = e.volume.phase(beat, cycle_beats).to_f32()
+    }
+
+    fn report(e: Self, mut live: plugin.Live) {
+        live.readout = .Some(.Slots(plugin.SlotReadout {
+            time: plugin.SlotPlay { slot: e.time.slot, phase: e.time.shown },
+            volume: plugin.SlotPlay { slot: e.volume.slot, phase: e.volume.shown },
+        }))
+    }
+}
