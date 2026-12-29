@@ -9,10 +9,12 @@
 
 mod analysis;
 mod audio;
+mod chains;
 mod compile;
 mod compose;
 mod edits;
 mod engine;
+mod extra;
 mod kit;
 mod legacy;
 mod maths;
@@ -27,7 +29,7 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 10] = [
+const PARTS: [(&str, Part); 11] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
@@ -35,6 +37,7 @@ const PARTS: [(&str, Part); 10] = [
     ("edits", edits::write),
     ("media", media::write),
     ("engine", engine::write),
+    ("export", engine::write_exports),
     ("compile", compile::write),
     ("compose", compose::write),
     ("analysis", analysis::write),

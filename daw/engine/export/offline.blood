@@ -1,0 +1,117 @@
+/// The render loop: plays a song from the start of the range, as fast as it goes.
+namespace engine.export
+
+/// A song being rendered.
+linear struct OfflineRender {
+    renderer: engine.Renderer
+    handle: engine.EngineHandle
+    /// Where the range starts, and how long it is.
+    start: core.Tick
+    span: u64
+    /// Frames to render past the end.
+    tail: u64
+    rendered: u64 = 0
+    /// Frames kept so far.
+    frames: u64 = 0
+    /// The delay of the plugins, known after the first block. That many frames come before the song
+    /// starts, so they are dropped, and as many are rendered past the end.
+    latency: Option<u64> = .None
+    end: Option<u64> = .None
+}
+
+/// Loads `song` and what it needs into a new engine, and starts it.
+fn OfflineRender.new(song: core.RenderSong, move setup: Setup, options: ExportOptions) -> OfflineRender
+    needs { engine.Guests } fails { ExportError } {
+    let rate = std.num.max(options.sample_rate, 1)
+    let played = song.clone()
+    // A file holds the arrangement once, never the launch grid, a loop or the jumps of markers.
+    played.performance = core.RenderPerformance.default()
+    played.loop_region = .None
+    played.markers = []
+    let start = core.Tick { raw: 0 }
+    if options.range is .Some(range) {
+        played.song_length = std.num.max(range.start, range.end)
+        start = range.start
+    }
+    let span = std.num.max(played.song_length.raw.saturating_sub(start.raw), 1)
+    let (renderer, handle) = engine.Renderer.new(rate, engine.MAX_BLOCK_FRAMES)
+    let render = OfflineRender {
+        renderer,
+        handle,
+        start,
+        span,
+        tail: if options.tail is .Cut { 0 } else { rate.to_u64() * TAIL_SECONDS },
+    }
+    if !render.load(played, setup) {
+        render.close()
+        fail .TooManyParts
+    }
+    render
+}
+
+/// Sends everything. False when the engine has no room for all of it.
+priv fn OfflineRender.load(mut render: OfflineRender, move song: core.RenderSong, move setup: Setup) -> bool
+    needs { engine.Guests } {
+    let Setup { samples, processors } = move setup
+    let fits = true
+    let sent: u64 = 0
+    for sample in move samples {
+        if render.handle.load_sample(sample) is .None { fits = false }
+        render.make_room(mut sent)
+    }
+    for each in move processors {
+        if !render.handle.install_processor(each.slot, each.processor) { fits = false }
+        render.make_room(mut sent)
+    }
+    if !render.handle.swap_song(song) { fits = false }
+    if !render.handle.send(.SetPlayMode(.Song)) { fits = false }
+    if render.start.raw > 0 && !render.handle.send(.SetPosition(render.start)) { fits = false }
+    if !render.handle.send(.Play) { fits = false }
+    render.renderer.settle_offline()
+    fits
+}
+
+/// Lets the engine take what was sent before its queue is full.
+priv fn OfflineRender.make_room(mut render: OfflineRender, mut sent: u64) needs { engine.Guests } {
+    sent += 1
+    if sent % SETTLE_EVERY == 0 { render.renderer.settle_offline() }
+}
+
+fn OfflineRender.finished(render: OfflineRender) -> bool {
+    if render.end is .Some(end) { render.rendered >= end } else { false }
+}
+
+/// Renders the next block into `out` and returns which of its frames belong in the file, from the
+/// first of the pair up to the second.
+fn OfflineRender.next(mut render: OfflineRender, mut out: [f32]) -> (u64, u64) needs { engine.Guests } {
+    let now = std.num.min(out.len() / engine.OUTPUT_CHANNELS, engine.MAX_BLOCK_FRAMES)
+    if render.end is .Some(end) { now = std.num.min(now, end - render.rendered) }
+    let song_end = render.renderer.render_export_block(mut out[0..now * engine.OUTPUT_CHANNELS])
+    let latency = render.latency ?? render.renderer.output_latency()
+    render.latency = .Some(latency)
+    if song_end is .Some(offset) { render.end = .Some(render.rendered + offset + render.tail + latency) }
+    let kept = if render.end is .Some(end) { std.num.min(end - render.rendered, now) } else { now }
+    let skipped = std.num.min(latency.saturating_sub(render.rendered), kept)
+    let _ = render.handle.collect_garbage()
+    render.rendered += kept
+    render.frames += kept - skipped
+    (skipped, kept)
+}
+
+/// The finished share, from 0 to 1. While the song plays it follows the playhead, since tempo changes
+/// can still move the end.
+fn OfflineRender.progress(mut render: OfflineRender) -> f32 {
+    if render.end is .Some(end) {
+        let after = std.num.max(render.tail + (render.latency ?? 0), 1)
+        return 1.0 - (1.0 - SONG_SHARE) * (end.saturating_sub(render.rendered).to_f32() / after.to_f32())
+    }
+    let played = render.handle.latest_state().playhead.raw.saturating_sub(render.start.raw)
+    SONG_SHARE * (played.to_f32() / render.span.to_f32()).min(1.0)
+}
+
+/// Frees the engine and everything loaded into it.
+fn OfflineRender.close(move render: OfflineRender) needs { engine.Guests } {
+    let OfflineRender { renderer, handle, .. } = move render
+    renderer.close()
+    handle.close()
+}

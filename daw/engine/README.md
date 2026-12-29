@@ -1,6 +1,12 @@
 # Audio engine
 
-Plays a compiled song (`core.RenderSong`) on the audio thread. The package opens no device and no file, so it has no authority. A driver and the offline export run it from packages of their own.
+Plays a compiled song (`core.RenderSong`) on the audio thread. The package opens no device and no file, so it has no authority. Packages of their own do that:
+
+| Package | Does |
+|---|---|
+| `engine.driver` | Plays through a device, records inputs and the mixer, takes MIDI input |
+| `engine.export` | Writes songs and stems to WAV, FLAC, MP3 and Ogg files |
+| `engine.hosted` | Plays plugins of `daw/hosting` in the engine |
 
 | Folder | Holds |
 |---|---|
@@ -40,7 +46,46 @@ State comes back as one snapshot of words through `realtime.LatestBlock`.
 
 ## Hosted plugins
 
-Calling a hosted plugin needs a service, and a trait cannot ask for one. So `EngineProcessor` has two cases, `.Builtin` for the enum of built-ins and `.Guest` for a handle. The service `Guests` has the calls for a guest. The package that hosts plugins provides a layer for it. `NoGuests` is the default and stays silent.
+Calling a hosted plugin needs a service, and a trait cannot ask for one. So `EngineProcessor` has two cases, `.Builtin` for the enum of built-ins and `.Guest` for a handle. The service `Guests` has the calls for a guest. The package `engine.hosted` has a layer for it, `HostedGuests`, which needs its service `Calls`. `NoGuests` is the default and stays silent.
+
+```blood
+let guests = engine.hosted.GuestList.new()
+if guests.add(move plugin, false) is .Some(guest) {
+    let _ = handle.install_processor(0, .Guest(guest))
+}
+let _ = guests.collect()        // interface thread, often
+```
+
+The engine copies a block into the box of the plugin, and a call renders it there. A sandboxed plugin that misses its deadline gives silence for that block, and the engine counts a dropout. When the engine drops a plugin it only marks it. `collect` closes it on the interface thread, where plugins want to be closed. On a device, pass `HostedCallbacks.render()` to the driver.
+
+## On a device
+
+```blood
+let config = engine.driver.EngineConfig {}
+let (playing, handle) = engine.driver.start(config, engine.driver.Callbacks.render())?
+let news = playing.poll(mut handle, std.perf.now_ns())      // interface thread, often
+playing.close()
+handle.close()
+```
+
+- To change the device, the rate or the buffer size, take a `resume_point`, close the engine, start another, load the song into it and call `resume`. Do the same when `news.fault` names a fault. `Restarts` tells when a stream failed too often to try again.
+- A stream stays on its device when the system's default changes. `news.default_moved` says so.
+- Rust catches a panic in the callback. A trap ends a Blood executable, see [Traps](../audio-io/README.md#traps). `RendererFailed` reports a callback that gave up, which is how a trap in a dynamic library looks.
+- `open_monitor` plays an input, `capture_input` records one and `capture_track` records a mixer track. A `TakeWriter` writes the file from a thread of its own.
+- `LiveNotes` turns MIDI messages into commands. Links from controllers to parameters and recording notes into the project belong to the app.
+
+`daw/parity.sh device black-ice` plays a demo through the default output for a minute. The callback renders the song and then clears the buffer, so nothing is heard. Six rounds on a Mac mini, both demos at once, in buffers of 64 frames (1,333 µs):
+
+| Song | Runs | Median | 99th percentile | Longest | Highest load | Dropouts, gaps | Heap allocations |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| black-ice | 6 | 48.9 to 70.5 µs | 81.1 to 104.0 µs | 204.0 µs | 7.4% | 0, 0 | 0 |
+| night-drive | 6 | 35.8 to 42.4 µs | 59.2 to 67.7 µs | 153.3 µs | 5.0% | 0, 0 | 0 |
+
+No callback started more than 0.11 ms late. The first five rounds ran before the history of delay lines moved in slices and before the effects of B2 and B13 were in the demos.
+
+## Export
+
+`engine.export.export_song` renders a compiled song to one file, and `render_files` renders several at once, such as the stems. Bit depth, dither, the tail, a range and normalising are options. Two faults of the Rust export are not in it: 24-bit FLAC frames of about 470 MB, and the wrong channel order in 5.1 Ogg files.
 
 ## Check it
 
@@ -48,6 +93,11 @@ Calling a hosted plugin needs a service, and a trait cannot ask for one. So `Eng
 blood test engine
 daw/parity.sh engine          # 15 songs against the Rust engine
 daw/parity.sh engine-speed    # the time of each callback, about a minute
+blood test engine.driver
+blood test engine.export
+blood test engine.hosted
+daw/parity.sh export          # two songs in every format against the Rust export
+daw/parity.sh device          # a muted song on the default output, a minute
 ```
 
 Rendering uses one thread, as in Rust.

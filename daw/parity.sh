@@ -3,8 +3,8 @@
 # the Blood program reproduce it. Exits with an error when a ported part differs too much.
 #
 #   daw/parity.sh            every comparison
-#   daw/parity.sh audio      one of them: maths, kit, audio, engine, compile, project,
-#                            edits, media, compose or analysis
+#   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, compile,
+#                            project, edits, media, compose or analysis
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -13,6 +13,9 @@
 #   daw/parity.sh compile-speed  milliseconds for opening projects and compiling their songs
 #   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
 #                            median, 99th percentile and longest callback in microseconds
+#   daw/parity.sh device SONG SECONDS FRAMES  plays a demo (black-ice) through the default output
+#                            for 60 seconds in buffers of 64 frames, with the output muted, and
+#                            prints load, dropouts and the slowest callbacks
 #
 # The speed of a busy machine changes from second to second, so the programs run in turns of a
 # fraction of a second and the fastest run of each counts.
@@ -75,6 +78,13 @@ if [[ ${1:-} == media-speed || ${1:-} == analysis-speed || ${1:-} == compile-spe
     exit
 fi
 
+if [[ ${1:-} == device ]]; then
+    if [[ ! -d $goldens/engine ]]; then "$rust" "$goldens" engine; fi
+    blood build parity.device.main --release --lto thin -o "$blood-device"
+    "$blood-device" "$goldens" "${2:-black-ice}" "${3:-60}" "${4:-64}"
+    exit
+fi
+
 if [[ ${1:-} == engine-speed ]]; then
     "$rust" "$goldens" engine
     echo "Rust: song, ms, p50 us, p99 us, max us"
@@ -88,7 +98,7 @@ fi
 export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/config
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio engine compile project edits media compose analysis
+    set -- maths kit audio engine export compile project edits media compose analysis
 fi
 "$rust" "$goldens" "$@"
 failed=0

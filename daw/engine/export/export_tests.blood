@@ -1,0 +1,254 @@
+/// The exported file matches what the renderer produces.
+namespace engine.export
+
+const RATE: u32 = 48_000
+/// A block size unlike the exporter's, to show that the output does not depend on it.
+priv const CHECK_FRAMES: u64 = 191
+const FLOAT: FileFormat = .Wav { depth: .Float, dither: false }
+
+fn song() -> core.RenderSong { engine.fixtures.dense_song(8, 3, 0) }
+
+/// The two samples of the fixture song.
+fn song_setup() -> Setup {
+    Setup {
+        samples: [
+            std.sync.Shared.new(engine.fixtures.tone(engine.fixtures.TONE_FRAMES)),
+            std.sync.Shared.new(engine.fixtures.tone(engine.fixtures.STRETCHED_FRAMES)),
+        ],
+        processors: [],
+    }
+}
+
+fn body_frames(played: core.RenderSong) -> u64 {
+    (played.song_length.raw.to_f64() * core.frames_per_tick(RATE, played.tempo)).ceil().to_u64()
+}
+
+/// What the renderer plays in `frames`, asked for in blocks of `CHECK_FRAMES`.
+priv fn expected(played: core.RenderSong, frames: u64) -> Vec<f32> {
+    provide { engine.NoGuests } {
+        let (renderer, handle) = engine.Renderer.new(RATE, engine.MAX_BLOCK_FRAMES)
+        let Setup { samples, .. } = song_setup()
+        for sample in move samples { let _ = handle.load_sample(sample) }
+        assert handle.swap_song(played.clone())
+        assert handle.send(.SetPlayMode(.Song))
+        assert handle.send(.Play)
+        let out = Vec.filled(frames * 2, 0.0f32)
+        let at: u64 = 0
+        while at < out.len() {
+            let end = std.num.min(at + CHECK_FRAMES * 2, out.len())
+            renderer.render(mut out[at..end])
+            let _ = handle.collect_garbage()
+            at = end
+        }
+        renderer.close()
+        handle.close()
+        out
+    }
+}
+
+/// Exports the fixture song and returns the report and the samples of the file.
+priv fn exported(options: ExportOptions) -> (ExportReport, Vec<f32>)
+    needs { std.sys.Fs } fails { ExportError, std.sys.IoError, codec.Error } {
+    let path = "/song.${options.format.extension()}"
+    let report = provide { engine.NoGuests } { export_song(song(), song_setup(), options, path, { _ => true })? }
+    let audio = wav.decode(std.sys.Fs.read(path)?, 1 << 24)?
+    assert (audio.sample_rate, audio.channels) == (RATE, 2)
+    (report ?? ExportReport {}, audio.samples)
+}
+
+test "an export matches the renderer sample for sample" {
+    let frames = body_frames(song()) + RATE.to_u64()
+    let wanted = expected(song(), frames)
+    provide { std.sys.MemFs, engine.NoGuests } {
+        for depth in [wav.Depth.Sixteen, .TwentyFour, .Float] {
+            let options = ExportOptions { sample_rate: RATE, format: .Wav { depth, dither: false } }
+            let report = export_song(song(), song_setup(), options, "/song.wav", { _ => true })? ?? ExportReport {}
+            assert report.frames == frames
+            assert report.peak > 0.0
+            let file = std.sys.Fs.read("/song.wav")?
+            assert file == wav.encode(wanted, wav.Format { sample_rate: RATE, channels: 2, depth })?
+        }
+    }
+    // The tail ends in silence.
+    for sample in wanted[wanted.len() - 2_000..] { assert sample.abs() < 0.5 / FULL_SCALE_24 }
+}
+
+test "a tempo automated export writes the full body and tail" {
+    let points: Vec<core.AutomationPoint> = [
+        core.AutomationPoint { time: core.Tick { raw: 0 }, value: 0.0, shape: .Hold, tension: 0.0 },
+        core.AutomationPoint { time: core.Tick { raw: 1 }, value: 1.0, shape: .Hold, tension: 0.0 },
+    ]
+    let beat = core.Tick { raw: core.PPQ.to_u64() }
+    let zero = core.Tick { raw: 0 }
+    let played = core.RenderSong {
+        tempo: core.Bpm { raw: 75.0 },
+        song_length: beat,
+        automation: [core.RenderAutomation {
+            target: .Tempo,
+            scale: .Linear { min: 75.0, max: 150.0 },
+            spans: [core.RenderAutomationSpan { start: zero, end: beat, offset: zero, points }],
+        }],
+        ..core.RenderSong.default()
+    }
+    provide { std.sys.MemFs, engine.NoGuests } {
+        let nothing = Setup { samples: [], processors: [] }
+        let options = ExportOptions { sample_rate: RATE }
+        let report = export_song(played, nothing, options, "/tempo.wav", { _ => true })? ?? ExportReport {}
+        // The tempo changes on its own frame, 400, so the body is exactly one tick at 75 BPM and the
+        // rest at 150.
+        assert report.frames == 19_400 + RATE.to_u64()
+        assert wav.decode(std.sys.Fs.read("/tempo.wav")?, 1 << 24)?.frames() == report.frames
+    }
+}
+
+test "stopping ends the render and removes the partial file" {
+    provide { std.sys.MemFs, engine.NoGuests } {
+        for format in [FileFormat.Wav { depth: .Sixteen, dither: true }, .Flac { bits: .Sixteen, dither: true }] {
+            let calls: u64 = 0
+            let path = "/song.${format.extension()}"
+            let result = export_song(song(), song_setup(), ExportOptions { sample_rate: RATE, format }, path, { _ =>
+                calls += 1
+                calls <= 3
+            })?
+            assert result is .None
+            assert calls == 4
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "progress rises to one" {
+    provide { std.sys.MemFs, engine.NoGuests } {
+        let seen: Vec<f32> = []
+        let options = ExportOptions { sample_rate: RATE }
+        let report = export_song(song(), song_setup(), options, "/song.wav", { share =>
+            seen.push(share)
+            true
+        })?
+        assert report is .Some(_)
+        for i in 1..seen.len() { assert seen[i - 1] <= seen[i] + 1e-4 }
+        assert seen[seen.len() - 1] > 0.99
+    }
+}
+
+test "tail modes set the length of the file" {
+    provide { std.sys.MemFs } {
+        let body = body_frames(song())
+        let base = ExportOptions { sample_rate: RATE, format: FLOAT }
+        let (left, leave) = exported(base)?
+        let (cut_report, cut) = exported(ExportOptions { tail: .Cut, ..base })?
+        let (wrap_report, wrap) = exported(ExportOptions { tail: .Wrap, ..base })?
+        assert left.frames == body + RATE.to_u64()
+        assert cut_report.frames == body && wrap_report.frames == body
+        assert cut.len() == body * 2 && wrap.len() == body * 2
+        // Cut is the render without its tail.
+        assert cut == leave[0..cut.len()].to_vec()
+        // Wrap adds the tail onto the start.
+        let tail = leave[body * 2..]
+        assert peak_of(tail, 0.0) > 0.0
+        for i in 0..wrap.len() { assert wrap[i] == leave[i] + (if i < tail.len() { tail[i] } else { 0.0 }) }
+    }
+}
+
+test "a tail longer than the song goes around more than once" {
+    let samples: Vec<f32> = [1.0, 2.0, 10.0, 20.0, 100.0, 200.0]
+    wrap_tail(mut samples, 3, 2)
+    assert samples == [111.0, 222.0]
+}
+
+test "a range renders only that stretch" {
+    provide { std.sys.MemFs } {
+        let bar = core.PPQ.to_u64() * 4
+        let range = RenderRange { start: core.Tick { raw: bar }, end: core.Tick { raw: bar * 2 } }
+        let options = ExportOptions { sample_rate: RATE, format: FLOAT, tail: .Cut, range: .Some(range) }
+        let (report, written) = exported(options)?
+        let wanted = (bar.to_f64() * core.frames_per_tick(RATE, song().tempo)).ceil()
+        assert (report.frames.to_f64() - wanted).abs() <= 1.0
+        assert written.len() == report.frames * 2
+        // The range starts in the middle of the song, where clips are playing.
+        assert peak_of(written[0..2_000], 0.0) > 0.0
+    }
+}
+
+test "an export ignores performance mode, the loop and markers" {
+    provide { std.sys.MemFs, engine.NoGuests } {
+        let played = song()
+        let options = ExportOptions { sample_rate: RATE }
+        let plain = render_song(played, song_setup(), options, { _ => true })?
+        played.performance.enabled = true
+        played.loop_region = .Some(core.LoopRegion { start: core.Tick { raw: 0 }, end: core.Tick { raw: 96 } })
+        assert render_song(played, song_setup(), options, { _ => true })? == plain
+    }
+}
+
+test "dither changes integer files only" {
+    provide { std.sys.MemFs } {
+        let base = ExportOptions { sample_rate: RATE, tail: .Cut }
+        // 32-bit float is no reduction, so dither leaves it bit for bit.
+        let (_, plain) = exported(ExportOptions { format: FLOAT, ..base })?
+        let (_, still) = exported(ExportOptions { format: .Wav { depth: .Float, dither: true }, ..base })?
+        assert plain == still
+        for depth in [wav.Depth.Sixteen, .TwentyFour] {
+            let (_, clean) = exported(ExportOptions { format: .Wav { depth, dither: false }, ..base })?
+            let (_, noisy) = exported(ExportOptions { format: .Wav { depth, dither: true }, ..base })?
+            let step = if depth is .Sixteen { 1.0 / 32_768.0 } else { 1.0 / 8_388_608.0 }
+            let changed: u64 = 0
+            for i in 0..clean.len() {
+                if clean[i] != noisy[i] { changed += 1 }
+                // Noise of one step peak rounds to at most one step away.
+                assert (clean[i] - noisy[i]).abs() <= step * 1.001
+            }
+            assert changed > clean.len() / 4
+        }
+    }
+}
+
+test "normalizing puts the peak at the ceiling" {
+    provide { engine.NoGuests } {
+        let options = ExportOptions { sample_rate: RATE, tail: .Cut, level: .Normalize { ceiling_db: -1.0 } }
+        let .Some(audio) = render_song(song(), song_setup(), options, { _ => true })? else { return }
+        let peak = peak_of(audio.samples, 0.0)
+        assert (20.0 * peak.log10() - -1.0).abs() < 1e-3
+        assert (audio.report.peak - peak).abs() < 1e-6
+        assert audio.report.gain_db != 0.0
+    }
+}
+
+test "a loudness target lands on the report and in the file" {
+    provide { std.sys.MemFs } {
+        let level: LevelMode = .Loudness { lufs: -18.0, true_peak_db: 0.0 }
+        let (report, written) = exported(ExportOptions { sample_rate: RATE, format: FLOAT, tail: .Cut, level })?
+        let lufs = report.loudness.integrated_lufs ?? 0.0
+        let true_peak = report.loudness.true_peak_dbtp ?? 100.0
+        assert true_peak <= 1e-3
+        // Either the target was reached or the ceiling stopped the gain.
+        assert (lufs - -18.0).abs() < 0.01 || true_peak.abs() < 0.01
+        let measured = measure_loudness(written, RATE).integrated_lufs ?? 0.0
+        assert (measured - lufs).abs() < 0.01
+    }
+}
+
+/// Why the settings are refused, or nothing.
+priv fn refused(options: ExportOptions, path: str) -> str needs { engine.Guests, std.sys.Fs } {
+    match try export_song(song(), song_setup(), options, path, { _ => true }) {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+test "settings no file can be written with are refused" {
+    provide { std.sys.MemFs, engine.NoGuests } {
+        let base = ExportOptions { sample_rate: RATE }
+        assert refused(ExportOptions { sample_rate: 1 }, "/song.wav") == "1 Hz is outside 8000..=384000"
+        assert refused(base, "/song.flac") == "/song.flac does not end in .wav; change the path or the format"
+        assert refused(base, "/missing/song.wav") != ""
+        assert refused(ExportOptions { format: .Ogg { quality: 11 }, ..base }, "/song.ogg") ==
+            "ogg quality 11 is outside -1..=10"
+        let loud: LevelMode = .Loudness { lufs: 3.0, true_peak_db: -1.0 }
+        assert refused(ExportOptions { level: loud, ..base }, "/song.wav").contains("lufs")
+        let unknown: LevelMode = .Gain { db: std.f32.NAN }
+        assert refused(ExportOptions { level: unknown, ..base }, "/song.wav").contains("gain_db")
+        // The extension may be in capitals.
+        assert refused(base, "/SONG.WAV") == ""
+    }
+}

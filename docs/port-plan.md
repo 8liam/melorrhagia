@@ -23,6 +23,8 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done. Presets are B14 |
 | `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. B11 uses the shape too |
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
+| `builtin/weave` | `daw/plugin/weave`, and `chain.blood` in `daw/plugin/builtins` | Done for chains of built-in processors. A chain cannot run a hosted plugin yet: that belongs to C2 |
+| `builtin/tideline` | `daw/plugin/tideline` | Done. It shares a partitioned convolution with the convolver, `daw/plugin/dsp/convolution.blood` |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except chains (Weave, B8) and the layer that hosts plugins |
@@ -33,8 +35,10 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
-| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. A layer of `engine.Guests` for `hosting.Processor` belongs to C2 |
-| `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. Missing are the device driver and the export (C2). Tests that need a processor of another task are named in their files |
+| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C3. `daw/engine/hosted` plays its processors in the engine |
+| `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. Three tests wait for Weave and Slackline and are named in their files |
+| `crates/engine/src/driver` | `daw/engine/driver`, the layer for hosted plugins in `daw/engine/hosted` | Done. Only the output of a Mac played for real. Inputs, MIDI and lost devices ran on made-up devices |
+| `crates/engine/src/export` | `daw/engine/export` | Done for a compiled song. Compiling a project for it belongs to C3 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
@@ -98,7 +102,9 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | B2, B13 | `port/effects-b` |
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
+| C2 | `port/engine-driver` |
 | C3 | `port/project` |
+| B8, B5 | `port/synths-b` |
 
 ## Order
 
@@ -167,7 +173,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B5 | prism | 6,532 | 49 |
 | B6 | wavetable with its file reader, xenology | 7,348 | 45 |
 | B7 | atlas, stack | 7,147 | 41 |
-| B8 | weave, tideline | 4,933 | 45 |
+| B8, done | weave, tideline | 4,933 | 45 |
 | B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze (done) | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
