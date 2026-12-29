@@ -1,0 +1,337 @@
+/// The tokens of JSON as serde_json reads them, with its error texts and the places it reports.
+namespace serde
+
+priv const EXPECTED_VALUE: str = "expected value"
+priv const END_OF_OBJECT: str = "EOF while parsing an object"
+priv const END_OF_LIST: str = "EOF while parsing a list"
+priv const END_OF_STRING: str = "EOF while parsing a string"
+priv const EXPECTED_COLON: str = "expected `:`"
+priv const TRAILING_COMMA: str = "trailing comma"
+priv const TRAILING_CHARACTERS: str = "trailing characters"
+priv const KEY_NOT_STRING: str = "key must be a string"
+priv const EXPECTED_LIST_END: str = "expected `,` or `]`"
+priv const EXPECTED_OBJECT_END: str = "expected `,` or `}`"
+priv const TOO_DEEP: str = "recursion limit exceeded"
+priv const INVALID_ESCAPE: str = "invalid escape"
+priv const LONE_SURROGATE: str = "lone leading surrogate in hex escape"
+priv const CONTROL_CHARACTER: str = "control character (\\u0000-\\u001F) found while parsing a string"
+priv const HEX_ESCAPE_END: str = "unexpected end of hex escape"
+
+/// A cursor over a text.
+struct Tokens {
+    src: Vec<u8>
+    at: u64 = 0
+    /// How much deeper lists and objects may nest.
+    left: u64 = MAX_DEPTH
+}
+
+/// A fault without a place.
+priv fn loose(message: str) -> Fault { Fault { at: .None, message: message.clone() } }
+
+/// A fault at the byte read last.
+fn Tokens.here(t: Tokens, message: str) -> Fault { fault_here(t.at, message) }
+
+/// A fault at the byte that comes next.
+fn Tokens.next(t: Tokens, message: str) -> Fault { fault_next(t.src, t.at, message) }
+
+/// Skips white space and answers the byte after it, `None` at the end.
+fn Tokens.peek(mut t: Tokens) -> Option<u8> {
+    while t.at < t.src.len() {
+        let c = t.src[t.at]
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { return .Some(c) }
+        t.at += 1
+    }
+    .None
+}
+
+/// Reads `name`, whose first letter is the next byte: `null`, `true` or `false`.
+fn Tokens.word(mut t: Tokens, name: str) fails { Fault } {
+    t.at += 1
+    for i in 1..name.len() {
+        if t.at >= t.src.len() { fail t.here(END_OF_VALUE) }
+        t.at += 1
+        if t.src[t.at - 1] != name.byte(i) { fail t.here("expected ident") }
+    }
+}
+
+/// Reads the string whose opening quote is the next byte.
+fn Tokens.string(mut t: Tokens) -> str fails { Fault } {
+    let start = t.at
+    t.at += 1
+    loop {
+        if t.at >= t.src.len() { fail t.here(END_OF_STRING) }
+        let c = t.src[t.at]
+        t.at += 1
+        if c == '"' { break }
+        if c == '\\' { t.escape()? } else if c < 0x20 { fail t.here(CONTROL_CHARACTER) }
+    }
+    let from = start
+    std.json.get_str(t.src, mut from) catch {
+        std.json.Bad { .. } => fail t.here("invalid unicode code point")
+    }
+}
+
+fn Tokens.escape(mut t: Tokens) fails { Fault } {
+    let c = t.escaped_byte()?
+    match c {
+        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {},
+        'u' => t.surrogates()?,
+        _ => fail t.here(INVALID_ESCAPE),
+    }
+}
+
+fn Tokens.escaped_byte(mut t: Tokens) -> u8 fails { Fault } {
+    if t.at >= t.src.len() { fail t.here(END_OF_STRING) }
+    t.at += 1
+    t.src[t.at - 1]
+}
+
+/// Reads the digits of `\u`, and the second half of a pair that they start.
+fn Tokens.surrogates(mut t: Tokens) fails { Fault } {
+    let first = t.hex()?
+    if first >= 0xDC00 && first <= 0xDFFF { fail t.here(LONE_SURROGATE) }
+    if first < 0xD800 || first > 0xDBFF { return }
+    if t.escaped_byte()? != '\\' { fail t.here(HEX_ESCAPE_END) }
+    if t.escaped_byte()? != 'u' { fail t.here(HEX_ESCAPE_END) }
+    let second = t.hex()?
+    if second < 0xDC00 || second > 0xDFFF { fail t.here(LONE_SURROGATE) }
+}
+
+fn Tokens.hex(mut t: Tokens) -> u32 fails { Fault } {
+    if t.src.len() - t.at < 4 {
+        t.at = t.src.len()
+        fail t.here(END_OF_STRING)
+    }
+    let value: u32 = 0
+    let valid = true
+    for i in 0..4 {
+        match std.enc.hex_nibble(t.src[t.at + i]) {
+            .Some(digit) => value = value * 16 + digit.to_u32(),
+            .None => valid = false,
+        }
+    }
+    t.at += 4
+    if !valid { fail t.here(INVALID_ESCAPE) }
+    value
+}
+
+/// Reads the number that starts at the next byte.
+fn Tokens.number(mut t: Tokens) -> Number fails { Fault } { read_number(t.src, mut t.at)? }
+
+/// Goes one level deeper, past the opening bracket.
+fn Tokens.enter(mut t: Tokens) fails { Fault } {
+    t.left -= 1
+    if t.left == 0 { fail t.next(TOO_DEEP) }
+    t.at += 1
+}
+
+/// Whether another item of a list follows; stops before the closing bracket.
+fn Tokens.next_item(mut t: Tokens, mut started: bool) -> bool fails { Fault } {
+    let .Some(c) = t.peek() else { fail t.next(END_OF_LIST) }
+    if c == ']' { return false }
+    if !started {
+        started = true
+        return true
+    }
+    if c != ',' { fail t.next(EXPECTED_LIST_END) }
+    t.at += 1
+    match t.peek() {
+        .Some(']') => fail t.next(TRAILING_COMMA),
+        .Some(_) => true,
+        .None => fail t.next(END_OF_VALUE),
+    }
+}
+
+/// The next key of an object, or `None` before the closing bracket.
+fn Tokens.next_key(mut t: Tokens, mut started: bool) -> Option<str> fails { Fault } {
+    let .Some(c) = t.peek() else { fail t.next(END_OF_OBJECT) }
+    if c == '}' { return .None }
+    if started {
+        if c != ',' { fail t.next(EXPECTED_OBJECT_END) }
+        t.at += 1
+        match t.peek() {
+            .Some('"') => {},
+            .Some('}') => fail t.next(TRAILING_COMMA),
+            .Some(_) => fail t.next(KEY_NOT_STRING),
+            .None => fail t.next(END_OF_VALUE),
+        }
+    } else if c != '"' {
+        fail t.next(KEY_NOT_STRING)
+    }
+    started = true
+    .Some(t.string()?)
+}
+
+fn Tokens.colon(mut t: Tokens) fails { Fault } {
+    match t.peek() {
+        .Some(':') => t.at += 1,
+        .Some(_) => fail t.next(EXPECTED_COLON),
+        .None => fail t.next(END_OF_OBJECT),
+    }
+}
+
+/// Reads the closing bracket of a list.
+fn Tokens.end_list(mut t: Tokens) fails { Fault } {
+    match t.peek() {
+        .Some(']') => t.at += 1,
+        .Some(',') => {
+            t.at += 1
+            if t.peek() == .Some(']') { fail t.next(TRAILING_COMMA) }
+            fail t.next(TRAILING_CHARACTERS)
+        },
+        .Some(_) => fail t.next(TRAILING_CHARACTERS),
+        .None => fail t.next(END_OF_LIST),
+    }
+}
+
+/// Reads the closing bracket of an object.
+fn Tokens.end_object(mut t: Tokens) fails { Fault } {
+    match t.peek() {
+        .Some('}') => t.at += 1,
+        .Some(',') => fail t.next(TRAILING_COMMA),
+        .Some(_) => fail t.next(TRAILING_CHARACTERS),
+        .None => fail t.next(END_OF_OBJECT),
+    }
+}
+
+/// Reads a whole value, as serde does before it looks inside.
+fn Tokens.value(mut t: Tokens) fails { Fault } {
+    let .Some(c) = t.peek() else { fail t.next(END_OF_VALUE) }
+    match c {
+        'n' => t.word("null")?,
+        't' => t.word("true")?,
+        'f' => t.word("false")?,
+        '"' => { let _ = t.string()? },
+        '[' => {
+            t.enter()?
+            let started = false
+            while t.next_item(mut started)? { t.value()? }
+            t.left += 1
+            t.end_list()?
+        },
+        '{' => {
+            t.enter()?
+            let started = false
+            while t.next_key(mut started)?.is_some() {
+                t.colon()?
+                t.value()?
+            }
+            t.left += 1
+            t.end_object()?
+        },
+        _ => {
+            if c != '-' && !is_digit(c) { fail t.next(EXPECTED_VALUE) }
+            let _ = t.number()?
+        },
+    }
+}
+
+/// Skips a value nobody asked for. serde_json is less strict here: numbers may be out of range,
+/// there is no limit on depth, and some errors have other texts.
+fn Tokens.ignore(mut t: Tokens) fails { Fault } {
+    let open: Vec<u8> = []
+    loop {
+        let .Some(c) = t.peek() else { fail t.next(END_OF_VALUE) }
+        let done = true
+        match c {
+            'n' => t.word("null")?,
+            't' => t.word("true")?,
+            'f' => t.word("false")?,
+            '"' => t.ignore_string()?,
+            '[' | '{' => {
+                t.at += 1
+                open.push(c)
+                done = false
+            },
+            _ => {
+                if c != '-' && !is_digit(c) { fail t.next(EXPECTED_VALUE) }
+                t.ignore_number()?
+            },
+        }
+        if open.len() == 0 { return }
+        if t.ignore_closed(mut open, done)? { return }
+        if open[open.len() - 1] == '{' { t.ignore_key()? }
+    }
+}
+
+/// Reads up to the next item of the innermost open list or object, closing those that end.
+/// Answers whether all are closed.
+fn Tokens.ignore_closed(mut t: Tokens, mut open: Vec<u8>, after_value: bool) -> bool fails { Fault } {
+    let done = after_value
+    loop {
+        let list = open[open.len() - 1] == '['
+        let .Some(c) = t.peek() else { fail t.next(if list { END_OF_LIST } else { END_OF_OBJECT }) }
+        if c == ',' && done {
+            t.at += 1
+            return false
+        }
+        if c != (if list { ']' } else { '}' }) {
+            if !done { return false }
+            fail t.next(if list { EXPECTED_LIST_END } else { EXPECTED_OBJECT_END })
+        }
+        t.at += 1
+        open.truncate(open.len() - 1)
+        if open.len() == 0 { return true }
+        done = true
+    }
+}
+
+fn Tokens.ignore_key(mut t: Tokens) fails { Fault } {
+    match t.peek() {
+        .Some('"') => t.ignore_string()?,
+        .Some(_) => fail t.next(KEY_NOT_STRING),
+        .None => fail t.next(END_OF_OBJECT),
+    }
+    t.colon()?
+}
+
+/// A string that is skipped may hold halves of pairs, and a control character in it is reported
+/// one byte earlier.
+fn Tokens.ignore_string(mut t: Tokens) fails { Fault } {
+    t.at += 1
+    loop {
+        if t.at >= t.src.len() { fail t.here(END_OF_STRING) }
+        let c = t.src[t.at]
+        if c < 0x20 { fail t.here(CONTROL_CHARACTER) }
+        t.at += 1
+        if c == '"' { return }
+        if c == '\\' {
+            match t.escaped_byte()? {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {},
+                'u' => { let _ = t.hex()? },
+                _ => fail t.here(INVALID_ESCAPE),
+            }
+        }
+    }
+}
+
+fn Tokens.ignore_digits(mut t: Tokens) -> bool {
+    let start = t.at
+    while is_digit(byte_at(t.src, t.at)) { t.at += 1 }
+    t.at > start
+}
+
+fn Tokens.ignore_number(mut t: Tokens) fails { Fault } {
+    if t.src[t.at] == '-' { t.at += 1 }
+    let first = byte_at(t.src, t.at)
+    if t.at < t.src.len() { t.at += 1 }
+    if !is_digit(first) { fail t.here(INVALID_NUMBER) }
+    if first == '0' {
+        if is_digit(byte_at(t.src, t.at)) { fail t.next(INVALID_NUMBER) }
+    } else {
+        let _ = t.ignore_digits()
+    }
+    if byte_at(t.src, t.at) == '.' {
+        t.at += 1
+        if !t.ignore_digits() { fail t.next(INVALID_NUMBER) }
+    }
+    let exponent = byte_at(t.src, t.at)
+    if exponent != 'e' && exponent != 'E' { return }
+    t.at += 1
+    let sign = byte_at(t.src, t.at)
+    if sign == '+' || sign == '-' { t.at += 1 }
+    let digit = byte_at(t.src, t.at)
+    if t.at < t.src.len() { t.at += 1 }
+    if !is_digit(digit) { fail t.here(INVALID_NUMBER) }
+    let _ = t.ignore_digits()
+}
