@@ -1,17 +1,20 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has a toolbar, a list of the channels with faders and meters, the playlist and the piano roll. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the playlist, the piano roll, the channel rack and the mixer. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
 | `desk.blood` | the playlist and the piano roll side by side, their menus, and what is dragged between panels |
 | `app.blood` | the state of the window, its messages, opening and saving |
+| `desk.blood` | the docked editors, the open menu and what is dragged between panels |
+| `floating.blood` | the panels that float, their order and who has the keyboard |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
 | `unsaved.blood` | the question about unsaved changes |
 | `measure.blood` | pictures and measurements without a window |
+| `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
 
@@ -35,6 +38,20 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
+| `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
+
+A script has one step in each line. `301.1` is the middle of the canvas with that family and index, and `301.1+4+8` is 4 across and 8 down from its corner.
+
+| Step | What it does |
+| --- | --- |
+| `open FILE` | opens a project |
+| `click POINT [MODS]`, `right POINT`, `double POINT`, `hover POINT` | uses the pointer |
+| `hold POINT DX DY` | presses and drags, and does not let go |
+| `wheel POINT DX DY` | scrolls the content by that much |
+| `key CODE [MODS]` | presses a key |
+| `play` | shows the levels and the place of a song that plays |
+| `shot FILE` | saves a picture |
+| `bench FRAMES` | measures frames in which every level and the playhead move, then frames drawn after Stop |
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
@@ -42,7 +59,7 @@ The status is 1 when the app could not start, 2 for wrong arguments, 127 when th
 
 ## Measured
 
-A release build on an Apple Silicon Mac that other programs were using, `night-drive` with 13 channels, a window of 1280 x 800 points at two pixels each, without a screen. Playing means 900 frames through the real CoreAudio device with silence going out. The times of a turn and a frame are what the thread of the window spent on a core.
+A release build on an Apple Silicon Mac that other programs were using, `night-drive` with 13 channels, a window of then 1280 x 800 points at two pixels each, without a screen. Playing means 900 frames through the real CoreAudio device with silence going out. The times of a turn and a frame are what the thread of the window spent on a core.
 
 | What | Time |
 | --- | ---: |
@@ -57,6 +74,16 @@ A release build on an Apple Silicon Mac that other programs were using, `night-d
 | Processor time in these 3 s | 0 to 1 ms |
 
 The two longest frames on the clock were 12.6 and 65 ms. The window counts as at rest when the tail of the reverb is over, about 6 s after Stop in this song.
+
+100 channels, all 33 mixer tracks and 24 of them with four sends, rack and mixer open, a window of 1600 x 1000 points, 1250 frames in which every level and the playhead move, on a Mac busy with other builds:
+
+| | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Rust, one tick with layout and paint, the quietest of six runs | 5.9 ms | 10.9 ms | 13.6 ms |
+| Blood, turn, layout and paint, median of three runs | 0.10 ms | 0.11 ms | 0.13 ms |
+| Blood with the graphics card, on the clock, the same three runs | 3.9 ms | 8.4 ms | 14.6 ms |
+
+The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so compare the first two rows. The third row depends on what else the Mac does: two quieter runs had 3.6 and 4.0 ms for the 95th percentile. No frame is drawn after Stop once the marks of the meters have fallen.
 
 [docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
 

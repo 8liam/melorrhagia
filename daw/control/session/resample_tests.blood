@@ -1,0 +1,138 @@
+/// Resampling through the session: parts of the song become audio.
+namespace control.session
+
+test "resampling a channel replaces only its part of a pattern" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let (first, _) = chop(mut session, ",'mixer_track':3")?
+        let (second, _) = chop(mut session, "")?
+        let long = "'length':${2 * BAR}"
+        let (pattern, _) = write_chops(mut session, first, ",$long")?
+        let _ = write_chops(mut session, second, ",'pattern':${pattern.raw},$long")?
+        place(mut session, pattern)?
+        let before = session.model.clone()
+
+        let source = "'source':{'from':'channel','channel':${first.raw}}"
+        let range = "'range':{'ticks':{'start':$BAR,'end':${2 * BAR}}}"
+        let request = resample_of(",$source,$range,'mode':'replace','name':'Chops: take/1'")
+        let answer = ask(mut session, request)?
+        let .Resampled { path, seconds, peak, clip, track, replaced, .. } = answer else {
+            fail control.ControlError.LiveOnly
+        }
+        assert path.ends_with("/Chops_ take_1 1.wav")
+        assert (seconds - 2.0).abs() < 1e-3 && peak > 0.1 && rms(read_left(path)?) > 0.01
+        assert replaced.len() == 1
+
+        let clips = session.model.playlist.clips.clone()
+        clips.sort_by_key({ one => (one.start.raw, one.id.raw) })
+        assert clips.len() == 3
+        let .Pattern { pattern: left, .. } = clips[0].source else { fail control.ControlError.LiveOnly }
+        assert left == pattern && clips[0].length.raw == BAR
+        // The rest plays a copy that kept only the other channel, from bar 2.
+        let .Pattern { pattern: right, offset } = clips[1].source else { fail control.ControlError.LiveOnly }
+        assert clips[1].start.raw == BAR && offset.raw == BAR
+        let .Some(copy) = session.project().pattern(right) else { fail control.ControlError.LiveOnly }
+        assert copy.lane(first).is_none() && copy.lane(second).is_some()
+        let .Some(id) = clip else { fail control.ControlError.LiveOnly }
+        let .Some(audio) = session.project().clip(id) else { fail control.ControlError.LiveOnly }
+        assert audio.start.raw == BAR && audio.length.raw == BAR
+        assert track == .Some(audio.track) && audio.track != clips[1].track
+
+        undo(mut session)?
+        assert session.project().playlist == before.playlist
+        assert session.project().patterns == before.patterns
+    }
+}
+
+/// The left channel of the song, as 32-bit samples without a tail.
+priv fn heard(mut session: Session, path: str) -> Vec<f32>
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError, std.sys.IoError, codec.Error } {
+    let _ = ask(mut session, "{'session':{'op':'render','path':'$path','bit_depth':'float32','tail':'cut'}}")?
+    read_left(path)?
+}
+
+test "a replaced mixer track sounds as it did" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let (channel, _) = chop(mut session, ",'mixer_track':2")?
+        let (pattern, _) = write_chops(mut session, channel, ",'length':$BAR")?
+        place(mut session, pattern)?
+        let before = heard(mut session, "/work/before.wav")?
+        let request = resample_of(",'source':{'from':'mixer_track','track':2},'mode':'replace'")
+        let answer = ask(mut session, request)?
+        let .Resampled { track, replaced, .. } = answer else { fail control.ControlError.LiveOnly }
+        assert replaced.len() == 1 && session.project().playlist.clips.len() == 1
+        // Nothing else is left there, so the audio takes the clip's place.
+        assert track == .Some(session.project().playlist.tracks[0].id)
+        let after = heard(mut session, "/work/after.wav")?
+        // The clip fades over its last few milliseconds, so stop short of them.
+        let error: Vec<f32> = [before[n] - after[n] for n in 0..before.len() - 1_000]
+        assert rms(before) > 0.01 && rms(error) < 1e-4 * rms(before)
+    }
+}
+
+test "a resample can be chopped again" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let (channel, _) = chop(mut session, "")?
+        let (pattern, _) = write_chops(mut session, channel, ",'length':$BAR,'grid':96")?
+        place(mut session, pattern)?
+        let filed = ask(mut session, resample_of(",'source':{'from':'song'},'mode':'file'"))?
+        let .Resampled { path, clip, .. } = filed else { fail control.ControlError.LiveOnly }
+        assert clip.is_none() && session.project().playlist.clips.len() == 1
+        let chopped = ask(mut session, chop_of(path, ",'slicing':{'mode':'grid','slices':4}"))?
+        let .AudioChopped { slices, .. } = chopped else { fail control.ControlError.LiveOnly }
+        assert slices.len() == 4
+
+        let placed = ask(mut session, resample_of(",'source':{'from':'song'}"))?
+        let .Resampled { clip: .Some(made), .. } = placed else { fail control.ControlError.LiveOnly }
+        // The placed clip is a source too: the part it plays.
+        let source = "'source':{'from':'clip','clip':${made.raw}},'slicing':{'mode':'grid','slices':2}"
+        let answer = ask(mut session, "{'session':{'op':'analyze_audio',$source}}")?
+        let .AudioAnalyzed(found) = answer else { fail control.ControlError.LiveOnly }
+        assert (found.end - 2.0).abs() < 0.01 && found.segments.len() == 2
+    }
+}
+
+test "impossible resamples write nothing" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_voice()?
+        let session = session_at_120()?
+        let (channel, _) = chop(mut session, "")?
+        let (pattern, _) = write_chops(mut session, channel, ",'length':$BAR")?
+        place(mut session, pattern)?
+        for (extra, message) in [
+            (",'source':{'from':'mixer_track','track':0}", "master"),
+            (",'source':{'from':'mixer_track','track':5},'mode':'replace'", "nothing to replace"),
+            (",'source':{'from':'song'},'range':{'ticks':{'start':50,'end':50}}", "50"),
+            (",'source':{'from':'channel','channel':99}", "99"),
+        ] {
+            let error = refusal(mut session, resample_of(extra))
+            assert "$error".contains(message)
+        }
+        assert !exists("/work/Bounce")
+    }
+}

@@ -1,0 +1,192 @@
+/// Cuts audio into a Loop Slicer channel.
+namespace control.chop
+
+/// A chop worked out from the audio, ready to apply.
+@derive(Eq, Show)
+pub struct ChopPlan {
+    priv layout: plugin.slicer.SlicerLoop
+    priv segments: Vec<analysis.slices.Segment>
+    priv settings: Vec<plugin.slicer.SliceSettings>
+    priv keys: control.SliceKeysSpec
+    priv keep_formants: bool
+    priv channel: Option<core.ChannelId>
+    priv name: str
+    priv mixer_track: core.MixerTrackIndex
+    priv bpm: Option<f64>
+}
+
+/// Decodes the audio that `spec` names and works out its slices. Changes nothing. Takes a while.
+pub fn plan_chop(model: core.Project, spec: control.ChopAudioSpec, files: control.apply.Files) -> ChopPlan
+    needs { std.sys.Fs } fails { control.ControlError } {
+    let mixer_track = spec.mixer_track ?? core.MixerTrackIndex.MASTER
+    if spec.channel is .Some(channel) {
+        let _ = slicer_config(model, channel)?
+    } else {
+        check_route(model, mixer_track)?
+    }
+    let source = resolve(model, spec.source, files)?
+    let sound = read_source(source)?
+    let cut = control.apply.cut_buffer(model, sound.buffer, sound.samples, .Some(sound.heard), spec.slicing)?
+    let saved = plugin.files.reference(sound.path, files.packs)
+    let layout = plugin.slicer.SlicerLoop.new(saved, cut.sample_rate, cut.frames, [])
+        .with_spans([(span.start, span.end) for span in cut.spans])
+    let settings: Vec<plugin.slicer.SliceSettings> =
+        Vec.filled(layout.starts.len(), plugin.slicer.SliceSettings {})
+    for i in 0..spec.slices.len() {
+        change(mut settings, spec.slices[i]) catch {
+            control.ControlError.Invalid(error) => fail .Invalid(error.clone().at(SLICES_FIELD, i))
+            _ => ?
+        }
+    }
+    ChopPlan {
+        layout,
+        // Pitches are only looked for when the keys need them.
+        segments: match spec.keys {
+            .Chromatic => [],
+            .Pitch => analysis.slices.describe_segments(sound.samples, cut.sample_rate, cut.spans),
+        },
+        settings,
+        keys: spec.keys,
+        keep_formants: spec.keep_formants,
+        channel: spec.channel,
+        name: if spec.name is .Some(name) { name.clone() } else { "${stem(sound.path)} $CHOP_NAME_SUFFIX" },
+        mixer_track,
+        bpm: cut.bpm,
+    }
+}
+
+/// Loads the slices into the channel, or into a new one, as one undo step. A reloaded slicer keeps its
+/// base key, envelope and level and loses its old slice settings.
+pub fn ChopPlan.apply(plan: ChopPlan, mut model: core.Project) -> control.apply.Applied
+    fails { control.ControlError } {
+    let config = match plan.channel {
+        .Some(channel) => slicer_config(model, channel)?,
+        .None => plugin.ProcessorConfig.new(plugin.SLICER_ID),
+    }
+    let base = plugin.slicer.base_key(config.state)
+    let layout = plan.layout.clone()
+    if plan.keys == .Pitch { layout.keys = pitch_keys(plan.segments, base) }
+    plugin.slicer.set_slice_settings(mut config.state, plan.settings)
+    let _ = config.state.set_param(plugin.slicer.CHOP_MODE, if plan.keep_formants { .Some(1.0) } else { .None })
+    config.state.blob = layout.blob()
+    let channel = core.ChannelId { raw: 0 }
+    let edits: Vec<core.Edit> = []
+    if plan.channel is .Some(known) {
+        channel = known
+        edits.push(.SetProcessor { target: .Channel(known), config })
+    } else {
+        check_route(model, plan.mixer_track)?
+        channel = model.allocate_channel_id()
+        let added = core.Channel.instrument(channel, plan.name, config)
+        added.mixer_track = plan.mixer_track
+        edits.push(.AddChannel { channel: added, index: model.channels.len() })
+    }
+    let response = control.Response.AudioChopped { channel, slices: slice_views(layout, base), bpm: plan.bpm }
+    control.apply.apply_edits(mut model, CHOP_LABEL, edits, response)?
+}
+
+priv fn slice_views(layout: plugin.slicer.SlicerLoop, base: u8) -> Vec<control.ChopSliceView> {
+    [
+        control.ChopSliceView {
+            start: seconds(layout.starts[slice], layout.sample_rate),
+            end: seconds(layout.slice_end(slice), layout.sample_rate),
+            key: layout.key_of(base, slice, 0),
+        }
+        for slice in 0..layout.starts.len()
+    ]
+}
+
+priv fn check_route(model: core.Project, track: core.MixerTrackIndex) fails { control.ControlError } {
+    if model.mixer_track(track).is_none() { fail .Edit(.MixerTrackOutOfRange(track)) }
+}
+
+/// The saved state of a Loop Slicer channel.
+priv fn slicer_config(model: core.Project, id: core.ChannelId) -> plugin.ProcessorConfig
+    fails { control.ControlError } {
+    let .Some(channel) = model.channel(id) else { fail .Edit(.ChannelNotFound(id)) }
+    if channel.processor() is .Some(config) && config.processor.text == plugin.SLICER_ID { return config.to_owned() }
+    fail .Edit(.WrongInstrument(id, plugin.SLICER_ID))
+}
+
+/// Applies one slice edit to the slices that it names.
+priv fn change(mut settings: [plugin.slicer.SliceSettings], edit: control.SliceEditSpec)
+    fails { control.ControlError } {
+    let first: u64 = 0
+    let end = settings.len()
+    if edit.slice is .Some(slice) {
+        if slice >= end { fail .Edit(.NoSuchSlice(slice, end)) }
+        first = slice
+        end = slice + 1
+    }
+    let semitones = checked(edit.semitones, SEMITONES)?
+    let cents = checked(edit.cents, FINE_CENTS)?
+    let formant = checked(edit.formant, FORMANT)?
+    let stretch = checked(edit.stretch, STRETCH)?
+    let gain = checked(edit.gain, GAIN)?
+    let fade_in = checked(edit.fade_in_ms, FADE_IN)?
+    let fade_out = checked(edit.fade_out_ms, FADE_OUT)?
+    for i in first..end {
+        let slice = settings[i]
+        settings[i] = plugin.slicer.SliceSettings {
+            reverse: edit.reverse ?? slice.reverse,
+            semitones: semitones ?? slice.semitones,
+            cents: cents ?? slice.cents,
+            formant: formant ?? slice.formant,
+            stretch: stretch ?? slice.stretch,
+            gain: gain ?? slice.gain,
+            fade_in_ms: fade_in ?? slice.fade_in_ms,
+            fade_out_ms: fade_out ?? slice.fade_out_ms,
+        }
+    }
+}
+
+priv fn checked(value: Option<f64>, setting: Setting) -> Option<f64> fails { control.ControlError } {
+    let .Some(given) = value else { return .None }
+    let _ = control.apply.check_slice_setting(setting.name, given, (setting.min, setting.max)) catch {
+        error => fail .Invalid(error)
+    }
+    value
+}
+
+/// A key map that puts every pitched slice on its own note, tuned to it. A second slice on a note goes
+/// to the nearest free key, tuned to that. The rest follow above the highest, as recorded.
+fn pitch_keys(segments: [analysis.slices.Segment], base: u8) -> Vec<plugin.slicer.SliceKey> {
+    let taken: [bool; 128] = [false; 128]
+    let keys: Vec<plugin.slicer.SliceKey> = Vec.with_capacity(segments.len())
+    let highest: i32 = -1
+    for slice in 0..segments.len() {
+        let .Some(pitch) = segments[slice].pitch else { continue }
+        let note = pitch.midi.to_i32()
+        let .Some(key) = nearest_free(taken, note) else { continue }
+        taken[key.to_u64()] = true
+        highest = std.num.max(highest, key)
+        keys.push(slice_key(slice, key, base, (key - note) * CENTS - pitch.cents.round().to_i32()))
+    }
+    let above = if highest < 0 { base.to_i32() } else { highest + 1 }
+    let free = [key for key in above..MAX_KEY + 1 if !taken[key.to_u64()]]
+    for i in 0..above {
+        let key = above - 1 - i
+        if !taken[key.to_u64()] { free.push(key) }
+    }
+    let next: u64 = 0
+    for slice in 0..segments.len() {
+        if segments[slice].pitch.is_some() || next >= free.len() { continue }
+        keys.push(slice_key(slice, free[next], base, 0))
+        next += 1
+    }
+    keys
+}
+
+priv fn slice_key(slice: u64, key: i32, base: u8, cents: i32) -> plugin.slicer.SliceKey {
+    plugin.slicer.SliceKey { offset: (key - base.to_i32()).to_i8(), slice: slice.to_u8(), cents }
+}
+
+/// The free key closest to `note`, the lower one of two.
+priv fn nearest_free(taken: [bool; 128], note: i32) -> Option<i32> {
+    for distance in 0..MAX_KEY + 1 {
+        for key in [note - distance, note + distance] {
+            if key >= 0 && key <= MAX_KEY && !taken[key.to_u64()] { return .Some(key) }
+        }
+    }
+    .None
+}

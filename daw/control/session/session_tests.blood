@@ -1,0 +1,297 @@
+/// The headless session: its file, its history and what it refuses.
+namespace control.session
+
+test "live requests need the app" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        for live in [
+            "'op':'play'",
+            "'op':'show_panel','panel':'piano_roll'",
+            "'op':'select_channel','channel':1",
+            "'op':'open_piano_roll','channel':1,'at':96",
+            "'op':'edit_pattern','pattern':1,'alternate':false",
+            "'op':'set_edit_patterns_in','editor':'channel_rack','scroll_to_position':false",
+            "'op':'dump_score_log','minutes':5",
+            "'op':'set_ghost_notes','show':false",
+            "'op':'set_theme','theme':'gauze'",
+        ] { assert refusal(mut session, "{'live':{$live}}") is .LiveOnly }
+    }
+}
+
+test "hello checks the version" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        let version = control.PROTOCOL_VERSION
+        let answer = ask(mut session, "{'hello':{'protocol_version':$version}}")?
+        assert answer is .Hello { live: false, .. }
+        assert refusal(mut session, "{'hello':{'protocol_version':${version + 1}}}") is .ProtocolVersion { .. }
+    }
+}
+
+test "save needs a path, then remembers it" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        let session = new_session()
+        assert refusal(mut session, "{'session':{'op':'save'}}") is .NoPath
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':100}}")?
+        assert session.is_dirty()
+        let _ = ask(mut session, "{'session':{'op':'save','path':'/work/song.osp'}}")?
+        assert !session.is_dirty()
+        assert session.path() == .Some("/work/song.osp")
+        let _ = ask(mut session, "{'session':{'op':'save'}}")?
+
+        let reopened = new_session()
+        let _ = ask(mut reopened, "{'session':{'op':'open','path':'/work/song.osp'}}")?
+        assert reopened.project().tempo.raw == 100.0
+    }
+}
+
+test "undo and redo" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':90}}")?
+        assert ask(mut session, "{'session':{'op':'undo'}}")? is .History { label: .Some(_) }
+        assert session.project().tempo.raw == core.DEFAULT_TEMPO
+        let _ = ask(mut session, "{'session':{'op':'redo'}}")?
+        assert session.project().tempo.raw == 90.0
+        assert ask(mut session, "{'session':{'op':'redo'}}")? is .History { label: .None }
+    }
+}
+
+priv fn add_to(id: str) -> str { "{'command':{'op':'add_effect','track':1,'processor':'$id'}}" }
+
+test "unknown processors are refused before anything changes" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        assert refusal(mut session, add_to("openstudio.nope")) is .UnknownProcessor(_)
+        let wrong = refusal(mut session, add_to(plugin.SYNTH_ID))
+        if wrong is .WrongProcessorKind { wanted, .. } { assert wanted == "effect" } else { assert false }
+    }
+}
+
+test "the catalog lists effects and their parameters" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        let listed = ask(mut session, "{'catalog':{'query':'processors','kind':'effect'}}")?
+        let .Processors { processors } = listed else { fail control.ControlError.LiveOnly }
+        assert processors.all({ one => one.kind == .Effect })
+        assert processors.any({ one => one.id == plugin.REVERB_ID })
+
+        let reverb = plugin.REVERB_ID
+        let added = ask(mut session, "{'command':{'op':'add_effect','track':1,'processor':'$reverb'}}")?
+        let .EffectAdded { slot } = added else { fail control.ControlError.LiveOnly }
+        let owner = "'owner':{'owner':'effect','slot':${slot.raw}}"
+        let answer = ask(mut session, "{'catalog':{'query':'owner_params',$owner}}")?
+        let .Params { params } = answer else { fail control.ControlError.LiveOnly }
+        let set = "'op':'set_processor_param',$owner,'param':${params[0].id}"
+        assert refusal(mut session, "{'command':{$set,'value':${params[0].max + 1.0}}}") is .Invalid(_)
+        let _ = ask(mut session, "{'command':{$set,'value':${params[0].max}}}")?
+    }
+}
+
+test "library search and browse stay inside the folders" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/samples/drums/kick_808.wav", 0.01, 440.0)?
+        write_tone("/samples/drums/snare.wav", 0.01, 440.0)?
+        let folder = library.LibraryFolder {
+            id: library.LibraryFolderId { raw: 1 },
+            path: "/samples",
+            display_name: "Samples",
+        }
+        let session = new_session()
+        session.use_library(control.library.Library.scan(library.LibraryConfig { folders: [folder] }))
+        let found = ask(mut session, "{'library':{'query':'search','text':'kick'}}")?
+        let .LibraryEntries { entries, truncated } = found else { fail control.ControlError.LiveOnly }
+        assert !truncated && entries.len() == 1 && entries[0].name == "kick_808.wav"
+
+        let listed = ask(mut session, "{'library':{'query':'browse','path':'/samples/drums'}}")?
+        let .LibraryEntries { entries: inside, .. } = listed else { fail control.ControlError.LiveOnly }
+        assert inside.len() == 2 && inside.all({ entry => entry.kind == .Audio })
+        assert refusal(mut session, "{'library':{'query':'browse','path':'/other'}}") is .OutsideLibrary(_)
+    }
+}
+
+test "open and new refuse to drop unsaved changes" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':100}}")?
+        let new = refusal(mut session, "{'session':{'op':'new'}}")
+        assert new is .UnsavedNew && "$new".contains("discard_unsaved")
+        let open = refusal(mut session, "{'session':{'op':'open','path':'/nowhere/song.osp'}}")
+        assert open.code() == .Unavailable
+    }
+}
+
+/// Adds a text event of an FL Studio file.
+priv fn push_text(mut out: Vec<u8>, id: u8, value: str) {
+    out.push(id)
+    out.push((value.len() + 1).to_u8())
+    out.push_str(value)
+    out.push(0)
+}
+
+/// A tiny FL Studio 9 project: 120 BPM, one sampler channel "Kick" with one note in pattern 1.
+priv fn write_flp(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let events: Vec<u8> = []
+    push_text(mut events, 199, "9.0.0")
+    events.append_copy([66, 120, 0, 64, 0, 0, 21, 0])
+    push_text(mut events, 192, "Kick")
+    events.append_copy([65, 1, 0, 224, 24])
+    events.push_u32_le(0)
+    events.append_copy([0, 0x40, 0, 0])
+    events.push_u32_le(96)
+    events.append_copy([60, 0, 0, 0, 120, 0, 64, 0, 64, 100, 128, 128])
+    let file: Vec<u8> = []
+    file.push_str("FLhd")
+    file.push_u32_le(6)
+    file.append_copy([0, 0, 1, 0, 96, 0])
+    file.push_str("FLdt")
+    file.push_u32_le(events.len().to_u32())
+    file.append_copy(events)
+    std.sys.Fs.write(path, file)?
+}
+
+test "an FL Studio project opens untitled" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        write_flp("/work/Old.flp")?
+        let session = new_session()
+        let import = "{'session':{'op':'import_flp','path':'/work/Old.flp'}}"
+        let answer = ask(mut session, import)?
+        let .FlpImported { channels, patterns, clips, .. } = answer else { fail control.ControlError.LiveOnly }
+        assert (channels, patterns, clips) == (1, 1, 0)
+        assert session.path() == .None && !session.is_dirty()
+        assert session.project().tempo.raw == 120.0 && session.project().channels[0].name == "Kick"
+
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':90}}")?
+        assert refusal(mut session, import) is .UnsavedNew
+        let drop = "'discard_unsaved':true"
+        let _ = ask(mut session, "{'session':{'op':'import_flp','path':'/work/Old.flp',$drop}}")?
+        for bad in ["Old.flp", "/nowhere/song.osp"] {
+            let error = refusal(mut session, "{'session':{'op':'import_flp','path':'$bad',$drop}}")
+            assert "$error".contains(".flp")
+        }
+    }
+}
+
+test "MIDI goes out and comes back in" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        let session = new_session()
+        let pattern = session.project().patterns[0].id.raw
+        let channel = session.project().channels[0].id.raw
+        let first = "{'start':0,'length':96,'key':60,'velocity':0.5}"
+        let second = "{'start':192,'length':48,'key':67,'velocity':1.0}"
+        let notes = "'notes':[$first,$second],'mode':'add'"
+        let _ = ask(mut session, "{'command':{'op':'write_notes','pattern':$pattern,'channel':$channel,$notes}}")?
+        let path = "'path':'/work/out.mid'"
+        let out = ask(mut session, "{'session':{'op':'export_midi',$path,'pattern':$pattern}}")?
+        assert out == .MidiExported { path: "/work/out.mid", tracks: 1, notes: 2 }
+        let _ = refusal(mut session, "{'session':{'op':'export_midi','path':'/work/x.mid','pattern':9999}}")
+        let _ = refusal(mut session, "{'session':{'op':'export_midi','path':'x.mid'}}")
+
+        let back = ask(mut session, "{'command':{'op':'import_midi',$path}}")?
+        let .MidiImported { pattern: made, channels, notes: count, .. } = back else {
+            fail control.ControlError.LiveOnly
+        }
+        assert count == 2 && channels.len() == 1
+        let .Some(written) = session.project().pattern(made) else { fail control.ControlError.LiveOnly }
+        let .Some(lane) = written.lane(channels[0]) else { fail control.ControlError.LiveOnly }
+        assert lane.notes.len() == 2 && written.name == "out"
+        assert (lane.notes[0].start.raw, lane.notes[0].length.raw, lane.notes[0].key) == (0, 96, 60)
+        assert (lane.notes[1].start.raw, lane.notes[1].length.raw, lane.notes[1].key) == (192, 48, 67)
+        assert (lane.notes[0].velocity - 0.5).abs() < 0.01
+        let _ = ask(mut session, "{'session':{'op':'undo'}}")?
+        assert session.project().pattern(made).is_none()
+    }
+}
+
+test "new drops changes only when asked, and undo clears the unsaved mark" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        let session = new_session()
+        let undo = "{'session':{'op':'undo'}}"
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':100}}")?
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':110}}")?
+        let _ = ask(mut session, undo)?
+        assert session.is_dirty()
+        let _ = ask(mut session, undo)?
+        assert !session.is_dirty()
+        let _ = ask(mut session, "{'session':{'op':'redo'}}")?
+        assert session.is_dirty()
+
+        let _ = ask(mut session, "{'session':{'op':'save','path':'/work/song.osp'}}")?
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':120}}")?
+        let _ = ask(mut session, undo)?
+        assert !session.is_dirty()
+        let _ = ask(mut session, undo)?
+        assert session.is_dirty()
+
+        let _ = ask(mut session, "{'session':{'op':'new','name':'Fresh','discard_unsaved':true}}")?
+        assert session.project().meta.name == "Fresh" && !session.is_dirty()
+    }
+}
+
+test "requests and answers go through JSON lines" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/kick.wav", 0.1, 80.0)?
+        let session = new_session()
+        let replies: Vec<control.ResponseEnvelope> = []
+        for line in [
+            "{'id':1,'payload':{'hello':{'protocol_version':${control.PROTOCOL_VERSION}}}}",
+            "{'id':2,'payload':{'command':{'op':'add_sampler_channel','sample':'/work/kick.wav'}}}",
+            "{'id':3,'payload':{'query':{'query':'info'}}}",
+            "{'id':4,'payload':{'session':{'op':'save','path':'/work/lines.osp'}}}",
+            "{'id':5,'payload':{'live':{'op':'play'}}}",
+        ] {
+            let request = control.decode_request(line.replace("'", "\""))?
+            let answer: Result<control.Response, control.ControlError> = try session.handle(request.payload)
+            let result: control.Outcome = match move answer {
+                .Ok(response) => .Ok(Box.new(response)),
+                .Err(error) => .Error(control.WireError { code: error.code(), message: "$error" }),
+            }
+            let reply = control.encode_line(control.ResponseEnvelope { id: request.id, result })?
+            replies.push(control.decode_response(reply)?)
+        }
+        assert (control.encode_line(replies[1])?).contains("channel_added")
+        assert (control.encode_line(replies[2])?).contains("\"channels\":5,")
+        assert exists("/work/lines.osp")
+        if replies[4].result is .Error(error) { assert error.code == .LiveOnly } else { assert false }
+    }
+}
