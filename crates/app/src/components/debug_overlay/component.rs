@@ -75,6 +75,8 @@ impl DebugOverlay {
             launched,
             shown: false,
             log: None,
+            #[cfg(test)]
+            fixed: None,
         }
     }
 
@@ -115,6 +117,26 @@ impl DebugOverlay {
         (stats.total, stats.recent.back().map(|(_, cost)| *cost))
     }
 
+    /// Shows made-up frame times from now on, for pictures that can be
+    /// compared.
+    #[cfg(test)]
+    pub(crate) fn fix_times(&mut self) {
+        self.fixed = Some(Summary {
+            fps: 60,
+            average: Duration::from_micros(1_840),
+            slowest: Duration::from_micros(4_210),
+            frames: 0,
+        });
+    }
+
+    fn summary(&self) -> Summary {
+        #[cfg(test)]
+        if let Some(fixed) = self.fixed {
+            return fixed;
+        }
+        self.stats.borrow_mut().summary(Instant::now())
+    }
+
     /// Call at the start of the root view's render.
     pub(crate) fn begin_frame(&self) {
         self.stats.borrow_mut().begun = Some(Instant::now());
@@ -146,7 +168,7 @@ impl DebugOverlay {
         if !self.shown {
             return None;
         }
-        let summary = self.stats.borrow_mut().summary(Instant::now());
+        let summary = self.summary();
         let colors = theme(cx).colors;
         Some(
             div()

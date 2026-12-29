@@ -3,6 +3,10 @@
 //! <folder> [--theme=light] [id words]`. With words, only processors whose id
 //! holds one of them are drawn. For looking over a layout change before and after.
 //!
+//! `--themes=clot,gauze` draws several themes, each into a folder of its own
+//! inside `<folder>`, and `--themes=` draws all of them. `--list` prints the
+//! ids and draws nothing. `scripts/blood/capture.sh` uses both.
+//!
 //! With `--site` it takes the site's pictures instead: one WebP file per
 //! built-in, of the preset, tab and sound `plugin_gallery/config.rs` picks,
 //! while a song plays through it. This needs `cwebp`, and fails when a
@@ -14,8 +18,10 @@
 mod config;
 #[path = "plugin_gallery/stage.rs"]
 mod stage;
+#[path = "plugin_gallery/themes.rs"]
+mod themes;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -42,6 +48,12 @@ const WINDOW_HEIGHT: f32 = 1000.0;
 const PIXEL: usize = 4;
 /// Picks the theme the editors are drawn in.
 const THEME_OPTION: &str = "--theme=";
+/// The theme that follows the operating system.
+const SYSTEM_THEME: &str = "system";
+/// Picks several themes, each drawn into its own folder.
+const THEMES_OPTION: &str = "--themes=";
+/// Prints the ids.
+const LIST_OPTION: &str = "--list";
 /// Takes the site's pictures.
 const SITE_OPTION: &str = "--site";
 /// Height of the window a site picture is taken in: nothing scrolls.
@@ -242,26 +254,8 @@ fn undo(cx: &mut HeadlessAppContext) {
     });
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let Some(folder) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: plugin_gallery <folder> [--theme=light] [--site] [id words]");
-        std::process::exit(2);
-    };
-    let (options, only): (Vec<String>, Vec<String>) = args.partition(|word| word.starts_with("--"));
-    let site = options.iter().any(|option| option == SITE_OPTION);
-    let options: Vec<String> = options
-        .into_iter()
-        .filter(|option| option.starts_with(THEME_OPTION))
-        .collect();
-    let theme = options.last().map_or(ThemeChoice::default(), |option| {
-        let name = &option[THEME_OPTION.len()..];
-        ThemeChoice::ALL
-            .into_iter()
-            .find(|choice| format!("{choice:?}").eq_ignore_ascii_case(name))
-            .expect("a theme of that name")
-    });
-    std::fs::create_dir_all(&folder).expect("the folder is made");
+/// Opens an app without a screen in `theme`.
+fn app(theme: ThemeChoice) -> HeadlessAppContext {
     let mut cx = HeadlessAppContext::with_platform(
         platform::current_platform(true).text_system(),
         Arc::new(studio_ui::Assets),
@@ -272,24 +266,15 @@ fn main() {
         studio_ui::init(cx);
         studio_ui::set_theme(theme, cx);
         studio_utils::paths::isolate_config_dir();
-        if !site {
-            AppState::init_demo(cx);
-        }
     });
-    let wanted = |id: &str| only.is_empty() || only.iter().any(|word| id.contains(word.as_str()));
-    if site {
-        let (mut stage, engine) = Stage::new();
-        cx.update(|cx| {
-            AppState::init(cx, Some(engine));
-            let engine = AppState::global(cx).engine.clone();
-            engine.update(cx, |bridge, _| bridge.set_sample_rate(SAMPLE_RATE));
-        });
-        let problems = shoot_site(&folder, wanted, &mut stage, &mut cx);
-        for problem in &problems {
-            eprintln!("{problem}");
-        }
-        std::process::exit(i32::from(!problems.is_empty()));
-    }
+    cx
+}
+
+/// Draws every tab of the editors `wanted` picks, in `theme`.
+fn shoot_editors(theme: ThemeChoice, folder: &Path, wanted: impl Fn(&str) -> bool) {
+    std::fs::create_dir_all(folder).expect("the folder is made");
+    let mut cx = app(theme);
+    cx.update(AppState::init_demo);
     for factory in factories() {
         let info = factory.info();
         let id = info.id.as_str();
@@ -316,4 +301,64 @@ fn main() {
         }
         undo(&mut cx);
     }
+}
+
+/// The value of the last `option` given, as in `--theme=light`.
+fn value<'a>(options: &'a [String], option: &str) -> Option<&'a str> {
+    options
+        .iter()
+        .rev()
+        .find_map(|given| given.strip_prefix(option))
+}
+
+fn main() {
+    let (options, words): (Vec<String>, Vec<String>) = std::env::args()
+        .skip(1)
+        .partition(|word| word.starts_with("--"));
+    if options.iter().any(|option| option == LIST_OPTION) {
+        for factory in factories() {
+            println!("{}", short_id(factory.info().id.as_str()));
+        }
+        return;
+    }
+    let Some((folder, only)) = words.split_first() else {
+        eprintln!(
+            "usage: plugin_gallery <folder> [--theme=light] [--themes=a,b] [--list] [--site] [id words]"
+        );
+        std::process::exit(2);
+    };
+    let folder = Path::new(folder);
+    let wanted = |id: &str| only.is_empty() || only.iter().any(|word| id.contains(word.as_str()));
+    let themes = |list: &str| themes::parse(list).expect("themes of those names");
+    if let Some(list) = value(&options, THEMES_OPTION) {
+        for (theme, name) in themes(list) {
+            shoot_editors(theme, &folder.join(name), wanted);
+        }
+        return;
+    }
+    let theme = value(&options, THEME_OPTION).map_or(ThemeChoice::default(), |name| {
+        // `System` has no folder name, but it can still be drawn.
+        if name.eq_ignore_ascii_case(SYSTEM_THEME) {
+            ThemeChoice::System
+        } else {
+            themes(name)[0].0
+        }
+    });
+    if !options.iter().any(|option| option == SITE_OPTION) {
+        shoot_editors(theme, folder, wanted);
+        return;
+    }
+    std::fs::create_dir_all(folder).expect("the folder is made");
+    let mut cx = app(theme);
+    let (mut stage, engine) = Stage::new();
+    cx.update(|cx| {
+        AppState::init(cx, Some(engine));
+        let engine = AppState::global(cx).engine.clone();
+        engine.update(cx, |bridge, _| bridge.set_sample_rate(SAMPLE_RATE));
+    });
+    let problems = shoot_site(folder, wanted, &mut stage, &mut cx);
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    std::process::exit(i32::from(!problems.is_empty()));
 }
