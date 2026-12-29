@@ -52,6 +52,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | Decoding Vorbis, AAC and PCM, part of B15 | `port/codecs` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
 | The rest of B15 | `port/media` |
+| The rest of B1, and B12 | `port/effects-a` |
 
 ## Order
 
@@ -113,7 +114,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 
 | Task | Families | Lines | Tests |
 |---|---|---:|---:|
-| B1 | multiband, limiter, maximizer, compressor (done), deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
+| B1, done | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
 | B2 | filter, eq, filament | 5,874 | 45 |
 | B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow | 5,560 | 69 |
