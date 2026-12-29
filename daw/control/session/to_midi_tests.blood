@@ -1,0 +1,238 @@
+/// Turning audio into notes through the session, on audio made here.
+namespace control.session
+
+/// A step at 120 BPM, in seconds.
+priv const STEP_SECONDS: f64 = 0.125
+
+/// Steps of each drum in the loop.
+priv const KICKS: [u64; 3] = [0, 6, 8]
+priv const SNARES: [u64; 2] = [4, 12]
+priv const HATS: [u64; 4] = [2, 10, 14, 15]
+
+/// Half a second each of C4, D4 and E4, in `/work/Lead.wav`.
+priv fn write_melody() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let samples: Vec<f64> = []
+    for key in [60.0f64, 62.0, 64.0] {
+        let hz = hz_of(key)
+        for frame in 0..TEST_RATE / 2 {
+            let time = frame.to_f64() / TEST_RATE.to_f64()
+            let edge = (time.min(0.5 - time) / 0.01).min(1.0)
+            samples.push(0.5 * edge * (std.f64.TAU * hz * time).sin())
+        }
+    }
+    write_sound("/work/Lead.wav", samples, 32_000.0)?
+}
+
+/// One bar of kick, snare and hat at 120 BPM, in `/work/Beat.wav`.
+priv fn write_beat() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state: u32 = 7
+    let noise: Vec<f64> = []
+    for _ in 0..TEST_RATE {
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        noise.push(state.to_f64() / std.u32.MAX.to_f64() * 2.0 - 1.0)
+    }
+    let samples: Vec<f64> = Vec.filled(2 * TEST_RATE.to_u64(), 0.0)
+    let rate = TEST_RATE.to_f64()
+    for step in 0..16u64 {
+        let first = (step.to_f64() * STEP_SECONDS * rate).to_u64()
+        for n in 0..std.num.min(12_000, samples.len() - first) {
+            let t = n.to_f64() / rate
+            let sound: f64 = 0.0
+            if KICKS.any({ at => at == step }) { sound += 0.8 * (-t / 0.08).exp() * (std.f64.TAU * 60.0 * t).sin() }
+            if SNARES.any({ at => at == step }) {
+                sound += 0.5 * (-t / 0.06).exp() * (0.7 * noise[n] + (std.f64.TAU * 190.0 * t).sin())
+            }
+            // The second difference of noise is mostly high.
+            let bright = (noise[n + 2] - 2.0 * noise[n + 1] + noise[n]) / 4.0
+            if HATS.any({ at => at == step }) { sound += 0.5 * (-t / 0.03).exp() * bright }
+            samples[first + n] += sound
+        }
+    }
+    write_sound("/work/Beat.wav", samples, 32_000.0)?
+}
+
+priv fn from_file(path: str) -> str { "'source':{'from':'file','path':'$path'}" }
+
+priv fn convert(mut session: Session, spec: str) -> (core.PatternId, Vec<control.MidiPartView>)
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError } {
+    let answer = ask(mut session, "{'session':{'op':'audio_to_midi',$spec}}")?
+    let .AudioToMidi { pattern, parts } = answer else { fail control.ControlError.LiveOnly }
+    (pattern, parts.clone())
+}
+
+priv fn notes_of(model: core.Project, pattern: core.PatternId, channel: core.ChannelId) -> Vec<core.Note> {
+    let .Some(found) = model.pattern(pattern) else { return [] }
+    let .Some(lane) = found.lane(channel) else { return [] }
+    lane.notes.clone()
+}
+
+/// Start, length and key of each note.
+priv fn brief(notes: [core.Note]) -> Vec<(u64, u64, u8)> {
+    [(note.start.raw, note.length.raw, note.key) for note in notes]
+}
+
+/// Changes every clip in place.
+priv fn change_clips(mut model: core.Project, change: (mut core.Tick, core.ClipSource) -> core.ClipSource) {
+    for clip in mut model.playlist.clips { clip.source = change(mut clip.length, clip.source) }
+}
+
+test "a melody becomes a new pattern on a synth" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_melody()?
+        let session = session_at_120()?
+        let before = session.model.clone()
+        let (pattern, parts) = convert(mut session, "${from_file("/work/Lead.wav")},'mode':'melodic'")?
+        assert parts.len() == 1 && (parts[0].low, parts[0].high, parts[0].notes) == (60, 64, 3)
+        assert parts[0].drum == .None
+        let notes = brief(notes_of(session.model, pattern, parts[0].channel))
+        assert [note.2 for note in notes] == [60, 62, 64]
+        // Within 10 ms, which is under 2 ticks at 120 BPM.
+        for n in 0..3u64 {
+            assert (notes[n].0.to_i64() - (n * 96).to_i64()).abs() <= 2
+            assert (notes[n].1.to_i64() - 96).abs() <= 4
+        }
+        let .Some(written) = session.project().pattern(pattern) else { fail control.ControlError.LiveOnly }
+        let .Some(channel) = session.project().channel(parts[0].channel) else { fail control.ControlError.LiveOnly }
+        assert written.name == "Lead" && channel.name == "Lead"
+        assert slicer_of(session, parts[0].channel).processor.text == plugin.SYNTH_ID
+        undo(mut session)?
+        assert session.project().channels == before.channels
+        assert session.project().patterns == before.patterns
+    }
+}
+
+test "a target pattern is added to, quantized and snapped" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_melody()?
+        let session = session_at_120()?
+        let pattern = session.model.patterns[0].id
+        let channel = session.model.channels[0].id
+        let (channels, patterns) = (session.model.channels.len(), session.model.patterns.len())
+        let target = "'pattern':${pattern.raw},'channel':${channel.raw},'grid':48"
+        let spec = "${from_file("/work/Lead.wav")},'mode':'melodic',$target"
+        assert convert(mut session, spec)?.0 == pattern
+        assert brief(notes_of(session.model, pattern, channel)) == [(0, 96, 60), (96, 96, 62), (192, 96, 64)]
+        let _ = convert(mut session, spec)?
+        assert notes_of(session.model, pattern, channel).len() == 6
+        // C minor has no E: it goes to the nearest key.
+        let _ = convert(mut session, "$spec,'replace':true,'scale':'minor','root':0")?
+        assert brief(notes_of(session.model, pattern, channel)) == [(0, 96, 60), (96, 96, 62), (192, 96, 63)]
+        assert session.model.channels.len() == channels && session.model.patterns.len() == patterns
+    }
+}
+
+test "a clip converts in step with what it plays" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_melody()?
+        let session = session_at_120()?
+        let track = session.model.playlist.tracks[0].id.raw
+        let audio = "'op':'place_audio_clip','track':$track,'start':768,'sample':'/work/Lead.wav'"
+        let placed = ask(mut session, "{'command':{$audio}}")?
+        let .AudioClipPlaced { clip, .. } = placed else { fail control.ControlError.LiveOnly }
+        // Starts on the D and stops before the E ends.
+        change_clips(mut session.model, { mut length, source => {
+            length = tick(144)
+            let .Audio { channel, audio, .. } = source else { return source }
+            .Audio { channel, offset_frames: 24_000, audio }
+        } })
+        let source = "'source':{'from':'clip','clip':${clip.raw}},'mode':'melodic','grid':24"
+        let (pattern, parts) = convert(mut session, source)?
+        assert brief(notes_of(session.model, pattern, parts[0].channel)) == [(0, 96, 62), (96, 48, 64)]
+
+        change_clips(mut session.model, { mut _length, source => {
+            if source is .Audio { channel, offset_frames, audio } {
+                .Audio { channel, offset_frames, audio: core.AudioClipParams { reverse: true, ..audio } }
+            } else { source }
+        } })
+        assert refusal(mut session, "{'session':{'op':'audio_to_midi',$source}}") is .Edit(.ReversedClip(_))
+    }
+}
+
+test "a loop becomes the steps of the drum channels" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_beat()?
+        let session = session_at_120()?
+        let kit = control.chop.drum_channels(session.model)
+        let .Some(low) = kit[0] else { fail control.ControlError.LiveOnly }
+        let .Some(mid) = kit[1] else { fail control.ControlError.LiveOnly }
+        let .Some(high) = kit[2] else { fail control.ControlError.LiveOnly }
+        let drums = "'kick':{'channel':${low.raw}},'snare':{'channel':${mid.raw}},'hat':{'channel':${high.raw}}"
+        let (pattern, parts) = convert(mut session, "${from_file("/work/Beat.wav")},'mode':'drums',$drums")?
+        assert parts.len() == 3
+        for (channel, steps) in [(low, KICKS.to_vec()), (mid, SNARES.to_vec()), (high, HATS.to_vec())] {
+            let notes = notes_of(session.model, pattern, channel)
+            assert core.plain_lane(notes)
+            let .Some(played) = session.model.channel(channel) else { fail control.ControlError.LiveOnly }
+            let .Sampler { root_key, .. } = played.kind else { fail control.ControlError.LiveOnly }
+            assert brief(notes) == [(step * 24, 24, root_key) for step in steps]
+        }
+    }
+}
+
+test "a loop without targets gets a drum synth" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_beat()?
+        let session = session_at_120()?
+        let spec = "${from_file("/work/Beat.wav")},'mode':'drums','hat':{'key':46}"
+        let (pattern, parts) = convert(mut session, spec)?
+        assert parts.len() == 3
+        let kit = parts[0].channel
+        assert parts.all({ part => part.channel == kit })
+        assert (parts[0].drum, parts[0].low, parts[0].notes) == (.Some(.Kick), 36, 3)
+        assert (parts[1].drum, parts[1].low, parts[1].notes) == (.Some(.Snare), 38, 2)
+        assert (parts[2].drum, parts[2].low, parts[2].notes) == (.Some(.Hat), 46, 4)
+        assert slicer_of(session, kit).processor.text == plugin.DRUMS_ID
+        assert notes_of(session.model, pattern, kit).len() == 9
+    }
+}
+
+test "bad audio to MIDI requests change nothing" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_melody()?
+        write_sound("/work/Quiet.wav", Vec.filled(TEST_RATE.to_u64(), 0.0f64), 1.0)?
+        let session = session_at_120()?
+        for (name, extra, message) in [
+            ("Lead", ",'voices':9", "voices 9 is outside 1..=8"),
+            ("Lead", ",'grid':2000", "grid 2000 is outside"),
+            ("Lead", ",'min_note_ms':5", "min_note_ms 5"),
+            ("Lead", ",'root':12", "root 12"),
+            ("Lead", ",'kick':{'key':200}", "key 200"),
+            ("Lead", ",'pattern':9999", "9999"),
+            ("Lead", ",'channel':9999", "9999"),
+            ("Quiet", "", "no notes were found"),
+        ] {
+            let source = from_file("/work/$name.wav")
+            let request = "{'session':{'op':'audio_to_midi',$source,'mode':'melodic'$extra}}"
+            let error = refusal(mut session, request)
+            assert "$error".contains(message)
+        }
+    }
+}

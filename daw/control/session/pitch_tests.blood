@@ -1,0 +1,106 @@
+/// Pitch requests: notes found in a recording, renders beside it, and what is refused.
+namespace control.session
+
+priv fn pitch(rest: str) -> str { "{'session':{'op':'edit_pitch','spec':{$rest}}}" }
+
+/// Sung and wanted keys of the notes in an answer, rounded.
+priv fn keys_of(notes: [control.PitchNoteView]) -> (Vec<i64>, Vec<i64>) {
+    ([note.sung.round().to_i64() for note in notes], [note.pitch.round().to_i64() for note in notes])
+}
+
+test "pitch edits render beside the source and swap one clip" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        // A4 for one second, so 192 ticks at 120 BPM.
+        write_tone("/work/vox.wav", 1.0, 440.0)?
+        let bytes = std.sys.Fs.read("/work/vox.wav")?
+        let session = new_session()
+        let track = session.project().playlist.tracks[0].id.raw
+        let place = "'op':'place_audio_clip','track':$track,'sample':'/work/vox.wav','start':0"
+        let placed = ask(mut session, "{'command':{$place}}")?
+        let .AudioClipPlaced { clip, channel, .. } = placed else { fail control.ControlError.LiveOnly }
+        let before = session.model.clone()
+        let steps = session.history.undo_len()
+        let on_clip = "'clip':${clip.raw}"
+
+        let found = ask(mut session, pitch("'op':'detect',$on_clip"))?
+        let .Pitch { notes, source, .. } = found else { fail control.ControlError.LiveOnly }
+        assert notes.len() == 1 && source == "/work/vox.wav" && (notes[0].sung - 69.0).abs() < 0.02
+        assert session.history.undo_len() == steps
+
+        assert refusal(mut session, pitch("'op':'render',$on_clip")) is .NoRenderDir
+        let render = "'op':'render',$on_clip,'dir':'/work/Rendered'"
+        assert refusal(mut session, pitch(render)) is .Invalid(.NoPitchEdits)
+        let edits = "'edits':[{'note':0,'key':72,'split_at':0.5},{'note':1,'semitones':-2}]"
+        let done = ask(mut session, pitch("$render,$edits"))?
+        let .Pitch { notes: tuned, path: .Some(path), channel: played, .. } = done else {
+            fail control.ControlError.LiveOnly
+        }
+        assert path == "/work/Rendered/vox tuned.wav" && played == .Some(channel)
+        assert keys_of(tuned).1 == [72, 67]
+        assert std.sys.Fs.read("/work/vox.wav")? == bytes
+        assert core.clip_file(session.project(), clip)?.1 == path
+        // The render sings what was asked.
+        let heard = ask(mut session, pitch("'op':'detect','source':'$path'"))?
+        let .Pitch { notes: sung, .. } = heard else { fail control.ControlError.LiveOnly }
+        assert keys_of(sung).0 == [72, 67]
+        // The clip keeps its edits and the recording they belong to.
+        let saved = ask(mut session, pitch("'op':'detect',$on_clip"))?
+        let .Pitch { notes: kept, source: recording, .. } = saved else { fail control.ControlError.LiveOnly }
+        assert recording == "/work/vox.wav" && keys_of(kept) == ([69, 69], [72, 67])
+        // Taking them all back is a render too.
+        let _ = ask(mut session, pitch("$render,'edits':[{'reset':true}]"))?
+        let _ = ask(mut session, "{'session':{'op':'undo'}}")?
+        let _ = ask(mut session, "{'session':{'op':'undo'}}")?
+        assert session.project().playlist == before.playlist
+        assert session.project().channels == before.channels
+
+        // A second render never replaces the first.
+        let again = ask(mut session, pitch("$render,$edits"))?
+        let .Pitch { path: .Some(third), .. } = again else { fail control.ControlError.LiveOnly }
+        assert third.ends_with("vox tuned 3.wav")
+    }
+}
+
+test "sung notes become a pattern" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/vox.wav", 1.0, 440.0)?
+        let session = new_session()
+        let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':120}}")?
+        let made = ask(mut session, pitch("'op':'to_midi','source':'/work/vox.wav','edits':[{'semitones':3}]"))?
+        let .Pitch { pattern: .Some(pattern), channel: .Some(channel), midi_notes, path, .. } = made else {
+            fail control.ControlError.LiveOnly
+        }
+        assert midi_notes == .Some(1) && path == .None
+        let .Some(written) = session.project().pattern(pattern) else { fail control.ControlError.LiveOnly }
+        assert written.name == "vox"
+        let .Some(lane) = written.lane(channel) else { fail control.ControlError.LiveOnly }
+        assert lane.notes[0].key == 72
+        assert lane.notes[0].length.raw >= 186 && lane.notes[0].length.raw <= 192
+    }
+}
+
+test "bad pitch requests name the edit and change nothing" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        write_tone("/work/vox.wav", 0.5, 440.0)?
+        let session = new_session()
+        for edit in ["'note':4", "'join':true", "'note':0,'key':60,'semitones':1", "'formant':40"] {
+            let render = "'op':'render','source':'/work/vox.wav','dir':'/work/out'"
+            let error = refusal(mut session, pitch("$render,'edits':[{},{$edit}]"))
+            assert "$error".starts_with("edits[1]: ") && error.code() == .InvalidArgument
+        }
+        assert refusal(mut session, pitch("'op':'detect','clip':9999")).code() == .NotFound
+        assert refusal(mut session, pitch("'op':'detect'")) is .Invalid(.PitchSource)
+        let root = refusal(mut session, pitch("'op':'detect','source':'/work/vox.wav','root':12"))
+        assert root is .Invalid(.NoteTool { .. })
+        assert !exists("/work/out")
+    }
+}

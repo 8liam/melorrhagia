@@ -1,0 +1,137 @@
+/// Turns clips or a pattern into one audio clip.
+namespace control.render
+
+/// A file in `dir` named `stem` and a number that neither exists nor is in the project's sample pool.
+fn free_render_path(model: core.Project, dir: str, stem: str) -> str
+    needs { std.sys.Fs } fails { control.ControlError } {
+    let safe = engine.export.file_safe(stem)
+    for n in 1..control.CONSOLIDATE_MAX_FILES + 1 {
+        let path = std.path.join(dir, "$safe $n.${control.WAV_EXTENSION}")
+        let exists = std.sys.Fs.exists(path) ?? false
+        if !exists && !model.samples.any({ sample => sample.path == path }) { return path }
+    }
+    fail .Invalid(.Folder(dir.clone()))
+}
+
+/// Takes the master's effects and settings off `model`, with a fader at `gain`.
+fn neutral_master(mut model: core.Project, gain: f32) {
+    let index = core.MixerTrackIndex.MASTER.raw.to_u64()
+    if index >= model.mixer.tracks.len() { return }
+    let plain = core.MixerTrack.new(model.mixer.tracks[index].name, model.mixer.tracks[index].color)
+    plain.volume = gain
+    model.mixer.tracks[index] = plain
+}
+
+/// Works out a consolidate of `clips` into a new file in `dir`: the stretch they cover, a project copy that
+/// plays only them and the automation through a neutral master, and the edits that swap them for the audio.
+/// The master is neutral because the audio clip plays through it again, apart from a 3 dB lift that undoes
+/// the centre pan law that the clip's voice adds. Renders and writes nothing.
+pub fn plan_consolidation(model: core.Project, clips: [core.ClipId], dir: str) -> Consolidation
+    needs { std.sys.Fs } fails { control.ControlError } {
+    if clips.is_empty() { fail .Invalid(.NoClips) }
+    if !utils.is_absolute(dir) { fail .Invalid(.Folder(dir.clone())) }
+    let chosen: Vec<core.Clip> = Vec.with_capacity(clips.len())
+    for id in clips {
+        let .Some(clip) = model.clip(id) else { fail .Edit(.ClipNotFound(id)) }
+        if clip.source is .Automation { .. } { fail .Invalid(.ConsolidateAutomation(id.raw)) }
+        if !chosen.any({ known => known.id == id }) { chosen.push(clip.to_owned()) }
+    }
+    let first = earliest(chosen)
+    let end = first.start
+    for clip in chosen { end = std.num.max(end, clip.start.saturating_add(clip.length)) }
+    if end <= first.start { fail .Invalid(.EmptyRange { start: first.start.raw, end: end.raw }) }
+    let ids = [clip.id for clip in chosen]
+    let copy = model.clone()
+    copy.playlist.clips.retain({ clip => ids.contains(clip.id) || clip.source is .Automation { .. } })
+    neutral_master(mut copy, control.CONSOLIDATE_MASTER_GAIN)
+    Consolidation {
+        project: copy,
+        range: engine.export.RenderRange { start: first.start, end },
+        path: free_render_path(model, dir, control.CONSOLIDATE_FILE_STEM)?,
+        track: first.track,
+        clips: ids,
+        label: control.CONSOLIDATE_LABEL,
+    }
+}
+
+/// The clip that starts first, the one with the lowest id of several.
+fn earliest(clips: [core.Clip]) -> core.Clip requires !clips.is_empty() {
+    let first = clips[0]
+    for clip in clips {
+        if clip.start < first.start || (clip.start == first.start && clip.id.raw < first.id.raw) { first = clip }
+    }
+    first
+}
+
+/// Works out a bounce of `pattern` to a new file in `dir`, placed on `track` at `start`: a consolidate of a
+/// pattern clip that exists only in the rendered copy, so nothing in the project is replaced. The track is
+/// unmuted in the copy so the render is never silent. Renders and writes nothing.
+pub fn plan_pattern_bounce(
+    model: core.Project,
+    clip: control.PatternClipSpec,
+    dir: str,
+    files: control.apply.Files,
+) -> Consolidation needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let copy = model.clone()
+    let placed = control.apply.apply(mut copy, .PlacePatternClips { clips: [clip] }, files)?
+    let .ClipsPlaced { clips } = placed.response else { fail .Invalid(.NoClips) }
+    for row in mut copy.playlist.tracks { if row.id == clip.track { row.muted = false } }
+    let plan = plan_consolidation(copy, clips, dir)?
+    plan.path = free_render_path(model, dir, control.CONSOLIDATE_FILE_STEM)?
+    plan.clips.clear()
+    plan.label = control.BOUNCE_PATTERN_LABEL
+    plan
+}
+
+/// Options of a consolidate render: 32-bit float WAV over the stretch of the clips, with `tail`.
+pub fn consolidate_options(plan: Consolidation, sample_rate: u32, tail: control.TailSpec) -> RenderOptions {
+    RenderOptions {
+        sample_rate,
+        bit_depth: .Float32,
+        tail,
+        range: .Ticks { start: plan.range.start, end: plan.range.end },
+    }
+}
+
+/// Renders a consolidate, pattern bounce or resample `plan` into its folder `dir`, which is made if it is
+/// missing. The caller then calls `Bounce.apply`. Returns when it is done.
+pub fn render_consolidation(
+    plan: Consolidation,
+    dir: str,
+    sample_rate: u32,
+    tail: control.TailSpec,
+    files: control.apply.Files,
+) -> control.RenderReport needs {
+    engine.Guests,
+    project.processors.Plugins,
+    std.Log,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} fails { control.ControlError } {
+    std.sys.Fs.make_dir_all(dir) catch { error => fail .Io { path: dir.clone(), source: error } }
+    let settings = RenderSettings { path: plan.path.clone(), options: consolidate_options(plan, sample_rate, tail) }
+    render_wav(plan.project, settings, files)?
+}
+
+/// Deletes the chosen clips, if any, and places the rendered file, as one undo step.
+fn Consolidation.apply(plan: Consolidation, mut model: core.Project, files: control.apply.Files)
+    -> control.apply.Applied
+    needs { std.Log, std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let commands: Vec<control.Command> = []
+    if !plan.clips.is_empty() { commands.push(.DeleteClips { clips: plan.clips.clone() }) }
+    commands.push(.PlaceAudioClip { track: plan.track, sample: plan.path.clone(), start: plan.range.start })
+    let applied = control.apply.apply_batch(mut model, .Some(plan.label.clone()), commands, files)?
+    if applied.response.placed_clip() is .Some((clip, channel, length)) {
+        applied.response = .Consolidated {
+            path: plan.path.clone(),
+            clip,
+            channel,
+            track: plan.track,
+            start: plan.range.start,
+            length,
+            replaced: plan.clips.clone(),
+        }
+    }
+    applied
+}

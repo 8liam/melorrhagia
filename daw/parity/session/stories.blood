@@ -1,0 +1,187 @@
+/// The stories of the Rust code, told again.
+namespace parity.session
+
+/// How the stories name the folder they work in, and the folder of the settings.
+const FOLDER: str = "@@"
+const SETTINGS: str = "##"
+
+/// Differences that are shown in one story, and the bytes shown of each line.
+const SHOWN: u64 = 6
+const SHOWN_BYTES: u64 = 700
+/// Bytes shown before the place where two lines part.
+const SHOWN_BEFORE: u64 = 160
+
+/// The largest difference of a measured number, such as a peak or a note's level, against the larger of
+/// it and 1. Two renders that stay 120 dB apart move a level of 0 dBFS by as many decibels.
+const NUMBER_LIMIT: f64 = 1e-5
+
+/// Steps in a velocity of 1 that the digest tells apart, because the velocity of a heard note can differ in
+/// its last digit.
+const VELOCITY_STEPS: f32 = 10_000.0
+
+/// FNV-1a over 64 bits.
+const DIGEST_START: u64 = 0xcbf2_9ce4_8422_2325
+const DIGEST_FACTOR: u64 = 0x0000_0100_0000_01b3
+
+/// What Rust says of a file that is no sound at all. The words come from its decoder library, so the
+/// Blood code has its own.
+const RUST_NO_SOUND: str = "could not decode the file: unsupported feature: core (probe): no suitable format reader found"
+const NO_SOUND: str = "the file holds no decodable audio"
+
+/// Requests to one session.
+@derive(serde.Json)
+struct Story {
+    name: str
+    steps: Vec<Step>
+}
+
+/// One request, the line that Rust answered with, and a digest of the project afterwards.
+@derive(serde.Json)
+struct Step {
+    request: str
+    answer: str
+    after: str
+}
+
+/// What came out of the stories.
+@derive(Copy)
+struct Tally {
+    steps: u64 = 0
+    refused: u64 = 0
+    wrong: u64 = 0
+    /// Answers whose numbers differ within the limit, and by how much at most.
+    near: u64 = 0
+    largest: f64 = 0.0
+}
+
+/// Tells every story in `folder`, or the one called `only`, and returns how many things differ.
+fn check_stories(folder: str, only: Option<str>) -> u64
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+        std.tasks.Tasks,
+    } fails { std.sys.IoError, std.Malformed, serde.Error } {
+    let real = std.sys.Fs.resolve(folder)?
+    let root = std.sys.Fs.read_text(std.path.join(real, "packs"))?
+    let packs: Option<str> = if root.is_empty() { .None } else { .Some(root) }
+    let golden = std.sys.Fs.read_text(std.path.join(real, "stories.jsonl"))?
+    let wrong = 0u64
+    for line in std.text.lines(golden) {
+        let story: Story = serde.decode(std.bytes.of_str(line))?
+        if only is .Some(name) && name != story.name { continue }
+        let place = Place.new(std.path.join(std.path.join(real, "work"), story.name))
+        let tally = tell(story, place, packs)?
+        let theirs = std.path.join(std.path.join(real, "rust"), story.name)
+        let files = compare_files(theirs, place.folder)?
+        let near = if tally.near == 0 { "" } else { ", ${tally.near} with numbers up to ${tally.largest} apart" }
+        say("${story.name}: ${tally.steps} requests, ${tally.refused} refused, ${tally.wrong} differ$near; $files")?
+        wrong += tally.wrong + files.wrong
+    }
+    wrong
+}
+
+/// Where a story happens.
+struct Place {
+    folder: str
+    settings: str
+}
+
+priv fn Place.new(folder: str) -> Place needs { std.Log, std.sys.Env, std.sys.Fs } {
+    Place { folder: folder.clone(), settings: utils.paths.config_dir() ?? SETTINGS.clone() }
+}
+
+/// `text` with the names that both programs share.
+fn Place.placeless(place: Place, text: str) -> str {
+    text.replace(place.folder, FOLDER).replace(place.settings, SETTINGS)
+}
+
+priv fn Place.here(place: Place, text: str) -> str {
+    text.replace(FOLDER, place.folder).replace(SETTINGS, place.settings)
+}
+
+priv fn tell(story: Story, place: Place, packs: Option<str>) -> Tally
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+        std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    let session = control.session.Session.new(packs, [])
+    session.use_templates(std.path.join(place.folder, "templates"))
+    let tally = Tally {}
+    for i in 0..story.steps.len() {
+        let step = story.steps[i]
+        tally.steps += 1
+        if step.answer.contains("\"result\":{\"error\"") { tally.refused += 1 }
+        let expected = step.answer.replace(RUST_NO_SOUND, NO_SOUND)
+        prepare(story.name, step, place)
+        let got = place.placeless(answer(mut session, i, place.here(step.request)))
+        let after = project_digest(session.project(), place)
+        let gap = parity.json.compare_json(std.bytes.of_str(got), std.bytes.of_str(expected))
+        if gap.different > 0 {
+            tally.near += 1
+            tally.largest = tally.largest.max(gap.largest)
+        }
+        let same = gap.alike && gap.largest <= NUMBER_LIMIT
+        if same && after == step.after { continue }
+        tally.wrong += 1
+        if tally.wrong > SHOWN { continue }
+        say("${story.name} $i DIFFERS: ${part_of(step.request, 0)}")?
+        if same {
+            say("  the project afterwards differs")?
+            continue
+        }
+        let from = if gap.alike { 0 } else { parting(got, expected).saturating_sub(SHOWN_BEFORE) }
+        say("  Rust:  ${part_of(expected, from)}")?
+        say("  Blood: ${part_of(got, from)}")?
+    }
+    tally
+}
+
+/// What the Rust story did between two requests: it takes a sound away before the last render.
+priv fn prepare(name: str, step: Step, place: Place) needs { std.sys.Fs } {
+    if name != "renders" || !step.request.contains("missing.wav") { return }
+    control.render.remove_quietly(std.path.join(place.folder, "tone.wav"))
+}
+
+/// The line that goes back for a request.
+priv fn answer(mut session: control.session.Session, id: u64, request: str) -> str
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks,
+    } {
+    let read: Result<control.RequestPayload, serde.Error> = try serde.decode_exact(std.bytes.of_str(request))
+    let result: Result<control.Response, control.ControlError> = match move read {
+        .Ok(payload) => try session.handle(payload),
+        .Err(error) => .Err(.Json(error)),
+    }
+    let envelope = control.ResponseEnvelope.new(control.RequestId { raw: id }, move result)
+    control.encode_line(envelope) catch { error => "not written: $error" }
+}
+
+/// FNV-1a over the project as compact JSON, in hexadecimal.
+priv fn project_digest(model: core.Project, place: Place) -> str {
+    let timeless = model.clone()
+    timeless.meta.created_unix_secs = 0
+    for pattern in mut timeless.patterns {
+        for lane in mut pattern.lanes {
+            for note in mut lane.notes { note.velocity = (note.velocity * VELOCITY_STEPS).round() / VELOCITY_STEPS }
+        }
+    }
+    let hash = DIGEST_START
+    for byte in std.bytes.of_str(place.placeless(serde.json_text(timeless))) {
+        hash = (hash ^ byte.to_u64()).wrapping_mul(DIGEST_FACTOR)
+    }
+    std.text.fmt_hex_u64(hash, 16)
+}
+
+/// The first byte that differs.
+priv fn parting(a: str, b: str) -> u64 {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let at = 0u64
+    while at < x.len() && at < y.len() && x[at] == y[at] { at += 1 }
+    at
+}
+
+priv fn part_of(text: str, from: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let start = std.num.min(from, bytes.len())
+    let end = std.num.min(start + SHOWN_BYTES, bytes.len())
+    std.text.from_utf8_lossy(bytes[start..end])
+}

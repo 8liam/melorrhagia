@@ -1,0 +1,149 @@
+/// Catalog reads, and the checks of commands against the known processors.
+namespace control.catalog
+
+/// Every processor that can be added: the built-in ones, then the `hosted` ones, which
+/// `project.hosted.Session.infos` lists.
+pub fn known_processors(hosted: [plugin.ProcessorInfo]) -> Vec<plugin.ProcessorInfo> {
+    let known = plugin.builtins.infos()
+    for info in hosted { known.push(info.clone()) }
+    known
+}
+
+/// Answers one catalog query about `model`. `known` comes from `known_processors`. Parameter lists come
+/// from a temporary instance.
+pub fn query_catalog(
+    known: [plugin.ProcessorInfo],
+    model: core.Project,
+    query: control.CatalogQuery,
+    files: control.apply.Files,
+) -> control.Response needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    read(known, model, query, files) catch { error => fail control.explain(model, error.clone()) }
+}
+
+priv fn read(
+    known: [plugin.ProcessorInfo],
+    model: core.Project,
+    query: control.CatalogQuery,
+    files: control.apply.Files,
+) -> control.Response needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    match query {
+        .Processors { kind } => {
+            let wanted: Option<plugin.ProcessorKind> = if kind is .Some(only) { .Some(only.model()) } else { .None }
+            .Processors { processors: [
+                control.ProcessorView {
+                    id: info.id.text.clone(),
+                    name: info.name.clone(),
+                    vendor: info.vendor.clone(),
+                    kind: control.ProcessorKindSpec.of(info.kind),
+                }
+                for info in known if wanted.is_none() || wanted == .Some(info.kind)
+            ] }
+        }
+        .ProcessorParams { processor } => {
+            .Params { params: param_views(plugin.ProcessorConfig.new(processor), files)? }
+        }
+        .Chain { owner } => .Chain(chain_view(model, owner, files)?),
+        .OwnerParams { owner } => .Params { params: param_views(config_of(model, owner.key(), files)?, files)? },
+    }
+}
+
+/// The processor of an owner, or the one that a sampler channel would turn into.
+priv fn config_of(model: core.Project, key: core.ProcessorKey, files: control.apply.Files)
+    -> plugin.ProcessorConfig needs { std.sys.Fs } fails { control.ControlError } {
+    control.apply.owner_config(model, key, files) ?? fail .Edit(.NoProcessor(key))
+}
+
+/// `command` with the points filled in when it adds an automation of a processor parameter without
+/// any: they hold the value that the parameter has. Other commands stay as they are, and a parameter
+/// that is not found is left for `control.apply.apply` to refuse.
+pub fn fill_current_points(
+    model: core.Project,
+    mut command: control.Command,
+    files: control.apply.Files,
+) needs { project.processors.Plugins, std.sys.Fs } {
+    let .CreateAutomation { name, target, points, place, pattern } = command else { return }
+    if !points.is_empty() { return }
+    let moved = target.model()
+    let .Processor { owner, param } = moved else { return }
+    let .Some(config) = control.apply.owner_config(model, owner, files) else { return }
+    let .Some(params) = readable_params(config, files) else { return }
+    let described: Option<plugin.ParamDescriptor> = .None
+    for each in params { if each.id == param { described = .Some(each.clone()) } }
+    if control.apply.current_points(model, moved, described) is .Some(held) {
+        command = .CreateAutomation { name: name.clone(), target, points: held, place, pattern }
+    }
+}
+
+/// Checks the processor ids and parameter values that a command names. `control.apply.apply` does not
+/// know the processors, so call this first.
+pub fn check_processors(
+    known: [plugin.ProcessorInfo],
+    model: core.Project,
+    command: control.Command,
+    files: control.apply.Files,
+) needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    check(known, model, command, files) catch { error => fail control.explain(model, error.clone()) }
+}
+
+priv fn check(
+    known: [plugin.ProcessorInfo],
+    model: core.Project,
+    command: control.Command,
+    files: control.apply.Files,
+) needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    match command {
+        .AddInstrumentChannel { processor, .. } => check_kind(known, processor, .Instrument)?,
+        .ImportMidi { processor: .Some(processor), channel: .None, .. } => check_kind(known, processor, .Instrument)?,
+        .AddEffect { processor, .. } => check_kind(known, processor, .Effect)?,
+        .ReplaceEffect { processor, .. } => check_kind(known, processor, .Effect)?,
+        .SetProcessorParam { owner, param, value: .Some(value) } => {
+            check_param(config_of(model, owner.key(), files)?, param, value, files)?
+        }
+        .EditChain { owner, ops } => check_chain(known, model, owner, ops, files)?,
+        // The impulse file is decoded here, so a bad file fails before the edit.
+        .SetEffectImpulse { slot, file, stretch } => {
+            let config = control.apply.impulse_config(model, slot, file, stretch)?
+            let _ = instance_params(config, files.packs) catch {
+                error => fail .Invalid(.Impulse("$error"))
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_kind(known: [plugin.ProcessorInfo], processor: str, wanted: plugin.ProcessorKind)
+    fails { control.ControlError } {
+    let .Some(kind) = kind_of(known, plugin.ProcessorId.new(processor)) else {
+        fail .UnknownProcessor(processor.clone())
+    }
+    if kind == wanted { return }
+    fail .WrongProcessorKind {
+        processor: processor.clone(),
+        wanted: match wanted {
+            .Instrument => control.KIND_INSTRUMENT,
+            .Effect => control.KIND_EFFECT,
+        },
+    }
+}
+
+/// Whether a processor is an instrument or an effect, `.None` for one that nobody knows.
+fn kind_of(known: [plugin.ProcessorInfo], id: plugin.ProcessorId) -> Option<plugin.ProcessorKind> {
+    for info in known { if info.id == id { return .Some(info.kind) } }
+    .None
+}
+
+/// Checks that the processor of `config` has the parameter and that it takes the value.
+fn check_param(config: plugin.ProcessorConfig, param: u32, value: f64, files: control.apply.Files)
+    needs { project.processors.Plugins, std.sys.Fs } fails { control.ControlError } {
+    let params = params_of(config, files)?
+    for each in params {
+        if each.id.raw != param { continue }
+        if value >= each.min && value <= each.max && value.is_finite() { return }
+        fail .Invalid(.ParamValue { param, value, min: each.min, max: each.max })
+    }
+    fail .UnknownParam {
+        processor: config.processor.text.clone(),
+        param,
+        valid: std.text.join(["${each.id.raw}" for each in params], ", "),
+    }
+}
