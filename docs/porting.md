@@ -78,6 +78,10 @@ daw/project/settings  the settings of the app
 daw/project/templates  projects to start from
 daw/project/presets   presets on disk and the favourites among them
 daw/project/package   a project and its files in one zip
+daw/control           commands, answers and errors of the control protocol
+daw/control/outside   errors of packages that touch files, on the wire
+daw/control/library   the library as the protocol shows it
+daw/control/apply     turns commands into edits and applies them
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
 daw/panels/*          one package for each panel: `toolbar`, `levels`
@@ -211,6 +215,7 @@ There are no lifetimes to write and no reference counts behind your back. `let a
 | `default` | a default on the field |
 | `default, skip_serializing_if` | a default on the field and `omit: true` |
 | `rename`, `alias`, `rename_all = "snake_case"` | the same names. Snake case is the only case the app uses |
+| `skip_serializing_if` that keeps `-0.0`, as for the swing of a song | `omit_plain_zero: true` |
 | `transparent`, or a tuple struct with one field | `transparent: true` on the struct |
 | `tag = "type"` | `tag: "type"` |
 | `deny_unknown_fields` | `deny_unknown_fields: true` |
@@ -572,7 +577,7 @@ test "output never passes the threshold" {
 | `preset-sound` | every factory preset played for half a second | finite, not silent, no clipping that Rust does not have, peak and loudness within 0.1 dB |
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
 | `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
-| `control` | the JSON Schemas of commands, requests and responses, 16,570 request lines and 8,000 response lines, half of them damaged, and 270 samples of errors. A program of its own, `parity.control.main` | the same schemas as JSON, the same bytes written back, and the same messages |
+| `control` | the JSON Schemas of commands, requests and responses, 16,570 request lines and 8,000 response lines, half of them damaged, and 270 samples of errors. Then 6,000 random scripts with about 23,700 commands on four projects: a new one, one with something of every kind, `night-drive` and `black-ice`. A twelfth of them run as one batch. A program of its own, `parity.control.main` | the same schemas as JSON, the same bytes written back, the same answers and messages, and the same bytes of the project after each command and after its undo. Randomized values may differ in the last bit, and for a file that is no sound each side has the words of its own decoder |
 
 Results so far:
 
@@ -999,6 +1004,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - `(try f(x)) is .Err(.Missing(_))` tests a failure in one expression.
 - A release build of Rust wraps where `+ - *` overflow, and Blood traps. When a golden traps, find out what Rust computed there and write `wrapping_sub` with the reason. `compose.bassline` has one: a hit that starts after a short chord.
 - `Fs.resolve` also answers for a file that is not there, unlike `canonicalize`. Ask `Fs.stat` whether it exists.
+- A function may fail with several types, `fails { A, B }`, and `fail .Variant` picks the right one. `try f()` into a `Result` takes exactly one type. To turn several into one, write an arm for every variant of all but the last, then `other =>` for the last, as `daw/control/apply/joined.blood` does.
+- There is no function that panics. A test writes `else { assert false; return }`.
+- `"$error"` of a `std.sys.IoError` starts with the path and has no number. `utils.os_error_text(error.kind)` gives Rust's `No such file or directory (os error 2)`.
+- `"$value"` prints `60.0` and `1e38`. Rust's `{}` prints `60` and all 39 digits: use `utils.plain` or `utils.plain_f32`, and `utils.debug_f32` for `{:?}`. An enum prints with the name of its type.
+- `while at < end { at += step }` traps when the step comes from outside and the sum passes the largest number. Rust's `step_by` ends there. Use `saturating_add`.
 - A closure for a function without `needs` cannot touch files. `project.map_file_refs` therefore runs twice in `project.package`: first to list the files, then to put in the new names.
 - `catch` takes a borrowed view of what the error holds. Clone a text before you keep it or fail with it.
 - A struct with an `Fd` is linear. Close it on every path with `defer x.close()`, and use `errdefer` in the function that opens it.

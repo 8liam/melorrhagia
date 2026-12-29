@@ -1,0 +1,188 @@
+namespace control.apply
+
+test "sends effects and params" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let one = strip(1)
+        let two = strip(2)
+        let _ = run(mut model, .SetMixerSend { track: one, to: two, level: 0.5 })?
+        assert model.mixer.tracks[1].sends == [core.MixerSend { to: two, level: 0.5, sidechain: false }]
+        // A sidechain send counts as an edge too, so it cannot close a loop.
+        for sidechain in [Option<bool>.None, .Some(true)] {
+            let looped = refusal(mut model, .SetMixerSend { track: two, to: one, level: 0.5, sidechain })
+            assert looped is .Edit(.MixerCycle(_))
+        }
+        let _ = run(mut model, .SetMixerSend { track: one, to: two, level: 0.8, sidechain: .Some(true) })?
+        assert model.mixer.tracks[1].sends[0].sidechain
+        // A level change without the flag keeps the send a sidechain send.
+        let _ = run(mut model, .SetMixerSend { track: one, to: two, level: 0.6 })?
+        assert model.mixer.tracks[1].sends == [core.MixerSend { to: two, level: 0.6, sidechain: true }]
+        let _ = run(mut model, .SetMixerSend { track: one, to: two, level: 0.0 })?
+        assert model.mixer.tracks[1].sends.is_empty()
+
+        let slot = add_slot(mut model, plugin.REVERB_ID)?
+        let _ = run(mut model, .SetEffect { slot, setting: .Mix(0.25) })?
+        let _ = run(mut model, .SetProcessorParam { owner: .Effect { slot }, param: 0, value: .Some(0.5) })?
+        let .Some(effect) = model.effect(slot) else { assert false; return }
+        assert effect.mix == 0.25
+        assert effect.processor.state.params.len() == 1
+    }
+}
+
+test "stereo tools fx master and unmute all" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let settings: Vec<control.MixerSetting> = [
+            .PhaseInverted(true),
+            .SwapStereo(true),
+            .StereoSeparation(-1.0),
+            .EffectsBypassed(true),
+            .Muted(true),
+        ]
+        for setting in settings {
+            let _ = run(mut model, .SetMixerTrack { track: strip(1), setting: setting.clone() })?
+        }
+        let _ = run(mut model, .SetMixerTrack { track: strip(2), setting: .Solo(true) })?
+        let track = model.mixer.tracks[1].clone()
+        assert track.phase_inverted && track.swap_stereo && track.effects_bypassed
+        assert track.stereo_separation == -1.0
+        let _ = run(mut model, .UnmuteAllMixerTracks)?
+        assert model.mixer.tracks.all { heard => !heard.muted && !heard.solo }
+        // Nothing left to clear is still a valid command.
+        let _ = run(mut model, .UnmuteAllMixerTracks)?
+    }
+}
+
+test "effect slots move replace and rename" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let reverb = add_slot(mut model, plugin.REVERB_ID)?
+        let delay = add_slot(mut model, plugin.DELAY_ID)?
+        let _ = run(mut model, .MoveEffect { slot: delay, index: 0 })?
+        assert [slot.id for slot in model.mixer.tracks[1].effects] == [delay, reverb]
+        assert refusal(mut model, .MoveEffect { slot: delay, index: 2 }) is .Invalid(.EffectIndex(2, 2))
+        let _ = run(mut model, .SetEffect { slot: reverb, setting: .Mix(0.4) })?
+        let _ = run(mut model, .ReplaceEffect { slot: reverb, processor: plugin.DELAY_ID.clone() })?
+        let .Some(replaced) = model.effect(reverb) else { assert false; return }
+        assert replaced.processor.processor.text == plugin.DELAY_ID
+        assert replaced.mix == 0.4
+        assert [slot.id for slot in model.mixer.tracks[1].effects] == [delay, reverb]
+        let _ = run(mut model, .SetEffect { slot: reverb, setting: .Name("  Echo  ") })?
+        let .Some(named) = model.effect(reverb) else { assert false; return }
+        assert named.name == .Some("Echo")
+        let _ = run(mut model, .SetEffect { slot: reverb, setting: .Name("") })?
+        let .Some(unnamed) = model.effect(reverb) else { assert false; return }
+        assert unnamed.name == .None
+    }
+}
+
+/// The processor config of an effect slot, without a processor when there is no such slot.
+priv fn slot_config(model: core.Project, slot: core.EffectSlotId) -> plugin.ProcessorConfig {
+    model.processor(.Effect(slot)) ?? plugin.ProcessorConfig.new("")
+}
+
+test "set impulse loads a file and keeps the other params" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_tone("/kit/space.wav", 4_800)?
+        let model = core.Project.new_default()
+        let slot = add_slot(mut model, plugin.CONVOLVER_ID)?
+        let _ = run(mut model, .SetProcessorParam { owner: .Effect { slot }, param: 3, value: .Some(0.9) })?
+        let _ = run(mut model, .SetEffectImpulse { slot, file: .Some("/kit/space.wav") })?
+        let _ = run(mut model, .SetEffectImpulse { slot, stretch: .Some(0.75) })?
+        let config = slot_config(model, slot)
+        let found = plugin.convolver.ImpulseSettings.from_blob(config.state.blob)
+        let .Some(settings) = found else { assert false; return }
+        assert settings.file == .Some("/kit/space.wav") && settings.stretch == 0.75
+        assert config.state.param(plugin.ParamId { raw: 0 }) == .Some(plugin.convolver.IMPULSE_FILE.to_f64())
+        assert config.state.param(plugin.ParamId { raw: 3 }) == .Some(0.9)
+
+        let reverb = add_slot(mut model, plugin.REVERB_ID)?
+        assert refusal(mut model, .SetEffectImpulse { slot }) is .Invalid(.NoImpulseChange)
+        for stretch in [4.0f64, std.f64.NAN] {
+            assert refusal(mut model, .SetEffectImpulse { slot, stretch: .Some(stretch) }) is .Invalid(.Stretch(_))
+        }
+        assert refusal(mut model, .SetEffectImpulse { slot, file: .Some("/kit/none.wav") }) is .Invalid(.SamplePath(_))
+        let wrong = refusal(mut model, .SetEffectImpulse { slot: reverb, stretch: .Some(1.0) })
+        assert wrong is .Invalid(.NotAConvolver(_))
+    }
+}
+
+test "set stutter pattern edits one pattern and keeps the rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let slot = add_slot(mut model, plugin.STUTTER_ID)?
+        let _ = run(mut model, .SetProcessorParam { owner: .Effect { slot }, param: 0, value: .Some(0.5) })?
+        let drawn: Vec<Vec<f32>> = [[0.0, 1.0], [0.5, 0.0], [1.0, 1.0]]
+        let _ = run(mut model, .SetStutterPattern { slot, pattern: 4, volume: .Some(drawn) })?
+        let config = slot_config(model, slot)
+        let bank = plugin.stutter.StutterPatterns.from_blob(config.state.blob)?
+        let factory = plugin.stutter.StutterPatterns.factory()
+        assert bank.patterns()[3].volume == [[0.0f32, 1.0], [0.5, 0.0], [1.0, 1.0]]
+        assert bank.patterns()[3].time == factory.patterns()[3].time
+        assert bank.patterns()[0] == factory.patterns()[0]
+        assert config.state.param(plugin.ParamId { raw: 0 }) == .Some(0.5)
+
+        let reverb = add_slot(mut model, plugin.REVERB_ID)?
+        let line: Vec<Vec<f32>> = [[0.0, 0.0], [1.0, 1.0]]
+        for pattern in [0u8, 17] {
+            let refused = refusal(mut model, .SetStutterPattern { slot, pattern, volume: .Some(line.clone()) })
+            assert refused is .Invalid(.StutterPattern { .. })
+        }
+        assert refusal(mut model, .SetStutterPattern { slot, pattern: 1 }) is .Invalid(.NoStutterChange)
+        let curves: Vec<Vec<Vec<f32>>> = [[[0.0, 0.0]], [[0.0, std.f32.NAN], [1.0, 1.0]], [[0.6, 0.0], [0.4, 1.0]]]
+        for curve in curves {
+            let refused = refusal(mut model, .SetStutterPattern { slot, pattern: 1, time: .Some(curve.clone()) })
+            assert refused is .Invalid(.StutterCurve { .. })
+        }
+        let wrong = refusal(mut model, .SetStutterPattern { slot: reverb, pattern: 1, volume: .Some(line) })
+        assert wrong is .Invalid(.NotAStutter(_))
+    }
+}
+
+/// The text a drawn time curve is refused with.
+priv fn curve_refusal(mut model: core.Project, slot: core.EffectSlotId, pattern: u8, move time: Vec<Vec<f32>>) -> str
+    needs { std.sys.Clock, std.sys.Fs } {
+    let error = refusal(mut model, .SetStutterPattern { slot, pattern, time: .Some(time) })
+    "$error"
+}
+
+test "set stutter pattern draws slackline slots with tension" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let slot = add_slot(mut model, plugin.SLACKLINE_ID)?
+        let reelcut = add_slot(mut model, plugin.STUTTER_ID)?
+        let time: Vec<Vec<f32>> = [[0.0, 1.0], [1.0, 0.5, 0.25]]
+        let _ = run(mut model, .SetStutterPattern { slot, pattern: 36, time: .Some(time.clone()) })?
+        let bank = plugin.slackline.SlacklineBank.from_blob(slot_config(model, slot).state.blob)?
+        let factory = plugin.slackline.SlacklineBank.factory()
+        assert bank.slots(.Time)[35] == [[0.0f32, 1.0, 0.0], [1.0, 0.5, 0.25]]
+        for i in 0..35 { assert bank.slots(.Time)[i] == factory.slots(.Time)[i] }
+        for i in 0..36 { assert bank.slots(.Volume)[i] == factory.slots(.Volume)[i] }
+
+        assert curve_refusal(mut model, slot, 37, time.clone()).contains("pattern 37 is outside 1..=36")
+        let short = curve_refusal(mut model, slot, 1, [[0.0], [1.0, 1.0]])
+        assert short.contains("a point is") && short.contains("got [0.0]")
+        assert curve_refusal(mut model, slot, 1, [[0.0, 1.0], [1.0, 1.0, 3.0]]).contains("tension 3")
+        assert curve_refusal(mut model, reelcut, 1, time).contains("a point is [x, y], got [1.0, 0.5, 0.25]")
+    }
+}
+
+test "plugin sandbox is set undone and refused for built ins" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = core.Project.new_default()
+        let slots: Vec<core.EffectSlotId> = []
+        for id in ["clap:com.example.verb", plugin.DELAY_ID] {
+            let slot = model.allocate_effect_slot_id()
+            model.mixer.tracks[1].effects.push(core.EffectSlot.new(slot, plugin.ProcessorConfig.new(id)))
+            slots.push(slot)
+        }
+        let command: control.Command = .SetPluginSandbox { owner: .Effect { slot: slots[0] }, sandbox: .Some(true) }
+        let applied = apply(mut model, command, no_files())?
+        assert slot_config(model, slots[0]).sandbox == .Some(true)
+        let .Some(undo) = applied.undo else { assert false; return }
+        let _ = core.apply(mut model, undo.inverse.clone())?
+        assert slot_config(model, slots[0]).sandbox == .None
+        let owner: control.ProcessorOwner = .Effect { slot: slots[1] }
+        assert refusal(mut model, .SetPluginSandbox { owner, sandbox: .Some(true) }) is .Invalid(.NotHosted(_))
+    }
+}

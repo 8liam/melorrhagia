@@ -1,0 +1,167 @@
+/// `transform_notes`: piano roll tools run on one lane.
+namespace control.apply
+
+/// Fields of `transform_notes` that choose the notes.
+struct NoteChoice {
+    selection: control.NoteSelection
+    filter: control.NoteFilterSpec
+}
+
+fn transform_lane(
+    mut model: core.Project,
+    pattern: core.PatternId,
+    channel: core.ChannelId,
+    choice: NoteChoice,
+    tool: control.NoteTool,
+) -> Built fails { control.Invalid, core.EditError } {
+    let op = note_op(tool)?
+    let lane = lane_notes(model, pattern, channel)?
+    let selected: Vec<core.Note> = match choice.selection {
+        .All => lane.clone(),
+        .Range { start, end } => {
+            check_tick_range(start, end)?
+            [note.clone() for note in lane if note.start >= start && note.start < end]
+        }
+        .Ids { ids } => {
+            let wanted: Set<core.NoteId> = Set.new()
+            for id in ids { let _ = wanted.insert(id) }
+            [note.clone() for note in lane if wanted.contains(note.id)]
+        }
+    }
+    let targets = core.filter_notes(selected, note_filter(choice.filter)?)
+    let changes = core.transform_notes(lane, targets, op)
+    let changed = changes.replaced.len()
+    let removed = changes.removed.len()
+    let edits = core.note_change_edits(mut model, pattern, channel, move changes)
+    let (added, _) = notes_changed(edits)
+    Built { edits, response: .NotesTransformed { changed, added, removed } }
+}
+
+priv fn tool_error(name: str, value: f64, min: f64, max: f64) -> control.Invalid {
+    .NoteTool { name: name.clone(), value, min, max }
+}
+
+priv fn tool_float(name: str, value: f32, min: f32, max: f32) -> f32 fails { control.Invalid } {
+    if value >= min && value <= max { return value }
+    fail tool_error(name, value.to_f64(), min.to_f64(), max.to_f64())
+}
+
+priv fn tool_whole(name: str, value: u8, min: u8, max: u8) -> u8 fails { control.Invalid } {
+    if value >= min && value <= max { return value }
+    fail tool_error(name, value.to_f64(), min.to_f64(), max.to_f64())
+}
+
+priv fn tool_percent(name: str, value: u8) -> u8 fails { control.Invalid } {
+    tool_whole(name, value, 0, core.PERCENT_MAX)?
+}
+
+priv fn tool_ticks(name: str, value: core.Tick, min: u64) -> core.Tick fails { control.Invalid } {
+    if value.raw >= min { return value }
+    fail .NoteToolTicks { name: name.clone(), value: value.raw, min }
+}
+
+priv fn key_range(keys: Option<[u8; 2]>) -> Option<(u8, u8)> fails { control.Invalid } {
+    if keys is .Some(pair) { .Some((check_key(pair[0])?, check_key(pair[1])?)) } else { .None }
+}
+
+priv fn velocity_range(velocity: Option<[f32; 2]>) -> Option<(f32, f32)> fails { control.Invalid } {
+    if velocity is .Some(pair) { .Some((check_velocity(pair[0])?, check_velocity(pair[1])?)) } else { .None }
+}
+
+priv fn note_filter(spec: control.NoteFilterSpec) -> core.NoteFilter fails { control.Invalid } {
+    core.NoteFilter {
+        keys: key_range(spec.keys)?,
+        velocity: velocity_range(spec.velocity)?,
+        parity: match spec.parity {
+            .Some(.Odd) => .Some(.Odd),
+            .Some(.Even) => .Some(.Even),
+            .None => .None,
+        },
+    }
+}
+
+priv fn note_direction(spec: control.NoteDirectionSpec) -> core.NoteDirection {
+    match spec {
+        .Up => .Up,
+        .Down => .Down,
+        .UpDown => .UpDown,
+        .DownUp => .DownUp,
+    }
+}
+
+priv fn quantize_parts(spec: control.QuantizePartsSpec) -> core.QuantizeParts {
+    match spec {
+        .Start => .Start,
+        .End => .End,
+        .Length => .Length,
+        .StartEnd => .StartEnd,
+    }
+}
+
+/// The core scale for `spec`.
+pub fn scale_kind(spec: control.ScaleSpec) -> core.ScaleKind {
+    match spec {
+        .Chromatic => .Chromatic,
+        .Major => .Major,
+        .Minor => .Minor,
+        .Dorian => .Dorian,
+        .PentatonicMajor => .PentatonicMajor,
+        .PentatonicMinor => .PentatonicMinor,
+        .HarmonicMinor => .HarmonicMinor,
+    }
+}
+
+priv fn piece_lengths(lengths: [core.Tick]) -> Vec<core.Tick> fails { control.Invalid } {
+    check_count(lengths.len(), control.MAX_CHOP_LENGTHS)?
+    let checked: Vec<core.Tick> = Vec.with_capacity(lengths.len())
+    for i in 0..lengths.len() {
+        checked.push(tool_ticks("length", lengths[i], control.MIN_CHOP_PIECE) catch {
+            error => fail error.at("lengths", i)
+        })
+    }
+    checked
+}
+
+/// The checked core transform for `tool`.
+priv fn note_op(tool: control.NoteTool) -> core.NoteOp fails { control.Invalid } {
+    match tool {
+        .Quantize { grid, parts, strength, swing } => .Quantize {
+            grid: tool_ticks("grid", grid, control.MIN_CHOP_PIECE)?,
+            parts: quantize_parts(parts),
+            strength: tool_percent("strength", strength)?,
+            swing: tool_percent("swing", swing)?,
+        },
+        .Humanize { timing, velocity, pan, fine_pitch, seed } => .Humanize {
+            amount: core.HumanizeAmount {
+                timing,
+                velocity: tool_float("velocity", velocity, 0.0, 1.0)?,
+                pan: tool_float("pan", pan, 0.0, 1.0)?,
+                fine_pitch: tool_float("fine_pitch", fine_pitch, 0.0, core.NOTE_FINE_PITCH_MAX)?,
+            },
+            seed,
+        },
+        .Chop { lengths } => .Chop { lengths: piece_lengths(lengths)? },
+        .Glue => .Glue,
+        .Strum { time, tension, velocity, direction } => .Strum {
+            time,
+            tension: check_tension(tension)?,
+            velocity: tool_float("velocity", velocity, -1.0, 1.0)?,
+            direction: note_direction(direction),
+        },
+        .Arpeggiate { step, gate, direction, octaves } => .Arpeggiate {
+            step: tool_ticks("step", step, 1)?,
+            gate: tool_whole("gate", gate, 1, core.PERCENT_MAX)?,
+            direction: note_direction(direction),
+            octaves: tool_whole("octaves", octaves, 1, core.NOTE_ARP_OCTAVES_MAX)?,
+        },
+        .Legato => .Legato,
+        .Flip { axis } => .Flip { axis: match axis { .Time => .Time, .Pitch => .Pitch } },
+        .SnapToScale { root, scale } => .SnapToScale {
+            scale: core.Scale {
+                root: tool_whole("root", root, 0, core.KEYS_PER_OCTAVE - 1)?,
+                kind: scale_kind(scale),
+            },
+        },
+        .Limit { keys, velocity } => .Limit { keys: key_range(keys)?, velocity: velocity_range(velocity)? },
+    }
+}
