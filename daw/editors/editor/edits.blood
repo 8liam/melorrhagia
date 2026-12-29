@@ -1,0 +1,153 @@
+/// Turning what the user did to items into edits of the project, each one step of undo.
+namespace editors
+
+/// Applies `edits` as one undo step. False when there are none or the project refused them.
+fn apply_edits(mut s: state.Studio, label: str, move edits: Vec<core.Edit>) -> bool needs { std.Log } {
+    if edits.is_empty() { return false }
+    s.apply_all(label, edits) catch {
+        refused => {
+            std.Log.warn("editor edit failed: $refused", [.Str("label", label)])
+            return false
+        }
+    }
+    true
+}
+
+/// Runs `plan`, which may take ids from the project, and applies the edits it gives as one step.
+fn apply_planned(
+    mut s: state.Studio, label: str, plan: |mut core.Project| -> Result<Vec<core.Edit>, core.EditError>,
+) -> bool needs { std.Log } {
+    let edits = s.plan_with<Vec<core.Edit>>(plan) catch {
+        refused => {
+            std.Log.warn("editor edit failed: $refused", [.Str("label", label)])
+            return false
+        }
+    }
+    apply_edits(mut s, label, move edits)
+}
+
+/// From the first start to the last end. Without items the end is 0 and the start as late as it goes.
+fn extent(items: [Item]) -> Ticks {
+    let found = Ticks { start: core.Tick { raw: std.u64.MAX }, end: core.Tick.ZERO }
+    for item in items {
+        found.start = std.num.min(found.start, item.start())
+        found.end = std.num.max(found.end, item.end())
+    }
+    found
+}
+
+/// One kind of change to items.
+fn Editor.edit_items(
+    mut e: Editor, mut s: state.Studio, label: str, kind: ChangeKind, move items: Vec<Item>,
+) needs { std.Log } {
+    e.apply_items(mut s, label, [Change { kind, items }])
+}
+
+/// Applies changes to items as one step. Added items get new ids and become the selection.
+fn Editor.apply_items(mut e: Editor, mut s: state.Studio, label: str, move changes: Vec<Change>) needs { std.Log } {
+    let edits: Vec<core.Edit> = []
+    let added: Set<u64> = Set.new()
+    for change in changes {
+        if change.items.is_empty() { continue }
+        let items = change.items.clone()
+        if change.kind is .Add {
+            for i in 0..items.len() {
+                let id = s.allocate<u64>() { mut model => model.allocate_id() }
+                items[i] = items[i].with_id(id)
+                let _ = added.insert(id)
+            }
+        }
+        match e.kind {
+            .PianoRoll => {
+                let .Some(channel) = e.settings.channel else { return }
+                edits.push(note_edit(e.settings.pattern, channel, change.kind, items))
+            }
+            .Playlist => edits.push(clip_edit(change.kind, items))
+        }
+    }
+    if apply_edits(mut s, label, move edits) && !added.is_empty() { e.selection = added }
+}
+
+priv fn note_edit(pattern: core.PatternId, channel: core.ChannelId, kind: ChangeKind, items: [Item]) -> core.Edit {
+    let notes: Vec<core.Note> = []
+    for item in items { if item is .Note(note) { notes.push(note.clone()) } }
+    match kind {
+        .Add => .AddNotes { pattern, channel, notes }
+        .Replace => .ReplaceNotes { pattern, channel, notes }
+        .Remove => .RemoveNotes { pattern, channel, ids: [note.id for note in notes] }
+    }
+}
+
+priv fn clip_edit(kind: ChangeKind, items: [Item]) -> core.Edit {
+    let clips: Vec<core.Clip> = []
+    for item in items { if item is .Clip(clip, _) { clips.push(clip) } }
+    match kind {
+        .Add => .AddClips { clips }
+        .Replace => .ReplaceClips { clips }
+        .Remove => .RemoveClips { ids: [clip.id for clip in clips] }
+    }
+}
+
+/// Replaces `original` with `items` that differ from it.
+fn Editor.replace_changed(
+    mut e: Editor, mut s: state.Studio, label: str, original: Item, items: [Item],
+) needs { std.Log } {
+    e.edit_items(mut s, label, .Replace, [item.clone() for item in items if item != original])
+}
+
+/// Replaces the items that a drag changed. `originals` are the same items before it.
+fn Editor.replace_moved(
+    mut e: Editor, mut s: state.Studio, label: str, items: [Item], originals: [Item],
+) needs { std.Log } {
+    let changed: Vec<Item> = []
+    for i in 0..std.num.min(items.len, originals.len) { if items[i] != originals[i] { changed.push(items[i].clone()) } }
+    e.edit_items(mut s, label, .Replace, move changed)
+}
+
+/// `items` moved together, no further than the first tick and the outer rows let them.
+fn Editor.translated(e: Editor, items: [Item], ticks: i64, rows: i64) -> Vec<Item> {
+    if items.len == 0 { return [] }
+    let all = extent(items)
+    let highest = std.u64.MAX
+    let lowest: u64 = 0
+    for item in items {
+        highest = std.num.min(highest, item.row())
+        lowest = std.num.max(lowest, item.row())
+    }
+    let room = e.model.row_count().saturating_sub(lowest + 1).to_i64()
+    let by = std.num.max(ticks, 0 - all.start.raw.to_i64())
+    let down = std.num.clamp(rows, 0 - highest.to_i64(), room)
+    let moved: Vec<Item> = Vec.with_capacity<Item>(items.len)
+    for item in items {
+        let placed = item.with_time(shifted(item.start(), by), item.length())
+        if e.model.move_row(placed, (item.row().to_i64() + down).to_u64()) is .Some(there) { moved.push(there) }
+    }
+    move moved
+}
+
+fn Editor.nudge(mut e: Editor, mut s: state.Studio, ticks: i64, rows: i64) needs { std.Log } {
+    let selected = e.selected()
+    let moved = e.translated(selected, ticks, rows)
+    e.replace_moved(mut s, MOVE, moved, selected)
+}
+
+/// Places copies of `items` from `at` on. Clips whose track or source is gone stay out.
+fn Editor.paste(mut e: Editor, mut s: state.Studio, label: str, items: [Item], at: core.Tick) needs { std.Log } {
+    let first = extent(items).start
+    let kept: Vec<Item> = []
+    for item in items { if still_there(item, s.project()) is .Some(there) { kept.push(there) } }
+    if kept.is_empty() { return }
+    e.edit_items(mut s, label, .Add, e.translated(kept, distance(first, at), 0))
+}
+
+/// The item on the row its track has now. None for a clip that has lost its track or its source.
+priv fn still_there(item: Item, project: core.Project) -> Option<Item> {
+    let .Clip(clip, _) = item else { return .Some(item.clone()) }
+    let row = project.track_index(clip.track)?
+    let playable = match clip.source {
+        .Pattern { pattern, .. } => project.pattern(pattern).is_some()
+        .Audio { channel, .. } => project.channel(channel).is_some()
+        .Automation { automation, .. } => project.automation(automation).is_some()
+    }
+    if playable { .Some(.Clip(clip, row)) } else { .None }
+}
