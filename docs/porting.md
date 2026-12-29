@@ -41,7 +41,11 @@ daw/serde             JSON with the layout Rust's serde writes
 daw/utils             pure helpers, with utils.paths and utils.parallel below it
 daw/plugin            the processor API: parameters, events, state, chains
 daw/plugin/dsp        filters, delay lines, smoothing (package dsp)
-daw/plugin/kit        what processors share: effect wrapper, voices (package kit)
+daw/plugin/dynamics   band splitter, band compressor, peak limiter (package dynamics)
+daw/plugin/visual     meters and what the visualizers show (package visual)
+daw/plugin/kit        what processors share: effect wrapper, voices, sample playback (package kit)
+daw/plugin/layout     editor layouts and their pictures (package layout)
+daw/plugin/display    curves the effect pictures share (package display)
 daw/plugin/<family>   one processor (package plugin.<family>)
 daw/plugin/builtins   every processor in one enum, and the catalog
 daw/testkit           test signals, measurements, an offline rig for processors
@@ -127,13 +131,21 @@ Package {
 | `#[test]`, `assert_eq!` | `test "a sentence" { assert a == b }`. A failed assert shows both sides |
 | `#[should_panic]` | leave the test out and list it, or test the check behind it |
 | `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed` |
-| `debug_assert!`, `unreachable!` | `requires` on the function, `assert`, `trap("why")` |
+| `debug_assert!`, `unreachable!` | `requires` on the function, or `assert`, which traps in release builds too |
 
 ### Traits without dyn
 
-Blood has no trait objects. The set of built-in processors is known, so [any_processor.blood](../daw/plugin/builtins/any_processor.blood) has one enum with a boxed variant each. Two functions match on it, one for calls that change the processor and one for facts about it. Everything else goes through those two. A payload cannot be changed in place, so its box is moved out and put back, which copies a pointer and allocates nothing.
+Blood has no trait objects. The set of built-in processors is known, so [any_processor.blood](../daw/plugin/builtins/any_processor.blood) has one enum with a boxed variant each. Three functions match on it: `serve` for calls that change the processor, `facts` for what it says about itself, and `fill` for what its editor shows. Everything else goes through those three. A payload cannot be changed in place, so its box is moved out and put back, which copies a pointer and allocates nothing.
 
 Generic code takes the trait as a bound: `EffectProcessor<E: Effect>`. It is compiled for each type, as in Rust.
+
+### Live values without shared atomics
+
+A Rust processor and its controller share atomics: `MeterTap`, `GainTap`, `PitchCell`, `SpectrumTap`. In Blood the processor owns these values and copies them out in `plugin.Processor.report(p, mut live)`. The host lends it a `plugin.Live` that was allocated on the UI thread and cleared. The default reports nothing.
+
+- An effect made with `kit.EffectProcessor.metered(..)` fills `live.meters` by itself. Its own values go through `report` of `kit.Effect`.
+- `kit.GainMeters` replaces `GainTap` and fills `live.readout`.
+- `dsp.SpectrumTap` fills `live.output` or `live.input` with `live.output.fill(tap)`. `visual.VisualTap` fills the visualizer's part.
 
 ### Ownership
 
@@ -194,7 +206,21 @@ Tests that compared with a literal within a tolerance keep the tolerance. Do not
 
 Speed comes close to Rust when the loop is written with care. The synth took 23.8 ns per frame at first and 15.1 ns after one change: state that moves with every frame is copied to locals before the loop and written back after it. Behind a `mut` parameter it is stored and loaded each time. Slices whose length the compiler can see (`let out = left[0..frames]`) also help.
 
-Measure with `daw/parity.sh speed openstudio.delay`, which prints the fastest of 21 runs for both languages.
+The compressor went from 24 to 10 ns with three more changes, and the metered delay from 7.4 to 5.8:
+
+- `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches. In a loop over frames use `dsp.larger(a, b)`, and `dsp.louder(left, right)` for the level of a frame.
+- `dsp.db_to_lin` and `dsp.lin_to_db` skip most of the work of `std.f32.pow` and `log10`, and round to the same `f32` for all but a few of 200,000 inputs.
+- Mark small functions that run per frame `@inline`. Without the mark the compiler decides by the number of callers: the synth lost a third of its speed when other packages began to use the same helpers.
+
+Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the fastest of 21 runs for both languages. Keep the binary from before your change and run the two in turn, because other work on the machine moves the numbers by a fifth.
+
+| Processor, defaults | Rust, ns per frame | Blood |
+|---|---:|---:|
+| Compressor | 6.1 | 10.5 |
+| Delay | 5.8 | 5.3 |
+| Synth, four notes | 13.9 | 14.7 |
+| Soft Clipper | 21.1 | 25.8 |
+| `kit.voices` | 13.0 | 15.8 |
 
 ## Tests
 
@@ -217,26 +243,76 @@ test "output never passes the threshold" {
 
 | Part | What it compares | Accepted |
 |---|---|---|
-| `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. 24,000 frames | null test at or below -120 dBFS |
+| `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. A processor with a sidechain input is also played with a key, and the settings of old projects from Rust's `legacy_tests.rs` are cases too. 24,000 frames | null test at or below -120 dBFS |
+| `kit` | 18 pieces that families share, such as the oscillators, the crossover or the pitch detector, called without a processor around them | the same |
 | `maths` | the functions in the table above | reports only |
 
 Results so far:
 
-| Processor | Null test, worst of five |
+| Processor | Null test, worst case |
 |---|---|
-| Delay | bit equal |
+| Compressor | -144.5 dBFS, from `pow(10, x)` |
+| Delay | bit equal, except one old project at -93.7 dBFS |
 | Synth | bit equal |
 | Soft Clipper | -126.4 dBFS, from `tanh` |
 
 Aim for bit equality. When a case is not equal, find the first frame that differs and the function behind it before you accept it. Accepted reasons are the maths functions above. A wrong order of operations, a missed `f32` rounding or an event one frame late are not.
 
-To add a processor:
+The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-1. Give its package `info()`, `params()` and `new()`.
-2. Add a variant and two arms in [any_processor.blood](../daw/plugin/builtins/any_processor.blood), an entry in [catalog.blood](../daw/plugin/builtins/catalog.blood), and the dependency in the `package.blood` beside them.
-3. Run `daw/parity.sh audio`. The goldens cover all 71 processors already, so nothing changes on the Rust side.
+Four cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves.
+
+- The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
+- The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
+
+The next section says how to add a processor.
 
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
+
+## Port a processor family, step by step
+
+The compressor is the model. Its Rust folder has five files, its Blood folder six:
+
+| Rust, `crates/plugin/src/builtin/compressor` | Blood, `daw/plugin/compressor` |
+|---|---|
+| `mod.rs` | `package.blood`: the first comment and the packages it uses |
+| `config.rs` | `config.blood`: name, parameter ids, names, choices, ranges, defaults |
+| `compressor.rs` | `compressor.blood`: `info()`, `params()`, `new()` and the sound |
+| `layout.rs` | `layout.blood`: `editor()` and its pictures |
+| `tests.rs` | `compressor_tests.blood` |
+
+The id is not in `config.blood`. All ids stand in [ids.blood](../daw/plugin/ids.blood) already.
+
+1. Copy the constants. Ids, ranges, defaults, names and the order of choices are saved in projects and automation, so they may not change. Keep them `priv const`.
+2. Write `params()` with the shorthands of `kit`: `db_param`, `ms_param`, `hz_param`, `percent_param`, `number_param`, `.choice(..)`, `.toggle(..)`. They have the names of the Rust ones.
+3. Write the sound. An effect implements `kit.Effect` and `new()` wraps it: `kit.EffectProcessor.metered(X.new())` when the Rust folder has a `metered_factory` or passes a `MeterTap`, else `kit.EffectProcessor.new(X.new())`. An instrument implements `plugin.Processor` and `kit.Segmented`, as [the synth](../daw/plugin/synth/synth.blood) does, and takes voices, envelopes, filters and oscillators from `kit`. Override `latency`, `sidechain_input`, `take_reduction_db`, `accepts_notes` and `report` where Rust does.
+4. Write `editor()` in `layout.blood`. The builders have the names of the Rust ones. `layout.page(.Medium, [..])` is a layout with one page, `layout.section(title, [rows])` a section. One with a prefix or a switch in its heading is written `layout.SectionSpec { title, prefix: .Some("Mod "), rows }`. A picture is a function of `layout.Values`, and `values.of(THRESHOLD)` reads one.
+5. Port the tests with `testkit.Rig`. The rig fails when `process` or `set_param` allocates.
+6. Register the family in `daw/plugin/builtins`:
+   - `package.blood`: the dependency.
+   - `any_processor.blood`: one variant and one arm in each of `serve`, `facts` and `fill`.
+   - `catalog.blood`: one `Entry` with `info`, `params`, `editor` and `build`, at the place it has in `factories()` of `builtin/mod.rs`.
+7. Join the shared tests. Most of them walk through the catalog and need nothing. These have lists, and each says which of Rust's rows still wait: `instrument_tests.blood` (`EXPRESSIVE`, `BENDING`, `TONAL`, `WHEEL`), `layout_tests.blood` (`level_metered`) and `legacy_tests.blood`. Run a new legacy case once to learn its hash, and only after the parity of its processor passes.
+8. Compare with Rust. The goldens cover all 71 processors, so nothing changes on the Rust side.
+
+```sh
+blood check --all-errors
+blood test plugin.compressor plugin.builtins
+daw/parity.sh audio                          # the first run builds Rust and writes the goldens
+daw/parity.sh speed openstudio.compressor
+blood lint
+```
+
+While you work, `blood build parity.main --release -o target/parity` and `target/parity audio target/goldens` skip the Rust half. A line that is not equal names the first frame that differs.
+
+9. Add a line to the two tables above and change the state in [port-plan.md](port-plan.md).
+
+Several families are ported at once, and all of them touch the three files of step 6 and the lists of step 7. Keep both sides when you merge. The enum is in alphabetical order, the catalog in menu order.
+
+Not there yet:
+
+- Reading sample files. `reference`, `load` and `BlobController` of `sample_kit` need the decoder (B15), and the first family that plays files ports them. Playback itself is `kit.Playhead`.
+- Presets, task B14. Leave out the tests that count them and say so in the test file.
 
 ## Traps
 
@@ -248,6 +324,15 @@ To compare something else, add a module to the Rust example that writes plain fi
 - A default on a field is a literal, a constant, a struct of constants or a plain function call. Name anything that has to be computed.
 - `.default()` and other functions that come from a trait need the type in front: `dsp.Lfo.default()`. Functions written for the type can be shortened to `.new()`.
 - Inside `impl Processor`, call another method of the trait as `plugin.Processor.reset(mut p)`. The short form finds an inherent method of the same name first.
+- A default on a field cannot be a tuple literal or a list of tuples either. Name it as a constant.
+- A stored function captures nothing, so a picture for each of three oscillators is three small functions that call a shared one. Rust uses const generics there.
+- `[a, b]` without a type is an array of fixed length and has no `push`, `map` or `contains`. Write `let xs: Vec<T> = [a, b]`.
+- A struct that holds a slice and is passed as `mut` keeps everything borrowed that it is given. Pass the slice as a parameter of its own.
+- A function cannot return a view out of a `match` on a boxed payload. Let it fill a `mut` parameter.
+- `-1000.0f32.ln()` is the logarithm of a negative number. Write `-(1000.0f32.ln())`.
+- Floats have no `cmp` or `total_cmp`. Sort with a small function that returns `.Less`, `.Greater` or `.Equal`.
+- A failed `assert a == b` shows text and numbers, and no lists. Collect what fails in a `Vec<str>` and assert that `std.text.join(failures, ", ") == ""`.
+- More than one `bool` parameter on a public function, and a local with the name of a parameter, are lint errors.
 - `Copy` is refused for a type that holds a `str` or `Vec`. The lint asks to drop it above 64 bytes and to add it below. Parameters are borrowed anyway, so dropping it costs nothing.
 - Generic wrappers can never be `Copy`, and the lint does not see that. They are listed under `affine` in `blood-lint.json`.
 - `catch { _ => x }` is reported as a silent catch. Name the errors you expect.

@@ -1,0 +1,161 @@
+/// The compressor.
+namespace plugin.compressor
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.COMPRESSOR_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.db_param(THRESHOLD, THRESHOLD_NAME, THRESHOLD_RANGE, THRESHOLD_DEFAULT),
+        kit.number_param(RATIO, RATIO_NAME, RATIO_RANGE, RATIO_DEFAULT),
+        kit.ms_param(ATTACK, ATTACK_NAME, ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.ms_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+        kit.db_param(KNEE, KNEE_NAME, KNEE_RANGE, KNEE_DEFAULT),
+        kit.db_param(MAKEUP, MAKEUP_NAME, MAKEUP_RANGE, MAKEUP_DEFAULT),
+        kit.ms_linear_param(LOOKAHEAD, LOOKAHEAD_NAME, LOOKAHEAD_RANGE, LOOKAHEAD_DEFAULT),
+        .choice(SIDECHAIN, SIDECHAIN_NAME, SIDECHAIN_LABELS, SIDECHAIN_DEFAULT),
+    ]
+}
+
+/// The compressor as a processor.
+pub fn new() -> kit.EffectProcessor<Compressor> { kit.EffectProcessor.metered(Compressor.new()) }
+
+pub struct Compressor {
+    priv rate: f64 = 0.0
+    priv curve: Curve
+    priv attack_ms: f64 = ATTACK_DEFAULT
+    priv release_ms: f64 = RELEASE_DEFAULT
+    priv attack: f32 = 0.0
+    priv release: f32 = 0.0
+    priv makeup: dsp.SmoothedParam
+    priv lookahead_ms: f64 = LOOKAHEAD_DEFAULT
+    /// Lookahead in frames, below the length of the delay lines.
+    priv lookahead: u64 = 0
+    /// Whether the detector listens to the sidechain input.
+    priv external: bool = false
+    /// Linked level follower, linear.
+    priv envelope: f32 = 0.0
+    priv left: dsp.DelayLine
+    priv right: dsp.DelayLine
+    /// Most gain reduction since the meter last read it, in dB.
+    priv deepest_db: f32 = 0.0
+}
+
+/// The static curve, in decibels.
+@derive(Copy)
+struct Curve {
+    threshold: f32
+    /// What each decibel over the threshold adds to the output on top of its own, `1 / ratio - 1`.
+    slope: f32
+    knee: f32
+}
+
+/// The slope of a ratio.
+priv fn slope_of(ratio: f64) -> f32 { 1.0 / ratio.to_f32() - 1.0 }
+
+priv fn Compressor.new() -> Compressor {
+    Compressor {
+        curve: Curve {
+            threshold: THRESHOLD_DEFAULT.to_f32(),
+            slope: slope_of(RATIO_DEFAULT),
+            knee: KNEE_DEFAULT.to_f32(),
+        },
+        makeup: .new(dsp.db_to_lin(MAKEUP_DEFAULT.to_f32())),
+        left: .new(),
+        right: .new(),
+    }
+}
+
+/// Works out what depends on the sample rate.
+priv fn Compressor.update(mut e: Compressor) {
+    e.attack = dsp.time_coef(e.attack_ms, e.rate)
+    e.release = dsp.time_coef(e.release_ms, e.rate)
+    let wanted = dsp.ms_to_frames(e.lookahead_ms, e.rate)
+    e.lookahead = std.num.min(wanted, e.left.capacity().saturating_sub(1))
+}
+
+/// Output level in dB for an input level in dB.
+@inline
+priv fn Curve.apply(curve: Curve, level: f32) -> f32 {
+    let over = level - curve.threshold
+    if 2.0 * over < -curve.knee {
+        level
+    } else if 2.0 * over.abs() <= curve.knee {
+        let edge = over + curve.knee / 2.0
+        level + curve.slope * edge * edge / (2.0 * curve.knee)
+    } else {
+        level + curve.slope * over
+    }
+}
+
+impl kit.Effect for Compressor {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.makeup.set_rate(sample_rate)
+        e.makeup.snap()
+        e.rate = sample_rate
+        let frames = dsp.ms_to_frames(LOOKAHEAD_RANGE.1, sample_rate) + 2
+        e.left.allocate(frames)
+        e.right.allocate(frames)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.envelope = 0.0
+        e.left.clear()
+        e.right.clear()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            THRESHOLD => e.curve.threshold = kit.within(value, THRESHOLD_RANGE).to_f32(),
+            RATIO => e.curve.slope = slope_of(kit.within(value, RATIO_RANGE)),
+            ATTACK => e.attack_ms = kit.within(value, ATTACK_RANGE),
+            RELEASE => e.release_ms = kit.within(value, RELEASE_RANGE),
+            KNEE => e.curve.knee = kit.within(value, KNEE_RANGE).to_f32(),
+            MAKEUP => e.makeup.set(dsp.db_to_lin(kit.within(value, MAKEUP_RANGE).to_f32())),
+            LOOKAHEAD => e.lookahead_ms = kit.within(value, LOOKAHEAD_RANGE),
+            SIDECHAIN => e.external = kit.is_external(value, SIDECHAIN_EXTERNAL),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        // Copies of what the loop reads and moves: behind `mut e` each would be loaded and stored
+        // on every frame.
+        let (attack, release, curve, makeup) = (e.attack, e.release, e.curve, e.makeup)
+        let (envelope, deepest_db) = (e.envelope, e.deepest_db)
+        for frame in 0..block.frames {
+            let level = kit.detector_level(e.external, block, frame)
+            let coef = if level > envelope { attack } else { release }
+            envelope = level + (envelope - level) * coef
+            let level_db = dsp.lin_to_db(envelope)
+            let change_db = curve.apply(level_db) - level_db
+            deepest_db = dsp.larger(deepest_db, -change_db)
+            let gain = dsp.db_to_lin(change_db) * makeup.peek(frame)
+            let (wet_left, wet_right) = (block.input.left[frame], block.input.right[frame])
+            if e.lookahead > 0 {
+                e.left.push(wet_left)
+                e.right.push(wet_right)
+                wet_left = e.left.read(e.lookahead + 1)
+                wet_right = e.right.read(e.lookahead + 1)
+            }
+            left[frame] = wet_left * gain
+            right[frame] = wet_right * gain
+        }
+        e.envelope = envelope
+        e.deepest_db = deepest_db
+        e.makeup.advance(block.frames)
+    }
+
+    fn sidechain_input(_e: Self) -> bool { true }
+
+    fn latency(e: Self) -> u32 { e.lookahead.to_u32() }
+
+    fn take_reduction_db(mut e: Self) -> f32 {
+        let deepest = e.deepest_db
+        e.deepest_db = 0.0
+        deepest
+    }
+}

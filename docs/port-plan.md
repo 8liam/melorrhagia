@@ -11,9 +11,13 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/utils` | `daw/utils`, `daw/utils/paths`, `daw/utils/parallel` | Done |
 | serde, serde_json | `daw/serde` | Done for the shapes in use so far. Flattened, untagged and content-tagged types are written by hand |
 | `crates/plugin/src/{param,state,registry,processor,chain}` | `daw/plugin` | Done |
-| `builtin/dsp` | `daw/plugin/dsp` | Smoothing, delay lines, all-pass, follower, LFO, sync, biquad, oversampler. Missing: `cycle_clock`, `formant`, `gain_tap`, `held_notes`, `pitch_cell`, `pitch_detector`, `scale`, `spectrum`, `tap_shifter` |
-| `builtin/{effect,segments,factory}.rs`, part of `instrument` | `daw/plugin/kit`, `daw/plugin/builtins` | Effect wrapper, event splitting, pitch ratios, BLEP, expression, catalog. Missing: envelopes, voice allocation, noise and filters of `instrument`, meter taps |
-| `builtin/{synth,soft_clipper,delay}` | `daw/plugin/{synth,soft_clipper,delay}` | Sound done. Editor layouts and presets missing |
+| `builtin/dsp` | `daw/plugin/dsp` | Done. `gain_tap` and `pitch_cell` are values a processor reports, see `daw/plugin/live.blood` |
+| `builtin/{effect,segments,factory,metered}.rs`, `instrument`, `sample_kit` | `daw/plugin/kit`, `daw/plugin/builtins` | Done, except reading sample files (`reference`, `load`, `BlobController`), which needs B15 |
+| `builtin/dynamics_kit` | `daw/plugin/dynamics`, the oversampler in `daw/plugin/dsp` | Done |
+| `builtin/display` | `daw/plugin/display` | Done |
+| `crates/plugin/src/{layout,visual}` | `daw/plugin/{layout,visual}` | Done |
+| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B2 to B4 |
+| `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `crates/core` | `daw/core` | In progress (task A1) |
 | `.osp` part of `crates/project` | `daw/project` | In progress (task A2) |
 
@@ -31,7 +35,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | The device driver for C2 | `port/audio-io` |
 | Decoding MP3, part of B15 | `port/codec-mp3` |
 | Decoding Vorbis, AAC and PCM, part of B15 | `port/codecs` |
-| A3, A4 | started from `port/foundation` |
+| A3, A4, the compressor of B1 | `port/plugin-kit` |
 
 ## Order
 
@@ -92,7 +96,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 
 | Task | Families | Lines | Tests |
 |---|---|---:|---:|
-| B1 | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
+| B1 | multiband, limiter, maximizer, compressor (done), deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
 | B2 | filter, eq, filament | 5,874 | 45 |
 | B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow | 5,560 | 69 |
