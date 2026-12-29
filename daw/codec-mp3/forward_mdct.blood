@@ -1,0 +1,116 @@
+/// The encoder's half of the hybrid filterbank: the forward MDCT and alias butterflies.
+///
+/// Both are the decoder's steps transposed, so they share its transforms and tables.
+namespace mp3
+
+/// Folds 36 windowed samples onto the 18 inputs of the transform.
+@inline
+priv fn fold_long(z: [simd<f32, 8>; 36], block: u64) -> [simd<f32, 8>; 18] {
+    let out: [simd<f32, 8>; 18] = [std.simd.f32x8.splat(0.0); 18]
+    for i in 0..36 {
+        out[UNFOLDED_18[i]] = out[UNFOLDED_18[i]] + z[i] * std.simd.f32x8.splat(FOLD[block][i])
+    }
+    out
+}
+
+/// `UNFOLD` without the last division of the inverse transform, and with the forward scale.
+priv fn fold_windows() -> [[f32; 36]; 4] {
+    let table: [[f32; 36]; 4] = [[0.0; 36]; 4]
+    let blocks: [Block; 4] = [Block.Normal, Block.Start, Block.Short, Block.Stop]
+    for b in 0..4 {
+        let size: u64 = if blocks[b] == Block.Short { 6 } else { 18 }
+        for i in 0..size * 2 {
+            let sign = if i < size / 2 { 1.0 } else { -1.0 }
+            table[b][i] = (sign * block_window(blocks[b], i) * 2.0 / size.to_f64()).to_f32()
+        }
+    }
+    table
+}
+
+priv const FOLD: [[f32; 36]; 4] = fold_windows()
+
+priv fn half_secants_18() -> [f32; 18] {
+    let table: [f32; 18] = [0.0; 18]
+    for n in 0..18 { table[n] = half_secant(n, 18).to_f32() }
+    table
+}
+
+priv fn half_secants_6() -> [f32; 6] {
+    let table: [f32; 6] = [0.0; 6]
+    for n in 0..6 { table[n] = half_secant(n, 6).to_f32() }
+    table
+}
+
+priv const HALF_SECANT_18: [f32; 18] = half_secants_18()
+priv const HALF_SECANT_6: [f32; 6] = half_secants_6()
+
+priv fn forward_long(z: [simd<f32, 8>; 36], block: u64) -> [simd<f32, 8>; 18] {
+    let y = dct18(fold_long(z, block))
+    for k in 0..18 { y[k] = y[k] * std.simd.f32x8.splat(HALF_SECANT_18[k]) }
+    y
+}
+
+/// The three short windows. Line `k` of window `w` lands in output `3k + w`.
+priv fn forward_short(z: [simd<f32, 8>; 36]) -> [simd<f32, 8>; 18] {
+    let out: [simd<f32, 8>; 18] = [std.simd.f32x8.splat(0.0); 18]
+    for w in 0..3 {
+        let folded: [simd<f32, 8>; 6] = [std.simd.f32x8.splat(0.0); 6]
+        for i in 0..12 {
+            let to = UNFOLDED_6[i]
+            folded[to] = folded[to] + z[6 + 6 * w + i] * std.simd.f32x8.splat(FOLD[2][i])
+        }
+        let y = dct6(folded)
+        for k in 0..6 { out[3 * k + w] = y[k] * std.simd.f32x8.splat(HALF_SECANT_6[k]) }
+    }
+    out
+}
+
+/// Turns the subband samples of the last granule and this one into 576 lines, in the order the
+/// decoder's inverse MDCT takes them.
+priv fn forward_mdct(block: Block, last: [f32], slots: [f32], mut lines: [f32]) {
+    let flip = std.simd.f32x8.from_array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    let keep = std.simd.f32x8.splat(1.0)
+    for group in 0..SUBBANDS / LANES {
+        let column = group * LANES
+        let z: [simd<f32, 8>; 36] = [keep; 36]
+        for slot in 0..SLOTS {
+            let at = slot * SUBBANDS + column
+            let sign = if slot % 2 == 1 { flip } else { keep }
+            z[slot] = std.simd.f32x8.load_slice(last, at) * sign
+            z[slot + SLOTS] = std.simd.f32x8.load_slice(slots, at) * sign
+        }
+        let x = if block == Block.Short { forward_short(z) } else { forward_long(z, block_code(block)) }
+        for i in 0..SLOTS {
+            let values = std.simd.f32x8.to_array(x[i])
+            for lane in 0..LANES { lines[(column + lane) * SLOTS + i] = values[lane] }
+        }
+    }
+    if block != Block.Short { add_alias(mut lines) }
+}
+
+/// The inverse of `reduce_alias` over all subbands.
+priv fn add_alias(mut lines: [f32]) {
+    for subband in 1..SUBBANDS {
+        let edge = subband * SLOTS
+        for i in 0..8 {
+            let b = BUTTERFLIES[i]
+            let below = lines[edge - 1 - i]
+            let above = lines[edge + i]
+            lines[edge - 1 - i] = below * b.keep + above * b.cross
+            lines[edge + i] = above * b.keep - below * b.cross
+        }
+    }
+}
+
+/// Puts the lines of a short granule window by window inside each band, as the bitstream has them.
+priv fn group_windows(rate: u64, mut lines: [f32]) {
+    let source: [f32; 576] = [0.0; 576]
+    std.slice.copy_from(mut source, lines)
+    for band in 0..SHORT_BANDS {
+        let from = band_edge(rate, .Short, band * 3)
+        let width = band_edge(rate, .Short, band * 3 + 1) - from
+        for window in 0..3 {
+            for i in 0..width { lines[from + window * width + i] = source[from + i * 3 + window] }
+        }
+    }
+}

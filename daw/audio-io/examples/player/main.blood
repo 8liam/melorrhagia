@@ -1,0 +1,120 @@
+/// `rtaudio [seconds] [burners]`: plays 64 near-silent voices through the default output while
+/// `burners` other threads burn CPU and allocate, then prints what the callbacks cost.
+namespace rtaudio
+
+priv const RATE: f64 = 48_000.0
+priv const FRAMES: u32 = 64
+/// -100 dB. Someone may be at this computer.
+priv const QUIET: f32 = 0.00001
+priv const CONTROL_PERIOD_NS: u64 = 2_000_000
+
+/// Work that competes with the audio thread: floating point, and vectors made and dropped.
+priv fn burn(stop: Atomic<bool>, seed: u64) -> u64 {
+    let rounds: u64 = 0
+    let acc: f64 = seed.to_f64()
+    while !stop.load(.Relaxed) {
+        let v: Vec<f64> = std.Vec.new()
+        for i in 0..5000 { v.push(acc + i.to_f64()) }
+        for x in v { acc = (acc + x) * 0.5 }
+        rounds += 1
+    }
+    let _ = acc.black_box()
+    rounds
+}
+
+pub fn arg(index: u64, fallback: u64) -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    if index >= args.len() { return fallback }
+    std.num.parse_u64(args[index]) ?? fallback
+}
+
+pub struct Report {
+    pub stats: Option<Stats>, pub block: u32, pub latency: u32, pub overloads: u64, pub refused: u64
+    pub snapshots: u64, pub torn: u64, pub freed: u64, pub rounds: u64
+}
+
+/// Moves the cutoff, retunes voices, swaps a table, and reads state back until `seconds` passed.
+priv fn control(mut out: Player, seconds: u64, mut report: Report) needs { std.tasks.Tasks } {
+    let _ = out.send(.Gain { linear: QUIET })
+    for v in 0..VOICES { let _ = out.send(.NoteOn { voice: v, hz: 55.0 + 13.0 * v.to_f32() }) }
+    let end = std.perf.now_ns() + seconds * 1_000_000_000
+    let turn: u64 = 0
+    while std.perf.now_ns() < end {
+        let phase = (turn % 1000).to_f32() / 1000.0
+        let _ = out.send(.Cutoff { hz: 300.0 + 6000.0 * phase })
+        let _ = out.send(.NoteOn { voice: turn % VOICES, hz: 55.0 + (turn % 800).to_f32() })
+        if turn % 16 == 0 { let _ = out.send_table(Vec.filled(TABLE_LEN, phase)) }
+        report.freed += out.collect()
+        if out.state() is .Some(s) {
+            report.snapshots += 1
+            if s[0] != s[7] { report.torn += 1 }
+        }
+        turn += 1
+        if (try std.tasks.sleep(std.time.nanos(CONTROL_PERIOD_NS))).is_err() { break }
+    }
+    report.overloads = out.stream.overloads()
+    report.refused = out.refused
+    report.block = out.stream.info.buffer_frames
+    report.latency = out.stream.info.latency_frames
+}
+
+/// Plays for `seconds` beside `burners` busy threads.
+pub fn play(seconds: u64, burners: u64) -> Report needs { audio_io.AudioHost, Callbacks, std.tasks.Tasks } fails { audio_io.AudioError } {
+    let stop: Atomic<bool> = Atomic.new(false)
+    let rounds: Atomic<u64> = Atomic.new(0)
+    let report = Report { stats: .None, block: 0, latency: 0, overloads: 0, refused: 0, snapshots: 0, torn: 0, freed: 0, rounds: 0 }
+    let out = Player.open(RATE, FRAMES)?
+    scope {
+        let load = fork {
+            if burners > 0 { std.tasks.for_n_unordered(burners, burners) { b => let _ = rounds.fetch_add(burn(stop, b), .Relaxed) } }
+        }
+        control(mut out, seconds, mut report)
+        stop.store(true, .Release)
+        load.join_ok()
+    }
+    report.stats = out.close()
+    report.rounds = rounds.load(.Relaxed)
+    report
+}
+
+priv fn push_line(mut out: str, label: str, value: str) { out.push("$label: $value\n") }
+
+/// The report as `label: value` lines.
+pub fn Report.text(r: Report) -> str {
+    let .Some(s) = r.stats else { return "the engine was lost to a trap\n" }
+    let budget_us = r.block.to_f64() * 1_000_000.0 / RATE
+    let out = ""
+    push_line(mut out, "block frames (min, max seen)", "${r.block} (${s.min_block}, ${s.max_block})")
+    push_line(mut out, "budget us", "$budget_us")
+    push_line(mut out, "device latency frames", "${r.latency}")
+    push_line(mut out, "callbacks", "${s.callbacks}")
+    push_line(mut out, "callback p50 us under", "${s.quantile_us(500)}")
+    push_line(mut out, "callback p99 us under", "${s.quantile_us(990)}")
+    push_line(mut out, "callback p99.9 us under", "${s.quantile_us(999)}")
+    push_line(mut out, "callback max us", "${s.max_ns.to_f64() / 1000.0}")
+    push_line(mut out, "callbacks over budget", "${s.over_budget}")
+    push_line(mut out, "sample time gaps", "${s.gaps}")
+    push_line(mut out, "HAL overload notices", "${r.overloads}")
+    push_line(mut out, "heap allocations in callback", "${s.allocs}")
+    push_line(mut out, "buffer copies in callback", "${s.copies}")
+    push_line(mut out, "peak before master gain", "${s.peak}")
+    push_line(mut out, "commands applied, refused", "${s.commands}, ${r.refused}")
+    push_line(mut out, "tables swapped, freed by main", "${s.swaps}, ${r.freed}")
+    push_line(mut out, "snapshots read, torn", "${r.snapshots}, ${r.torn}")
+    push_line(mut out, "burner rounds", "${r.rounds}")
+    out
+}
+
+/// Plays and prints the report. 0 is success.
+pub fn measure(seconds: u64, burners: u64) -> u8 needs { audio_io.AudioHost, Callbacks, std.tasks.Tasks, std.sys.Stdio } {
+    match try play(seconds, burners) {
+        .Ok(report) => if (try std.sys.Stdio.write_out(report.text())).is_ok() { 0 } else { 1 }
+        .Err(e) => { std.sys.Stdio.eprintln("audio failed: $e"); 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, audio_io.CoreAudio, audio_io.MacCallbacks, audio_io.Alsa, audio_io.LinuxSystem, audio_io.LinuxCallbacks, audio_io.WinSystem, audio_io.WinCallbacks, Callbacks } {
+        provide { audio_io.SystemAudio } { measure(arg(0, 30), arg(1, 8)) }
+    }
+}

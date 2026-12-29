@@ -1,0 +1,226 @@
+/// Headers, code tables, scalefactors and spectra, each written and read back.
+namespace mp3
+
+/// A header with the fields that most tests do not care about filled in.
+priv fn test_header(rate_index: u64, mode: Mode) -> FrameHeader {
+    FrameHeader {
+        version: version_of_row(rate_index), rate_index, bitrate_index: 9, padding: false,
+        has_crc: false, mode,
+    }
+}
+
+/// The written bytes with the zeros after them that readers need.
+priv fn readable(w: BitWriter) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(w.bytes)
+    bytes.push((w.held << (8 - w.used)).to_u8())
+    for _ in 0..BIT_READER_SLACK { bytes.push(0) }
+    bytes
+}
+
+test "bits of every width come back" {
+    let rng = std.rand.seeded(11)
+    let w = BitWriter { bytes: [] }
+    let values: Vec<(u64, u64)> = []
+    for _ in 0..2000 {
+        let count = rng.range_u64(1, 32)
+        let value = rng.next() >> (64 - count)
+        write_bits(mut w, value, count)
+        values.push((value, count))
+    }
+    let bytes = readable(w)
+    let r = BitReader {}
+    for entry in values {
+        let (value, count) = entry
+        assert read_bits(mut r, bytes, count) == value
+    }
+    assert r.pos == bits_written(w)
+}
+
+test "every legal header survives a round trip" {
+    let legal: u64 = 0
+    for low in 0u32..0x20_0000 {
+        // The copyright, original and emphasis bits say nothing about decoding.
+        if low & 0x10f != 0 { continue }
+        let word = SYNC_BITS | low
+        let parsed = parse_header(word)
+        if parsed is .Some(h) {
+            legal += 1
+            // The mode extension only counts in joint stereo.
+            let kept = if h.mode == Mode.Joint { word } else { word & ~0x30u32 }
+            assert header_word(h) == kept
+        }
+    }
+    // 3 versions, 3 rates, 15 bitrates, checksum, padding, 4 modes and 4 extensions.
+    assert legal == 3 * 3 * 15 * 2 * 2 * 4 * 4
+}
+
+test "headers that are not Layer III are refused" {
+    let good = header_word(test_header(0, Mode.Stereo))
+    assert parse_header(good) is .Some(_)
+    assert parse_header(good & 0xffdf_ffff) is .None
+    assert parse_header(good & ~(1u32 << 17)) is .None
+    assert parse_header(good | (15u32 << 12)) is .None
+    assert parse_header(good | (3u32 << 10)) is .None
+    assert parse_header((good & ~(3u32 << 19)) | (1u32 << 19)) is .None
+}
+
+test "frame lengths follow the bitrate" {
+    let h = test_header(0, Mode.Stereo)
+    assert frame_bytes(h) == 417
+    h.padding = true
+    assert frame_bytes(h) == 418
+    let slow = test_header(8, Mode.Mono)
+    slow.bitrate_index = 1
+    assert frame_bytes(slow) == 72
+}
+
+test "every pair code reads back as its values" {
+    let h = test_header(0, Mode.Stereo)
+    for table in 1u64..32 {
+        if TABLE_BOOK[table] == NO_BOOK { continue }
+        let book = BOOKS[TABLE_BOOK[table]]
+        let largest = book.side - 1 + (if LINBITS[table] > 0 { (1u64 << LINBITS[table]) - 1 } else { 0 })
+        for x in 0..book.side {
+            for y in 0..book.side {
+                // The top value stands for the whole range that the extra bits open.
+                let a = if x == book.side - 1 { largest } else { x }
+                let b = if y == book.side - 1 { largest - (largest - y) / 2 } else { y }
+                let q = Vec.filled<u32>(LINES, 0)
+                q[0] = a.to_u32()
+                q[1] = b.to_u32()
+                let signs = Vec.filled<f32>(LINES, 1.0)
+                signs[1] = -1.0
+                let g = Granule { big_pairs: 1, tables: [table, 0, 0] }
+                let w = BitWriter { bytes: [] }
+                write_spectrum(mut w, h, g, q, signs)
+                let lines = Vec.filled<f32>(LINES, 9.0)
+                let r = BitReader {}
+                g.part2_3_bits = bits_written(w)
+                let used = read_spectrum(mut r, readable(w), h, g, g.part2_3_bits, mut lines)
+                assert used == 2
+                assert r.pos == g.part2_3_bits
+                assert lines[0] == POWER[a]
+                assert lines[1] == -POWER[b]
+                assert lines[2] == 0.0
+            }
+        }
+    }
+}
+
+test "quads read back from both tables" {
+    let h = test_header(0, Mode.Stereo)
+    for quad_b in [false, true] {
+        let q = Vec.filled<u32>(LINES, 0)
+        for v in 0..16 {
+            for i in 0..4 { q[4 * v + i] = ((v >> (3 - i)) & 1).to_u32() }
+        }
+        let g = Granule { quad_b }
+        let w = BitWriter { bytes: [] }
+        let signs = noise(8, LINES)
+        write_spectrum(mut w, h, g, q, signs)
+        let lines = Vec.filled<f32>(LINES, 9.0)
+        let r = BitReader {}
+        assert read_spectrum(mut r, readable(w), h, g, bits_written(w), mut lines) == 64
+        for i in 0..64 {
+            assert std.f32.abs(lines[i]) == q[i].to_f32()
+            if q[i] == 1 { assert (lines[i] < 0.0) == (signs[i] < 0.0) }
+        }
+    }
+}
+
+/// Values that shrink towards the top like a real spectrum, up to `largest` at the bottom.
+priv fn random_spectrum(seed: u64, largest: f32) -> Vec<u32> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<u32> = []
+    for i in 0..LINES {
+        let height = largest * std.f32.exp(-0.02 * i.to_f32())
+        out.push((rng.unit_f32() * height).to_u32())
+    }
+    out
+}
+
+test "planned spectra take the bits the plan says and read back whole" {
+    for seed in 0..60 {
+        let h = test_header(seed % 9, Mode.Stereo)
+        let largest: [f32; 5] = [1.9, 6.0, 40.0, 900.0, 8190.0]
+        let q = random_spectrum(seed, largest[seed % 5])
+        let signs = noise(seed, LINES)
+        for block in [Block.Normal, Block.Start, Block.Short, Block.Stop] {
+            let g = Granule { block }
+            let planned = plan_spectrum(h, mut g, q)
+            let w = BitWriter { bytes: [] }
+            write_spectrum(mut w, h, g, q, signs)
+            assert bits_written(w) == planned
+            let lines = Vec.filled<f32>(LINES, 0.0)
+            let r = BitReader {}
+            read_spectrum(mut r, readable(w), h, g, planned, mut lines)
+            assert r.pos == planned
+            for i in 0..LINES { assert std.f32.abs(lines[i]) == POWER[q[i]] }
+        }
+    }
+}
+
+test "scalefactors come back in every version and layout" {
+    let rng = std.rand.seeded(21)
+    for trial in 0..200 {
+        let h = test_header(trial % 9, Mode.Stereo)
+        let mpeg1 = h.version == Version.Mpeg1
+        let g = Granule { block: if trial % 2 == 0 { Block.Normal } else { Block.Short } }
+        let short = g.block == Block.Short
+        let factors = ScaleFactors {}
+        for band in 0..39 {
+            let limit = if band < 22 || short { factor_limit(mpeg1, short, band) } else { 0 }
+            factors.values[band] = rng.range_u64(0, limit).to_u8()
+        }
+        let first = ScaleFactors { values: factors.values }
+        let shared: [bool; 4] = [mpeg1 && !short && trial % 3 == 0, false, false, mpeg1 && !short]
+        let bits = plan_factors(h, mut g, factors, shared)
+        let w = BitWriter { bytes: [] }
+        write_factors(mut w, h, g, factors, shared)
+        assert bits_written(w) == bits
+        let r = BitReader {}
+        let back = if mpeg1 {
+            read_scalefactors_mpeg1(mut r, readable(w), g, shared, first)
+        } else {
+            read_scalefactors_lsf(mut r, readable(w), mut g, false)
+        }
+        assert r.pos == bits
+        assert back.values.eq(factors.values)
+    }
+}
+
+test "side information comes back" {
+    for mode in [Mode.Stereo, Mode.Mono] {
+        for rate in [0u64, 4, 8] {
+            let h = test_header(rate, mode)
+            let side = SideInfo { main_data_begin: 201 }
+            for granule in 0..granule_count(h) {
+                for channel in 0..channel_count(h) {
+                    side.granules[granule][channel] = Granule {
+                        part2_3_bits: 1234 + granule, big_pairs: 288, global_gain: 171,
+                        scalefac_compress: 9, tables: [31, 7, 13], region0_count: 5, region1_count: 6,
+                        coarse_scale: channel == 1, quad_b: granule == 0,
+                    }
+                }
+            }
+            let w = BitWriter { bytes: [] }
+            write_side_info(mut w, h, side)
+            assert bits_written(w) == side_info_bytes(h) * 8
+            let back = read_side_info(readable(w), h)?
+            assert back.main_data_begin == 201
+            for granule in 0..granule_count(h) {
+                for channel in 0..channel_count(h) {
+                    assert back.granules[granule][channel] == side.granules[granule][channel]
+                }
+            }
+        }
+    }
+}
+
+test "impossible side information is refused" {
+    let h = test_header(0, Mode.Mono)
+    let head: Vec<u8> = Vec.filled<u8>(102, 0xff)
+    let r = try read_side_info(head, h)
+    assert r is .Err(.Malformed)
+}

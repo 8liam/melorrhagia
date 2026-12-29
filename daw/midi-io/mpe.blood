@@ -1,0 +1,205 @@
+/// MPE (MIDI Polyphonic Expression): which channels carry one note each, and what their bend,
+/// pressure and slide mean for that note.
+namespace midi_io
+
+pub const MPE_MEMBERS_MAX: u8 = 15
+pub const MPE_BEND_RANGE_DEFAULT: u8 = 48
+
+@derive(Copy, Eq, Show)
+pub enum MpeMode {
+    /// The zones that the controller announces. None until it does.
+    Auto
+    Off
+    /// Channel 1 is the master, and members go up from 2.
+    Lower
+    /// Channel 16 is the master, and members go down from 15.
+    Upper
+}
+
+@derive(Copy, Eq, Show)
+pub struct MpeSettings {
+    pub mode: MpeMode = .Auto
+    /// Member channels of a `Lower` or `Upper` zone.
+    pub members: u8 = MPE_MEMBERS_MAX
+    /// Semitones of a full bend on a member channel. In `Auto` the controller can change it.
+    pub bend_range: u8 = MPE_BEND_RANGE_DEFAULT
+}
+
+@derive(Copy, Eq, Show)
+pub enum Expression { Bend, Pressure, Timbre }
+
+/// What a message means to MPE.
+@derive(Copy, Eq, Show)
+pub enum MpeReading {
+    /// Ordinary MIDI.
+    Plain
+    /// It set up MPE and means nothing else.
+    Setup
+    /// It changes the note on its channel. Bend is in semitones, the others 0 to 1.
+    Note { kind: Expression, value: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExpressionValue { pub kind: Expression, pub value: f32 }
+
+/// Channel 1 and channel 16.
+priv const LOWER_MASTER: u8 = 0
+priv const UPPER_MASTER: u8 = 15
+/// Members that two zones can share.
+priv const SHARED_MEMBERS: u8 = 14
+priv const CC_DATA_ENTRY: u8 = 6
+priv const CC_TIMBRE: u8 = 74
+priv const CC_RPN_LSB: u8 = 100
+priv const CC_RPN_MSB: u8 = 101
+/// Registered parameters, high byte times 256 plus low byte. The second is the MPE Configuration
+/// Message, whose data is the zone's member count.
+priv const RPN_BEND_RANGE: u32 = 0
+priv const RPN_MPE_CONFIGURATION: u32 = 6
+
+priv const NEUTRAL_TIMBRE: f32 = 0.5
+
+@derive(Copy)
+priv struct MpeChannel {
+    rpn_msb: u8 = 127
+    rpn_lsb: u8 = 127
+    bend: f32 = 0.0
+    pressure: f32 = 0.0
+    timbre: f32 = NEUTRAL_TIMBRE
+}
+
+/// No members is no zone. `bend_range` is what the controller asked for.
+@derive(Copy)
+priv struct MpeZone { members: u8 = 0, bend_range: Option<u8> = .None }
+
+@derive(Copy)
+priv struct MpeZones { lower: MpeZone, upper: MpeZone }
+
+@derive(Copy)
+priv struct MpeMember { master: u8, range: f32 }
+
+priv struct MpePort {
+    source: u64
+    announced: MpeZones
+    channels: Vec<MpeChannel>
+}
+
+/// The MPE state of every port. One thread owns it, and it may allocate when a port is new.
+pub struct Mpe { priv ports: Vec<MpePort> = [] }
+
+pub fn Mpe.new() -> Mpe { Mpe {} }
+
+priv fn zones_in_effect(announced: MpeZones, settings: MpeSettings) -> MpeZones {
+    let manual = MpeZone { members: std.num.min(settings.members, MPE_MEMBERS_MAX) }
+    match settings.mode {
+        .Auto => announced
+        .Off => MpeZones { lower: MpeZone {}, upper: MpeZone {} }
+        .Lower => MpeZones { lower: manual, upper: MpeZone {} }
+        .Upper => MpeZones { lower: MpeZone {}, upper: manual }
+    }
+}
+
+/// The zone that `channel` is a member of, if any.
+priv fn find_member(announced: MpeZones, channel: u8, settings: MpeSettings) -> Option<MpeMember> {
+    let zones = zones_in_effect(announced, settings)
+    if channel >= 1 && channel <= zones.lower.members { return .Some(MpeMember { master: LOWER_MASTER, range: (zones.lower.bend_range ?? settings.bend_range).to_f32() }) }
+    if channel < UPPER_MASTER && channel >= UPPER_MASTER - zones.upper.members { return .Some(MpeMember { master: UPPER_MASTER, range: (zones.upper.bend_range ?? settings.bend_range).to_f32() }) }
+    .None
+}
+
+/// Members the older zone keeps when the newer one takes `taken`: the newer wins channels both want.
+priv fn members_left(members: u8, taken: u8) -> u8 {
+    let free: u8 = if taken >= SHARED_MEMBERS { 0 } else { SHARED_MEMBERS - taken }
+    std.num.min(members, free)
+}
+
+/// The zones after `value` was entered for the parameter `rpn`, or nothing when that is not about MPE.
+priv fn enter_data(announced: MpeZones, rpn: u32, channel: u8, value: u8) -> Option<MpeZones> {
+    let z = announced
+    if rpn == RPN_MPE_CONFIGURATION && (channel == LOWER_MASTER || channel == UPPER_MASTER) {
+        let zone = MpeZone { members: std.num.min(value, MPE_MEMBERS_MAX) }
+        if channel == LOWER_MASTER {
+            z.lower = zone
+            z.upper.members = members_left(z.upper.members, zone.members)
+        } else {
+            z.upper = zone
+            z.lower.members = members_left(z.lower.members, zone.members)
+        }
+        return .Some(z)
+    }
+    if rpn == RPN_BEND_RANGE && find_member(z, channel, MpeSettings {}) is .Some(m) {
+        if m.master == LOWER_MASTER { z.lower.bend_range = .Some(value) } else { z.upper.bend_range = .Some(value) }
+        return .Some(z)
+    }
+    .None
+}
+
+priv fn expression(c: MpeChannel, kind: Expression, range: f32) -> f32 {
+    match kind { .Bend => c.bend * range, .Pressure => c.pressure, .Timbre => c.timbre }
+}
+
+/// Controller 74 as 0 to 1, with 64 exactly in the middle.
+priv fn timbre_value(value: u8) -> f32 {
+    let v = value.to_f32()
+    if v <= 64.0 { v / 128.0 } else { NEUTRAL_TIMBRE + (v - 64.0) / 126.0 }
+}
+
+priv fn find_mpe_port(m: Mpe, source: u64) -> Option<u64> {
+    for i in 0..m.ports.len() { if m.ports[i].source == source { return .Some(i) } }
+    .None
+}
+
+/// Takes in a message from the port `source`.
+pub fn Mpe.read(mut m: Mpe, source: u64, message: ChannelVoice, settings: MpeSettings) -> MpeReading {
+    let at = find_mpe_port(m, source) ?? m.ports.len()
+    if at == m.ports.len() {
+        m.ports.push(MpePort { source, announced: MpeZones { lower: MpeZone {}, upper: MpeZone {} }, channels: Vec.filled(16, MpeChannel {}) })
+    }
+    let index = (message.channel & 0x0F).to_u64()
+    let c = m.ports[at].channels[index]
+    let kind: Expression = match message.voice {
+        .PitchBend { value, .. } => { c.bend = value; .Bend }
+        .Pressure { value } => { c.pressure = value; .Pressure }
+        .Controller { cc, value } => {
+            if cc == CC_DATA_ENTRY {
+                let .Some(zones) = enter_data(m.ports[at].announced, c.rpn_msb.to_u32() * 256 + c.rpn_lsb.to_u32(), message.channel, value) else { return .Plain }
+                m.ports[at].announced = zones
+                return .Setup
+            }
+            if cc == CC_TIMBRE { c.timbre = timbre_value(value) } else {
+                if cc == CC_RPN_MSB { c.rpn_msb = value }
+                if cc == CC_RPN_LSB { c.rpn_lsb = value }
+                m.ports[at].channels[index] = c
+                return .Plain
+            }
+            .Timbre
+        }
+        _ => return .Plain
+    }
+    m.ports[at].channels[index] = c
+    match find_member(m.ports[at].announced, message.channel, settings) {
+        .Some(member) => .Note { kind, value: expression(c, kind, member.range) }
+        .None => .Plain
+    }
+}
+
+/// What a note that starts on `channel` begins with: every value the controller moved off neutral.
+pub fn Mpe.current(m: Mpe, source: u64, channel: u8, settings: MpeSettings) -> Vec<ExpressionValue> {
+    let out: Vec<ExpressionValue> = []
+    let .Some(at) = find_mpe_port(m, source) else { return out }
+    let .Some(member) = find_member(m.ports[at].announced, channel, settings) else { return out }
+    let c = m.ports[at].channels[channel.to_u64()]
+    if c.bend != 0.0 { out.push(ExpressionValue { kind: .Bend, value: expression(c, .Bend, member.range) }) }
+    if c.pressure != 0.0 { out.push(ExpressionValue { kind: .Pressure, value: c.pressure }) }
+    if c.timbre != NEUTRAL_TIMBRE { out.push(ExpressionValue { kind: .Timbre, value: c.timbre }) }
+    out
+}
+
+/// The channel whose pedal and all-notes-off reach the notes on `channel`: the zone's master for
+/// a member, or else the channel itself.
+pub fn Mpe.master(m: Mpe, source: u64, channel: u8, settings: MpeSettings) -> u8 {
+    let .Some(at) = find_mpe_port(m, source) else { return channel }
+    match find_member(m.ports[at].announced, channel, settings) { .Some(member) => member.master, .None => channel }
+}
+
+/// Forgets a port that was disconnected.
+pub fn Mpe.forget(mut m: Mpe, source: u64) { m.ports.retain { p => p.source != source } }

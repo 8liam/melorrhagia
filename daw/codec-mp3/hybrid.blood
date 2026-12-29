@@ -1,0 +1,271 @@
+/// The second half of the hybrid filterbank: alias reduction and the inverse MDCT.
+///
+/// The inverse MDCT of 18 lines is a type 4 cosine transform with its output unfolded. Adding
+/// neighbouring inputs turns a type 4 transform into a type 3 one divided by a cosine. That splits
+/// into its even and odd inputs, and the odd half is a type 4 transform again. So 18 points come
+/// down to two transforms of nine. Eight subbands go through at once, one per vector lane.
+namespace mp3
+
+priv const LANES: u64 = 8
+
+/// Butterfly coefficients from table 3-B.9.
+priv const ALIAS: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+
+@derive(Copy)
+priv struct Butterfly {
+    keep: f32
+    cross: f32
+}
+
+priv fn butterflies() -> [Butterfly; 8] {
+    let pairs: [Butterfly; 8] = [Butterfly { keep: 0.0, cross: 0.0 }; 8]
+    for i in 0..8 {
+        let norm = std.f64.sqrt(1.0 + ALIAS[i] * ALIAS[i])
+        pairs[i] = Butterfly { keep: (1.0 / norm).to_f32(), cross: (ALIAS[i] / norm).to_f32() }
+    }
+    pairs
+}
+
+priv const BUTTERFLIES: [Butterfly; 8] = butterflies()
+
+/// Reduces aliasing across the lower edge of subbands 1 to `last`.
+priv fn reduce_alias(mut lines: [f32], last: u64) {
+    for subband in 1..last + 1 {
+        let edge = subband * SLOTS
+        for i in 0..8 {
+            let b = BUTTERFLIES[i]
+            let below = lines[edge - 1 - i]
+            let above = lines[edge + i]
+            lines[edge - 1 - i] = below * b.keep - above * b.cross
+            lines[edge + i] = above * b.keep + below * b.cross
+        }
+    }
+}
+
+/// `cos(degrees)` as `f32`.
+priv fn cosine(degrees: f64) -> f32 { std.f64.cos(degrees * std.f64.PI / 180.0).to_f32() }
+
+priv const COS_10: f32 = cosine(10.0)
+priv const COS_20: f32 = cosine(20.0)
+priv const COS_30: f32 = cosine(30.0)
+priv const COS_40: f32 = cosine(40.0)
+priv const COS_50: f32 = cosine(50.0)
+priv const COS_70: f32 = cosine(70.0)
+priv const COS_80: f32 = cosine(80.0)
+
+/// `1 / (2 cos(pi (2n + 1) / (4 size)))`, which takes a type 3 transform back to type 4.
+priv fn half_secant(n: u64, size: u64) -> f64 {
+    0.5 / std.f64.cos(std.f64.PI * (2 * n + 1).to_f64() / (4 * size).to_f64())
+}
+
+priv fn half_secants_9() -> [f32; 9] {
+    let table: [f32; 9] = [0.0; 9]
+    for n in 0..9 { table[n] = half_secant(n, 9).to_f32() }
+    table
+}
+
+priv const HALF_SECANT_9: [f32; 9] = half_secants_9()
+
+/// Window shapes: normal, start, one short window, stop.
+priv fn block_window(block: Block, i: u64) -> f64 {
+    let long = std.f64.sin(std.f64.PI / 36.0 * (i.to_f64() + 0.5))
+    match block {
+        .Normal => long,
+        .Start => {
+            if i < 18 { return long }
+            if i < 24 { return 1.0 }
+            if i < 30 { return std.f64.sin(std.f64.PI / 12.0 * (i.to_f64() - 17.5)) }
+            0.0
+        },
+        .Short => if i < 12 { std.f64.sin(std.f64.PI / 12.0 * (i.to_f64() + 0.5)) } else { 0.0 },
+        .Stop => {
+            if i < 6 { return 0.0 }
+            if i < 12 { return std.f64.sin(std.f64.PI / 12.0 * (i.to_f64() - 5.5)) }
+            if i < 18 { return 1.0 }
+            long
+        },
+    }
+}
+
+/// The windows with the unfolding of the transform worked in. Output `i` of the inverse MDCT is
+/// `UNFOLD[block][i]` times transform output `unfolded(i)`.
+priv fn unfold_windows() -> [[f32; 36]; 4] {
+    let table: [[f32; 36]; 4] = [[0.0; 36]; 4]
+    let blocks: [Block; 4] = [Block.Normal, Block.Start, Block.Short, Block.Stop]
+    for b in 0..4 {
+        let size: u64 = if blocks[b] == Block.Short { 6 } else { 18 }
+        for i in 0..size * 2 {
+            let sign = if i < size / 2 { 1.0 } else { -1.0 }
+            let secant = half_secant(unfolded(i, size), size)
+            table[b][i] = (sign * secant * block_window(blocks[b], i)).to_f32()
+        }
+    }
+    table
+}
+
+/// Which transform output lands in sample `i` of an inverse MDCT with `size` inputs.
+priv fn unfolded(i: u64, size: u64) -> u64 {
+    let half = size / 2
+    if i < half { return half + i }
+    if i < size + half { return size + half - 1 - i }
+    i - size - half
+}
+
+priv const UNFOLD: [[f32; 36]; 4] = unfold_windows()
+
+/// Type 3 cosine transform of nine points.
+@inline
+priv fn dct9(x: [simd<f32, 8>; 9]) -> [simd<f32, 8>; 9] {
+    let c10 = std.simd.f32x8.splat(COS_10)
+    let c20 = std.simd.f32x8.splat(COS_20)
+    let c30 = std.simd.f32x8.splat(COS_30)
+    let c40 = std.simd.f32x8.splat(COS_40)
+    let c50 = std.simd.f32x8.splat(COS_50)
+    let half = std.simd.f32x8.splat(0.5)
+    let c70 = std.simd.f32x8.splat(COS_70)
+    let c80 = std.simd.f32x8.splat(COS_80)
+    let base = x[0] + x[6] * half
+    let gap = x[2] - x[4] - x[8]
+    let e0 = base + x[2] * c20 + x[4] * c40 + x[8] * c80
+    let e1 = x[0] - x[6] + gap * half
+    let e2 = base - x[2] * c80 - x[4] * c20 + x[8] * c40
+    let e3 = base - x[2] * c40 + x[4] * c80 - x[8] * c20
+    let e4 = x[0] - x[6] - gap
+    let middle = x[3] * c30
+    let o0 = x[1] * c10 + middle + x[5] * c50 + x[7] * c70
+    let o1 = (x[1] - x[5] - x[7]) * c30
+    let o2 = x[1] * c50 - middle - x[5] * c70 + x[7] * c10
+    let o3 = x[1] * c70 - middle + x[5] * c10 - x[7] * c50
+    [e0 + o0, e1 + o1, e2 + o2, e3 + o3, e4, e3 - o3, e2 - o2, e1 - o1, e0 - o0]
+}
+
+/// Type 4 transform of 18 points, short of the last division, which `UNFOLD` includes.
+@inline
+priv fn dct18(x: [simd<f32, 8>; 18]) -> [simd<f32, 8>; 18] {
+    let zero = std.simd.f32x8.splat(0.0)
+    let even: [simd<f32, 8>; 9] = [zero; 9]
+    let odd: [simd<f32, 8>; 9] = [zero; 9]
+    even[0] = x[0]
+    odd[0] = x[1] + x[0]
+    for i in 1..9 {
+        even[i] = x[2 * i] + x[2 * i - 1]
+        // Two rounds of adding neighbours: one for this transform, one for the odd half's own.
+        odd[i] = x[2 * i + 1] + x[2 * i] + x[2 * i - 1] + x[2 * i - 2]
+    }
+    let e = dct9(even)
+    let o = dct9(odd)
+    let out: [simd<f32, 8>; 18] = [zero; 18]
+    for n in 0..9 {
+        let turned = o[n] * std.simd.f32x8.splat(HALF_SECANT_9[n])
+        out[n] = e[n] + turned
+        out[17 - n] = e[n] - turned
+    }
+    out
+}
+
+/// Type 4 transform of six points, also short of its last division.
+@inline
+priv fn dct6(x: [simd<f32, 8>; 6]) -> [simd<f32, 8>; 6] {
+    let c30 = std.simd.f32x8.splat(COS_30)
+    let half = std.simd.f32x8.splat(0.5)
+    let a1 = x[1] + x[0]
+    let a3 = x[3] + x[2]
+    let a5 = x[5] + x[4]
+    let e = dct3([x[0], x[2] + x[1], x[4] + x[3]], c30, half)
+    let o = dct3([a1, a3 + a1, a5 + a3], c30, half)
+    let t0 = o[0] * std.simd.f32x8.splat(0.5 / cosine(15.0))
+    let t1 = o[1] * std.simd.f32x8.splat(0.5 / cosine(45.0))
+    let t2 = o[2] * std.simd.f32x8.splat(0.5 / cosine(75.0))
+    [e[0] + t0, e[1] + t1, e[2] + t2, e[2] - t2, e[1] - t1, e[0] - t0]
+}
+
+@inline
+priv fn dct3(
+    x: [simd<f32, 8>; 3], c30: simd<f32, 8>, half: simd<f32, 8>,
+) -> [simd<f32, 8>; 3] {
+    let base = x[0] + x[2] * half
+    let turned = x[1] * c30
+    [base + turned, x[0] - x[2], base - turned]
+}
+
+/// The inverse MDCT of one long block in every lane: 36 windowed samples.
+priv fn long_block(x: [simd<f32, 8>; 18], block: u64) -> [simd<f32, 8>; 36] {
+    let y = dct18(x)
+    let out: [simd<f32, 8>; 36] = [std.simd.f32x8.splat(0.0); 36]
+    for i in 0..36 {
+        out[i] = y[UNFOLDED_18[i]] * std.simd.f32x8.splat(UNFOLD[block][i])
+    }
+    out
+}
+
+/// The three overlapping short blocks of every lane.
+priv fn short_blocks(x: [simd<f32, 8>; 18]) -> [simd<f32, 8>; 36] {
+    let out: [simd<f32, 8>; 36] = [std.simd.f32x8.splat(0.0); 36]
+    for w in 0..3 {
+        let y = dct6([x[w], x[w + 3], x[w + 6], x[w + 9], x[w + 12], x[w + 15]])
+        for i in 0..12 {
+            let at = 6 + 6 * w + i
+            out[at] = out[at] + y[UNFOLDED_6[i]] * std.simd.f32x8.splat(UNFOLD[2][i])
+        }
+    }
+    out
+}
+
+priv fn unfolded_18() -> [u64; 36] {
+    let table: [u64; 36] = [0; 36]
+    for i in 0..36 { table[i] = unfolded(i, 18) }
+    table
+}
+
+priv fn unfolded_6() -> [u64; 12] {
+    let table: [u64; 12] = [0; 12]
+    for i in 0..12 { table[i] = unfolded(i, 6) }
+    table
+}
+
+priv const UNFOLDED_18: [u64; 36] = unfolded_18()
+priv const UNFOLDED_6: [u64; 12] = unfolded_6()
+
+/// Line `i` of eight neighbouring subbands.
+@inline
+priv fn gather(lines: [f32], from: u64, i: u64) -> simd<f32, 8> {
+    let at = from + i
+    std.simd.f32x8.from_array([
+        lines[at], lines[at + 18], lines[at + 36], lines[at + 54],
+        lines[at + 72], lines[at + 90], lines[at + 108], lines[at + 126],
+    ])
+}
+
+/// Turns a granule's lines into 18 slots of 32 subband samples in `slots`, adding the tail that the
+/// last granule left in `overlap` and leaving this one's. Only the first `used` lines are nonzero.
+priv fn inverse_mdct(
+    g: Granule, lines: [f32], used: u64, mut overlap: [f32], mut slots: [f32],
+) {
+    // Every other sample of every other subband flips, to undo the frequency inversion of the
+    // polyphase filterbank.
+    let flip = std.simd.f32x8.from_array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    let keep = std.simd.f32x8.splat(1.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let long_lanes = std.simd.f32x8.from_array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    for group in 0..SUBBANDS / LANES {
+        let from = group * LANES * SLOTS
+        let column = group * LANES
+        let out: [simd<f32, 8>; 36] = [zero; 36]
+        if from < used {
+            let x: [simd<f32, 8>; 18] = [zero; 18]
+            for i in 0..SLOTS { x[i] = gather(lines, from, i) }
+            out = if g.block == Block.Short { short_blocks(x) } else { long_block(x, block_code(g.block)) }
+            if g.mixed && group == 0 {
+                let long = long_block(x, 0)
+                for i in 0..36 { out[i] = long[i] * long_lanes + out[i] * (keep - long_lanes) }
+            }
+        }
+        for slot in 0..SLOTS {
+            let at = slot * SUBBANDS + column
+            let sum = out[slot] + std.simd.f32x8.load_slice(overlap, at)
+            let sign = if slot % 2 == 1 { flip } else { keep }
+            std.simd.f32x8.store_slice(sum * sign, mut slots, at)
+            std.simd.f32x8.store_slice(out[slot + SLOTS], mut overlap, at)
+        }
+    }
+}

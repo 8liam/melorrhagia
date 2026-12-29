@@ -1,0 +1,133 @@
+namespace pcm
+
+/// Bytes at the start of a block for each channel.
+priv const MS_HEAD_BYTES: u64 = 7
+priv const IMA_HEAD_BYTES: u64 = 4
+
+/// Decodes a block. False when its start makes no sense.
+priv fn unpack_block(coding: Coding, block: [u8], channels: u64, mut out: [f32]) -> bool {
+    match coding {
+        .MsAdpcm => unpack_ms(block, channels, mut out),
+        .ImaWav => unpack_ima_wav(block, channels, mut out),
+        _ => {
+            for c in 0..channels {
+                unpack_ima_quicktime(block[c * QUICKTIME_BYTES..(c + 1) * QUICKTIME_BYTES], c, channels, mut out)
+            }
+            true
+        },
+    }
+}
+
+/// Sixteen bits as a signed number.
+priv fn signed(x: u16) -> i32 { (x.to_i32() ^ 0x8000) - 0x8000 }
+
+priv fn read_i16(bytes: [u8], at: u64) -> i32 { signed(std.bytes.load_u16_le(bytes, at)) }
+
+/// Predictor weights of the seven standard sets, in 256ths.
+priv const MS_FIRST: [i32; 7] = [256, 512, 0, 192, 240, 460, 392]
+priv const MS_SECOND: [i32; 7] = [0, -256, 0, 64, 0, -208, -232]
+/// How a code changes the step, in 256ths.
+priv const MS_STEP: [i32; 16] = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230]
+priv const MS_LEAST_STEP: i32 = 16
+
+@derive(Copy)
+priv struct MsState {
+    first: i32
+    second: i32
+    step: i32
+    /// The last sample and the one before.
+    last: i32
+    before: i32
+}
+
+@overflow(wrap)
+priv fn next_ms(mut s: MsState, code: u8) -> i32 {
+    let signed = (code.to_i32() ^ 8) - 8
+    let value = (s.last * s.first + s.before * s.second) / 256 + signed * s.step
+    s.before = s.last
+    s.last = std.num.clamp(value, -32768, 32767)
+    s.step = std.num.max(MS_STEP[code.to_u64()] * s.step / 256, MS_LEAST_STEP)
+    s.last
+}
+
+/// Microsoft ADPCM, one or two channels.
+priv fn unpack_ms(block: [u8], channels: u64, mut out: [f32]) -> bool {
+    let states: [MsState; 2] = [MsState { first: 0, second: 0, step: 0, last: 0, before: 0 }; 2]
+    for c in 0..channels {
+        let set = block[c].to_u64()
+        if set >= MS_FIRST.len() { return false }
+        states[c] = MsState {
+            first: MS_FIRST[set]
+            second: MS_SECOND[set]
+            step: read_i16(block, channels + 2 * c)
+            last: read_i16(block, 3 * channels + 2 * c)
+            before: read_i16(block, 5 * channels + 2 * c)
+        }
+        out[c] = states[c].before.to_f32() * SCALE_16
+        out[channels + c] = states[c].last.to_f32() * SCALE_16
+    }
+    let at = 2 * channels
+    for byte in block[MS_HEAD_BYTES * channels..] {
+        out[at] = next_ms(mut states[0], byte >> 4).to_f32() * SCALE_16
+        out[at + 1] = next_ms(mut states[channels - 1], byte & 15).to_f32() * SCALE_16
+        at += 2
+    }
+    true
+}
+
+priv const IMA_STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060,
+    1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
+    7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+/// How the size of a code moves through the steps.
+priv const IMA_MOVES: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+priv const IMA_LAST_STEP: i32 = 88
+
+@derive(Copy)
+priv struct ImaState {
+    last: i32
+    step: i32
+}
+
+@overflow(wrap)
+priv fn next_ima(mut s: ImaState, code: u8) -> f32 {
+    let size = (code & 7).to_i32()
+    let change = (2 * size + 1) * IMA_STEPS[s.step.to_u64()] >> 3
+    s.last = std.num.clamp(if code & 8 != 0 { s.last - change } else { s.last + change }, -32768, 32767)
+    s.step = std.num.clamp(s.step + IMA_MOVES[size.to_u64()], 0, IMA_LAST_STEP)
+    s.last.to_f32() * SCALE_16
+}
+
+/// IMA ADPCM as WAV files have it: the first sample in the block's head, then
+/// groups of eight samples that the channels take in turns.
+priv fn unpack_ima_wav(block: [u8], channels: u64, mut out: [f32]) -> bool {
+    let codes = block[IMA_HEAD_BYTES * channels..]
+    let frames = out.len() / channels
+    for c in 0..channels {
+        let head = c * IMA_HEAD_BYTES
+        let s = ImaState { last: read_i16(block, head), step: block[head + 2].to_i32() }
+        if s.step > IMA_LAST_STEP { return false }
+        out[c] = s.last.to_f32() * SCALE_16
+        for i in 0..frames - 1 {
+            let byte = codes[i / 8 * 4 * channels + 4 * c + i % 8 / 2]
+            out[(i + 1) * channels + c] = next_ima(mut s, if i % 2 == 0 { byte & 15 } else { byte >> 4 })
+        }
+    }
+    true
+}
+
+/// IMA ADPCM as QuickTime and CAF files have it, one channel of a block.
+priv fn unpack_ima_quicktime(block: [u8], first: u64, stride: u64, mut out: [f32]) {
+    let head = std.bytes.load_u16_be(block, 0)
+    // The step has seven bits, and the sample the nine above.
+    let s = ImaState {
+        last: signed(head & 0xff80)
+        step: std.num.min((head & 0x7f).to_i32(), IMA_LAST_STEP)
+    }
+    for i in 0..QUICKTIME_FRAMES {
+        let byte = block[2 + i / 2]
+        out[i * stride + first] = next_ima(mut s, if i % 2 == 0 { byte & 15 } else { byte >> 4 })
+    }
+}

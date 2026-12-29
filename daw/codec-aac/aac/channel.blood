@@ -1,0 +1,274 @@
+namespace aac
+
+/// Codebook numbers with a meaning of their own (table 4.95).
+priv const EMPTY: u8 = 0
+priv const ESCAPE: u8 = 11
+priv const RESERVED: u8 = 12
+priv const NOISE: u8 = 13
+priv const INTENSITY_FLIPPED: u8 = 14
+priv const INTENSITY: u8 = 15
+
+/// Places for the bands of one group in a channel's lists. A long window has
+/// one group of up to 51 bands, short ones up to 8 groups of 15.
+priv const GROUP_STRIDE: u64 = 16
+priv const BAND_SLOTS: u64 = 128
+/// Middle of the scale factor codebook, a step of 0.
+priv const SCALE_MIDDLE: i64 = 60
+/// Scale factor at which lines keep their size.
+priv const UNIT_SCALE: i64 = 100
+/// First noise level, against the global gain and the nine bits it is sent in.
+priv const NOISE_OFFSET: i64 = 90 + 256
+/// Greatest line that can be sent, with the most a pulse adds.
+priv const POWERS: u64 = 8192 + 64
+
+@derive(Copy)
+priv struct Pulses {
+    count: u64
+    band: u64
+    offsets: [u64; 4]
+    sizes: [i32; 4]
+}
+
+/// One channel's part of a packet, and what the next one needs from it.
+priv struct Channel {
+    window: Window
+    codebooks: [u8; 128]
+    /// Factor of each band. For intensity bands that of the left channel.
+    factors: [f32; 128]
+    shaper: Shaper
+    /// Whole numbers as they were sent, then the spectrum made of them.
+    steps: Vec<i32>
+    lines: Vec<f32>
+    /// Second half of the last window, not yet played.
+    tail: Vec<f32>
+    tail_bessel: bool
+}
+
+priv fn build_channel() -> Channel {
+    Channel {
+        window: LONG_WINDOW
+        codebooks: [EMPTY; 128]
+        factors: [0.0; 128]
+        shaper: no_shaper()
+        steps: Vec.filled(FRAME, 0)
+        lines: Vec.filled(FRAME, 0.0)
+        tail: Vec.filled(FRAME, 0.0)
+        tail_bessel: false
+    }
+}
+
+/// Empties the spectrum of a channel that a packet leaves out.
+priv fn silence(mut c: Channel) {
+    std.slice.fill(mut c.lines[..], 0.0)
+    c.window.band_count = 0
+    c.shaper = no_shaper()
+}
+
+/// Place of a band in `codebooks` and `factors`.
+@inline(always)
+@overflow(wrap)
+priv fn slot(group: u64, band: u64) -> u64 { group * GROUP_STRIDE + band }
+
+/// Reads `individual_channel_stream` (table 4.44) into channel `c`.
+priv fn read_channel(mut d: Decoder, mut r: bits.BitReader, c: u64, shared: bool) fails { codec.Error } {
+    let gain = r.read(8).to_i64()
+    if !shared { d.channels[c].window = read_window(mut r, d.bands)? }
+    read_codebooks(mut d.channels[c], mut r)?
+    read_factors(mut d.channels[c], d.scale_book, gain, mut r)?
+    let short = d.channels[c].window.sequence == .Short
+    let pulses: Option<Pulses> = .None
+    if r.flag() {
+        if short { fail .Malformed }
+        pulses = .Some(read_pulses(mut r))
+    }
+    d.channels[c].shaper = if r.flag() { read_shaper(mut r, short)? } else { no_shaper() }
+    // Gain control belongs to another profile.
+    if r.flag() { fail .Unsupported }
+    read_steps(mut d.channels[c], d.books, d.bands, mut r)?
+    if r.is_overrun() { fail .Truncated }
+    if pulses is .Some(p) { add_pulses(p, d.bands, mut d.channels[c].steps)? }
+    scale_steps(mut d.channels[c], d.bands, d.filters.powers)
+}
+
+/// Reads which codebook each band uses, in runs (table 4.46).
+priv fn read_codebooks(mut c: Channel, mut r: bits.BitReader) fails { codec.Error } {
+    let width: u64 = if c.window.sequence == .Short { 3 } else { 5 }
+    let more = (1u64 << width) - 1
+    for group in 0..c.window.group_count {
+        let band: u64 = 0
+        while band < c.window.band_count {
+            let book = r.read(4).to_u8()
+            if book == RESERVED { fail .Malformed }
+            let run: u64 = 0
+            loop {
+                let part = r.read(width)
+                run += part
+                if part != more || r.is_overrun() { break }
+            }
+            if r.is_overrun() { fail .Truncated }
+            if band + run > c.window.band_count { fail .Malformed }
+            for i in band..band + run { c.codebooks[slot(group, i)] = book }
+            band += run
+        }
+    }
+}
+
+/// Reads the scale factors, each as a step from the last one of its kind
+/// (section 4.6.2).
+priv fn read_factors(mut c: Channel, book: Book, gain: i64, mut r: bits.BitReader) fails { codec.Error } {
+    let level = gain
+    let noise = gain - NOISE_OFFSET
+    let place: i64 = 0
+    let first_noise = true
+    for group in 0..c.window.group_count {
+        for band in 0..c.window.band_count {
+            let at = slot(group, band)
+            let kind = c.codebooks[at]
+            if kind == EMPTY {
+                c.factors[at] = 0.0
+                continue
+            }
+            if kind == NOISE && first_noise {
+                first_noise = false
+                noise += r.read(9).to_i64()
+                c.factors[at] = quarter_power(noise)?
+                continue
+            }
+            let step = read_word(book, mut r).to_i64() - SCALE_MIDDLE
+            if kind == NOISE {
+                noise += step
+                c.factors[at] = quarter_power(noise)?
+            } else if kind >= INTENSITY_FLIPPED {
+                place += step
+                c.factors[at] = quarter_power(-place)?
+            } else {
+                level += step
+                if level < 0 || level > 255 { fail .Malformed }
+                c.factors[at] = quarter_power(level - UNIT_SCALE)?
+            }
+        }
+    }
+}
+
+/// 2 to the power of `x / 4`. No stream needs more than 40 octaves.
+priv fn quarter_power(x: i64) -> f32 fails { codec.Error } {
+    if x < -156 || x > 156 { fail .Malformed }
+    std.f64.exp2(x.to_f64() * 0.25).to_f32()
+}
+
+priv fn read_pulses(mut r: bits.BitReader) -> Pulses {
+    let p = Pulses { count: r.read(2) + 1, band: r.read(6), offsets: [0; 4], sizes: [0; 4] }
+    for i in 0..p.count {
+        p.offsets[i] = r.read(5)
+        p.sizes[i] = r.read(4).to_i32()
+    }
+    p
+}
+
+/// Makes up to four lines larger (section 4.6.3.3).
+priv fn add_pulses(p: Pulses, b: BandSet, mut steps: [i32]) fails { codec.Error } {
+    if p.band >= b.long_count { fail .Malformed }
+    let line = band_start(b, false, p.band)
+    for i in 0..p.count {
+        line += p.offsets[i]
+        if line >= FRAME { fail .Malformed }
+        steps[line] += if steps[line] > 0 { p.sizes[i] } else { -p.sizes[i] }
+    }
+}
+
+/// Reads the lines of every band as whole numbers.
+priv fn read_steps(mut c: Channel, books: Vec<Book>, b: BandSet, mut r: bits.BitReader) fails { codec.Error } {
+    std.slice.fill(mut c.steps[..], 0)
+    let short = c.window.sequence == .Short
+    for group in 0..c.window.group_count {
+        for band in 0..c.window.band_count {
+            let kind = c.codebooks[slot(group, band)]
+            if kind == EMPTY || kind > ESCAPE { continue }
+            let from = band_start(b, short, band)
+            let to = band_start(b, short, band + 1)
+            for w in c.window.group_starts[group]..c.window.group_starts[group + 1] {
+                let at = w * SHORT_LINES
+                let book = books[kind.to_u64() - 1]
+                if kind == ESCAPE {
+                    read_escaped(book, mut r, mut c.steps[at + from..at + to])?
+                } else {
+                    read_plain(book, mut r, mut c.steps[at + from..at + to])
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn read_plain(b: Book, mut r: bits.BitReader, mut out: [i32]) {
+    let values: [i8] = b.values
+    let at: u64 = 0
+    while at < out.len() {
+        let word = read_word(b, mut r) * b.dimensions
+        for i in 0..b.dimensions {
+            let value = values[word + i].to_i32()
+            if b.unsigned && value != 0 && r.flag() { value = -value }
+            out[at + i] = value
+        }
+        at += b.dimensions
+    }
+}
+
+/// The value that says a larger one follows, in codebook 11.
+priv const ESCAPED: i32 = 16
+priv const MOST_ESCAPE_BITS: u64 = 12
+
+@overflow(wrap)
+priv fn read_escaped(b: Book, mut r: bits.BitReader, mut out: [i32]) fails { codec.Error } {
+    let at: u64 = 0
+    while at < out.len() {
+        let word = read_word(b, mut r) * 2
+        let pair: [i32; 2] = [b.values[word].to_i32(), b.values[word + 1].to_i32()]
+        let minus: [bool; 2] = [false; 2]
+        for i in 0..2 { if pair[i] != 0 { minus[i] = r.flag() } }
+        for i in 0..2 {
+            let size = pair[i]
+            if size == ESCAPED {
+                let width: u64 = 4
+                while r.flag() { width += 1 }
+                if width > MOST_ESCAPE_BITS { fail .Malformed }
+                size = ((1u64 << width) + r.read(width)).to_i32()
+            }
+            out[at + i] = if minus[i] { -size } else { size }
+        }
+        at += 2
+    }
+}
+
+/// Turns the whole numbers into the spectrum: the size to the power of 4/3,
+/// times the factor of the band.
+priv fn scale_steps(mut c: Channel, b: BandSet, powers: [f32]) {
+    std.slice.fill(mut c.lines[..], 0.0)
+    let short = c.window.sequence == .Short
+    for group in 0..c.window.group_count {
+        for band in 0..c.window.band_count {
+            let at = slot(group, band)
+            if c.codebooks[at] == EMPTY || c.codebooks[at] > ESCAPE { continue }
+            let from = band_start(b, short, band)
+            let to = band_start(b, short, band + 1)
+            for w in c.window.group_starts[group]..c.window.group_starts[group + 1] {
+                let start = w * SHORT_LINES
+                scale_band(c.steps[start + from..start + to], c.factors[at], powers, mut c.lines[start + from..start + to])
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scale_band(steps: [i32], factor: f32, powers: [f32], mut lines: [f32]) {
+    assert steps.len() == lines.len()
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let size = powers[(if step < 0 { -step } else { step }).to_u64()] * factor
+        lines[i] = if step < 0 { -size } else { size }
+    }
+}
+
+/// Powers of 4/3 of the whole numbers a stream can hold.
+priv fn build_powers() -> Vec<f32> { Vec.from_fn(POWERS) { i => i.to_f64().pow(4.0 / 3.0).to_f32() } }

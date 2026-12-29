@@ -1,0 +1,257 @@
+/// The decoder: finds frames in the bytes it is fed and turns each into samples.
+namespace mp3
+
+/// Bytes dropped from the front of the input at once.
+priv const COMPACT_BYTES: u64 = 65536
+
+/// Decodes a stream frame by frame.
+///
+/// Feed it bytes as they come, call `next_frame` until it answers `.None`, and read each frame
+/// with `samples`. Call `finish` after the last byte, then drain it once more.
+pub struct Decoder {
+    priv input: Vec<u8> = []
+    /// Start of the bytes not used yet.
+    priv at: u64 = 0
+    priv finished: bool = false
+    /// Bytes of an ID3v2 tag still to come.
+    priv skip: u64 = 0
+    priv started: bool = false
+    /// The last header, once one is trusted.
+    priv header: Option<FrameHeader> = .None
+    /// The next frame must start right here, because the last one ended here.
+    priv in_sync: bool = false
+    /// Length of a free format frame without padding.
+    priv free_bytes: u64 = 0
+    priv tag: Option<StreamTag> = .None
+    /// Samples before the next frame, with those the gapless trim cuts.
+    priv position: u64 = 0
+    priv state: FrameDecoder = new_frame_decoder()
+    /// The part of the last frame to hand out.
+    priv from: u64 = 0
+    priv to: u64 = 0
+}
+
+/// One frame of audio, ready to read with `Decoder.samples`.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub format: Format
+    /// Samples per channel after the gapless trim. Never zero.
+    pub samples: u64
+}
+
+/// A frame found in the input.
+@derive(Copy)
+priv struct Located {
+    header: FrameHeader
+    at: u64
+    bytes: u64
+}
+
+/// What a look at one position of the input shows.
+@derive(Copy)
+priv enum Look {
+    Found(Located),
+    /// No frame starts here.
+    Absent,
+    /// The input ends too early to tell.
+    NeedMore,
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+/// Adds bytes to the end of the stream.
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) {
+    let skipped = std.num.min(d.skip, bytes.len())
+    d.skip -= skipped
+    d.input.push_bytes(bytes[skipped..])
+}
+
+/// Says that no more bytes follow.
+pub fn Decoder.finish(mut d: Decoder) { d.finished = true }
+
+/// Forgets everything about the stream and keeps the buffers.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.input.clear()
+    d.at = 0
+    d.finished = false
+    d.skip = 0
+    d.started = false
+    d.header = .None
+    d.in_sync = false
+    d.free_bytes = 0
+    d.tag = .None
+    d.position = 0
+    reset_frame_decoder(mut d.state)
+    d.from = 0
+    d.to = 0
+}
+
+/// The format and length, as far as the bytes fed so far tell. Fails `NoAudio` before the first
+/// whole frame.
+pub fn Decoder.info(mut d: Decoder) -> Info fails { Error } {
+    open_stream(mut d)
+    let .Some(header) = d.header else { fail .NoAudio }
+    let tag = d.tag ?? StreamTag { frames: .None, delay: 0, padding: 0 }
+    let samples: Option<u64> = match tag.frames {
+        .Some(frames) => .Some(kept_samples(frames * frame_samples(header), tag)),
+        .None => .None,
+    }
+    Info { format: format_of(header), samples, delay: tag.delay, padding: tag.padding }
+}
+
+priv fn kept_samples(total: u64, tag: StreamTag) -> u64 {
+    let cut = tag.delay + tag.padding
+    if total > cut { total - cut } else { 0 }
+}
+
+/// Decodes the next frame. `.None` means it needs more bytes, or that the stream has ended after
+/// `finish`. A broken frame is left out and decoding goes on with the next one.
+pub fn Decoder.next_frame(mut d: Decoder) -> Option<Frame> fails { Error } {
+    open_stream(mut d)
+    let .Some(first) = d.header else {
+        if d.finished { fail .NoAudio }
+        return .None
+    }
+    while next_located(mut d) is .Some(found) {
+        d.at = found.at + found.bytes
+        let packet = d.input[found.at..d.at]
+        // A second information frame, from files joined end to end, is not audio either.
+        if stream_tag(packet, found.header) is .Some(_) { continue }
+        let samples = frame_samples(found.header)
+        let start = d.position
+        d.position += samples
+        let (from, to) = trimmed(d.tag, start, samples)
+        let decoded = try decode_frame(mut d.state, packet, found.header)
+        if decoded is .Err(_) || from >= to { continue }
+        d.from = from
+        d.to = to
+        return .Some(Frame { format: format_of(first), samples: to - from })
+    }
+    .None
+}
+
+/// One channel of the last frame.
+pub fn Decoder.samples(d: Decoder, channel: u64) -> [f32] {
+    let start = channel * MAX_FRAME_SAMPLES
+    d.state.pcm[start + d.from..start + d.to]
+}
+
+/// The part of a frame that stays after the gapless trim.
+priv fn trimmed(tag: Option<StreamTag>, start: u64, samples: u64) -> (u64, u64) {
+    let .Some(t) = tag else { return (0, samples) }
+    let from = if t.delay > start { std.num.min(t.delay - start, samples) } else { 0 }
+    let .Some(frames) = t.frames else { return (from, samples) }
+    let end = t.delay + kept_samples(frames * samples, t)
+    let to = if end > start { std.num.min(end - start, samples) } else { 0 }
+    (from, to)
+}
+
+/// Skips the tags at the front, finds the first frame and reads the information header in it.
+priv fn open_stream(mut d: Decoder) {
+    if !d.started { skip_tags(mut d) }
+    if !d.started || d.header is .Some(_) { return }
+    let .Some(found) = next_located(mut d) else { return }
+    d.header = .Some(found.header)
+    d.tag = stream_tag(d.input[found.at..found.at + found.bytes], found.header)
+    if d.tag is .Some(_) { d.at = found.at + found.bytes }
+}
+
+/// Moves past the ID3v2 tags at the front. Some files carry one after another. Sets `started` once
+/// what follows is known not to be a tag.
+priv fn skip_tags(mut d: Decoder) {
+    while true {
+        let .Some(tag) = id3v2_bytes(d.input[d.at..]) else {
+            d.started = d.finished
+            return
+        }
+        if tag == 0 {
+            d.started = true
+            return
+        }
+        let here = std.num.min(tag, d.input.len() - d.at)
+        d.at += here
+        d.skip = tag - here
+    }
+}
+
+/// Finds the next whole frame at or after `at`, moving past bytes that cannot start one.
+priv fn next_located(mut d: Decoder) -> Option<Located> {
+    if d.at >= COMPACT_BYTES {
+        d.input.consume(d.at)
+        d.at = 0
+    }
+    while true {
+        match look_at(mut d, d.at) {
+            .Found(found) => {
+                d.in_sync = true
+                return .Some(found)
+            },
+            .NeedMore => return .None,
+            .Absent => {
+                d.in_sync = false
+                d.at += 1
+                // Jump to the next byte that could start a header.
+                d.at = std.bytes.find_byte(d.input, d.at, d.input.len(), 255)
+            },
+        }
+    }
+    .None
+}
+
+priv fn look_at(mut d: Decoder, at: u64) -> Look {
+    let size = d.input.len()
+    if at + HEADER_BYTES > size { return if d.finished && at >= size { .NeedMore } else { short_input(d) } }
+    let .Some(header) = header_at(d.input, at) else { return .Absent }
+    if d.header is .Some(first) && !continues(first, header) { return .Absent }
+    let bytes = frame_bytes(header)
+    if header.bitrate_index == 0 {
+        if d.free_bytes == 0 {
+            match free_format_bytes(d, at, header) {
+                .Found(found) => { d.free_bytes = found.bytes },
+                .Absent => return .Absent,
+                .NeedMore => return .NeedMore,
+            }
+        }
+        bytes = d.free_bytes + (if header.padding { 1 } else { 0 })
+    }
+    if bytes < side_info_at(header) + side_info_bytes(header) { return .Absent }
+    let end = at + bytes
+    if end > size { return short_input(d) }
+    // Random bytes often look like a header. Out of sync, the next header has to agree.
+    if !d.in_sync {
+        if end + HEADER_BYTES <= size {
+            let .Some(next) = header_at(d.input, end) else { return .Absent }
+            if !continues(header, next) { return .Absent }
+        } else if !d.finished {
+            return .NeedMore
+        }
+    }
+    .Found(Located { header, at, bytes })
+}
+
+/// The bytes run out here: wait for more, or give up on this position when none will come.
+priv fn short_input(d: Decoder) -> Look { if d.finished { .Absent } else { .NeedMore } }
+
+/// Measures a free format frame, which ends where the next like header starts.
+priv fn free_format_bytes(d: Decoder, at: u64, header: FrameHeader) -> Look {
+    let from = at + side_info_at(header) + side_info_bytes(header)
+    let last = at + MAX_FRAME_BYTES
+    let next = from
+    while next < last {
+        next = std.bytes.find_byte(d.input, next, d.input.len(), 255)
+        if next + HEADER_BYTES > d.input.len() { return short_input(d) }
+        if header_at(d.input, next) is .Some(other) && continues(header, other) {
+            let bytes = next - at - (if header.padding { 1 } else { 0 })
+            // The guess holds only when the frame after it has the same length.
+            let after = next + bytes + (if other.padding { 1 } else { 0 })
+            if after + HEADER_BYTES > d.input.len() && !d.finished { return .NeedMore }
+            let confirmed = match header_at(d.input, after) {
+                .Some(third) => continues(header, third),
+                .None => after + HEADER_BYTES > d.input.len(),
+            }
+            if confirmed { return .Found(Located { header, at, bytes }) }
+        }
+        next += 1
+    }
+    .Absent
+}

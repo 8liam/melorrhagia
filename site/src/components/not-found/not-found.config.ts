@@ -9,6 +9,6 @@ export const page: PageSeo = {
 
 export const notFound = {
   headline: "Nothing on this track.",
-  description: "This page does not exist, or it has moved.",
+  description: "This page does not exist. If it once did, it has dried up.",
   home: { label: "Go to the home page", href: "/" },
 };

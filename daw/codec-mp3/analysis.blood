@@ -1,0 +1,134 @@
+/// The polyphase analysis filterbank: 32 input samples in, one sample for each of 32 subbands out.
+///
+/// It runs the synthesis filterbank backwards. The window folds 512 samples onto 32 values, and a
+/// type 3 cosine transform turns those into subbands. Four time slots go through at once.
+namespace mp3
+
+/// Samples before a slot's first one that its window still covers.
+priv const ANALYSIS_HISTORY: u64 = 480
+
+/// The analysis window, 64 taps at a time and each run back to front, so that it lines up with
+/// samples in time order. It is the synthesis window over 32.
+priv fn analysis_window() -> [f32; 512] {
+    let window: [f32; 512] = [0.0; 512]
+    for run in 0..WINDOW_TAPS / 64 {
+        for k in 0..64 {
+            window[run * 64 + k] = SYNTHESIS_WINDOW[run * 64 + 63 - k] / SUBBANDS.to_f32()
+        }
+    }
+    window
+}
+
+priv const ANALYSIS_WINDOW: [f32; 512] = analysis_window()
+
+/// Type 3 transform of four points: output `n` is the sum of `x[m] cos(pi m (2n + 1) / 8)`.
+@inline
+priv fn dct3_4(x: [simd<f32, 4>; 4]) -> [simd<f32, 4>; 4] {
+    let root = std.simd.f32x4.splat(std.f32.sqrt(0.5))
+    let turned = x[2] * root
+    let e0 = x[0] + turned
+    let e1 = x[0] - turned
+    let tail = (x[3] + x[1]) * root
+    let o0 = (x[1] + tail) * std.simd.f32x4.splat(HALVING_SECANT[28])
+    let o1 = (x[1] - tail) * std.simd.f32x4.splat(HALVING_SECANT[29])
+    [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
+}
+
+@inline
+priv fn dct3_8(x: [simd<f32, 4>; 8]) -> [simd<f32, 4>; 8] {
+    let e = dct3_4([x[0], x[2], x[4], x[6]])
+    let o = dct3_4([x[1], x[3] + x[1], x[5] + x[3], x[7] + x[5]])
+    let out: [simd<f32, 4>; 8] = [e[0]; 8]
+    for n in 0..4 {
+        let turned = o[n] * std.simd.f32x4.splat(HALVING_SECANT[24 + n])
+        out[n] = e[n] + turned
+        out[7 - n] = e[n] - turned
+    }
+    out
+}
+
+@inline
+priv fn dct3_16(x: [simd<f32, 4>; 16]) -> [simd<f32, 4>; 16] {
+    let even: [simd<f32, 4>; 8] = [x[0]; 8]
+    let odd: [simd<f32, 4>; 8] = [x[1]; 8]
+    for m in 1..8 {
+        even[m] = x[2 * m]
+        odd[m] = x[2 * m + 1] + x[2 * m - 1]
+    }
+    let e = dct3_8(even)
+    let o = dct3_8(odd)
+    let out: [simd<f32, 4>; 16] = [e[0]; 16]
+    for n in 0..8 {
+        let turned = o[n] * std.simd.f32x4.splat(HALVING_SECANT[16 + n])
+        out[n] = e[n] + turned
+        out[15 - n] = e[n] - turned
+    }
+    out
+}
+
+/// Type 3 cosine transform of 32 points.
+priv fn dct3_32(x: [simd<f32, 4>; 32]) -> [simd<f32, 4>; 32] {
+    let even: [simd<f32, 4>; 16] = [x[0]; 16]
+    let odd: [simd<f32, 4>; 16] = [x[1]; 16]
+    for m in 1..16 {
+        even[m] = x[2 * m]
+        odd[m] = x[2 * m + 1] + x[2 * m - 1]
+    }
+    let e = dct3_16(even)
+    let o = dct3_16(odd)
+    let out: [simd<f32, 4>; 32] = [e[0]; 32]
+    for n in 0..16 {
+        let turned = o[n] * std.simd.f32x4.splat(HALVING_SECANT[n])
+        out[n] = e[n] + turned
+        out[31 - n] = e[n] - turned
+    }
+    out
+}
+
+/// Windows the 512 samples that end just before `end` and adds them up in 64 sums, last one first.
+@inline
+priv fn fold_window(pcm: [f32], end: u64, mut sums: [f32; 64]) {
+    let at: u64 = 0
+    while at < 64 {
+        let sum = std.simd.f32x8.splat(0.0)
+        for run in 0..8 {
+            sum = std.simd.f32x8.fma(
+                std.simd.f32x8.load_slice(pcm, end - 64 - run * 64 + at),
+                std.simd.f32x8.load_slice(ANALYSIS_WINDOW, run * 64 + at),
+                sum,
+            )
+        }
+        std.simd.f32x8.store_slice(sum, mut sums, at)
+        at += LANES
+    }
+}
+
+/// Splits 576 samples from `pcm[from..]` into 18 slots of 32 subband samples. `ANALYSIS_HISTORY`
+/// samples come before `from`.
+priv fn analyze(pcm: [f32], from: u64, mut slots: [f32]) {
+    let first: u64 = 0
+    while first < SLOTS {
+        let count = std.num.min(SLOTS - first, 4)
+        let sums: [[f32; 64]; 4] = [[0.0; 64]; 4]
+        for lane in 0..count {
+            fold_window(pcm, from + (first + lane + 1) * SUBBANDS, mut sums[lane])
+        }
+        // Sum `i` of the standard is `sums[63 - i]`. Cosines that repeat fold 64 sums into 32.
+        let x: [simd<f32, 4>; 32] = [std.simd.f32x4.splat(0.0); 32]
+        x[0] = column(sums, 47)
+        for m in 1..17 { x[m] = column(sums, 47 - m) + column(sums, 47 + m) }
+        for m in 17..32 { x[m] = column(sums, 47 - m) - column(sums, m - 17) }
+        let bands = dct3_32(x)
+        for lane in 0..count {
+            let at = (first + lane) * SUBBANDS
+            for k in 0..SUBBANDS { slots[at + k] = std.simd.f32x4.lane(bands[k], lane) }
+        }
+        first += count
+    }
+}
+
+/// Sum `i` of each of the four slots.
+@inline
+priv fn column(sums: [[f32; 64]; 4], i: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([sums[0][i], sums[1][i], sums[2][i], sums[3][i]])
+}
