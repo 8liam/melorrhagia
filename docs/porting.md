@@ -237,6 +237,16 @@ Every ported processor runs within 11 % of the Rust code or faster than it. Thes
 | Write wide sums with `std.simd` | oversampler | 39.5 | 31.8 |
 | Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
 
+The codecs follow the same rules, and their output kept every bit. These numbers are milliseconds for a file of 33 seconds in stereo, so 1 ms is 0.7 ns per frame:
+
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Turn a filter around when each output waits for the one before it: add every new sample to the sums of the next outputs | FLAC predictor | 10.5 | 3.7 |
+| Copy a bit reader to a local, and hand a function that is not inlined a second copy | FLAC codewords | 12.8 | 9.3 |
+| The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
+| Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
+| Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+
 **Maths.** `dsp.sin`, `sin_cos`, `tan`, `tanh`, `exp2`, `log2` and `pow` use a table and `std.f64.fma`. They stay within a few units in the last place of an `f64`, so nearly every `f32` made from one is the same as before: no null level in the parity report changed. Each names the range it takes. `dsp.db_to_lin` and `dsp.lin_to_db` work the same way. Nanoseconds per call in a loop, where the loop itself takes 0.55:
 
 | | `std.f64` | Apple's library | `dsp` |
@@ -255,9 +265,21 @@ Every ported processor runs within 11 % of the Rust code or faster than it. Thes
 
 **Vectors.** The compiler does not reorder additions, and neither may you when the output has to be bit equal. Two sums that use the same factors can still run side by side in one vector, and so can the multiplications of one sum. A meter needs no equal bits, so `Meter.record` sums in four lanes: 0.7 ns less for every effect.
 
+**Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
+
 **Blocks.** `DelayLine.run` does the work of `push` and `read` for a block, and `dsp.loudest` finds the peak of one.
 
 Measure with `daw/parity.sh speed openstudio.delay kit.voices`. Both programs take turns of one second of audio, 12 each, and the fastest turn counts, so other work on the machine does little harm. Set `ROUNDS` for more turns. Keep the program from before your change (`cp target/parity target/before`) and pass `BEFORE=target/before` to see both side by side. Measure each change alone. Forcing the helpers of the compressor inline looked right in the machine code and changed nothing.
+
+`daw/parity.sh media-speed` measures the codecs. It writes its test files again each time, and the AAC file is not the same twice, so compare hashes on one file only.
+
+| Decoding, 33 s of stereo | Rust, ms | Before | Blood | Blood / Rust |
+|---|---:|---:|---:|---:|
+| FLAC | 11.9 | 22.8 | 13.1 | 1.10 |
+| Vorbis | 13.5 | 23.0 | 15.2 | 1.13 |
+| AAC | 8.9 | 19.1 | 10.7 | 1.20 |
+
+What AAC still loses is spread over its parts: 4.4 ms for the transform and windows, 3.1 for reading codewords, 1.1 for scaling lines and 0.6 for scale factors. No single cause is proven.
 
 | Processor, defaults | Rust, ns per frame | Before | Blood | Blood / Rust |
 |---|---:|---:|---:|---:|
