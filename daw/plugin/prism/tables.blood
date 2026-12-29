@@ -1,0 +1,242 @@
+/// Band-limited wavetables. Every frame is stored as a chain of copies with fewer harmonics, built
+/// once on the UI thread; the audio thread only reads.
+namespace plugin.prism
+
+/// Length of each band-limited copy: four samples per period of its top harmonic, within the frame
+/// size.
+priv const MIP_LENS: [u64; 11] = [2_048, 2_048, 1_024, 512, 256, 128, 64, 64, 64, 64, 64]
+/// Start of each copy inside a frame's chain.
+priv const MIP_OFFSETS: [u64; 11] = [0, 2_048, 4_096, 5_120, 5_632, 5_888, 6_016, 6_080, 6_144, 6_208, 6_272]
+/// Samples in one frame's chain of copies.
+priv const FRAME_STRIDE: u64 = 6_336
+
+/// Highest harmonic kept at `level`.
+priv fn harmonics(level: u64) -> u64 { std.num.min((FRAME_SIZE / 2) >> level, MIP_LENS[level] / 2 - 1) }
+
+/// The copy that keeps every harmonic below half the sample rate for a phase step in cycles per frame.
+fn mip_level(step: f64) -> u64 {
+    let ratio = step.abs() * FRAME_SIZE.to_f64()
+    let level: u64 = 0
+    let reach = 1.0
+    while level < MIP_LEVELS - 1 && ratio > reach {
+        level += 1
+        reach *= 2.0
+    }
+    level
+}
+
+/// Frames of band-limited copies, read with linear interpolation.
+struct Wavetable {
+    frames: u64
+    data: Vec<f32>
+}
+
+/// Fourier coefficients of one frame: harmonic `k` sounds as `re[k] * cos(k t) - im[k] * sin(k t)`.
+struct Spectrum {
+    re: Vec<f64>
+    im: Vec<f64>
+}
+
+/// Turns cycles and spectra into chains of copies. Making one plans the transforms, so one builder
+/// makes many tables.
+struct TableBuilder {
+    /// The transforms of 2048 samples, 1024 and so on down to 64.
+    ffts: Vec<dsp.Fft>
+    /// One cycle in time.
+    cycle: Vec<f64>
+    spectrum: Spectrum
+    /// The part of the spectrum one copy keeps.
+    re: Vec<f64>
+    im: Vec<f64>
+}
+
+fn TableBuilder.new() -> TableBuilder {
+    let ffts: Vec<dsp.Fft> = []
+    let size = FRAME_SIZE
+    while size >= MIN_MIP_LEN {
+        ffts.push(.new(size))
+        size /= 2
+    }
+    let bins = FRAME_SIZE / 2 + 1
+    TableBuilder {
+        ffts,
+        cycle: Vec.filled(FRAME_SIZE, 0.0),
+        spectrum: Spectrum { re: Vec.filled(bins, 0.0), im: Vec.filled(bins, 0.0) },
+        re: Vec.filled(bins, 0.0),
+        im: Vec.filled(bins, 0.0),
+    }
+}
+
+/// Appends the chain of the frame in `spectrum` to `data`.
+priv fn TableBuilder.push_chain(mut builder: TableBuilder, mut data: Vec<f32>) {
+    let start = data.len()
+    for level in 0..MIP_LEVELS {
+        let len = MIP_LENS[level]
+        let kept = harmonics(level)
+        for k in 0..len / 2 + 1 {
+            let part = if k > 0 && k <= kept { 0.5 } else { 0.0 }
+            builder.re[k] = builder.spectrum.re[k] * part
+            builder.im[k] = builder.spectrum.im[k] * part
+        }
+        let plan = (FRAME_SIZE / len).trailing_zeros()
+        builder.ffts[plan].inverse(builder.re, builder.im, mut builder.cycle)
+        for n in 0..len { data.push(builder.cycle[n].to_f32()) }
+    }
+    // Normalized by the peak of the full-band copy.
+    let peak = 0.0f32
+    for n in start..start + MIP_LENS[0] { peak = peak.max(data[n].abs()) }
+    if peak > std.f32.EPSILON {
+        for n in start..data.len() { data[n] /= peak }
+    }
+}
+
+/// Reads the coefficients of `cycle`, without its constant part.
+priv fn TableBuilder.analyze(mut builder: TableBuilder) {
+    builder.ffts[0].forward(builder.cycle, mut builder.spectrum.re, mut builder.spectrum.im)
+    let scale = 2.0 / FRAME_SIZE.to_f64()
+    for k in 0..builder.spectrum.re.len() {
+        let part = if k > 0 && k <= MAX_HARMONIC { scale } else { 0.0 }
+        builder.spectrum.re[k] *= part
+        builder.spectrum.im[k] *= part
+    }
+}
+
+/// A table from single cycles of `FRAME_SIZE` samples each.
+fn TableBuilder.from_cycles(mut builder: TableBuilder, cycles: [Vec<f64>]) -> Wavetable {
+    let data: Vec<f32> = Vec.with_capacity(cycles.len() * FRAME_STRIDE)
+    for cycle in cycles {
+        for n in 0..FRAME_SIZE { builder.cycle[n] = if n < cycle.len() { cycle[n] } else { 0.0 } }
+        builder.analyze()
+        builder.push_chain(mut data)
+    }
+    Wavetable { frames: cycles.len(), data }
+}
+
+/// The built-in table `table`, from its first frame to its last.
+fn TableBuilder.generated(mut builder: TableBuilder, table: u64) -> Wavetable {
+    let data: Vec<f32> = Vec.with_capacity(BUILTIN_FRAMES * FRAME_STRIDE)
+    for frame in 0..BUILTIN_FRAMES { builder.generate(table, frame, mut data) }
+    Wavetable { frames: BUILTIN_FRAMES, data }
+}
+
+/// Appends frame `frame` of the built-in table `table` to `data`.
+priv fn TableBuilder.generate(mut builder: TableBuilder, table: u64, frame: u64, mut data: Vec<f32>) {
+    let position = frame.to_f64() / (BUILTIN_FRAMES - 1).to_f64()
+    match recipe(table) {
+        .Time(shape) => {
+            for n in 0..FRAME_SIZE { builder.cycle[n] = shape(position, n.to_f64() / FRAME_SIZE.to_f64()) }
+            builder.analyze()
+        }
+        .Spectral(amplitude) => {
+            for k in 1..MAX_HARMONIC + 1 {
+                builder.spectrum.re[k] = 0.0
+                builder.spectrum.im[k] = -amplitude(position, k)
+            }
+        }
+    }
+    builder.push_chain(mut data)
+}
+
+/// The frames a scan position from 0.0 to 1.0 falls between: the first one and the share of the next.
+@derive(Copy)
+struct Scan {
+    first: u64 = 0
+    mix: f32 = 0.0
+}
+
+fn Scan.at(frames: u64, position: f64) -> Scan {
+    let scaled = position.clamp(0.0, 1.0) * (frames - 1).to_f64()
+    let first = std.num.min(scaled.to_u64(), frames - 1)
+    Scan { first, mix: (scaled - first.to_f64()).to_f32() }
+}
+
+/// The samples of copy `level` of frame `frame`.
+@inline(always)
+priv fn Wavetable.copy_of(table: Wavetable, frame: u64, level: u64) -> [f32] from { table } {
+    let start = frame * FRAME_STRIDE + MIP_OFFSETS[level]
+    table.data[start..start + MIP_LENS[level]]
+}
+
+/// Writes the sample at each of `phases`, from 0.0 to 1.0, to `out`, which is as long. It reads copy
+/// `level`, crossfading between the frames of `scan`.
+fn Wavetable.read(table: Wavetable, scan: Scan, level: u64, phases: [f64], mut out: [f64]) {
+    let first = table.copy_of(scan.first, level)
+    if scan.mix <= 0.0 || scan.first + 1 >= table.frames {
+        read_frame(first, phases, mut out)
+    } else {
+        read_between(first, table.copy_of(scan.first + 1, level), scan.mix, phases, mut out)
+    }
+}
+
+/// Where a phase falls in a cycle of `len` samples: the sample before it, the one after, and how far
+/// it is between them. `len` is a power of two.
+@inline(always)
+@overflow(wrap)
+priv fn place_of(phase: f64, len: u64) -> (u64, u64, f32) {
+    let position = phase * len.to_f64()
+    let whole = position.to_u64()
+    (whole & (len - 1), (whole + 1) & (len - 1), (position - whole.to_f64()).to_f32())
+}
+
+priv fn read_frame(samples: [f32], phases: [f64], mut out: [f64]) {
+    for n in 0..out.len() {
+        let (at, next, part) = place_of(phases[n], samples.len())
+        out[n] = (samples[at] + (samples[next] - samples[at]) * part).to_f64()
+    }
+}
+
+priv fn read_between(from: [f32], to: [f32], mix: f32, phases: [f64], mut out: [f64]) {
+    for n in 0..out.len() {
+        let (at, next, part) = place_of(phases[n], from.len())
+        let a = from[at] + (from[next] - from[at]) * part
+        let b = to[at] + (to[next] - to[at]) * part
+        out[n] = (a + (b - a) * mix).to_f64()
+    }
+}
+
+/// `points` samples of one cycle of the built-in table `table` at scan `position` from 0.0 to 1.0. The
+/// imported slot and unknown tables show the first one, as they play it while no file is loaded. For
+/// the editor's wavetable picture: it makes only the frames it needs.
+pub fn table_cycle(table: u64, position: f64, points: u64) -> Vec<f32> {
+    let shown = if table < USER_TABLE { table } else { 0 }
+    let scan = Scan.at(BUILTIN_FRAMES, position)
+    let builder = TableBuilder.new()
+    let data: Vec<f32> = []
+    builder.generate(shown, scan.first, mut data)
+    if scan.first + 1 < BUILTIN_FRAMES { builder.generate(shown, scan.first + 1, mut data) }
+    let near = Wavetable { frames: data.len() / FRAME_STRIDE, data }
+    let phases: Vec<f64> = [n.to_f64() / points.to_f64() for n in 0..points]
+    let samples: Vec<f64> = Vec.filled(points, 0.0)
+    near.read(Scan { first: 0, mix: scan.mix }, 0, phases, mut samples)
+    [sample.to_f32().clamp(-1.0, 1.0) for sample in samples]
+}
+
+/// The tables one instance plays. Rust shares the generated ones between instances; here each has its
+/// own 8 MB.
+struct TableSet {
+    /// The generated tables, then the imported ones.
+    tables: Vec<Wavetable>
+    /// Where the imported table of A and of B is. The first generated table stands in for a missing one.
+    imported: [u64; 2]
+}
+
+/// `files` holds the cycles A and B import, if they do.
+fn TableSet.new(files: [Option<Vec<Vec<f64>>>]) -> TableSet {
+    let builder = TableBuilder.new()
+    let tables = [builder.generated(table) for table in 0..USER_TABLE]
+    let imported = [0u64, 0]
+    for slot in 0..std.num.min(files.len(), imported.len()) {
+        if files[slot] is .Some(cycles) && !cycles.is_empty() {
+            imported[slot] = tables.len()
+            tables.push(builder.from_cycles(cycles))
+        }
+    }
+    TableSet { tables, imported }
+}
+
+/// The place in `tables` of what oscillator `oscillator` plays for a parameter value. C plays the
+/// file of A.
+fn TableSet.index(set: TableSet, oscillator: u64, table: u64) -> u64 {
+    if table < USER_TABLE { return table }
+    set.imported[if oscillator < set.imported.len() { oscillator } else { 0 }]
+}

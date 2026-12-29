@@ -1,0 +1,301 @@
+/// Prism's filters in each voice: state-variable low, high, band, notch and peak (12 and 24 dB),
+/// feedback combs, a vowel formant bank and a saturating ladder low-pass, with drive, fat, mix and pan.
+///
+/// A filter runs over a whole control block, left and right side by side in one vector, so its kind
+/// is chosen once.
+namespace plugin.prism
+
+/// Coefficients of a state-variable filter (topology-preserving form).
+@derive(Copy)
+struct SvfCoefficients {
+    a1: f64 = 0.0
+    a2: f64 = 0.0
+    a3: f64 = 0.0
+    damping: f64 = 0.0
+}
+
+fn SvfCoefficients.new(cutoff: f64, damping: f64, rate: f64) -> SvfCoefficients {
+    let g = dsp.tan(std.f64.PI * cutoff / rate)
+    let a1 = 1.0 / (1.0 + g * (g + damping))
+    let a2 = g * a1
+    SvfCoefficients { a1, a2, a3: g * a2, damping }
+}
+
+/// The memory of one state-variable filter.
+@derive(Copy)
+struct Svf {
+    band: simd<f64, 2> = std.simd.f64x2.splat(0.0)
+    low: simd<f64, 2> = std.simd.f64x2.splat(0.0)
+}
+
+/// The low, band and high outputs of one step.
+@inline(always)
+priv fn Svf.tick(mut svf: Svf, input: simd<f64, 2>, c: SvfCoefficients) -> (simd<f64, 2>, simd<f64, 2>, simd<f64, 2>) {
+    let a2 = std.simd.f64x2.splat(c.a2)
+    let two = std.simd.f64x2.splat(2.0)
+    let drive = input - svf.low
+    let band = std.simd.f64x2.splat(c.a1) * svf.band + a2 * drive
+    let low = svf.low + a2 * svf.band + std.simd.f64x2.splat(c.a3) * drive
+    svf.band = two * band - svf.band
+    svf.low = two * low - svf.low
+    (low, band, input - std.simd.f64x2.splat(c.damping) * band - low)
+}
+
+/// One 12 dB stage of `kind`, from `FILTER_LOW` to `FILTER_NOTCH`.
+priv fn Svf.run(mut svf: Svf, c: SvfCoefficients, kind: u64, mut lanes: [f64]) {
+    let state = svf
+    let n: u64 = 0
+    match kind {
+        FILTER_LOW => while n < lanes.len() {
+            std.simd.f64x2.store_slice(state.tick(.load_slice(lanes, n), c).0, mut lanes, n)
+            n += 2
+        }
+        FILTER_HIGH => while n < lanes.len() {
+            std.simd.f64x2.store_slice(state.tick(.load_slice(lanes, n), c).2, mut lanes, n)
+            n += 2
+        }
+        FILTER_BAND => while n < lanes.len() {
+            std.simd.f64x2.store_slice(state.tick(.load_slice(lanes, n), c).1, mut lanes, n)
+            n += 2
+        }
+        _ => while n < lanes.len() {
+            let (low, _, high) = state.tick(.load_slice(lanes, n), c)
+            std.simd.f64x2.store_slice(low + high, mut lanes, n)
+            n += 2
+        }
+    }
+    svf = state
+}
+
+/// Settings of one filter for one control block.
+@derive(Copy)
+struct FilterBlock {
+    kind: u64 = 0
+    svf: SvfCoefficients = SvfCoefficients {}
+    /// The three formant bands.
+    formant: [SvfCoefficients; 3] = [SvfCoefficients {}; 3]
+    comb_delay: f64 = 0.0
+    comb_feedback: f64 = 0.0
+    drive: f64 = 1.0
+    /// Linear boost of the peak filter, less one.
+    peak: f64 = 0.0
+    /// Ladder one-pole gain and feedback.
+    ladder_g: f64 = 0.0
+    ladder_k: f64 = 0.0
+    fat: f64 = 0.0
+    mix: f64 = 1.0
+    pan: f64 = 0.0
+}
+
+/// Modulation of one filter in one control block.
+@derive(Copy)
+struct FilterMods {
+    cutoff: f64
+    resonance: f64
+    drive: f64
+    mix: f64
+    pan: f64
+}
+
+fn FilterBlock.new(patch: FilterPatch, key: f64, mods: FilterMods, rate: f64) -> FilterBlock {
+    let semitones = (key - TRACKING_KEY) * patch.key + mods.cutoff * MOD_CUTOFF_SEMITONES
+    let cutoff = (patch.cutoff * dsp.exp2(semitones / SEMITONES_PER_OCTAVE)).clamp(
+        MIN_CUTOFF_HZ,
+        rate * MAX_CUTOFF_RATIO,
+    )
+    let resonance = (patch.resonance + mods.resonance).clamp(0.0, 1.0)
+    let block = FilterBlock {
+        kind: patch.kind,
+        drive: 1.0 + moved(patch.drive, mods.drive) * DRIVE_MAX_GAIN,
+        fat: patch.fat,
+        mix: moved(patch.mix, mods.mix),
+        pan: (patch.pan + mods.pan).clamp(-1.0, 1.0),
+    }
+    match patch.kind {
+        FILTER_COMB | FILTER_COMB_NEGATIVE => {
+            block.comb_delay = (rate / cutoff).clamp(2.0, (COMB_LEN - 2).to_f64())
+            let feedback = resonance * COMB_MAX_FEEDBACK
+            block.comb_feedback = if patch.kind == FILTER_COMB { feedback } else { -feedback }
+        }
+        FILTER_FORMANT => block.formant = formants(cutoff, resonance, rate),
+        FILTER_LADDER => {
+            let g = dsp.tan(std.f64.PI * cutoff / rate)
+            block.ladder_g = g / (1.0 + g)
+            block.ladder_k = resonance * LADDER_MAX_FEEDBACK
+        }
+        _ => {
+            block.svf = .new(cutoff, DAMPING_OPEN + (DAMPING_RESONANT - DAMPING_OPEN) * resonance, rate)
+            let db = PEAK_DB.0 + (PEAK_DB.1 - PEAK_DB.0) * resonance
+            if patch.kind == FILTER_PEAK { block.peak = dsp.pow(10.0, db / 20.0) - 1.0 }
+        }
+    }
+    block
+}
+
+priv fn moved(value: f64, amount: f64) -> f64 { if amount == 0.0 { value } else { (value + amount).clamp(0.0, 1.0) } }
+
+/// Three vowel bands: the cutoff sweeps through a, e, i, o and u.
+priv fn formants(cutoff: f64, resonance: f64, rate: f64) -> [SvfCoefficients; 3] {
+    let sweep = (dsp.log2(cutoff / MIN_CUTOFF_HZ) / FORMANT_SPAN_OCTAVES).clamp(0.0, 1.0)
+    let place = sweep * (VOWELS.len() - 1).to_f64()
+    let index = std.num.min(place.to_u64(), VOWELS.len() - 2)
+    let fraction = place - index.to_f64()
+    let damping = FORMANT_DAMPING.0 + (FORMANT_DAMPING.1 - FORMANT_DAMPING.0) * resonance
+    let bands = [SvfCoefficients {}; 3]
+    for band in 0..bands.len() {
+        let (from, to) = (VOWELS[index][band], VOWELS[index + 1][band])
+        bands[band] = .new((from + (to - from) * fraction).min(rate * MAX_CUTOFF_RATIO), damping, rate)
+    }
+    bands
+}
+
+/// Memory of one filter of a voice.
+struct FilterState {
+    /// Main stage, second 24 dB stage and the third formant band.
+    svf: [Svf; 3]
+    /// Four ladder stages, then the last output for feedback.
+    ladder: [simd<f64, 2>; 5]
+    /// The comb's past, left and right in turn, `COMB_LEN` frames.
+    comb: Vec<f32>
+    comb_write: u64 = 0
+    /// Whether the comb played since it was cleared.
+    comb_used: bool = false
+}
+
+fn FilterState.new() -> FilterState {
+    FilterState { svf: [Svf {}; 3], ladder: [.splat(0.0); 5], comb: Vec.filled(COMB_LEN * 2, 0.0) }
+}
+
+fn FilterState.clear(mut state: FilterState) {
+    state.svf = [Svf {}; 3]
+    state.ladder = [.splat(0.0); 5]
+    if state.comb_used {
+        std.slice.fill(mut state.comb[..], 0.0)
+        state.comb_used = false
+    }
+    state.comb_write = 0
+}
+
+/// A feedback comb tuned to the cutoff. A negative feedback gives the hollow, odd-harmonic comb.
+@overflow(wrap)
+priv fn FilterState.run_comb(mut state: FilterState, block: FilterBlock, mut lanes: [f64]) {
+    state.comb_used = true
+    let whole = block.comb_delay.to_u64()
+    let fraction = block.comb_delay - whole.to_f64()
+    let gain = 1.0 - block.comb_feedback.abs() * 0.5
+    let past = state.comb.view_of_mut()
+    let mask = past.len() - 1
+    let at = state.comb_write * 2
+    for n in 0..lanes.len() {
+        let near = past[(at - whole * 2) & mask].to_f64()
+        let far = past[(at - whole * 2 - 2) & mask].to_f64()
+        let output = lanes[n] + block.comb_feedback * (near + (far - near) * fraction)
+        past[at & mask] = output.to_f32()
+        lanes[n] = output * gain
+        at += 1
+    }
+    state.comb_write = (at & mask) / 2
+}
+
+/// A soft clipper: unity at zero, approaching 1.0.
+@inline(always)
+priv fn soft(x: simd<f64, 2>) -> simd<f64, 2> { x / (std.simd.f64x2.splat(1.0) + x.abs()) }
+
+priv fn FilterState.run_ladder(mut state: FilterState, block: FilterBlock, mut lanes: [f64]) {
+    let (g, k) = (std.simd.f64x2.splat(block.ladder_g), std.simd.f64x2.splat(block.ladder_k))
+    let input_gain = std.simd.f64x2.splat(LADDER_INPUT_GAIN)
+    let makeup = std.simd.f64x2.splat(1.0 + block.ladder_k * 0.25)
+    let stages = state.ladder
+    let n: u64 = 0
+    while n < lanes.len() {
+        let signal = soft(std.simd.f64x2.load_slice(lanes, n) * input_gain - k * stages[4])
+        for stage in 0..4 {
+            let v = (signal - stages[stage]) * g
+            signal = v + stages[stage]
+            stages[stage] = signal + v
+        }
+        stages[4] = signal
+        std.simd.f64x2.store_slice(signal * makeup / input_gain, mut lanes, n)
+        n += 2
+    }
+    state.ladder = stages
+}
+
+priv fn FilterState.run_formant(mut state: FilterState, block: FilterBlock, mut lanes: [f64]) {
+    let bands = state.svf
+    let n: u64 = 0
+    while n < lanes.len() {
+        let input = std.simd.f64x2.load_slice(lanes, n)
+        let sum = std.simd.f64x2.splat(0.0)
+        for band in 0..bands.len() {
+            let c = block.formant[band]
+            sum = sum + std.simd.f64x2.splat(FORMANT_GAINS[band] * c.damping) * bands[band].tick(input, c).1
+        }
+        std.simd.f64x2.store_slice(sum, mut lanes, n)
+        n += 2
+    }
+    state.svf = bands
+}
+
+priv fn FilterState.run_peak(mut state: FilterState, block: FilterBlock, mut lanes: [f64]) {
+    let boost = std.simd.f64x2.splat(block.peak * block.svf.damping)
+    let svf = state.svf[0]
+    let n: u64 = 0
+    while n < lanes.len() {
+        let input = std.simd.f64x2.load_slice(lanes, n)
+        std.simd.f64x2.store_slice(input + boost * svf.tick(input, block.svf).1, mut lanes, n)
+        n += 2
+    }
+    state.svf[0] = svf
+}
+
+/// Runs the filter over `lanes`, left and right in turn.
+fn FilterState.run(mut state: FilterState, block: FilterBlock, mut lanes: [f64]) {
+    let dry = [0.0f64; 32]
+    let mixed = block.mix < 1.0
+    if mixed { std.slice.copy_from(mut dry[..lanes.len()], lanes) }
+    if block.drive != 1.0 { drive(block.drive, mut lanes) }
+    match block.kind {
+        FILTER_COMB | FILTER_COMB_NEGATIVE => state.run_comb(block, mut lanes),
+        FILTER_LOW_24 | FILTER_HIGH_24 | FILTER_BAND_24 => {
+            state.svf[0].run(block.svf, block.kind - FILTER_LOW_24, mut lanes)
+            state.svf[1].run(block.svf, block.kind - FILTER_LOW_24, mut lanes)
+        }
+        FILTER_PEAK => state.run_peak(block, mut lanes),
+        FILTER_FORMANT => state.run_formant(block, mut lanes),
+        FILTER_LADDER => state.run_ladder(block, mut lanes),
+        _ => state.svf[0].run(block.svf, block.kind, mut lanes),
+    }
+    if block.fat > 0.0 { fatten(block.fat, mut lanes) }
+    if mixed {
+        for n in 0..lanes.len() { lanes[n] = dry[n] + (lanes[n] - dry[n]) * block.mix }
+    }
+    if block.pan != 0.0 { balance(block.pan, mut lanes) }
+}
+
+/// Gain into a soft knee: unity while the drive is off.
+priv fn drive(gain: f64, mut lanes: [f64]) {
+    for n in 0..lanes.len() { lanes[n] = lanes[n] * gain / (1.0 + lanes[n].abs() * (gain - 1.0)) }
+}
+
+/// Mixes in a saturated copy.
+priv fn fatten(fat: f64, mut lanes: [f64]) {
+    let full = (1.0 + FAT_GAIN) / (1.0 + (1.0 + FAT_GAIN))
+    for n in 0..lanes.len() {
+        let pushed = lanes[n] * (1.0 + FAT_GAIN)
+        lanes[n] += fat * (pushed / (1.0 + pushed.abs()) / full - lanes[n])
+    }
+}
+
+/// The gains of the left and right channel for a pan from -1.0 to 1.0.
+fn balance_of(pan: f64) -> (f64, f64) { ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0)) }
+
+priv fn balance(pan: f64, mut lanes: [f64]) {
+    let (left, right) = balance_of(pan)
+    let gains = std.simd.f64x2.from_array([left, right])
+    let n: u64 = 0
+    while n < lanes.len() {
+        std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(lanes, n) * gains, mut lanes, n)
+        n += 2
+    }
+}

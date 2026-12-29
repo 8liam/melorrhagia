@@ -1,0 +1,304 @@
+/// Parameter values turned into what the voices read while they render.
+namespace plugin.prism
+
+struct OscPatch {
+    on: bool
+    table: u64
+    position: f64
+    warp_mode: u64
+    warp: f64
+    /// Offset from the note in semitones.
+    semitones: f64
+    level: f64
+    phase: f64
+    random: f64
+    pan: f64
+    spread: f64
+    detune: f64
+    /// Unison voices.
+    unison: u64
+    /// Place of each unison voice, -1.0 to 1.0.
+    places: [f64; 16]
+    /// Normalized level of each unison voice.
+    levels: [f64; 16]
+    /// Detune of each unison voice in cents per unit of detune.
+    cents: [f64; 16]
+    /// The unison without modulation.
+    stack: Stack
+}
+
+/// The unison voices of an oscillator for one detune and pan.
+@derive(Copy)
+struct Stack {
+    /// Frequency ratio of each voice.
+    ratios: [f64; 16] = [1.0; 16]
+    /// Left and right gain of each voice.
+    gains: [[f64; 2]; 16] = [[0.0; 2]; 16]
+}
+
+priv fn OscPatch.new(params: [f64], index: u64) -> OscPatch {
+    let own = params[OSC[index]..OSC[index] + OSC_STRIDE]
+    let unison = std.num.clamp(own[OSC_UNISON].to_u64(), 1, MAX_UNISON)
+    let osc = OscPatch {
+        on: own[OSC_ON] > 0.0,
+        table: own[OSC_TABLE].to_u64(),
+        position: own[OSC_POSITION],
+        warp_mode: own[OSC_WARP_MODE].to_u64(),
+        warp: own[OSC_WARP],
+        semitones: own[OSC_OCTAVE] * SEMITONES_PER_OCTAVE + own[OSC_SEMI] + own[OSC_FINE] / CENTS_PER_SEMITONE,
+        level: own[OSC_LEVEL],
+        phase: own[OSC_PHASE],
+        random: own[OSC_RANDOM],
+        pan: own[OSC_PAN],
+        spread: own[OSC_SPREAD],
+        detune: own[OSC_DETUNE],
+        unison,
+        places: [0.0; 16],
+        levels: [0.0; 16],
+        cents: [0.0; 16],
+        stack: Stack {},
+    }
+    let range = params[DETUNE_RANGE[index]]
+    let curve = params[DETUNE_CURVE[index]].to_u64()
+    // The wide curves keep their reach relative to the linear range.
+    let wide = range / UNISON_MAX_CENTS * UNISON_WIDE_CENTS
+    osc.set_levels(own[OSC_BLEND])
+    let middle = (unison - 1).to_f64() / 2.0
+    for voice in 0..unison {
+        let place = if unison > 1 { voice.to_f64() / middle - 1.0 } else { 0.0 }
+        osc.places[voice] = place
+        osc.cents[voice] = match curve {
+            DETUNE_EXPONENTIAL => place * place.abs() * wide,
+            DETUNE_SUPERSAW => supersaw(place) * wide,
+            _ => place * range,
+        }
+        let cents = match curve {
+            DETUNE_EXPONENTIAL => place * place.abs() * osc.detune * wide,
+            DETUNE_SUPERSAW => supersaw(place) * osc.detune * wide,
+            _ => place * osc.detune * range,
+        }
+        osc.stack.ratios[voice] = kit.ratio(cents / CENTS_PER_SEMITONE)
+        osc.stack.gains[voice] = osc.gains_of(voice, osc.pan)
+    }
+    osc
+}
+
+/// The voices in the middle at one end of `blend`, the outer ones at the other, all with the same
+/// power together.
+priv fn OscPatch.set_levels(mut osc: OscPatch, blend: f64) {
+    let middle = (osc.unison - 1).to_f64() / 2.0
+    let power = 0.0
+    for voice in 0..osc.unison {
+        let center = (voice.to_f64() - middle).abs() < 1.0
+        let level = if osc.unison == 1 || center { 1.0 - 0.5 * blend } else { blend }
+        osc.levels[voice] = level
+        power += level * level
+    }
+    let normalize = 1.0 / power.sqrt().max(std.f64.EPSILON)
+    for voice in 0..osc.unison { osc.levels[voice] *= normalize }
+}
+
+/// The left and right gain of unison voice `voice` with the oscillator at `pan`.
+priv fn OscPatch.gains_of(osc: OscPatch, voice: u64, pan: f64) -> [f64; 2] {
+    let place = (pan + osc.places[voice] * osc.spread).clamp(-1.0, 1.0)
+    let level = osc.levels[voice]
+    [level * (1.0 - place).sqrt(), level * (1.0 + place).sqrt()]
+}
+
+/// Works out the unison for a modulated detune and pan.
+fn OscPatch.spread_into(osc: OscPatch, detune: f64, pan: f64, mut stack: Stack) {
+    for voice in 0..osc.unison {
+        stack.ratios[voice] = kit.ratio(osc.cents[voice] * detune / CENTS_PER_SEMITONE)
+        stack.gains[voice] = osc.gains_of(voice, pan)
+    }
+}
+
+/// The share of the detune at `place`, from -1.0 to 1.0, on the supersaw curve.
+priv fn supersaw(place: f64) -> f64 {
+    let at = place.abs().clamp(0.0, 1.0) * (SUPERSAW_SPACING.len() - 1).to_f64()
+    let index = std.num.min(at.to_u64(), SUPERSAW_SPACING.len() - 2)
+    let fraction = at - index.to_f64()
+    let share = SUPERSAW_SPACING[index] + (SUPERSAW_SPACING[index + 1] - SUPERSAW_SPACING[index]) * fraction
+    if place < 0.0 { -share } else { share }
+}
+
+@derive(Copy)
+struct FilterPatch {
+    on: bool
+    kind: u64
+    cutoff: f64
+    resonance: f64
+    drive: f64
+    key: f64
+    /// Wet share; 1.0 is the filter alone.
+    mix: f64
+    pan: f64
+    fat: f64
+}
+
+priv fn FilterPatch.new(params: [f64], index: u64) -> FilterPatch {
+    let (base, extra) = (FILTER[index], FILTER_EXTRA[index])
+    FilterPatch {
+        on: params[base + FILTER_ON] > 0.0,
+        kind: params[base + FILTER_TYPE].to_u64(),
+        cutoff: params[base + FILTER_CUTOFF],
+        resonance: params[base + FILTER_RESONANCE],
+        drive: params[base + FILTER_DRIVE],
+        key: params[base + FILTER_KEY],
+        mix: params[extra + FILTER_MIX],
+        pan: params[extra + FILTER_PAN],
+        fat: params[extra + FILTER_FAT],
+    }
+}
+
+/// One row of the modulation matrix that does something.
+@derive(Copy)
+struct ModRow {
+    source: u64 = 0
+    dest: u64 = 0
+    amount: f64 = 0.0
+    /// A second source that scales the first; 0 is off.
+    aux: u64 = 0
+    /// Bend factor of the source; 0.0 is straight.
+    bend: f64 = 0.0
+    /// Read 0.0 to 1.0 as -1.0 to 1.0.
+    bipolar: bool = false
+}
+
+/// Row `index`, or `None` for one that is off or moves nothing.
+priv fn ModRow.new(params: [f64], index: u64) -> Option<ModRow> {
+    let (base, extra) = (MOD[index], MOD_EXTRA[index])
+    let row = ModRow {
+        source: params[base + MOD_SOURCE].to_u64(),
+        dest: params[base + MOD_DEST].to_u64(),
+        amount: params[base + MOD_AMOUNT],
+        aux: params[extra + MOD_AUX].to_u64(),
+        bend: bend_factor(params[extra + MOD_CURVE]),
+        bipolar: params[extra + MOD_BIPOLAR] > 0.0,
+    }
+    if row.source == 0 || row.dest == 0 || row.amount == 0.0 { .None } else { .Some(row) }
+}
+
+/// Times and curves of one envelope, and its shape without modulation.
+@derive(Copy)
+struct EnvPatch {
+    times: Times
+    bends: [f64; 3]
+    shape: Shape
+}
+
+priv fn EnvPatch.new(params: [f64], index: u64, rate: f64) -> EnvPatch {
+    let (base, curves) = (ENV[index], ENV_CURVE[index])
+    let times = Times {
+        attack: params[base],
+        decay: params[base + 1],
+        sustain: params[base + 2],
+        release: params[base + 3],
+        hold: params[ENV_HOLD[index]],
+    }
+    let bends = [bend_factor(params[curves]), bend_factor(params[curves + 1]), bend_factor(params[curves + 2])]
+    EnvPatch { times, bends, shape: .new(times, bends, rate) }
+}
+
+struct Patch {
+    osc: [OscPatch; 3]
+    sub_on: bool
+    sub_shape: u64
+    sub_ratio: f64
+    sub_level: f64
+    sub_pan: f64
+    noise_on: bool
+    noise_coef: f64
+    noise_level: f64
+    noise_pan: f64
+    /// Noise sample rate as a share of the output rate, before key tracking.
+    noise_rate: f64
+    noise_key: f64
+    filters: [FilterPatch; 2]
+    parallel: bool
+    /// Route of A, B, C, the sub and the noise.
+    routes: [u64; 5]
+    /// Some source leaves the default route.
+    routed: bool
+    envs: [EnvPatch; 4]
+    lfos: [LfoPatch; 8]
+    /// Whether each LFO has to run: a row hears it, or it has a state of its own.
+    lfo_runs: [bool; 8]
+    /// The rows that do something, `row_count` of them, in order.
+    rows: [ModRow; 16]
+    row_count: u64
+    macros: [f64; 8]
+    mod_wheel: f64
+    aftertouch: f64
+    pitch_env: kit.PitchEnv
+    glide_step: f64
+    /// Share of the distance an exponential glide covers each frame.
+    glide_ease: f64
+    /// 0.0 slides at a steady rate, 1.0 eases in exponentially.
+    glide_curve: f64
+    legato: bool
+    always_glide: bool
+    /// Master tuning in semitones.
+    tune: f64
+    velocity: f64
+    level: f64
+    rate: f64
+}
+
+fn Patch.new(params: [f64], rate: f64) -> Patch {
+    let color = params[NOISE_COLOR]
+    let glide_step = 1.0 / (params[GLIDE] * 0.001 * rate).max(1.0)
+    let patch = Patch {
+        osc: [.new(params, 0), .new(params, 1), .new(params, 2)],
+        sub_on: params[SUB_ON] > 0.0,
+        sub_shape: params[SUB_SHAPE].to_u64(),
+        sub_ratio: (-params[SUB_OCTAVE]).exp2(),
+        sub_level: params[SUB_LEVEL],
+        sub_pan: params[SUB_PAN],
+        noise_on: params[NOISE_ON] > 0.0,
+        noise_coef: NOISE_DARKEST + (1.0 - NOISE_DARKEST) * color * color,
+        noise_level: params[NOISE_LEVEL],
+        noise_pan: params[NOISE_PAN],
+        noise_rate: (-(1.0 - params[NOISE_PITCH]) * NOISE_PITCH_OCTAVES).exp2(),
+        noise_key: params[NOISE_KEY],
+        filters: [.new(params, 0), .new(params, 1)],
+        parallel: params[ROUTING] > 0.0,
+        routes: [ROUTE_BOTH; 5],
+        routed: false,
+        envs: [.new(params, 0, rate), .new(params, 1, rate), .new(params, 2, rate), .new(params, 3, rate)],
+        lfos: [LfoPatch {}; 8],
+        lfo_runs: [false; 8],
+        rows: [ModRow {}; 16],
+        row_count: 0,
+        macros: [0.0; 8],
+        mod_wheel: params[MOD_WHEEL],
+        aftertouch: params[AFTERTOUCH],
+        pitch_env: .new(params[PITCH_ENV], params[PITCH_ENV + 1], params[PITCH_ENV + 2], rate),
+        glide_step,
+        glide_ease: 1.0 - (-GLIDE_EXP_RATE * glide_step).exp(),
+        glide_curve: params[GLIDE_CURVE],
+        legato: params[LEGATO] > 0.0,
+        always_glide: params[ALWAYS_GLIDE] > 0.0,
+        tune: params[MASTER_TUNE] / CENTS_PER_SEMITONE,
+        velocity: params[VELOCITY],
+        level: params[LEVEL],
+        rate,
+    }
+    for index in 0..ROUTE_SOURCES {
+        patch.routes[index] = std.num.min(params[ROUTE + index].to_u64(), ROUTES - 1)
+        if patch.routes[index] != ROUTE_BOTH { patch.routed = true }
+    }
+    for index in 0..MACROS { patch.macros[index] = params[MACRO + index] }
+    for index in 0..LFOS {
+        patch.lfos[index] = .new(params, index, rate)
+        patch.lfo_runs[index] = patch.lfos[index].shaped()
+    }
+    for index in 0..MOD_SLOTS {
+        let .Some(row) = ModRow.new(params, index) else { continue }
+        if lfo_of(row.source) is .Some(lfo) { patch.lfo_runs[lfo] = true }
+        if lfo_of(row.aux) is .Some(lfo) { patch.lfo_runs[lfo] = true }
+        patch.rows[patch.row_count] = row
+        patch.row_count += 1
+    }
+    patch
+}
