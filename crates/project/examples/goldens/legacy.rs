@@ -1,9 +1,12 @@
 //! Parameter values of projects saved before a processor was upgraded, taken from
 //! `crates/plugin/src/builtin/legacy_tests.rs`. The Blood port has to play them like Rust does.
 
+/// A processor, the name of its case and the parameters that a project saved.
+type Case = (&'static str, &'static str, &'static [(u32, f64)]);
+
 /// Processor id without its prefix, case name, and the saved values. Everything else keeps its
 /// default.
-pub const CASES: &[(&str, &str, &[(u32, f64)])] = &[
+pub const CASES: &[Case] = &[
     (
         "delay",
         "old-project",

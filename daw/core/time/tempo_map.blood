@@ -1,0 +1,142 @@
+/// Song time in seconds when tempo automation changes the tempo.
+namespace core
+
+/// Converts song ticks to seconds and back, following a tempo automation
+/// lane the way the engine plays it: the base tempo before the first clip,
+/// the envelope inside clips, and the last value held after a clip ends.
+@derive(Show, Eq)
+pub struct TempoMap {
+    base: Bpm
+    automation: Option<Automated>
+}
+
+/// The automated stretch, sampled every `TEMPO_MAP_STEP_TICKS`.
+@derive(Show, Eq)
+struct Automated {
+    /// First automated tick.
+    start: u64
+    /// Seconds at `start + i * TEMPO_MAP_STEP_TICKS`. Never empty.
+    seconds: Vec<f64>
+    /// Tempo at each sample, for `tempo_at`.
+    tempos: Vec<f64>
+    /// Tempo held after the last sample.
+    end_tempo: f64
+}
+
+priv fn seconds_per_tick(bpm: f64) -> f64 { SECONDS_PER_MINUTE / (bpm * PPQ.to_f64()) }
+
+impl std.Default for TempoMap {
+    fn default() -> TempoMap {
+        TempoMap.constant(Bpm.default())
+    }
+}
+
+/// A song that plays at one tempo throughout.
+pub fn TempoMap.constant(tempo: Bpm) -> TempoMap {
+    TempoMap {
+        base: tempo.clamped(),
+        automation: .None,
+    }
+}
+
+/// A song at `base` tempo with an optional tempo automation lane, as
+/// compiled for the engine. Allocates; build it off the audio thread.
+pub fn TempoMap.new(base: Bpm, lane: Option<RenderAutomation>) -> TempoMap {
+    let start = base.clamped()
+    if lane is .Some(tempo_lane) && !tempo_lane.spans.is_empty() {
+        let first = tempo_lane.spans[0].start.raw
+        let last = tempo_lane.spans[tempo_lane.spans.len() - 1].end.raw
+        return TempoMap { base: start, automation: .Some(sampled(start, tempo_lane, first, last)) }
+    }
+    TempoMap.constant(start)
+}
+
+/// The tempo `lane` asks for at `tick`.
+priv fn lane_tempo(base: Bpm, lane: RenderAutomation, tick: f64) -> f64 {
+    if lane.value_at(tick) is .Some(value) { Bpm { raw: value }.clamped().raw } else { base.raw }
+}
+
+priv fn sampled(base: Bpm, lane: RenderAutomation, first: u64, last: u64) -> Automated {
+    let step = TEMPO_MAP_STEP_TICKS
+    let samples = (last.saturating_sub(first) + step - 1) / step + 1
+    let seconds: Vec<f64> = Vec.with_capacity(samples)
+    let tempos: Vec<f64> = Vec.with_capacity(samples)
+    let elapsed = first.to_f64() * seconds_per_tick(base.raw)
+    for index in 0..samples {
+        let tick = (first + index * step).to_f64()
+        seconds.push(elapsed)
+        tempos.push(lane_tempo(base, lane, tick))
+        // Midpoint rule over the next step.
+        elapsed += step.to_f64() * seconds_per_tick(lane_tempo(base, lane, tick + step.to_f64() / 2.0))
+    }
+    Automated { start: first, seconds, tempos, end_tempo: lane_tempo(base, lane, last.to_f64()) }
+}
+
+/// Whether tempo automation changes the tempo anywhere.
+pub fn TempoMap.is_automated(map: TempoMap) -> bool { map.automation.is_some() }
+
+/// The tempo before any automation.
+pub fn TempoMap.base_tempo(map: TempoMap) -> Bpm { map.base }
+
+/// Seconds from the song start to `tick`. Does not allocate.
+pub fn TempoMap.seconds_at(map: TempoMap, tick: f64) -> f64 {
+    let at = tick.max(0.0)
+    let .Some(automated) = map.automation else {
+        return at * seconds_per_tick(map.base.raw)
+    }
+    let start = automated.start.to_f64()
+    if at <= start {
+        return at * seconds_per_tick(map.base.raw)
+    }
+    let step = TEMPO_MAP_STEP_TICKS.to_f64()
+    let last = automated.seconds.len() - 1
+    let position = (at - start) / step
+    let index = std.num.min(position.to_u64(), last)
+    let inside = at - (start + index.to_f64() * step)
+    if index == last {
+        return automated.seconds[last] + inside * seconds_per_tick(automated.end_tempo)
+    }
+    let from = automated.seconds[index]
+    let to = automated.seconds[index + 1]
+    from + (to - from) * inside / step
+}
+
+/// `seconds_at` for a whole tick.
+pub fn TempoMap.seconds_at_tick(map: TempoMap, tick: Tick) -> f64 { map.seconds_at(tick.raw.to_f64()) }
+
+/// The song position in ticks after `seconds`. Inverse of `seconds_at`.
+pub fn TempoMap.tick_at(map: TempoMap, seconds: f64) -> f64 {
+    let wanted = seconds.max(0.0)
+    let base_ticks = wanted / seconds_per_tick(map.base.raw)
+    let .Some(automated) = map.automation else {
+        return base_ticks
+    }
+    let first = automated.seconds[0]
+    if wanted <= first {
+        return base_ticks
+    }
+    let step = TEMPO_MAP_STEP_TICKS.to_f64()
+    let last = automated.seconds.len() - 1
+    let after = automated.seconds.view_of().partition_point({ at => at <= wanted })
+    let index = std.num.min(after.saturating_sub(1), last)
+    let start = automated.start.to_f64() + index.to_f64() * step
+    let from = automated.seconds[index]
+    if index == last {
+        return start + (wanted - from) / seconds_per_tick(automated.end_tempo)
+    }
+    let to = automated.seconds[index + 1]
+    start + step * (wanted - from) / (to - from)
+}
+
+/// The tempo playing at `tick`.
+pub fn TempoMap.tempo_at(map: TempoMap, tick: f64) -> Bpm {
+    let .Some(automated) = map.automation else {
+        return map.base
+    }
+    let start = automated.start.to_f64()
+    if tick < start {
+        return map.base
+    }
+    let index = ((tick - start) / TEMPO_MAP_STEP_TICKS.to_f64()).to_u64()
+    Bpm { raw: if index < automated.tempos.len() { automated.tempos[index] } else { automated.end_tempo } }
+}

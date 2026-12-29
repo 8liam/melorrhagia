@@ -28,7 +28,7 @@ export BLOOD_CACHE_DIR=/path/on/a/big/disk BLOOD_CACHE_MAX_GB=60
 1. Read the Rust module and its tests from start to end.
 2. Create `daw/<crate>/` with a `package.blood`, or a folder below it for a part that stands alone.
 3. Port constants and types, then functions, then every test. Keep names, documentation comments and order, so that both sides can be read next to each other.
-4. Run `blood check --all-errors` often. A full check takes about two seconds.
+4. Run `blood check --all-errors` often. A check of every package takes about two seconds.
 5. Add a parity comparison if the part computes audio, writes files or changes projects.
 6. Go through the [finish gate](#finish-gate).
 
@@ -48,6 +48,9 @@ daw/plugin/layout     editor layouts and their pictures (package layout)
 daw/plugin/display    curves the effect pictures share (package display)
 daw/plugin/<family>   one processor (package plugin.<family>)
 daw/plugin/builtins   every processor in one enum, and the catalog
+daw/core              the project model, every edit with its inverse, musical time
+daw/library/packs     installed sample packs and `pack:/` references
+daw/project           reading, checking and writing `.osp` files
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 ```
@@ -77,6 +80,8 @@ Package {
 
 - Model, DSP, compile and layout code has `caps: []`. Keep it so: split off the part that needs more.
 - A function says what it uses with `needs { std.sys.Fs }`, and `main` or a test provides it. Pass data in, instead of a service, where the caller has the data already.
+- Code without access to files gets paths as text. In Rust `SlicerLoop::new` turns a path into a `pack:/` reference, in Blood the caller passes the reference.
+- The folder of the packs is an argument of `load_project` and `save_project`. The app finds it once with `library.packs.root(std.sys.Process.self_path()?)`.
 - Tests of code with file access use `std.sys.MemFs`, `std.sys.Env.Test` or `std.test.TempDir`. They replace the global test folders the Rust tests share.
 - No C. Packages that ship with Blood and carry C themselves are fine.
 
@@ -97,6 +102,7 @@ Package {
 | `trait` with associated types | `trait`. Most traits of the app need no associated type |
 | `dyn Trait`, closed set | an enum of the implementations, see [Traits without dyn](#traits-without-dyn) |
 | `Box<dyn Fn>` in a field | `fn(T) -> R`. A stored function captures nothing. Store the captured data beside it |
+| `impl FnMut(&T) -> R` handed on to a helper | the same `f: T -> R` parameter. A closure that captures cannot be stored in a `let`, so write a small function instead |
 | `impl Fn(T) -> R` parameter | `f: T -> R`, `(A, B) -> R`. It may capture and may not be stored |
 | `|x| x + 1`, `|| 0` | `{ x => x + 1 }`, `{ => 0 }` |
 | `Option`, `?` on it | `Option`, `.Some(x)`, `.None`, `?` works in a function that returns an option |
@@ -114,7 +120,7 @@ Package {
 | `xs.iter().map(f).collect()` | `[f(x) for x in xs]`, with a filter: `[f(x) for x in xs if x.on]` |
 | `.any`, `.all`, `.position`, `.fold`, `.retain`, `.sort_by_key` | methods of a `Vec`: `xs.any { x => x.on }`. `.position` is `.find_index` |
 | `for (i, x) in xs.iter().enumerate()` | `for i in 0..xs.len() { let x = xs[i] .. }` |
-| `for x in &mut xs` | `for i in 0..xs.len() { xs[i].volume = 0.0 }` |
+| `for x in &mut xs` | `for x in mut xs { x.volume = 0.0 }`. Use an index when the body reads the list too |
 | `a..b` as a value | two numbers. Indexing with `xs[a..b]` works |
 | `let [a, b] = xs` | return a tuple: `let (a, b) = pair()` |
 | `const N` as an array length | the number written out: `[f32; 24]`. State the relation in a comment and test it |
@@ -130,6 +136,8 @@ Package {
 | `x.copysign(y)` | `std.f32.copysign(x, y)` |
 | `#[test]`, `assert_eq!` | `test "a sentence" { assert a == b }`. A failed assert shows both sides |
 | `#[should_panic]` | leave the test out and list it, or test the check behind it |
+| `fs::write` to a temporary file, then `rename` | `std.sys.Fs.write_durable(path, bytes, .Stable)` |
+| `path.canonicalize()` | `std.sys.Fs.resolve(path)`. `std.path` works on text only |
 | `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed` |
 | `debug_assert!`, `unreachable!` | `requires` on the function, or `assert`, which traps in release builds too |
 
@@ -155,6 +163,7 @@ There are no lifetimes to write and no reference counts behind your back. `let a
 - A struct that holds a slice, such as `plugin.Block`, can be passed down and never kept.
 - `match move x` takes the value apart.
 - A method that changes its receiver needs a place. `make().render()` is refused: bind the value first.
+- A view inside a `Box` cannot leave the function. `Project.processor(key)` therefore returns a copy, and `Project.set_processor(key, move config)` replaces `processor_mut`.
 - Return an index and use it twice where Rust returned `&mut T`. `project.channel_index(id)?` and `project.channels[at].volume = 0.5` replace `project.channel_mut(id)?.volume = 0.5`.
 
 ### JSON
@@ -171,7 +180,7 @@ There are no lifetimes to write and no reference counts behind your back. `let a
 | `deny_unknown_fields` | `deny_unknown_fields: true` |
 | `flatten`, `untagged`, `tag` with `content`, `with` | write `impl serde.Json` by hand |
 
-An `Option` field without a default may be missing in the text, as in serde.
+An `Option` field without a default may be missing in the text, as in serde. Text with `omit: true` is left out when it is empty.
 
 ## Numbers and maths
 
@@ -258,6 +267,8 @@ test "output never passes the threshold" {
 | `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. A processor with a sidechain input is also played with a key, and the settings of old projects from Rust's `legacy_tests.rs` are cases too. 24,000 frames | null test at or below -120 dBFS |
 | `kit` | 18 pieces that families share, such as the oscillators, the crossover or the pitch detector, called without a processor around them | the same |
 | `maths` | the functions in the table above | reports only |
+| `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced | the same bytes, and the same files refused |
+| `edits` | 4,500 random edits of three projects: the inverse, the project after the edit, the project after the undo, and the message when an edit is refused | no difference |
 
 Results so far:
 
@@ -273,6 +284,10 @@ Results so far:
 | Spring | bit equal |
 | Synth | bit equal |
 | Undertow | bit equal at rest, -105.3 dBFS with everything moving, from `sin` and `tanh` |
+
+All five project files come out byte for byte equal, and all 4,500 edits agree. Of the damaged copies 20 differ on purpose: a number too large for an `f32` field, such as a panel 1e300 wide. Rust reads it as infinity and saves `null`. The Blood code refuses the file. The report counts them apart.
+
+Five kinds of edit are not in the random list: the three of take groups, the panel layout and pitch edits. Only the ported unit tests cover them. Edits travel as JSON, so a new one needs no code on the Blood side: add it to `crates/project/examples/goldens/edits.rs`.
 
 Aim for bit equality. When a case is not equal, find the first frame that differs and the function behind it before you accept it. Accepted reasons are the maths functions above. A wrong order of operations, a missed `f32` rounding or an event one frame late are not.
 
@@ -334,10 +349,33 @@ Not there yet:
 - Handing decoded files to a processor in general. The convolver takes its impulse through `plugin.builtins.instantiate_with_file`, and `instantiate` fails when its blob names a file. The sample players may need a wider form.
 - Presets, task B14. Leave out the tests that count them and say so in the test file.
 
+## Build time
+
+Measured on an Apple M6 with 12 cores that other builds were using too, `blood` 0.0.26, 50,642 lines of Blood and 505 tests (before the rest of the plugin kit was merged), with a new store (`--db`) for the cold runs.
+
+| Command | Wall time | Processor time |
+|---|---:|---:|
+| `blood check`, cold | 1.7 s | 8.1 s |
+| `blood check` after a change of one line | 0.05 s | 0.03 s |
+| `blood test`, cold | 58 s | 128 s |
+| `blood test` after a change of one line in `core` | 9.3 s | 14 s |
+| `blood test`, no change | 4.8 s | 4.2 s |
+
+The tests that touch files or devices run every time, which is most of the last row.
+
+`crates/core` is 18,056 lines of Rust and `daw/core` 13,300 of Blood, 0.74 per line. The whole app would come to about 270,000 lines. Blood's own repository gives a second point: 4,680,705 lines take 549 s of processor time and 90 s on the clock, 0.12 ms per line against our 0.16 ms. A cold check of the finished port should then take 32 to 43 s of processor time, 5 to 9 s on the clock. A cold test run grows with the number of tests: 2,890 of them at today's rate are about 5 to 6 minutes. That last figure is the least certain, because a render test costs far more than a model test.
+
 ## Traps
 
 - Literals without a place that gives them a type are refused or become `i64`. Write `0u64`, `[0.0f64, 1.0]`, `(0.0f64, 0u64)`.
 - The words `test`, `region`, `scope`, `recur` and `const` are reserved. A field called `region` needs another name, or `r#region`.
+- `x?` on an option works only in a function that returns an option. In a test or a function with `fails`, write `x.get()?`.
+- A method with `priv` is not found from another file of the package. A `priv` free function is, and so are the helpers in test files: give each a name of its own.
+- `X {}.method()` and `== X {}` before a block need parentheses: `(X {}).method()`.
+- A `str` constant is no pattern. Write `id if id == plugin.EQ_ID => ..`.
+- A `match` on a view copies nothing out: `for x in move xs` and `match move x` do.
+- `std.path.relative` folds `..` before it compares, which is wrong when a folder on the way is a link. `daw/project/paths.blood` does it as Rust does.
+- A name that shadows a parameter is reported. `let t = t.clamp(..)` becomes `let share = t.clamp(..)`.
 - A closure in the condition of an `if` needs parentheses around the call: `if (xs.any { x => x.on }) { .. }`.
 - `for` binds one pattern and has no index form.
 - `X {}` works outside the package only when every field has a default and none is `priv`. Offer an `X.new()` otherwise.
@@ -353,9 +391,9 @@ Not there yet:
 - Floats have no `cmp` or `total_cmp`. Sort with a small function that returns `.Less`, `.Greater` or `.Equal`.
 - A failed `assert a == b` shows text and numbers, and no lists. Collect what fails in a `Vec<str>` and assert that `std.text.join(failures, ", ") == ""`.
 - More than one `bool` parameter on a public function, and a local with the name of a parameter, are lint errors.
-- `Copy` is refused for a type that holds a `str` or `Vec`. The lint asks to drop it above 64 bytes and to add it below. Parameters are borrowed anyway, so dropping it costs nothing.
+- `Copy` is refused for a type that holds a `str` or `Vec`. The lint asks to add it to a small type without one. Above 100 bytes or so leave it out: parameters are borrowed anyway, so dropping it costs nothing. A type inside `[.None; 32]` has to be `Copy`.
 - Generic wrappers can never be `Copy`, and the lint does not see that. They are listed under `affine` in `blood-lint.json`.
-- `catch { _ => x }` is reported as a silent catch. Name the errors you expect.
+- `catch { _ => x }` is reported as a silent catch. Name the errors you expect, or write `f() ?? return false`.
 - `Vec.pop`, `get`, `remove` and `insert` can fail. Use `last()`, an index after a length check, `try_remove`, or `?? ()`.
 - `Channel.recv` and values handed to a callback count as borrowed. Use `drain(mut list)` or clone.
 - `text[..at]` counts bytes and is a view.

@@ -1,0 +1,198 @@
+/// The Loop Slicer's saved state: the loop file and where its slices start.
+namespace plugin.slicer
+
+/// A loop and how it is sliced, saved as the processor's JSON blob.
+@derive(Eq, Show, serde.Json)
+pub struct SlicerLoop {
+    /// Format version of the blob.
+    pub version: u32 = BLOB_VERSION
+    /// The loop file: a `pack:/` reference or an absolute path.
+    pub path: str
+    /// Frames per second of the loop file.
+    pub sample_rate: u32
+    /// Length of the loop in frames.
+    pub frames: u64
+    /// First frame of each slice, ascending, each below `frames`. Slice `n`
+    /// plays on base key + n and ends where slice `n + 1` starts, unless
+    /// `keys` or `ends` say otherwise.
+    pub starts: Vec<u64>
+    /// Frame after each slice, for slices that stop before the next one or
+    /// overlap it. Empty when every slice runs until the next starts.
+    @serde.Json(omit: true)
+    pub ends: Vec<u64> = []
+    /// Which keys play which slices. Empty for slice n on base key + n.
+    /// The first entry of a slice is its home key.
+    @serde.Json(omit: true)
+    pub keys: Vec<SliceKey> = []
+}
+
+/// One key of a slicer's key map.
+@derive(Copy, Eq, Show, serde.Json)
+pub struct SliceKey {
+    /// Semitones from the base key, so the base key moves the whole map.
+    pub offset: i8
+    /// Slice the key plays, from 0.
+    pub slice: u8
+    /// Repitch in cents, on top of the slice's own pitch.
+    pub cents: i32 = 0
+}
+
+/// A loop cut at `starts`. `reference` is the file as it is saved: a `pack:/` reference or an
+/// absolute path. Starts are sorted, deduplicated, kept below `frames` and capped at the slice
+/// limit; an empty list becomes one slice at frame 0.
+pub fn SlicerLoop.new(reference: str, sample_rate: u32, frames: u64, starts: [u64]) -> SlicerLoop {
+    let kept = [start for start in starts if start < frames]
+    kept.sort()
+    kept.dedup()
+    kept.truncate(MAX_SLICES)
+    if kept.is_empty() { kept.push(0) }
+    SlicerLoop { path: reference.clone(), sample_rate, frames, starts: kept }
+}
+
+/// This loop cut into `spans`, each a first frame and the frame after
+/// the last, on chromatic keys. Spans are sorted by start; one that is
+/// empty or shares another's start is left out.
+pub fn SlicerLoop.with_spans(x: SlicerLoop, spans: [(u64, u64)]) -> SlicerLoop {
+    let kept: Vec<(u64, u64)> = []
+    for (start, end) in spans {
+        let end = std.num.min(end, x.frames)
+        if start < end { kept.push((start, end)) }
+    }
+    kept.sort()
+    kept.dedup_by { a, b => a.0 == b.0 }
+    kept.truncate(MAX_SLICES)
+    let cut = x.recut([span.0 for span in kept])
+    if !kept.is_empty() { cut.set_ends([span.1 for span in kept]) }
+    cut
+}
+
+/// This loop cut at other `starts`. A slice that stays keeps its own end,
+/// up to a new marker before it. The key map stays while at most one
+/// marker moves; otherwise the slices go back to chromatic keys.
+pub fn SlicerLoop.with_starts(x: SlicerLoop, starts: [u64]) -> SlicerLoop {
+    let cut = x.recut(starts)
+    let moved = one_marker_moved(x.starts, cut.starts)
+    if !x.ends.is_empty() {
+        let ends: Vec<u64> = []
+        for i in 0..cut.starts.len() {
+            let start = cut.starts[i]
+            let old: Option<u64> = if moved { .Some(i) } else { x.starts.find_index { at => at == start } }
+            ends.push(x.kept_end(old, start, cut.slice_end(i)))
+        }
+        cut.set_ends(ends)
+    }
+    if moved { cut.keys = x.keys.clone() }
+    cut
+}
+
+/// The end of slice `old` for a slice that now starts at `start` with
+/// the next marker at `next`: its own end when it had one that fits.
+priv fn SlicerLoop.kept_end(x: SlicerLoop, old: Option<u64>, start: u64, next: u64) -> u64 {
+    let .Some(before) = old else { return next }
+    let end = x.slice_end(before)
+    let old_next = if before + 1 < x.starts.len() { x.starts[before + 1] } else { x.frames }
+    if end == old_next || end <= start { return next }
+    if old_next == next { end } else { std.num.min(end, next) }
+}
+
+priv fn SlicerLoop.recut(x: SlicerLoop, starts: [u64]) -> SlicerLoop {
+    .new(x.path, x.sample_rate, x.frames, starts)
+}
+
+/// Saves `ends`, or nothing when they are where the next slices start.
+priv fn SlicerLoop.set_ends(mut x: SlicerLoop, move ends: Vec<u64>) {
+    let plain = true
+    for i in 0..x.starts.len() { if ends[i] != x.slice_end(i) { plain = false } }
+    x.ends = if plain { [] } else { ends }
+}
+
+/// The key that plays `slice` at `cents` over its home pitch, for a
+/// slicer whose base key is `base`. `.None` when no such key is mapped
+/// or it lies outside the MIDI range.
+pub fn SlicerLoop.key_of(x: SlicerLoop, base: u8, slice: u64, cents: i32) -> Option<u8> {
+    if x.keys.is_empty() {
+        if cents != 0 || slice >= x.starts.len() { return .None }
+        return midi_key(base.to_i32() + slice.to_i32())
+    }
+    let home = x.home(slice)?
+    let found = x.keys.find({ key => key.slice.to_u64() == slice && key.cents == home.cents + cents })?
+    midi_key(base.to_i32() + found.offset.to_i32())
+}
+
+/// `key_of`, mapping a free key when there is none yet: the lowest one
+/// above the map, then any other. `.None` when all 128 keys are taken.
+pub fn SlicerLoop.map_key(mut x: SlicerLoop, base: u8, slice: u64, cents: i32) -> Option<u8> {
+    if x.key_of(base, slice, cents) is .Some(key) { return .Some(key) }
+    if x.keys.is_empty() {
+        for i in 0..x.starts.len() {
+            if midi_key(base.to_i32() + i.to_i32()).is_some() {
+                x.keys.push(SliceKey { offset: i.to_i8(), slice: i.to_u8() })
+            }
+        }
+    }
+    let home = x.home(slice)?.cents
+    let offset = x.free_offset(base)?
+    x.keys.push(SliceKey { offset, slice: slice.to_u8(), cents: home + cents })
+    midi_key(base.to_i32() + offset.to_i32())
+}
+
+priv fn SlicerLoop.home(x: SlicerLoop, slice: u64) -> Option<SliceKey> {
+    x.keys.find { key => key.slice.to_u64() == slice }
+}
+
+priv fn SlicerLoop.free_offset(x: SlicerLoop, base: u8) -> Option<i8> {
+    let lowest = base.to_i32()
+    let above: i32 = 0
+    for i in 0..x.keys.len() {
+        let next = x.keys[i].offset.to_i32() + 1
+        above = if i == 0 { next } else { std.num.max(above, next) }
+    }
+    for offset in above..MAX_KEY - lowest + 1 { if x.is_free(offset) { return .Some(offset.to_i8()) } }
+    let offset = above - 1
+    while offset >= -lowest {
+        if x.is_free(offset) { return .Some(offset.to_i8()) }
+        offset -= 1
+    }
+    .None
+}
+
+priv fn SlicerLoop.is_free(x: SlicerLoop, offset: i32) -> bool {
+    offset >= -128 && offset <= 127 && !x.keys.any { key => key.offset.to_i32() == offset }
+}
+
+/// The loop saved in `blob`, or `.None` for an empty or unreadable blob.
+pub fn SlicerLoop.from_blob(blob: plugin.StateBlob) -> Option<SlicerLoop> {
+    let parsed: SlicerLoop = serde.decode(blob.bytes) catch { serde.Error { .. } => return .None }
+    if parsed.sample_rate == 0 || parsed.frames == 0 || parsed.starts.is_empty() { .None } else { .Some(parsed) }
+}
+
+/// The JSON blob for this loop.
+pub fn SlicerLoop.blob(x: SlicerLoop) -> plugin.StateBlob { plugin.StateBlob { bytes: serde.encode(x) } }
+
+/// First frame after slice `index`.
+pub fn SlicerLoop.slice_end(x: SlicerLoop, index: u64) -> u64 {
+    if index < x.ends.len() { return x.ends[index] }
+    if index + 1 < x.starts.len() { x.starts[index + 1] } else { x.frames }
+}
+
+/// The loop's file name, for display.
+pub fn SlicerLoop.file_name(x: SlicerLoop) -> str { plugin.file_name(x.path) }
+
+/// Which slice of `old` each slice of `new` takes its settings from. One
+/// moved marker keeps every slice in its place. Otherwise a slice follows
+/// the old slice its start falls in, so both halves of a split keep the
+/// settings and a removed slice takes its own away.
+pub fn slice_sources(old: [u64], new: [u64]) -> Vec<u64> {
+    if one_marker_moved(old, new) { return [i for i in 0..new.len()] }
+    [(old.partition_point { at => at <= start }).saturating_sub(1) for start in new]
+}
+
+/// Whether `new` is `old` with at most one marker elsewhere.
+priv fn one_marker_moved(old: [u64], new: [u64]) -> bool {
+    if old.len() != new.len() { return false }
+    let moved = 0u64
+    for i in 0..old.len() { if old[i] != new[i] { moved += 1 } }
+    moved <= 1
+}
+
+priv fn midi_key(key: i32) -> Option<u8> { if key >= 0 && key <= MAX_KEY { .Some(key.to_u8()) } else { .None } }

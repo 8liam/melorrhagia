@@ -1,0 +1,153 @@
+/// Tests of sample paths: saved relative, found again after a move, and inside the packs.
+namespace project
+
+/// A project with one sample at `path`.
+priv fn with_sample(path: str) -> core.Project {
+    let project = core.Project.new_default()
+    let id = project.allocate_sample_id()
+    project.samples.push(core.SampleRef { id, path: path.clone(), relative_path: .None })
+    project
+}
+
+test "relative paths are resolved, then the folders are searched in order" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/old/projects")?
+        std.sys.Fs.make_dir_all("/old/samples")?
+        std.sys.write_text("/old/samples/hat.wav", "")?
+        let project = with_sample("/old/samples/hat.wav")
+        save_project(project, "/old/projects/song.osp", .None)?
+        std.sys.Fs.rename("/old", "/moved")?
+
+        let song = "/moved/projects/song.osp"
+        let moved = load_project(song, .None)?
+        assert moved.missing_samples.is_empty()
+        assert moved.project.samples[0].relative_path == .Some("../samples/hat.wav")
+        assert std.sys.Fs.resolve(moved.project.samples[0].path)? == "/moved/samples/hat.wav"
+
+        std.sys.Fs.make_dir_all("/library/nested")?
+        std.sys.Fs.make_dir_all("/other_library")?
+        std.sys.write_text("/other_library/hat.wav", "")?
+        std.sys.Fs.rename("/moved/samples/hat.wav", "/library/nested/hat.wav")?
+        let loaded = load_project(song, .None)?
+        assert loaded.missing_samples == [project.samples[0].id]
+        assert resolve_missing_samples(mut loaded.project, .None, ["/library", "/other_library"]).is_empty()
+        assert loaded.project.samples[0].path == "/library/nested/hat.wav"
+    }
+}
+
+test "the relative file name is searched when the absolute path is foreign" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/library")?
+        std.sys.write_text("/library/hat.wav", "")?
+        let project = with_sample("Z:\\Samples\\hat.wav")
+        project.samples[0].relative_path = .Some("samples/hat.wav")
+        assert resolve_missing_samples(mut project, .None, ["/library"]).is_empty()
+        assert project.samples[0].path == "/library/hat.wav"
+    }
+}
+
+test "pack references are saved and reopened from the installed packs" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let kick = "/app/packs/Drums/Kicks/Kick - Deep.wav"
+        std.sys.Fs.make_dir_all("/app/packs/Drums/Kicks")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text(kick, "")?
+        save_project(with_sample(kick), "/work/song.osp", .Some("/app/packs"))?
+        let saved: core.Project = serde.decode(std.sys.Fs.read("/work/song.osp")?)?
+        assert saved.samples[0].path == "pack:/Drums/Kicks/Kick - Deep.wav"
+        assert saved.samples[0].relative_path == .None
+
+        let loaded = load_project("/work/song.osp", .Some("/app/packs"))?
+        assert loaded.missing_samples.is_empty()
+        assert loaded.project.samples[0].path == kick
+    }
+}
+
+test "a missing pack reference survives a save and is not searched for" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/app/packs")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/kick.wav", "")?
+        let project = with_sample("pack:/Missing/kick.wav")
+        save_project(project, "/work/song.osp", .Some("/app/packs"))?
+        let loaded = load_project("/work/song.osp", .Some("/app/packs"))?
+        loaded.resolve_samples("/work/song.osp", .Some("/app/packs"), ["/work"])?
+        assert loaded.missing_samples == [project.samples[0].id]
+        assert loaded.project.samples[0].path == "pack:/Missing/kick.wav"
+    }
+}
+
+test "a symlinked samples folder stays inside the project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.make_dir_all("/drive/library")?
+        std.sys.Fs.symlink("/drive/library", "/proj/samples")?
+        let folders = FolderCache {}
+        assert shortest_relative("/proj/samples/kick.wav", "/proj", mut folders) == .Some("samples/kick.wav")
+    }
+}
+
+test "a symlinked parent of the project is seen through" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/real/proj")?
+        std.sys.Fs.make_dir_all("/real/samples")?
+        std.sys.Fs.symlink("/real", "/link")?
+        let folders = FolderCache {}
+        assert shortest_relative("/link/samples/kick.wav", "/real/proj", mut folders) == .Some("../samples/kick.wav")
+    }
+}
+
+/// Every processor that keeps a file in its blob, pointing at `path`.
+priv fn with_files(path: str) -> core.Project fails { plugin.pads.PadError } {
+    let project = core.Project.new_default()
+    let kit = plugin.pads.PadKit.new()
+    kit.set_sample(0, .None, path)?
+    let atlas = plugin.atlas.AtlasState.new()
+    atlas.layers[1] = .Some(.File { path: path.clone(), preset: 2 })
+    let blobs: Vec<(str, plugin.StateBlob)> = [
+        (plugin.SAMPLER_ID.clone(), plugin.StateBlob.of_reference(path)),
+        (plugin.PRISM_ID.clone(), plugin.wavetable_file.WavetableFiles { b: .Some(path.clone()) }.blob()),
+        (plugin.WAVETABLE_ID.clone(), plugin.StateBlob.of_reference(path)),
+        (plugin.CONVOLVER_ID.clone(), plugin.convolver.ImpulseSettings { file: .Some(path.clone()) }.blob()),
+        (plugin.ATLAS_ID.clone(), atlas.blob()),
+        (plugin.SLICER_ID.clone(), plugin.slicer.SlicerLoop.new(path, 48_000, 100, [0]).blob()),
+        (plugin.PADS_ID.clone(), kit.blob()),
+    ]
+    for (id, blob) in move blobs {
+        let config = plugin.ProcessorConfig.new(id)
+        config.state.blob = blob
+        let slot = project.allocate_effect_slot_id()
+        project.mixer.tracks[1].effects.push(core.EffectSlot.new(slot, config))
+    }
+    project
+}
+
+test "relative files in blobs start at the project file" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        save_project(with_files("samples/hat.wav")?, "/work/song.osp", .None)?
+        assert load_project("/work/song.osp", .None)?.project == with_files("/work/samples/hat.wav")?
+    }
+}
+
+test "files inside a chain are mapped and packs are left alone" {
+    let inner = plugin.ProcessorConfig.new(plugin.SAMPLER_ID)
+    inner.state.blob = plugin.StateBlob.of_reference("a.wav")
+    let host = plugin.ProcessorConfig.new(plugin.WEAVE_ID)
+    host.state.chain = .Some(Box.new(plugin.Chain.instrument(inner)))
+    let project = core.Project.new_default()
+    project.mixer.tracks[1].effects.push(core.EffectSlot.new(project.allocate_effect_slot_id(), host))
+    let pack = plugin.ProcessorConfig.new(plugin.SAMPLER_ID)
+    pack.state.blob = plugin.StateBlob.of_reference("pack:/a.wav")
+    project.mixer.tracks[1].effects.push(core.EffectSlot.new(project.allocate_effect_slot_id(), pack))
+
+    map_file_refs(mut project, { _, _ => .Some("b.wav") })
+    let effects = project.mixer.tracks[1].effects.view_of()
+    let chain = effects[0].processor.state.chain.clone().get()?
+    let found: Vec<Option<str>> = []
+    for node in chain.view().nodes {
+        if node.kind is .Plugin(inner) { found.push(inner.config.state.blob.reference()) }
+    }
+    assert found == [.Some("b.wav")]
+    assert effects[1].processor.state.blob.reference() == .Some("pack:/a.wav")
+}

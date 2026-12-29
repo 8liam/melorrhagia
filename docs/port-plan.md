@@ -19,10 +19,26 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B2 and B3 |
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
-| `crates/core` | `daw/core` | In progress (task A1) |
-| `.osp` part of `crates/project` | `daw/project` | In progress (task A2) |
+| `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
+| `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
+| Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
+
+### What changed in core
+
+`crates/core` holds some types only because the engine and the app share them. They own channels or sound buffers, which a package without capabilities should not, and go to the engine: `EngineCommand`, `Garbage`, `ProcessorBox`, `PreviewRequest`, `ChannelParam`, `MixerParam`, `EngineControl`, `EngineSendError`, `MonitorSource`, `MonitorInput`, `PrintSink` and `PrintCapture`. Task C1 ports them.
+
+| Rust | Blood |
+|---|---|
+| `project.processor_mut(key)` | `project.set_processor(key, move config)`. `processor(key)` returns a copy |
+| `project.processors()` | a list of keys |
+| `curves.points_mut(kind)`, `kind.lfo_mut()` | `set_points`, `set_lfo` |
+| `fill_steps`, `fill_steps_on`, `FillEvery` | `fill_steps(project, pattern, channel, StepFill { every, offset, velocity, key })` |
+| `SlicerLoop::new(path, ..)`, `PadKit::set_sample(.., path)`, `load_pad_sample` | the file as it is saved: a `pack:/` reference or an absolute path |
+| `RenderSong` with `Arc<SampleBuffer>` | `SampleSlot`, an index into the list of buffers the engine holds |
+| `Arc<NoteCurves>` | `Box<NoteCurves>` |
+| `load_project(path)`, `save_project(project, path)` | both take the folder of the packs as their last argument |
 
 ## Taken
 
@@ -30,7 +46,6 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 
 | Task | Branch |
 |---|---|
-| A1, A2 | `port/core` |
 | B17 | `port/ui-base` |
 | B19, C5 | `port/hosting` |
 | The device driver for C2 | `port/audio-io` |
@@ -38,6 +53,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | Decoding Vorbis, AAC and PCM, part of B15 | `port/codecs` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
 | B4 | `port/reverbs` |
+| The rest of B15 | `port/media` |
 
 ## Order
 
@@ -86,7 +102,8 @@ Tasks of one wave touch no common folder, so they can run at the same time. Two 
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
 | A1 | `core`: model, edits, inverses, queries, controllers, kits, racks | 18,056 | 174 | plugin |
-| A2 | `project` `.osp`: `io/{load,save,refs,resolve,migrate}`, plus `library` packs | 1,938 + 1,754 | 60 | A1 |
+| A2 | `project` `.osp`: `io/{load,save,refs,resolve,migrate}`, plus `library/src/packs.rs` | 2,086 | 32 | A1 |
+| A5 | The rest of `library`: scan, search, favourites | 1,618 | 27 | A2 |
 | A3 | Rest of `builtin/dsp`, `instrument`, `dynamics_kit`, `sample_kit`, `display`, `metered`, `probe`, the shared tests in `builtin/*.rs` | 6,500 | 60 | done parts |
 | A4 | `layout` and `visual`, layouts of the three ported processors | 2,900 | 34 | plugin |
 
@@ -135,7 +152,7 @@ Hosting needs no C: a spike loaded plug-ins of all formats from Blood. A trait i
 
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
-| C1 | `engine/renderer`, `voice`, `mixer` without their tests' long tail | 7,900 | 110 | A1, builtins |
+| C1 | `engine/renderer`, `voice`, `mixer` without their tests' long tail, and the engine types of `core` | 7,900 | 110 | A1, builtins |
 | C2 | `engine` driver, handle, processors, export, preview, metronome, monitor, and `renderer/tests` | 7,700 | 114 | C1 |
 | C3 | `project`: compile, midi, history, processors, package, presets, templates, controller, settings | 9,500 | 100 | A2, C1, B15 |
 | C4 | `analysis` | 9,005 | 72 | B15, B16 |
