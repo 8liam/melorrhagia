@@ -48,8 +48,9 @@ const QUERIES: [&str; 6] = [
 ];
 const SEARCH_LIMIT: usize = 200;
 
-/// How often each speed measurement runs. The fastest counts.
+/// Each speed measurement runs at least this often and at least this long. The fastest run counts.
 const SPEED_RUNS: usize = 5;
+const SPEED_RUN_MS: f64 = 300.0;
 /// How often the test signal repeats in one.
 const SPEED_REPEATS: usize = 10;
 const SEARCHES: usize = 20;
@@ -604,12 +605,14 @@ pub fn print_speed(folder: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn time<T>(name: &str, mut work: impl FnMut() -> T) {
-    let fastest = (0..SPEED_RUNS)
-        .map(|_| {
-            let start = Instant::now();
-            black_box(work());
-            start.elapsed().as_secs_f64() * 1e3
-        })
-        .fold(f64::INFINITY, f64::min);
+    let (mut fastest, mut spent, mut runs) = (f64::INFINITY, 0.0, 0);
+    while runs < SPEED_RUNS || spent < SPEED_RUN_MS {
+        let start = Instant::now();
+        black_box(work());
+        let elapsed = start.elapsed().as_secs_f64() * 1e3;
+        fastest = fastest.min(elapsed);
+        spent += elapsed;
+        runs += 1;
+    }
     println!("{name}, {fastest:.2} ms");
 }
