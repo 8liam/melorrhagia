@@ -256,6 +256,9 @@ Measure with `daw/parity.sh speed openstudio.delay kit.voices`, which prints the
 | Delay | 5.7 | 5.2 |
 | Distortion | 31.1 | 25.6 |
 | Doubler | 11.3 | 11.3 |
+| Equalizer | 24.5 | 14.3 |
+| Filament, four notes | 121.2 | 106.4 |
+| Filter | 8.7 | 7.5 |
 | Flanger | 7.3 | 7.4 |
 | Gate | 3.6 | 3.5 |
 | Grit | 26.3 | 23.6 |
@@ -320,6 +323,9 @@ Results so far:
 | Delay | bit equal, except one old project at -93.7 dBFS |
 | Distortion | -121.6 dBFS, from `tanh` |
 | Doubler | -96.4 dBFS, from `sinf` in the low-frequency oscillators |
+| Equalizer | bit equal |
+| Filament | -138.5 dBFS, from the `f32` transform of `realfft`; `dsp.Fft` counts in `f64` |
+| Filter | -138.2 dBFS, from `sinf`, `exp2f`, `powf` and `tanhf` |
 | Flanger | -86.5 dBFS, from `sinf`, repeated by the feedback |
 | Gate | bit equal |
 | Grit | -115.6 dBFS, from `tanh` |
@@ -346,6 +352,8 @@ All five project files come out byte for byte equal, and all 4,500 edits agree. 
 Five kinds of edit are not in the random list: the three of take groups, the panel layout and pitch edits. Only the ported unit tests cover them. Edits travel as JSON, so a new one needs no code on the Blood side: add it to `crates/project/examples/goldens/edits.rs`.
 
 Aim for bit equality. When a case is not equal, find the first frame that differs and the function behind it before you accept it. Accepted reasons are the maths functions above. A wrong order of operations, a missed `f32` rounding or an event one frame late are not.
+
+With `realfft` planned in `f64` in the Rust code Filament is bit equal, and so is the filter with its four functions rounded from 64 bits.
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
@@ -418,7 +426,7 @@ Several families are ported at once, and all of them touch the three files of st
 Not there yet:
 
 - Reading sample files. `reference`, `load` and `BlobController` of `sample_kit` need the decoder (B15), and the first family that plays files ports them. Playback itself is `kit.Playhead`.
-- Handing decoded files to a processor in general. The convolver takes its impulse through `plugin.builtins.instantiate_with_file`, and `instantiate` fails when its blob names a file. The sample players may need a wider form.
+- Handing decoded files to a processor in general. The convolver takes its impulse through `plugin.builtins.instantiate_with_file`, and `instantiate` fails when its blob names a file. Filament takes the map of its file through `instantiate_resynthesis`, and plays a generated source without it, as Rust does. The host keeps the maps in a `plugin.filament.MapCache`. The sample players may need a wider form.
 - Presets, task B14. Leave out the tests that count them and say so in the test file.
 
 ## Build time
@@ -487,6 +495,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - An argument for a `mut` parameter is a place, so `f(mut v[a..b])` works and `f(mut v.slice_mut(a, b))` does not. To write to a part in a loop bind `let part = v.slice_mut(a, b)`.
 - `Vec.push` in a loop is not turned into vector code. Fill a small array and append it with `items.copy_from_slice`: taking stereo apart became twice as fast.
 - `Fs.exists` and `Fs.stat` do not follow links. Go through `Fs.resolve` where Rust used `metadata`.
+- `std.f32.exp2` is often not the nearest `f32`. In sound code write `dsp.exp2_near(x.to_f64()).to_f32()`, which is, and is faster.
+- `if !(x is .Some(y)) { return }` does not bind `y` for the lines after it. Write `let y = x ?? return`.
+- `std.simd` cannot turn floats into bits, so a power of two has no `f32x8` form. A plain loop over a `[f32; 32]` that holds one kind of maths becomes vector code by itself.
+- `match move x` passed straight to `push` counts as a view. Push in each arm.
+- A type called `Eq` breaks every `@derive(Eq)` of its package.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate

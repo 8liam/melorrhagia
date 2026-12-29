@@ -16,9 +16,10 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/dynamics_kit` | `daw/plugin/dynamics`, the oversampler in `daw/plugin/dsp` | Done |
 | `builtin/display` | `daw/plugin/display` | Done |
 | `crates/plugin/src/{layout,visual}` | `daw/plugin/{layout,visual}` | Done |
-| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B2 and B3 |
+| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B3 |
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
+| `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
@@ -66,6 +67,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
 | The rest of B1, and B12 | `port/effects-a` |
 | B4 | `port/reverbs` |
+| B2, B13 | `port/effects-b` |
 
 ## Order
 
@@ -128,7 +130,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | Task | Families | Lines | Tests |
 |---|---|---:|---:|
 | B1, done | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
-| B2 | filter, eq, filament | 5,874 | 45 |
+| B2, done | filter, eq, filament | 5,874 | 45 |
 | B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
 | B5 | prism | 6,532 | 49 |
