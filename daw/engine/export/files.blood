@@ -1,0 +1,109 @@
+/// The files of one export, several at once.
+namespace engine.export
+
+/// A song and the file it renders to.
+pub linear struct RenderFile {
+    pub path: str
+    pub song: core.RenderSong
+    pub setup: Setup
+}
+
+pub fn RenderFile.new(move path: str, move song: core.RenderSong, move setup: Setup) -> RenderFile {
+    RenderFile { path, song, setup }
+}
+
+pub fn RenderFile.close(move file: RenderFile) needs { engine.Guests } {
+    let RenderFile { setup, .. } = move file
+    setup.close()
+}
+
+/// A file that waits for a thread.
+priv linear struct Slot { file: std.sync.Mutex<Option<RenderFile>> }
+
+/// How far an export of several files is. Any thread may read it, or stop the export.
+pub struct Batch {
+    /// The finished share of each file, as the bits of a float.
+    priv shares: Vec<std.sync.Atomic<u32>>
+    priv stop: std.sync.Atomic<bool>
+}
+
+/// For an export of `files` files.
+pub fn Batch.new(files: u64) -> Batch {
+    Batch { shares: Vec.zeroed_atomic_u32(files), stop: std.sync.Atomic.new(false) }
+}
+
+/// Ends the export. Its partial files are removed.
+pub fn Batch.stop(batch: Batch) { batch.stop.store(true, .Relaxed) }
+
+/// The finished share of all files, from 0 to 1.
+pub fn Batch.progress(batch: Batch) -> f32 {
+    let done: f32 = 0.0
+    for index in 0..batch.shares.len() { done += std.f32.from_bits(batch.shares[index].load(.Relaxed)) }
+    done / std.num.max(batch.shares.len(), 1).to_f32()
+}
+
+/// The settings of every stem after the master: the gain the master got, as a fixed one, so that the
+/// stems still sum to the master file.
+pub fn stem_options(options: ExportOptions, master: ExportReport) -> ExportOptions {
+    ExportOptions { level: if options.level is .Off { .Off } else { .Gain { db: master.gain_db } }, ..options }
+}
+
+/// Renders `files`, the full mix first and then its stems, and returns their reports in that order.
+/// Each file is the same as when it renders alone. With a level setting the mix renders first,
+/// because the stems take its gain.
+///
+/// `batch` is made for as many files. When another thread stops it, every render ends, the partial
+/// files are removed and `.None` comes back. The first error stops the others too.
+pub fn render_files(move files: Vec<RenderFile>, options: ExportOptions, batch: Batch)
+    -> Option<Vec<ExportReport>>
+    needs { engine.Guests, std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
+    let count = files.len()
+    // Each thread takes the file it renders out of its slot, so the song is freed right after.
+    let slots: Vec<Slot> = []
+    for file in move files { slots.push(Slot { file: std.sync.Mutex.new(.Some(file)) }) }
+    let outcomes: Vec<Result<Option<ExportReport>, ExportError>> = []
+    let rest = options
+    let first: u64 = 0
+    if !(options.level is .Off) && count > 0 {
+        let outcome = try batch.render(slots, 0, options)
+        if outcome is .Ok(.Some(report)) { rest = stem_options(options, report) }
+        outcomes.push(outcome)
+        first = 1
+    }
+    let workers = std.num.min(utils.parallel.all_cores(), FILES_AT_ONCE)
+    let others = utils.parallel.map(
+        [index for index in first..count],
+        workers,
+        { index => try batch.render(slots, index, rest) },
+    )
+    for outcome in move others { outcomes.push(outcome) }
+    // Whatever was stopped before it started is still in its slot.
+    for slot in move slots {
+        let Slot { file } = move slot
+        if file.into_inner() is .Some(left) { left.close() }
+    }
+    // An error stops the other files, so look for it before a stopped one.
+    for outcome in outcomes { if outcome is .Err(error) { fail error.clone() } }
+    let reports: Vec<ExportReport> = []
+    for outcome in outcomes { if outcome is .Ok(.Some(report)) { reports.push(report) } }
+    if reports.len() == count { .Some(reports) } else { .None }
+}
+
+/// Renders the file in slot `index`, unless the batch has stopped.
+priv fn Batch.render(
+    batch: Batch,
+    slots: [Slot],
+    index: u64,
+    options: ExportOptions,
+) -> Option<ExportReport> needs { engine.Guests, std.sys.Fs } fails { ExportError } {
+    if batch.stop.load(.Relaxed) { return .None }
+    let taken = slots[index].file.with { mut file => std.mem.replace(mut file, .None) }
+    let .Some(file) = move taken else { return .None }
+    let RenderFile { path, song, setup } = move file
+    let outcome = try export_song(song, setup, options, path, { share =>
+        if index < batch.shares.len() { batch.shares[index].store(share.to_bits(), .Relaxed) }
+        !batch.stop.load(.Relaxed)
+    })
+    if !(outcome is .Ok(.Some(_))) { batch.stop.store(true, .Relaxed) }
+    outcome?
+}

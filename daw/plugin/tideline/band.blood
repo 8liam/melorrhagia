@@ -1,0 +1,344 @@
+/// One band: its settings, how they glide, its detector and its filters.
+namespace plugin.tideline
+
+/// The parts of a band that cannot glide. A change fades the band out, switches, and fades it back in.
+@derive(Copy, Eq)
+struct Topology {
+    shape: Shape
+    slope: u64 = SLOPE_DEFAULT
+    channel: Channel = .Stereo
+}
+
+/// The parts of a band that glide.
+@derive(Copy)
+struct Position {
+    octave: f64
+    gain: f64 = 0.0
+    q: f64
+}
+
+struct Band {
+    on: bool = true
+    wanted: Topology
+    target: Position
+    curve: GainCurve
+    attack_ms: f64 = ATTACK_DEFAULT
+    release_ms: f64 = RELEASE_DEFAULT
+    external: bool = false
+
+    active: Topology
+    position: Position
+    /// 0 while the band is out, 1 while it is in.
+    fade: f64 = 1.0
+    /// Gain change of the dynamics, in dB.
+    dynamic: f32 = 0.0
+
+    detector: Detector
+    /// Whether the detector is tuned to `tuned_shape` and `tuned`, whose gain means nothing.
+    is_tuned: bool = false
+    tuned_shape: Shape
+    tuned: Position
+    /// Whether the filters are made for `designed`.
+    is_designed: bool = false
+    designed: Curve
+    stages: u64 = 1
+    /// `MAX_STAGES` of each, mid in the first lane of a filter and side in the second.
+    coefficients: Vec<Coefficients>
+    filters: Vec<Svf>
+
+    rate: f64
+    glide: f64 = 0.0
+    fade_step: f64 = 1.0
+    attack: f32 = 0.0
+    release: f32 = 0.0
+}
+
+fn Band.new(index: u64, rate: f64) -> Band {
+    let (shape, freq) = band_default(index)
+    let topology = Topology { shape }
+    let position = Position { octave: freq.log2(), q: shape.default_q() }
+    let band = Band {
+        wanted: topology,
+        target: position,
+        curve: .new(),
+        active: topology,
+        position,
+        detector: .new(),
+        tuned_shape: shape,
+        tuned: position,
+        designed: Curve { shape, freq, q: 1.0, gain: 0.0, slope: 0 },
+        coefficients: Vec.filled(MAX_STAGES, Coefficients {}),
+        filters: Vec.filled(MAX_STAGES, Svf.silent()),
+        rate,
+    }
+    band.set_rate(rate)
+    band
+}
+
+fn Band.set_rate(mut band: Band, rate: f64) {
+    band.rate = rate
+    let blocks = rate / CONTROL_FRAMES.to_f64()
+    band.glide = dsp.time_coef(GLIDE_MS, blocks).to_f64()
+    band.fade_step = dsp.MS_PER_SECOND / (FADE_MS * blocks)
+    band.is_tuned = false
+    band.is_designed = false
+    band.set_times()
+}
+
+priv fn Band.set_times(mut band: Band) {
+    band.attack = dsp.time_coef(band.attack_ms, band.rate)
+    band.release = dsp.time_coef(band.release_ms, band.rate)
+}
+
+/// Sets parameter `param` of the band. `value` is not NaN.
+fn Band.set(mut band: Band, param: u32, value: f64) {
+    match param {
+        ON => band.on = kit.is_on(value),
+        SHAPE => band.wanted.shape = .from_value(value),
+        FREQ => band.target.octave = kit.within(value, FREQ_RANGE).log2(),
+        GAIN => band.target.gain = kit.within(value, GAIN_RANGE),
+        Q => band.target.q = kit.within(value, Q_RANGE),
+        SLOPE => band.wanted.slope = kit.choice_of(value, MAX_STAGES),
+        CHANNEL => band.wanted.channel = .from_value(value),
+        DYNAMICS => band.curve.mode = .from_value(value),
+        THRESHOLD => band.curve.threshold = kit.within(value, THRESHOLD_RANGE).to_f32(),
+        RATIO => band.curve.ratio = kit.within(value, RATIO_RANGE).to_f32(),
+        ATTACK => band.attack_ms = kit.within(value, ATTACK_RANGE),
+        RELEASE => band.release_ms = kit.within(value, RELEASE_RANGE),
+        RANGE => band.curve.range = kit.within(value, RANGE_RANGE).to_f32(),
+        KEY => band.external = kit.is_external(value, KEY_EXTERNAL),
+        _ => return,
+    }
+    band.set_times()
+}
+
+/// Jumps to the settings and clears all memory.
+fn Band.reset(mut band: Band) {
+    band.active = band.wanted
+    band.settle()
+}
+
+/// The end of every glide, fade and swing of the dynamics, with silent filters.
+priv fn Band.settle(mut band: Band) {
+    band.position = band.target
+    band.fade = if band.on { 1.0 } else { 0.0 }
+    band.dynamic = 0.0
+    band.detector.reset()
+    band.clear_filters()
+}
+
+priv fn Band.clear_filters(mut band: Band) {
+    for i in 0..MAX_STAGES { band.filters[i] = .silent() }
+}
+
+/// Whether the band changes nothing now, and will not until a setting moves.
+priv fn Band.idle(band: Band) -> bool {
+    if band.fade == 0.0 && !band.on { return true }
+    band.active == band.wanted
+        && band.active.shape.has_gain()
+        && band.curve.mode == .Off
+        && band.dynamic == 0.0
+        && band.position.gain == 0.0
+        && band.target.gain == 0.0
+}
+
+/// Whether nothing about the band moves until a setting does. `keyed` tells if its detector hears
+/// anything.
+priv fn Band.steady(band: Band, keyed: bool) -> bool {
+    let live = keyed && band.curve.mode != .Off && band.active.shape.has_gain()
+    let (now, target) = (band.position, band.target)
+    !live
+        && band.on
+        && band.fade == 1.0
+        && band.dynamic == 0.0
+        && band.active == band.wanted
+        && now.octave == target.octave
+        && now.gain == target.gain
+        && now.q == target.q
+}
+
+/// The two sides of what a detector listens to.
+@derive(Copy)
+struct Sides {
+    left: [f32]
+    right: [f32]
+}
+
+/// Moves the band along `input`, a control block at a time: fades, glides, and the dynamics from the
+/// input or the external key. With `planes`, mid and side of each frame in turn, it filters them in
+/// place. Returns how many frames from the start it changed. The rest it left alone.
+fn Band.run(mut band: Band, input: Sides, sidechain: Option<Sides>, mut planes: [f64], mut wet: [f64]) -> u64 {
+    let total = input.left.len()
+    let filters = !planes.is_empty()
+    let key: Option<Sides> = if band.external { sidechain } else { .Some(input) }
+    let start: u64 = 0
+    while start < total {
+        if band.idle() {
+            // Until a setting moves, and settings move between two calls.
+            band.settle()
+            return start
+        }
+        let end = std.num.min(start + CONTROL_FRAMES, total)
+        if band.steady(key.is_some()) {
+            end = total
+        } else {
+            band.fade_and_switch()
+            band.glide_on()
+            if key is .Some(sides) {
+                band.follow(sides.left[start..end], sides.right[start..end])
+            } else {
+                band.rest(end - start)
+            }
+        }
+        if filters { band.filter(mut planes[2 * start..2 * end], mut wet) }
+        start = end
+    }
+    total
+}
+
+priv fn Band.fade_and_switch(mut band: Band) {
+    if band.on && band.active == band.wanted {
+        band.fade = (band.fade + band.fade_step).min(1.0)
+        return
+    }
+    band.fade = (band.fade - band.fade_step).max(0.0)
+    if band.fade == 0.0 {
+        band.active = band.wanted
+        band.clear_filters()
+        band.detector.reset()
+    }
+}
+
+/// One step of a glide with `coef` to `target`.
+@inline(always)
+priv fn glided(now: f64, target: f64, coef: f64) -> f64 {
+    let next = target + (now - target) * coef
+    if (next - target).abs() < GLIDE_SNAP { target } else { next }
+}
+
+priv fn Band.glide_on(mut band: Band) {
+    let (now, target) = (band.position, band.target)
+    band.position = Position {
+        octave: glided(now.octave, target.octave, band.glide),
+        gain: glided(now.gain, target.gain, band.glide),
+        q: glided(now.q, target.q, band.glide),
+    }
+}
+
+/// Lets the dynamic gain return to rest.
+priv fn Band.rest(mut band: Band, frames: u64) {
+    if band.dynamic == 0.0 { return }
+    for _ in 0..frames { band.dynamic = moved(band.dynamic, 0.0, band.attack, band.release) }
+}
+
+/// Runs the detector over a key and moves the dynamic gain. With the dynamics off the gain returns
+/// to rest.
+priv fn Band.follow(mut band: Band, left: [f32], right: [f32]) {
+    let shape = band.active.shape
+    if band.curve.mode == .Off || !shape.has_gain() {
+        band.rest(left.len())
+        return
+    }
+    let now = band.position
+    if !band.is_tuned || band.tuned_shape != shape || band.tuned.octave != now.octave || band.tuned.q != now.q {
+        band.detector.tune(shape, dsp.exp2(now.octave), now.q, band.rate)
+        band.is_tuned = true
+        band.tuned_shape = shape
+        band.tuned = now
+    }
+    let levels: [f32; 4] = [0.0; 4]
+    band.detector.levels(band.active.channel, left, right, mut levels)
+    let (curve, attack, release, dynamic) = (band.curve, band.attack, band.release, band.dynamic)
+    for i in 0..left.len() { dynamic = moved(dynamic, curve.gain(levels[i]), attack, release) }
+    band.dynamic = dynamic
+}
+
+/// One step of the dynamic gain towards `target`: at the speed of the attack away from rest, of the
+/// release back to it.
+@inline(always)
+priv fn moved(now: f32, target: f32, attack: f32, release: f32) -> f32 {
+    let coef = if target.abs() > now.abs() { attack } else { release }
+    let next = target + (now - target) * coef
+    if (next - target).abs() < GAIN_SNAP_DB { target } else { next }
+}
+
+/// The band's filter with a dynamic gain of `dynamic` dB.
+priv fn Band.curve_with(band: Band, dynamic: f32) -> Curve {
+    Curve {
+        shape: band.active.shape,
+        freq: dsp.exp2(band.position.octave),
+        q: band.position.q,
+        gain: band.position.gain + dynamic.to_f64(),
+        slope: band.active.slope,
+    }
+}
+
+/// Filters mid and side in place, those the band works on. `wet` has room for as much.
+priv fn Band.filter(mut band: Band, mut planes: [f64], mut wet: [f64]) {
+    let curve = band.curve_with(band.dynamic)
+    if !band.is_designed || !band.designed.same(curve) {
+        band.stages = curve.stages()
+        for i in 0..band.stages { band.coefficients[i] = .new(curve.section(i, band.rate)) }
+        band.designed = curve
+        band.is_designed = true
+    }
+    let (mid, side) = band.active.channel.planes()
+    let fade = std.simd.f64x2.from_array([if mid { band.fade } else { 0.0 }, if side { band.fade } else { 0.0 }])
+    if band.stages == 1 {
+        filter_one(mut band.filters[0], band.coefficients[0], fade, mut planes)
+        return
+    }
+    let all = planes.len()
+    let _ = std.slice.copy_from(mut wet[..all], planes)
+    for i in 0..band.stages { filter_stage(mut band.filters[i], band.coefficients[i], mut wet[..all]) }
+    mix_in(wet[..all], fade, mut planes)
+}
+
+/// Runs a band of one stage over `planes`.
+priv fn filter_one(mut memory: Svf, coefficients: Coefficients, fade: simd<f64, 2>, mut planes: [f64]) {
+    let (filter, c) = (memory, coefficients.lanes())
+    for n in 0..planes.len() / 2 {
+        let dry = std.simd.f64x2.load_slice(planes, 2 * n)
+        let wet = filter.process(c, dry)
+        std.simd.f64x2.store_slice(dry + (wet - dry) * fade, mut planes, 2 * n)
+    }
+    filter.flush()
+    memory = filter
+}
+
+/// Runs one stage of several over `samples`.
+priv fn filter_stage(mut memory: Svf, coefficients: Coefficients, mut samples: [f64]) {
+    let (filter, c) = (memory, coefficients.lanes())
+    for n in 0..samples.len() / 2 {
+        let out = filter.process(c, std.simd.f64x2.load_slice(samples, 2 * n))
+        std.simd.f64x2.store_slice(out, mut samples, 2 * n)
+    }
+    filter.flush()
+    memory = filter
+}
+
+priv fn mix_in(wet: [f64], fade: simd<f64, 2>, mut planes: [f64]) {
+    for n in 0..planes.len() / 2 {
+        let dry = std.simd.f64x2.load_slice(planes, 2 * n)
+        std.simd.f64x2.store_slice(dry + (std.simd.f64x2.load_slice(wet, 2 * n) - dry) * fade, mut planes, 2 * n)
+    }
+}
+
+/// One band of a linear-phase kernel.
+@derive(Copy)
+struct KernelBand {
+    curve: Curve
+    channel: Channel
+    fade: f64
+}
+
+fn KernelBand.same(a: KernelBand, b: KernelBand) -> bool {
+    a.curve.same(b.curve) && a.channel == b.channel && a.fade == b.fade
+}
+
+/// What the linear-phase path needs to draw this band, with the dynamic gain it had when the audio it
+/// now renders came in.
+fn Band.for_kernel(band: Band, dynamic: f32) -> Option<KernelBand> {
+    if band.idle() && dynamic == 0.0 { return .None }
+    .Some(KernelBand { curve: band.curve_with(dynamic), channel: band.active.channel, fade: band.fade })
+}

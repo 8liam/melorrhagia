@@ -1,0 +1,97 @@
+/// Mixer strips, their effects, sends and routes.
+namespace project.compile
+
+/// The effects of a track that reach the engine: those with an engine slot, in chain order. The FX
+/// master switch skips the chain but keeps each slot's own state. Disabled ones stay in place, so
+/// switching them on or off fades.
+priv fn chain(track: core.MixerTrack, slots: ProcessorSlots) -> Vec<(core.EffectSlotId, core.RenderEffect)> {
+    let found: Vec<(core.EffectSlotId, core.RenderEffect)> = []
+    if track.effects_bypassed { return found }
+    for effect in track.effects {
+        if found.len() == core.MAX_EFFECT_SLOTS { break }
+        if slots.get(.Effect(effect.id)) is .Some(slot) {
+            let mix = effect.mix.clamp(0.0, 1.0)
+            found.push((effect.id, core.RenderEffect { slot, mix, enabled: effect.enabled }))
+        }
+    }
+    found
+}
+
+/// The mixer track number and chain position of effect `slot` in the snapshot, if it reaches the
+/// engine.
+priv fn effect_position(project: core.Project, slot: core.EffectSlotId, slots: ProcessorSlots) -> Option<(u16, u8)> {
+    for track in 0..project.mixer.tracks.len() {
+        let effects = chain(project.mixer.tracks[track], slots)
+        for index in 0..effects.len() {
+            if effects[index].0 == slot { return .Some((track.to_u16(), index.to_u8())) }
+        }
+    }
+    .None
+}
+
+priv fn compile_strip(track: core.MixerTrack, slots: ProcessorSlots) -> core.RenderMixerTrack {
+    let strip = core.RenderMixerTrack {
+        volume: track.volume,
+        pan: track.pan,
+        muted: track.muted,
+        solo: track.solo,
+        route_to: track.route_to.raw,
+        effects: [.None; 10],
+        sends: [.None; 32],
+        stereo: core.RenderStereo {
+            phase_inverted: track.phase_inverted,
+            swap: track.swap_stereo,
+            separation: track.stereo_separation.clamp(core.STEREO_SEPARATION_MIN, core.STEREO_SEPARATION_MAX),
+        },
+    }
+    let effects = chain(track, slots)
+    for i in 0..effects.len() { strip.effects[i] = .Some(effects[i].1) }
+    strip
+}
+
+priv fn compile_mixer(project: core.Project, slots: ProcessorSlots) -> Vec<core.RenderMixerTrack> needs { std.Log } {
+    // Track numbers are used by channels, meters, and live controls.
+    let mixer = [compile_strip(track, slots) for track in project.mixer.tracks]
+    compile_sends(project, mut mixer)
+    if mixer.is_empty() { return mixer }
+    let master = core.MixerTrackIndex.MASTER.raw
+    mixer[0].route_to = master
+    for i in 1..mixer.len() {
+        if mixer[i].route_to.to_u64() < mixer.len() { continue }
+        std.Log.warn("invalid mixer route sent to master")
+        mixer[i].route_to = master
+    }
+    // Walk each chain once. Reaching a track in the current walk closes a cycle.
+    let walks: Vec<u64> = Vec.filled(mixer.len(), 0u64)
+    for start in 1..mixer.len() {
+        let index = start
+        while index != master.to_u64() && walks[index] == 0 {
+            walks[index] = start
+            let next = mixer[index].route_to.to_u64()
+            if walks[next] == start {
+                std.Log.warn("cyclic mixer route sent to master")
+                mixer[index].route_to = master
+                break
+            }
+            index = next
+        }
+    }
+    mixer
+}
+
+/// Copies the sends, or drops them all if the routing breaks a rule. Edits and loading keep the
+/// routing valid, so this only guards against bugs.
+priv fn compile_sends(project: core.Project, mut mixer: Vec<core.RenderMixerTrack>) needs { std.Log } {
+    if (try project.mixer.check_routing()) is .Err(error) {
+        std.Log.warn("invalid mixer routing, sends dropped: $error")
+        return
+    }
+    for track in 0..mixer.len() {
+        let sends = project.mixer.tracks[track].sends.view_of()
+        for i in 0..std.num.min(sends.len(), core.MAX_MIXER_SENDS) {
+            let send = sends[i]
+            let made = core.RenderSend { to: send.to.raw, level: send.level, sidechain: send.sidechain }
+            mixer[track].sends[i] = .Some(made)
+        }
+    }
+}

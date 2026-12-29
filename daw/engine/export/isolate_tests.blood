@@ -1,0 +1,154 @@
+/// One mixer track heard alone: its feeders act on it but are not heard.
+namespace engine.export
+
+priv const KEYS: u64 = 1
+priv const LEAD: u64 = 2
+priv const RETURN: u64 = 3
+priv const SEND: f32 = 0.25
+
+priv fn index(track: u64) -> core.MixerTrackIndex { core.MixerTrackIndex { raw: track.to_u16() } }
+
+/// Keys that sidechain the lead, and a lead that sends to a return. A long note each.
+priv fn project() -> core.Project {
+    let made = core.Project.new_default()
+    let tail = made.channels.len()
+    for channel in 0..tail { made.channels[channel].mixer_track = index(KEYS) }
+    made.channels.truncate(2)
+    made.channels[1].mixer_track = index(LEAD)
+    for channel in 0..2u64 {
+        let note = core.Note {
+            id: made.allocate_note_id(),
+            start: core.Tick { raw: 0 },
+            length: core.Tick { raw: 384 },
+            key: if channel == 0 { 40 } else { 72 },
+            velocity: 0.8,
+            pan: 0.0,
+            muted: false,
+        }
+        made.patterns[0].lanes.push(core.PatternLane { channel: made.channels[channel].id, notes: [note] })
+    }
+    made.mixer.tracks[KEYS].sends = [core.MixerSend { to: index(LEAD), level: 1.0, sidechain: true }]
+    made.mixer.tracks[LEAD].sends = [core.MixerSend { to: index(RETURN), level: SEND }]
+    made
+}
+
+/// Plays the first pattern of `project` on the fixture tone. The compiler of songs is not here, and
+/// only the mixer and the mutes matter.
+priv fn play(project: core.Project) -> Vec<f32> needs { engine.Guests } fails { ExportError } {
+    let played = engine.fixtures.dense_song(project.channels.len().to_u32(), 0, 0)
+    let zero = core.Tick { raw: 0 }
+    let notes: Vec<core.RenderNote> = []
+    for number in 0..project.channels.len() {
+        played.channels[number].mixer_track = project.channels[number].mixer_track.raw
+        for lane in project.patterns[0].lanes {
+            if lane.channel != project.channels[number].id { continue }
+            for note in lane.notes {
+                if note.muted { continue }
+                let shape = played.patterns[0].notes[0]
+                notes.push(core.RenderNote {
+                    start: note.start,
+                    length: note.length,
+                    channel: number.to_u32(),
+                    key: note.key,
+                    ..shape
+                })
+            }
+        }
+    }
+    let length = core.Tick { raw: engine.fixtures.BAR }
+    played.patterns = [core.RenderPattern { length, notes }]
+    played.clips = [core.RenderClip { start: zero, end: length, kind: .Pattern { pattern: 0, offset: zero } }]
+    played.song_length = length
+    let shape = played.mixer[0].clone()
+    played.mixer = [strip(shape, track) for track in project.mixer.tracks]
+    let options = ExportOptions { sample_rate: RATE, tail: .Cut }
+    if render_song(played, song_setup(), options, { _ => true })? is .Some(audio) { audio.samples } else { [] }
+}
+
+priv fn strip(shape: core.RenderMixerTrack, track: core.MixerTrack) -> core.RenderMixerTrack {
+    let made = core.RenderMixerTrack {
+        volume: track.volume,
+        muted: track.muted,
+        solo: track.solo,
+        route_to: track.route_to.raw,
+        ..shape
+    }
+    for at in 0..track.sends.len() {
+        let send = track.sends[at]
+        made.sends[at] = .Some(core.RenderSend { to: send.to.raw, level: send.level, sidechain: send.sidechain })
+    }
+    made
+}
+
+/// The largest difference between `a` and `b` at `gain`.
+priv fn difference(a: [f32], b: [f32], gain: f32) -> f32 {
+    assert a.len() == b.len()
+    let worst: f32 = 0.0
+    for i in 0..a.len() { worst = worst.max((a[i] - b[i] * gain).abs()) }
+    worst
+}
+
+test "a sidechain key is not heard" {
+    provide { engine.NoGuests } {
+        let lead = play(isolate_track(project(), index(LEAD)))?
+        let without = project()
+        without.channels.truncate(2)
+        without.patterns[0].lanes = [without.patterns[0].lanes[1].clone()]
+        let alone = play(isolate_track(without, index(LEAD)))?
+        assert peak_of(alone, 0.0) > 0.01
+        assert difference(lead, alone, 1.0) < 1e-6
+    }
+}
+
+test "a return holds the send and not the dry sound" {
+    provide { engine.NoGuests } {
+        let dry = project()
+        dry.mixer.tracks[LEAD].sends[0].level = 0.0
+        let lead = play(isolate_track(dry, index(LEAD)))?
+        let back = play(isolate_track(project(), index(RETURN)))?
+        assert peak_of(back, 0.0) > 0.003
+        assert difference(back, lead, SEND) < 1e-5
+    }
+}
+
+test "parts nobody hears rest, and layers and cut groups play on" {
+    let made = project()
+    for extra in 0..3u64 {
+        let channel = made.channels[0].clone()
+        channel.id = made.allocate_channel_id()
+        channel.mixer_track = index(9)
+        if extra == 1 { channel.voice.cut = 3 }
+        if extra == 2 { channel.kind = .Layer { children: [] } }
+        let lane = made.patterns[0].lanes[0].clone()
+        lane.channel = channel.id
+        made.patterns[0].lanes.push(lane)
+        made.channels.push(channel)
+    }
+    let copy = isolate_track(made, index(LEAD))
+    let muted = [lane.notes[0].muted for lane in copy.patterns[0].lanes]
+    assert muted == [false, false, true, false, false]
+    assert copy.mixer.tracks[9].effects_bypassed && !copy.mixer.tracks[KEYS].effects_bypassed
+    // The return is after the lead, and the master after everything.
+    assert !copy.mixer.tracks[RETURN].effects_bypassed && !copy.mixer.tracks[0].effects_bypassed
+    // The keys end in the last insert, which is muted.
+    let sink = made.mixer.tracks.len() - 1
+    assert copy.mixer.tracks[KEYS].route_to == index(sink)
+    assert copy.mixer.tracks[sink].muted
+    // The master alone is the whole song.
+    assert isolate_track(made, index(0)).patterns == made.patterns
+}
+
+test "stems are the inserts that carry sound, named after their tracks" {
+    let made = project()
+    made.mixer.tracks[RETURN].name = "Verb: wet/long"
+    made.mixer.tracks[RETURN].route_to = index(12)
+    assert [track.raw for track in stem_tracks(made)] == [1, 2, 3, 12]
+    made.mixer.tracks[KEYS].muted = true
+    let plans = plan_stems(made, "/out", "My \"song\"?", .Flac { bits: .Sixteen, dither: true })
+    assert [plan.track.raw for plan in plans] == [0, 2, 3, 12]
+    assert plans[0].path == std.path.join("/out", "My _song__ - Master.flac")
+    assert plans[2].path == std.path.join("/out", "My _song__ - 03 Verb_ wet_long.flac")
+    assert plans[2].name == "Verb: wet/long"
+    assert plans[0].project == made
+    assert file_safe(" a\tb\u{7f} ") == "a_b_"
+}
