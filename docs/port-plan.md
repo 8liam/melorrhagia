@@ -17,25 +17,26 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/display` | `daw/plugin/display` | Done |
 | `crates/plugin/src/{layout,visual}` | `daw/plugin/{layout,visual}` | Done |
 | `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players is in `daw/plugin/files` |
-| `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
+| `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
 | `builtin/{sampler,pads,slicer,drums,kick}` | `daw/plugin/{sampler,pads,slicer,drums,kick}`, `daw/plugin/files` | Done. `plugin.files` reads and decodes the files a saved processor names |
-| `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done. Presets are B14 |
+| `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done |
 | `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. Shift uses the shape too |
-| `builtin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | `daw/plugin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | Done. Presets are B14 |
-| `builtin/{slackline,drawbar,bellwood,tines}` | `daw/plugin/{slackline,drawbar,bellwood,tines}` | Done. Presets are B14. How a curve drawn while it plays reaches Slackline is in [porting.md](porting.md#a-curve-drawn-while-the-song-plays) |
+| `builtin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | `daw/plugin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | Done |
+| `builtin/{slackline,drawbar,bellwood,tines}` | `daw/plugin/{slackline,drawbar,bellwood,tines}` | Done. How a curve drawn while it plays reaches Slackline is in [porting.md](porting.md#a-curve-drawn-while-the-song-plays) |
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `builtin/weave` | `daw/plugin/weave`, and `chain.blood` in `daw/plugin/builtins` | Done, with hosted plugins as nodes |
 | `builtin/tideline` | `daw/plugin/tideline` | Done. It shares a partitioned convolution with the convolver, `daw/plugin/dsp/convolution.blood` |
-| `builtin/prism`, `builtin/wavetable_file.rs` | `daw/plugin/prism`, `daw/plugin/wavetable_file` | Done. `plugin.files` reads the imported files, for Wavetable too. Presets are B14 |
+| `builtin/prism`, `builtin/wavetable_file.rs` | `daw/plugin/prism`, `daw/plugin/wavetable_file` | Done. `plugin.files` reads the imported files, for Wavetable too |
+| `crates/plugin/src/preset`, `examples/gen_presets.rs` | `daw/plugin/preset`, `daw/plugin/preset/factory`, `daw/plugin/preset/files` | Done |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}`, the layer that hosts plugins in `daw/project/hosted` | Done |
-| `controller`, `midi`, `package`, `presets`, `settings` and `templates` of `crates/project` | `daw/project/{controller,midi,package,presets,settings,templates}`, the preset format in `daw/plugin/preset`, zip archives in `daw/utils/zip` | Done. The tags of factory presets come from B14, and FL Studio import is B18 |
+| `controller`, `midi`, `package`, `presets`, `settings` and `templates` of `crates/project` | `daw/project/{controller,midi,package,presets,settings,templates}`, the preset format in `daw/plugin/preset`, zip archives in `daw/utils/zip` | Done. The tags of factory presets come from `daw/plugin/preset/factory` |
 | `io/flp` of `crates/project` | `daw/project/flp` | Done. No project saved by a real FL Studio was at hand, so parity runs on made-up ones |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
-| `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. Presets are B14. What instances share is in [porting.md](porting.md#what-instances-share) |
+| `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. What instances share is in [porting.md](porting.md#what-instances-share) |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
 | `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `rich_responses_round_trip` waits for `apply` (D3) and the snapshot (D4). `control` has no capabilities, so conversions to types of `engine.export` and `analysis` belong to D4 |
@@ -82,7 +83,7 @@ The files, their names and their folders are the same. What Rust kept in a globa
 |---|---|
 | `update_settings(change)` with a global lock | `project.settings.update_settings(gate, change)`. The app owns one `SettingsGate` |
 | `list_presets(id)`, `list_user_presets()` with a global cache | `PresetLibrary.new(factory)`, then `presets.list(id, factory_tags)` and `presets.list_user()`. The app keeps one `PresetLibrary` |
-| `builtin::factory_tags(id)` | the function that `list` takes, until B14 lands |
+| `builtin::factory_tags(id)` | `plugin.preset.factory.factory_tags(id)`, the function that `list` takes |
 | `save_user_preset` returns a path and a preset | a `SavedPreset` |
 | `preset_key(path)` | `preset_key(path, factory)`, with the folder of the factory presets |
 | `ProjectError` for everything | `ProjectError` for the file, and `PresetFileError`, `TemplateError`, `MidiFileError` or `PackageError` for the rest, with the same messages |
@@ -138,6 +139,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | C3 | `port/project` |
 | B8, B5 | `port/synths-b` |
 | B18 | `port/flp` |
+| B14 | `port/presets` |
 
 ## Order
 
@@ -212,9 +214,9 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B11, done | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
 | B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
 | B13, done | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
-| B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
+| B14, done | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
 
-B14 is mostly tables. Convert them with a script, and compare the count and a hash of every preset with the Rust code. It needs the parameters of all families, so it starts last.
+How the factory presets are stored and changed is in [porting.md](porting.md#factory-presets).
 
 ### Wave B, beside the processors
 

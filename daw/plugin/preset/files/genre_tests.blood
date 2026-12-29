@@ -1,0 +1,260 @@
+/// Render checks for the genre pack: every preset plays a few full-velocity notes across its range, and
+/// each must peak between -30 and -6 dBFS, hold no DC, stay finite and free of denormals, and fall silent
+/// soon after its release. Every Stack factory preset gets the DC checks too, since Stack's filter drive
+/// is where uneven waves pick up an offset.
+namespace plugin.preset.files
+
+/// Seconds each note is held before its release.
+const NOTE_HOLD: f64 = 0.6
+/// Quietest and loudest peak a note may reach: -30 and -6 dBFS.
+const PACK_FLOOR: f32 = 0.0316
+const PACK_CEILING: f32 = 0.501
+/// Level under which the output counts as silent: -60 dBFS.
+const QUIET: f32 = 0.001
+/// Seconds of output under `QUIET` that mark the end of the tail.
+const QUIET_RUN: f64 = 0.1
+/// Seconds after the release by which a sound must be silent, and the longer bound for the drones.
+const TAIL_LIMIT: f64 = 5.0
+const DRONE_TAIL_LIMIT: f64 = 12.0
+/// Largest mean of either channel over a whole note.
+const DC_LIMIT: f64 = 0.005
+/// Ids of genre pack sounds that hold until released and ring for a long time after, so the tail check
+/// gives them the drone bound.
+const DRONES: [str; 3] = [
+    "Instruments/Stack/Ambient Glacier Pad",
+    "Instruments/Stack/Ambient Air Drone",
+    "Instruments/Stack/Cinematic Dark Strings",
+]
+/// Seconds a key is held for the sustained DC check, and the window at its end the mean is taken over, long
+/// enough for whole cycles to average out.
+const SUSTAIN_HOLD: f64 = 2.0
+const SUSTAIN_WINDOW: f64 = 1.0
+/// Genre pack presets each genre must lead with.
+const PER_GENRE: u64 = 3
+
+/// What one note measured.
+@derive(Copy)
+struct Take {
+    peak: f32
+    /// Largest channel mean until the tail ends.
+    dc: f64
+    /// Whether it falls silent within the bound.
+    ends: bool
+    clean: bool
+}
+
+/// Keys spanning the range a role plays in.
+priv fn keys_of(role: plugin.preset.factory.SoundRole) -> [u8; 3] {
+    match role {
+        .Kick => [33, 36, 40],
+        .SubBass | .Bass => [31, 36, 43],
+        _ => [48, 60, 72],
+    }
+}
+
+/// Largest mean of a channel.
+priv fn dc_of(audio: testkit.Audio, from: u64, to: u64) -> f64 {
+    let (left, right) = (0.0f64, 0.0f64)
+    for n in from..to {
+        left += audio.left[n].to_f64()
+        right += audio.right[n].to_f64()
+    }
+    left.abs().max(right.abs()) / (to - from).to_f64()
+}
+
+/// Whether a sample is finite and not so small that it slows a processor down.
+priv fn is_normal(sample: f32) -> bool {
+    sample.is_finite() && (sample == 0.0 || sample.abs() >= std.f32.MIN_POSITIVE)
+}
+
+/// Holds `key` for `NOTE_HOLD` seconds and measures until silence or `limit` seconds after the release.
+priv fn take_of(config: plugin.ProcessorConfig, key: u8, limit: f64) -> Take
+    needs { std.sys.Fs } fails { plugin.PluginError } {
+    let release = testkit.frames(NOTE_HOLD)
+    // Most sounds end long before the limit, so render a second first and all of it only when needed.
+    for seconds in [1.0f64.min(limit), limit] {
+        let audio = notes_of(config, NOTE_HOLD + seconds, [testkit.on(key, 0), testkit.off(key, release)])?
+        let (quiet, end) = (0u64, 0u64)
+        for n in release..audio.left.len() {
+            if audio.left[n].abs().max(audio.right[n].abs()) < QUIET { quiet += 1 } else { quiet = 0 }
+            if quiet >= testkit.frames(QUIET_RUN) {
+                end = n + 1
+                break
+            }
+        }
+        if end == 0 && seconds < limit { continue }
+        let ends = end > 0
+        if !ends { end = audio.left.len() }
+        let clean = audio.left[..end].all({ x => is_normal(x) }) && audio.right[..end].all({ x => is_normal(x) })
+        let peak = testkit.peak(audio.left[..end]).max(testkit.peak(audio.right[..end]))
+        return Take { peak, dc: dc_of(audio, 0, end), ends, clean }
+    }
+    Take { peak: 0.0, dc: 0.0, ends: false, clean: false }
+}
+
+/// Largest channel mean over the last `SUSTAIN_WINDOW` seconds of a key held for `SUSTAIN_HOLD` seconds.
+priv fn held_dc(config: plugin.ProcessorConfig, key: u8) -> f64 needs { std.sys.Fs } fails { plugin.PluginError } {
+    let audio = notes_of(config, SUSTAIN_HOLD, [testkit.on(key, 0)])?
+    dc_of(audio, testkit.frames(SUSTAIN_HOLD - SUSTAIN_WINDOW), audio.left.len())
+}
+
+/// The Stack presets with an offset, among every `parts`th one from `part`.
+priv fn offset_ones(part: u64, parts: u64) -> Vec<str>
+    needs { std.sys.Fs } fails { plugin.preset.factory.FactoryError, plugin.PluginError } {
+    let faults: Vec<str> = []
+    let all = presets_of(plugin.STACK_ID)
+    assert !all.is_empty()
+    for index in 0..all.len() {
+        if index % parts != part { continue }
+        let id = all[index].id()
+        let config = plugin.preset.factory.build_factory_preset(all[index])?.config
+        let role: plugin.preset.factory.SoundRole = match plugin.preset.factory.tags_of(id) {
+            .Some(tags) => tags.role,
+            .None => .Lead,
+        }
+        for key in keys_of(role) {
+            let note = take_of(config, key, TAIL_LIMIT)?.dc
+            let held = held_dc(config, key)?
+            if note.max(held) > DC_LIMIT { faults.push("$id key $key: DC $note over the note, $held held") }
+        }
+    }
+    faults
+}
+
+/// What is wrong with the genre pack, among every `parts`th preset from `part`.
+priv fn pack_faults(part: u64, parts: u64) -> Vec<str>
+    needs { std.sys.Fs } fails { plugin.preset.factory.FactoryError, plugin.PluginError } {
+    let faults: Vec<str> = []
+    let all = plugin.preset.factory.genres()
+    for index in 0..all.len() {
+        if index % parts != part { continue }
+        let id = all[index].id()
+        let .Some(tags) = plugin.preset.factory.tags_of(id) else {
+            faults.push("$id has no palette row")
+            continue
+        }
+        let config = plugin.preset.factory.build_factory_preset(all[index])?.config
+        let limit = if DRONES.any({ drone => drone == id }) { DRONE_TAIL_LIMIT } else { TAIL_LIMIT }
+        for key in keys_of(tags.role) {
+            let take = take_of(config, key, limit)?
+            if !take.clean { faults.push("$id key $key: not finite or denormal") }
+            if take.peak < PACK_FLOOR || take.peak > PACK_CEILING { faults.push("$id key $key: peak ${take.peak}") }
+            if take.dc > DC_LIMIT { faults.push("$id key $key: DC ${take.dc}") }
+            if !take.ends { faults.push("$id key $key: still sounding $limit s after release") }
+        }
+    }
+    faults
+}
+
+test "every genre leads a few genre pack presets" {
+    let faults: Vec<str> = []
+    let pack = plugin.preset.factory.genres()
+    for genre in plugin.preset.factory.GENRES {
+        let count = 0u64
+        for entry in pack { if plugin.preset.factory.genres_of(entry.id())[0] == genre { count += 1 } }
+        if count < PER_GENRE { faults.push("$genre leads $count genre pack presets") }
+    }
+    assert lines(faults) == ""
+}
+
+test "every drone is in the pack" {
+    let ids = [entry.id() for entry in plugin.preset.factory.genres()]
+    for drone in DRONES { assert ids.contains(drone) }
+}
+
+// In parts, which run side by side and stay far below the time limit of a test.
+test "every stack factory preset holds no dc, 1 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(0, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 2 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(1, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 3 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(2, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 4 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(3, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 5 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(4, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 6 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(5, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 7 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(6, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 8 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(7, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 9 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(8, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 10 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(9, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 11 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(10, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 12 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(11, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 13 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(12, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 14 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(13, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 15 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(14, 16)?) == "" }
+}
+
+test "every stack factory preset holds no dc, 16 of 16" {
+    provide { std.sys.Host } { assert lines(offset_ones(15, 16)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 1 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(0, 8)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 2 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(1, 8)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 3 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(2, 8)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 4 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(3, 8)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 5 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(4, 8)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 6 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(5, 8)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 7 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(6, 8)?) == "" }
+}
+
+test "genre pack presets are level clean and decay, 8 of 8" {
+    provide { std.sys.Host } { assert lines(pack_faults(7, 8)?) == "" }
+}
