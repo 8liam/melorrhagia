@@ -21,7 +21,8 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
 | `builtin/{sampler,pads,slicer,drums,kick}` | `daw/plugin/{sampler,pads,slicer,drums,kick}`, `daw/plugin/files` | Done. `plugin.files` reads and decodes the files a saved processor names, no host calls it yet |
 | `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done. Presets are B14 |
-| `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. B11 uses the shape too |
+| `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. Shift uses the shape too |
+| `builtin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | `daw/plugin/{vocoder,formant,pitch_corrector,pitch_shifter,shift,descant,tuner}` | Done. Presets are B14 |
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
@@ -157,7 +158,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B8 | weave, tideline | 4,933 | 45 |
 | B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze (done) | 4,991 | 42 |
-| B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
+| B11, done | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
 | B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
 | B13, done | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
 | B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
