@@ -1,0 +1,236 @@
+/// Processors made for tests. They enter the engine as guests: the layer below runs them.
+namespace engine
+
+/// Room for what a mock writes down, so that it never allocates while it renders.
+const MOCK_LOG: u64 = 16_384
+/// Longest delay a latent mock from `Mock.latent` can be set to.
+const LATENT_MAX: u64 = 256
+
+/// An event a mock saw, with the frame it landed on, counted from the first block.
+@derive(Copy, Eq, Show)
+struct Seen {
+    frame: u64
+    kind: plugin.EventKind
+}
+
+@derive(Copy)
+enum MockKind {
+    /// Outputs `gain` while a note is held.
+    Instrument,
+    /// Outputs `input * gain + add`.
+    Effect,
+    /// Plays its input `delay` frames late.
+    Latent,
+    /// Sounds `delay` frames after its first note starts.
+    LateSynth,
+    /// Writes its sidechain input to its output, or silence without one.
+    KeyEcho,
+    /// Always too late.
+    Late,
+}
+
+struct Mock {
+    kind: MockKind
+    gain: f32 = 1.0
+    add: f32 = 0.0
+    held: u32 = 0
+    frame: u64 = 0
+    /// Reported as `GuestFacts.accepts_notes`.
+    notes: bool = false
+    /// Reported as `GuestFacts.sidechain_input`.
+    keyed: bool = false
+    delay: u64 = 0
+    history: Vec<(f32, f32)>
+    at: u64 = 0
+    countdown: Option<u64> = .None
+    log: Vec<Seen>
+    /// First frame of each block and its song position in beats.
+    positions: Vec<(u64, f64)>
+    deadlines: Vec<u64>
+}
+
+fn Mock.new(kind: MockKind) -> Mock {
+    Mock {
+        kind,
+        history: [],
+        log: Vec.with_capacity(MOCK_LOG),
+        positions: Vec.with_capacity(MOCK_LOG),
+        deadlines: Vec.with_capacity(MOCK_LOG),
+    }
+}
+
+/// Outputs 1.0 while a note is held. Parameter 0 sets the level.
+fn Mock.instrument() -> Mock { Mock.new(.Instrument) }
+
+/// Outputs `input * gain + add`. Parameter 0 sets the gain.
+fn Mock.effect(gain: f32, add: f32) -> Mock { Mock { gain, add, ..Mock.new(.Effect) } }
+
+/// Passes audio through and reads forwarded notes.
+fn Mock.listener() -> Mock { Mock { notes: true, ..Mock.new(.Effect) } }
+
+/// Plays its input `delay` frames late and reports it. Parameter 0 sets the delay.
+fn Mock.latent(delay: u64) -> Mock { Mock.latent_with_room(delay, LATENT_MAX) }
+
+/// A latent mock that can be set up to `room - 1` frames late.
+fn Mock.latent_with_room(delay: u64, room: u64) -> Mock {
+    Mock { delay, history: Vec.filled(room, (0.0f32, 0.0f32)), ..Mock.new(.Latent) }
+}
+
+fn Mock.late_synth(delay: u64) -> Mock { Mock { delay, ..Mock.new(.LateSynth) } }
+fn Mock.key_echo(keyed: bool) -> Mock { Mock { keyed, ..Mock.new(.KeyEcho) } }
+fn Mock.late() -> Mock { Mock.new(.Late) }
+
+fn Mock.param(mut mock: Mock, id: plugin.ParamId, value: f64) {
+    if id.raw != 0 { return }
+    if mock.kind is .Latent { mock.delay = std.num.min(value.to_u64(), mock.history.len() - 1) }
+    mock.gain = value.to_f32()
+}
+
+fn Mock.take(mut mock: Mock, event: plugin.Event) {
+    mock.log.push(Seen { frame: mock.frame + event.offset.to_u64(), kind: event.kind })
+    match event.kind {
+        .NoteOn(_) => mock.held += 1,
+        .NoteOff(_) => mock.held = mock.held.saturating_sub(1),
+        .AllNotesOff => mock.held = 0,
+        .Param { id, value } => mock.param(id, value),
+        _ => {},
+    }
+}
+
+fn Mock.run(mut mock: Mock, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+    mock.positions.push((mock.frame, block.transport.position_beats))
+    let next: u64 = 0
+    for index in 0..block.frames {
+        while next < block.events.len() && block.events[next].offset.to_u64() <= index {
+            if block.events[next].kind is .NoteOn(_) && mock.countdown is .None { mock.countdown = .Some(mock.delay) }
+            mock.take(block.events[next])
+            next += 1
+        }
+        let (a, b) = mock.frame_of(block, index)
+        left[index] = a
+        right[index] = b
+    }
+    mock.frame += block.frames
+}
+
+fn Mock.frame_of(mut mock: Mock, block: plugin.Block, index: u64) -> (f32, f32) {
+    let input = (block.input.left[index], block.input.right[index])
+    match mock.kind {
+        .Instrument => if mock.held > 0 { (mock.gain, mock.gain) } else { (0.0, 0.0) },
+        .Effect => (input.0 * mock.gain + mock.add, input.1 * mock.gain + mock.add),
+        .Latent => {
+            let room = mock.history.len()
+            mock.history[mock.at] = input
+            let output = mock.history[(mock.at + room - mock.delay) % room]
+            mock.at = (mock.at + 1) % room
+            output
+        }
+        .LateSynth => {
+            let .Some(left) = mock.countdown else { return (0.0, 0.0) }
+            mock.countdown = .Some(left.saturating_sub(1))
+            if left == 0 { (LEVEL, LEVEL) } else { (0.0, 0.0) }
+        }
+        .KeyEcho => if block.sidechain is .Some(key) { (key.left[index], key.right[index]) } else { (0.0, 0.0) },
+        .Late => (0.0, 0.0),
+    }
+}
+
+/// Runs mocks. A handle is the one of the hot box that holds the mock.
+layer Mocks: Guests {
+    fn process(handle: u64, block: plugin.Block, mut left: [f32], mut right: [f32]) -> bool {
+        let late = false
+        if std.hot.try_box_claim<Mock>(handle) is .Claimed(mock) {
+            mock.run(block, mut left, mut right)
+            late = mock.kind is .Late
+            let _ = std.hot.try_box_put(handle, mock)
+        }
+        late
+    }
+    fn set_param(handle: u64, id: plugin.ParamId, value: f64) {
+        if std.hot.try_box_claim<Mock>(handle) is .Claimed(mock) {
+            mock.param(id, value)
+            let _ = std.hot.try_box_put(handle, mock)
+        }
+    }
+    fn facts(handle: u64) -> GuestFacts {
+        let facts = GuestFacts {}
+        if std.hot.try_box_claim<Mock>(handle) is .Claimed(mock) {
+            facts = GuestFacts {
+                latency: mock.delay.to_u32(),
+                sidechain_input: mock.keyed,
+                accepts_notes: mock.notes,
+            }
+            let _ = std.hot.try_box_put(handle, mock)
+        }
+        facts
+    }
+    fn take_latency_change(_handle: u64) -> bool { false }
+    fn set_deadline(handle: u64, deadline: u64) {
+        if std.hot.try_box_claim<Mock>(handle) is .Claimed(mock) {
+            mock.deadlines.push(deadline)
+            let _ = std.hot.try_box_put(handle, mock)
+        }
+    }
+    fn note_output(_handle: u64, mut _notes: plugin.EventList) -> bool { false }
+    fn report(_handle: u64, mut _live: plugin.Live) {}
+    fn close(handle: u64) { std.hot.box_drop<Mock>(handle) }
+}
+
+/// A mock that is in a rig, to ask what it saw. Not after the rig freed it.
+@derive(Copy)
+struct Installee { handle: u64 }
+
+fn Installee.log(mock: Installee) -> Vec<Seen> {
+    let content = std.hot.box_take<Mock>(mock.handle)
+    let log = content.log.clone()
+    std.hot.box_put(mock.handle, content)
+    log
+}
+
+fn Installee.positions(mock: Installee) -> Vec<(u64, f64)> {
+    let content = std.hot.box_take<Mock>(mock.handle)
+    let positions = content.positions.clone()
+    std.hot.box_put(mock.handle, content)
+    positions
+}
+
+fn Installee.deadlines(mock: Installee) -> Vec<u64> {
+    let content = std.hot.box_take<Mock>(mock.handle)
+    let deadlines = content.deadlines.clone()
+    std.hot.box_put(mock.handle, content)
+    deadlines
+}
+
+/// The frame and the name of every event it saw.
+fn Installee.kinds(mock: Installee) -> Vec<(u64, str)> {
+    let names: Vec<(u64, str)> = []
+    for seen in mock.log() {
+        let name = match seen.kind {
+            .NoteOn(_) => "on",
+            .NoteOff(_) => "off",
+            .AllNotesOff => "all off",
+            .Param { .. } => "param",
+            .PitchBend { .. } => "bend",
+            .NoteExpression(_) => "expression",
+        }
+        names.push((seen.frame, name))
+    }
+    names
+}
+
+/// The frame, name and key of every note it saw start or end.
+fn Installee.notes(mock: Installee) -> Vec<(u64, str, u8)> {
+    let notes: Vec<(u64, str, u8)> = []
+    for seen in mock.log() {
+        if seen.kind is .NoteOn(note) { notes.push((seen.frame, "on", note.key)) }
+        if seen.kind is .NoteOff(note) { notes.push((seen.frame, "off", note.key)) }
+    }
+    notes
+}
+
+/// The frame and value of every parameter change it saw.
+fn Installee.params(mock: Installee) -> Vec<(u64, f64)> {
+    let params: Vec<(u64, f64)> = []
+    for seen in mock.log() { if seen.kind is .Param { value, .. } { params.push((seen.frame, value)) } }
+    params
+}
