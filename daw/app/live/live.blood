@@ -1,0 +1,129 @@
+/// Everything of the live half that outlives a turn. The loop of the window calls it: [[Live.start]] once,
+/// [[Live.turn]] before each `Rig.serve`, [[Live.run]] for the commands of the transport.
+namespace app.live
+
+/// It belongs to the thread of the window.
+pub linear struct Live {
+    player: Player = Player {}
+    /// The audio of the take that runs. A list, because a linear value in an `Option` cannot be changed
+    /// where it is.
+    capture: Vec<Capture>
+    /// The recording of the audio editor.
+    editor: Vec<Capture>
+    editor_news: Vec<EditorNews> = []
+    /// Files that are ready before somebody asked for them.
+    finished: Vec<state.rig.TakeDone> = []
+    last_take: u64 = 0
+    monitor: Vec<engine.driver.MonitorStream>
+    inputs: Vec<midi_io.MidiInputs>
+    outputs: midi_io.MidiOutputs
+    /// The ports of the settings that `inputs` listens to.
+    chosen: Option<Vec<str>> = .None
+    /// Messages lost to a full queue so far.
+    dropped: u64 = 0
+    next_scan: u64 = 0
+    next_feedback: u64 = 0
+    /// There is no output, and the playhead waits for one.
+    waiting: bool = false
+    fault: Option<state.DeviceEvent> = .None
+    rerouted: bool = false
+    next_look: u64 = 0
+    /// The project as of the last turn, as `state` counts them, and its changes.
+    project: u64 = 0
+    changes: u64 = 0
+}
+
+pub fn Live.new() -> Live {
+    Live {
+        capture: Vec.new_linear<Capture>(), editor: Vec.new_linear<Capture>()
+        monitor: Vec.new_linear<engine.driver.MonitorStream>()
+        inputs: Vec.new_linear<midi_io.MidiInputs>(), outputs: midi_io.MidiOutputs.new()
+    }
+}
+
+/// Listens to keyboards and watches the devices. Call it after `Rig.start`, which may have failed.
+pub fn Live.start(mut live: Live, mut s: state.Studio) needs { midi_io.MidiHost, std.Log } {
+    live.waiting = !s.engine.attached
+    live.next_look = std.perf.now_ns() + DEVICE_POLL_NS
+    live.project = s.samples.generation()
+    if live.waiting { s.set_hint(NO_AUDIO) }
+    if s.engine.missing_device is .Some(missing) { s.set_hint(fell_back(missing, s)) }
+    live.open_midi(s)
+}
+
+/// Lets go of the devices, before the workers stop. A take that runs is dropped, and its file stays.
+pub fn Live.stop(mut live: Live, mut rig: state.rig.Rig, lanes: state.rig.Lanes)
+    needs { audio_io.AudioHost, engine.Guests, midi_io.MidiHost, std.sys.Clock, std.sys.Fs } {
+    if !live.monitor.is_empty() { let _ = rig.set_monitor_input(.None) }
+    live.close_monitor()
+    let _ = live.stop_capture()
+    let editor = std.mem.replace(mut live.editor, Vec.new_linear<Capture>())
+    Vec.drain_with(move editor, { move capture => let _ = capture.stop() })
+    let inputs = std.mem.replace(mut live.inputs, Vec.new_linear<midi_io.MidiInputs>())
+    Vec.drain_with(move inputs, { move ports => ports.close() })
+    // Without a worker the last take still has to be written.
+    while lanes.takes.waiting() is .Some(job) { let _ = state.rig.write_take(job) }
+}
+
+/// Frees it after [[Live.stop]].
+pub fn Live.close(move live: Live) needs { audio_io.AudioHost, midi_io.MidiHost } {
+    let Live { capture, editor, monitor, inputs, outputs, .. } = move live
+    Vec.drain_with(move capture, { move each => let _ = each.stop() })
+    Vec.drain_with(move editor, { move each => let _ = each.stop() })
+    Vec.drain_with(move monitor, { move stream => stream.close() })
+    Vec.drain_with(move inputs, { move ports => ports.close() })
+    outputs.close()
+}
+
+/// One turn, before `Rig.serve`: plays what the keyboards sent, follows the take and the project, and deals
+/// with devices. Returns how long the window may wait at most.
+pub fn Live.turn(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64) -> u64
+    needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, midi_io.MidiHost, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    rig.refresh(mut s, now)
+    live.follow_project(mut s, mut rig)
+    live.watch_devices(mut s, mut rig, lanes, now)
+    live.serve_midi(mut s, now)
+    for pressed in std.mem.replace(mut live.player.pressed, []) {
+        let command: state.Command = match pressed { .Play => .PlayStop, .Stop => .Stop, .Record => .Record }
+        let _ = live.run(mut s, mut rig, lanes, command, now)
+    }
+    live.player.sync(s)
+    live.mark_start(s)
+    if !live.player.take.is_empty() {
+        let take = live.player.take[0]
+        // It belongs to a pattern and a mode, which the user has left.
+        if take.pattern != s.workspace.current_pattern || take.mode != s.workspace.play_mode {
+            live.finish_take(mut s, mut rig, lanes, now)
+        }
+    }
+    if !s.workspace.typing_piano { live.release_typed(mut s) }
+    if live.is_listening() { KEYBOARD_WAIT_MS } else { state.rig.IDLE_WAIT_MS }
+}
+
+/// Whether a keyboard is connected.
+priv fn Live.is_listening(live: Live) -> bool { !live.inputs.is_empty() && !live.inputs[0].names().is_empty() }
+
+/// Lets go of what belongs to a project that is gone, or to channels that moved.
+priv fn Live.follow_project(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig)
+    needs { audio_io.AudioHost, engine.Guests, engine.driver.Callbacks } {
+    let project = s.samples.generation()
+    if project != live.project {
+        live.project = project
+        live.player.take.clear()
+        if live.stop_capture().len() > 0 { let _ = rig.set_print_capture(.None) }
+        let _ = s.finish_automation_capture()
+        live.player.release_all(mut s)
+        s.send(.Panic)
+        s.send(.Stop)
+    }
+    if live.changes == s.revs.project { return }
+    live.changes = s.revs.project
+    live.player.release_moved(mut s)
+    live.sync_monitor(mut s, mut rig)
+}
+
+/// Whether a take runs. End it with [[Live.finish_take]] before the project is saved or replaced.
+pub fn Live.is_recording(live: Live) -> bool { !live.player.take.is_empty() }

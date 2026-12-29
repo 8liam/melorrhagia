@@ -1,0 +1,273 @@
+/// Devices that come and go under the running window. Port of `tests/devices.rs`.
+namespace app.live
+
+const INTERFACE: str = "Interface"
+
+fn set_track(mut s: state.Studio, move field: core.MixerTrackField) fails { core.EditError } {
+    s.apply(.SetMixerTrack { index: core.MixerTrackIndex { raw: 1 }, field })?
+}
+
+test "an unplugged device falls back, and playback returns with it" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    host.plug(INTERFACE, RATE.to_f64(), 2, 0)
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new(.Some(INTERFACE))
+        defer b.close()
+        assert host.playing_on() == [INTERFACE]
+        b.play_at(host, 96)
+        host.unplug(INTERFACE)
+        b.run(host)
+        assert host.playing_on() == [SPEAKERS]
+        assert b.s.engine.state.playing && b.s.engine.state.playhead >= tick_of(96)
+        assert b.s.engine.device == .Some(SPEAKERS) && b.s.engine.missing_device == .Some(INTERFACE)
+        assert b.s.workspace.hint == "Interface is not connected. Sound runs to Speakers until it is back."
+
+        // Nothing changes until the device is back.
+        b.look(host)
+        assert host.opened().len() == 2
+        host.plug(INTERFACE, RATE.to_f64(), 2, 0)
+        b.look(host)
+        assert host.playing_on() == [INTERFACE] && b.s.engine.state.playing
+        assert b.s.engine.device == .Some(INTERFACE) && b.s.engine.missing_device is .None
+        assert b.s.workspace.hint == "Audio flows again on Interface."
+    } }
+    host.free()
+    ports.free()
+}
+
+test "losing the only device pauses until one appears" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.play_at(host, 96)
+        let before = b.s.engine.state.playhead
+        host.unplug(SPEAKERS)
+        b.run(host)
+        b.look(host)
+        assert host.playing_on().is_empty() && !b.s.engine.attached
+        let paused = b.s.engine.state.playhead
+        assert !b.s.engine.state.playing && paused >= before && b.s.workspace.hint == NO_AUDIO
+        // The app stays usable without audio.
+        b.s.apply(.SetTempo { tempo: core.Bpm { raw: 90.0 } })?
+        b.run(host)
+        host.plug("Headphones", RATE.to_f64(), 2, 0)
+        b.look(host)
+        assert host.playing_on() == ["Headphones"]
+        assert !b.s.engine.state.playing && b.s.engine.state.playhead == paused
+        assert b.s.engine.state.tempo.raw == 90.0
+    } }
+    host.free()
+    ports.free()
+}
+
+test "starting without the chosen device, or without any" {
+    let (host, ports) = (audio_io.FakeHost.new(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        assert !b.s.engine.attached && b.s.workspace.hint == NO_AUDIO
+        host.plug(SPEAKERS, RATE.to_f64(), 2, 0)
+        b.look(host)
+        assert b.s.engine.attached
+        b.play_at(host, 0)
+        b.close()
+
+        let other = Booth.new(.Some(INTERFACE))
+        assert other.s.engine.missing_device == .Some(INTERFACE)
+        assert other.s.workspace.hint.starts_with("Interface is not connected.")
+        other.close()
+    } }
+    host.free()
+    ports.free()
+}
+
+test "another rate of the device wins, and playback goes on" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.play_at(host, 96)
+        for _ in 0..500u64 { host.report(SPEAKERS, .Overload) }
+        b.run(host)
+        assert b.s.engine.xruns() >= 500
+        host.set_rate(SPEAKERS, 44_100.0)
+        b.run(host)
+        let opened = host.opened()
+        assert opened[opened.len() - 1].rate == 44_100.0 && b.s.engine.sample_rate == 44_100
+        assert b.s.engine.state.playing && b.s.engine.state.playhead >= tick_of(96)
+        assert b.s.workspace.hint == "Audio was restarted on Speakers (44100 Hz)."
+        // Underruns add up over restarts.
+        for _ in 0..500u64 { host.report(SPEAKERS, .Overload) }
+        b.run(host)
+        assert b.s.engine.xruns() >= 1_000
+    } }
+    host.free()
+    ports.free()
+}
+
+test "a new buffer size takes effect with the restart and keeps the place" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.play_at(host, 96)
+        b.s.settings.audio.buffer_frames = 64
+        b.command(.RestartAudio)
+        b.run(host)
+        let opened = host.opened()
+        assert opened[opened.len() - 1].buffer_frames == 64 && host.playing_on() == [SPEAKERS]
+        assert b.s.engine.state.playing && b.s.engine.state.playhead >= tick_of(96)
+    } }
+    host.free()
+    ports.free()
+}
+
+test "a renderer that fails leaves the app paused, and is given up when it fails each time" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.play_at(host, 96)
+        b.live.device(.RendererFailed)
+        b.run(host)
+        assert host.opened().len() == 2 && !b.s.engine.state.playing && b.s.engine.state.playhead >= tick_of(96)
+        assert b.s.workspace.hint == AUDIO_CRASHED
+        for _ in 0..engine.driver.MAX_RESTARTS + 2 {
+            if b.s.engine.attached { b.live.device(.RendererFailed) }
+            b.look(host)
+        }
+        assert host.opened().len() == 1 + engine.driver.MAX_RESTARTS && !b.s.engine.attached
+        assert b.s.workspace.hint == AUDIO_GAVE_UP
+        // By hand it works once the cause is gone.
+        b.command(.RestartAudio)
+        b.run(host)
+        assert b.s.engine.attached
+    } }
+    host.free()
+    ports.free()
+}
+
+test "another default device is followed, but not in the middle of a take" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.command(.Record)
+        b.command(.PlayStop)
+        b.run(host)
+        assert b.live.is_recording()
+        host.plug("Headphones", RATE.to_f64(), 2, 0)
+        host.make_default("Headphones")
+        b.run(host)
+        assert b.s.engine.device == .Some(SPEAKERS) && b.live.is_recording()
+        b.command(.PlayStop)
+        b.run(host)
+        assert b.s.engine.device == .Some("Headphones")
+    } }
+    host.free()
+    ports.free()
+}
+
+test "monitoring opens its input again after a loss or a restart, and closes it when no track listens" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        set_track(mut b.s, .Input(.Some(0)))?
+        set_track(mut b.s, .Monitor(.On))?
+        b.run(host)
+        assert host.playing_on().contains(MICROPHONE)
+        // The input is heard on the output.
+        let loudest: f32 = 0.0
+        for _ in 0..20u64 {
+            host.feed(Vec.filled(BLOCK * 2, 0.25f32), 0)
+            for x in host.pump(BLOCK) { loudest = std.num.max(loudest, x.abs()) }
+        }
+        assert loudest > 0.1
+
+        host.unplug(MICROPHONE)
+        b.look(host)
+        assert b.s.workspace.hint == INPUT_LOST_MONITORING
+        host.plug(MICROPHONE, RATE.to_f64(), 0, 2)
+        b.look(host)
+        let opened = host.opened().len()
+        assert opened == 3 && host.playing_on().contains(MICROPHONE)
+        b.look(host)
+        assert host.opened().len() == opened
+
+        // A new engine cannot hear the input of the old one.
+        b.command(.RestartAudio)
+        b.run(host)
+        assert host.opened().len() == opened + 2 && host.playing_on().len() == 2
+        // Another rate would be another pitch, so that is refused.
+        host.set_rate(SPEAKERS, 44_100.0)
+        b.s.settings.audio.sample_rate = 44_100
+        b.command(.RestartAudio)
+        assert b.s.workspace.hint.starts_with(MONITOR_FAILED) && host.playing_on() == [SPEAKERS]
+        host.set_rate(MICROPHONE, 44_100.0)
+        b.command(.RestartAudio)
+        assert host.playing_on().len() == 2
+        set_track(mut b.s, .Monitor(.Off))?
+        b.run(host)
+        assert host.playing_on() == [SPEAKERS]
+    } }
+    host.free()
+    ports.free()
+}
+
+test "a controller that is plugged in again keeps its links, and nothing sticks" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        let target = core.LinkTarget.Value(.MixerTrack { track: core.MixerTrackIndex { raw: 1 }, param: .Volume })
+        b.s.apply(.SetControllerLinks { links: [core.ControllerLink { cc: 20, target }] })?
+        ports.plug("1", "Knobs")
+        b.look(host)
+        assert ports.play("1", [0xb0, 20, 0])
+        b.run(host)
+        assert b.s.project().mixer.tracks[1].volume == 0.0
+
+        // It goes away while a key and the wheel are held.
+        assert ports.play("1", [0x90, 60, 100]) && ports.play("1", [0xe0, 0, 0x7f])
+        b.run(host)
+        assert !b.live.player.is_idle()
+        ports.unplug("1")
+        b.look(host)
+        assert !ports.play("1", [0xb0, 20, 127]) && b.live.player.is_idle()
+        ports.plug("1", "Knobs")
+        b.look(host)
+        assert ports.play("1", [0xb0, 20, 127])
+        b.run(host)
+        assert b.s.project().mixer.tracks[1].volume > 0.9
+    } }
+    host.free()
+    ports.free()
+}
