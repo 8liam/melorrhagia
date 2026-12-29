@@ -1,0 +1,388 @@
+/// One voice: up to four partials, each a whole synth voice, paired 1-2 and 3-4 through ring, cross FM or
+/// sync.
+namespace plugin.xenology
+
+/// Semitones from the pivot for the key source at full scale.
+priv const KEY_SPAN: f64 = 60.0
+
+struct Voice {
+    note: Option<plugin.NoteEvent> = .None
+    age: u64 = 0
+    /// The key it sounds now, before tuning.
+    key: f64 = 0.0
+    priv glide_from: f64 = 0.0
+    priv glide_to: f64 = 0.0
+    priv glide_pos: f64 = 0.0
+    priv glide_len: f64 = 0.0
+    priv velocity: f64 = 0.0
+    priv detune: f64 = 0.0
+    priv pan: f64 = 0.0
+    /// Only the bend is followed.
+    expression: kit.VoiceExpression = kit.VoiceExpression.new()
+    priv drift: [f64; 4] = [0.0; 4]
+    priv drift_step: [f64; 4] = [0.0; 4]
+    priv offset: [f64; 4] = [0.0; 4]
+    priv partials: [PartialRun; 4]
+    /// Frames to the next control tick.
+    priv countdown: u64 = 0
+}
+
+/// What starts a voice.
+@derive(Copy)
+struct Start {
+    note: plugin.NoteEvent
+    /// The key to glide from, if any, over `frames`.
+    from: Option<f64>
+    frames: f64
+    /// Of this unison copy, in semitones and -1 to 1.
+    detune: f64
+    pan: f64
+}
+
+@overflow(wrap)
+fn Voice.new(seed: u32) -> Voice {
+    let first = seed * 31
+    Voice {
+        partials: [
+            PartialRun.new(first),
+            PartialRun.new(first + 7),
+            PartialRun.new(first + 14),
+            PartialRun.new(first + 21),
+        ],
+    }
+}
+
+/// Whether any partial still sounds.
+fn Voice.active(voice: Voice) -> bool {
+    for index in 0..PARTIALS { if voice.partials[index].active { return true } }
+    false
+}
+
+/// Whether every sounding partial is releasing.
+fn Voice.released(voice: Voice) -> bool {
+    for index in 0..PARTIALS {
+        if voice.partials[index].active && !voice.partials[index].amp.released() { return false }
+    }
+    true
+}
+
+/// A note's velocity as MIDI has it, 1 to 127.
+fn velocity_127(note: plugin.NoteEvent) -> f64 {
+    (note.velocity.clamp(0.0, 1.0).to_f64() * 127.0).round().max(1.0)
+}
+
+/// Starts a note. A voice that still sounds keeps its phases.
+fn Voice.start(mut voice: Voice, tone: Tone, start: Start, mut noise: kit.Noise) {
+    let note = start.note
+    // Zones go by the key; the voice sounds at the key plus its fine pitch.
+    let (key, velocity) = (note.key.to_f64(), velocity_127(note))
+    let sounding = voice.active()
+    voice.note = .Some(note)
+    voice.expression = kit.VoiceExpression.new()
+    voice.velocity = note.velocity.clamp(0.0, 1.0).to_f64()
+    voice.detune = start.detune
+    voice.pan = start.pan
+    voice.move_to(start.from ?? note.pitch(), note.pitch(), if start.from is .Some(_) { start.frames } else { 0.0 })
+    for index in 0..PARTIALS {
+        voice.drift[index] = 0.5 + 0.5 * noise.next()
+        let hertz = DRIFT_RATE_HZ.0 + (DRIFT_RATE_HZ.1 - DRIFT_RATE_HZ.0) * (0.5 + 0.5 * noise.next())
+        voice.drift_step[index] = hertz * CONTROL_FRAMES.to_f64() / tone.rate
+        voice.offset[index] = noise.next()
+    }
+    for index in 0..PARTIALS {
+        let patch = tone.partials[index]
+        let plays = tone.plays(index, key, velocity)
+        let partner = index ^ 1
+        let needed = tone.structures[index / 2].kind != 0 && patch.on && tone.plays(partner, key, velocity)
+        let run = voice.partials[index]
+        let was_running = run.running
+        run.running = plays || needed || (sounding && run.active)
+        if plays || needed {
+            if !(sounding && was_running) {
+                run.osc.start(patch.wave)
+                run.filter = FilterRun {}
+                run.gain = [0.0; 2]
+            }
+            run.velocity_gain = 1.0 - patch.vel_sens + patch.vel_sens * voice.velocity
+        }
+        if plays { run.trigger(patch) } else { run.amp.release() }
+        voice.partials[index] = run
+    }
+    voice.countdown = 0
+}
+
+/// Moves to `note` over `frames` without starting it again.
+fn Voice.glide_to(mut voice: Voice, note: plugin.NoteEvent, frames: f64) {
+    voice.note = .Some(note)
+    voice.expression = kit.VoiceExpression.new()
+    voice.move_to(voice.key, note.pitch(), frames)
+}
+
+/// Glides from one key to another, or jumps when there is no frame to do it in.
+priv fn Voice.move_to(mut voice: Voice, from: f64, to: f64, frames: f64) {
+    let glides = frames >= 1.0
+    voice.key = if glides { from } else { to }
+    voice.glide_from = from
+    voice.glide_to = to
+    voice.glide_pos = 0.0
+    voice.glide_len = if glides { frames } else { 0.0 }
+}
+
+fn Voice.release(mut voice: Voice) {
+    for index in 0..PARTIALS {
+        voice.partials[index].amp.release()
+        voice.partials[index].filter_env.release()
+        voice.partials[index].pitch_env.release()
+    }
+}
+
+/// Cuts the voice off at once.
+fn Voice.stop(mut voice: Voice) {
+    for index in 0..PARTIALS {
+        voice.partials[index].active = false
+        voice.partials[index].running = false
+        voice.partials[index].amp = kit.Envelope.new()
+    }
+    voice.note = .None
+}
+
+/// What the matrix adds to partial `index`, by destination.
+priv fn Voice.mods(voice: Voice, tone: Tone, index: u64) -> [f64; 7] {
+    let offsets: [f64; 7] = [0.0; 7]
+    for at in 0..MOD_SLOTS {
+        let row = tone.mods[at]
+        if row.source == 0 || row.dest >= MOD_DESTS || (row.target != 0 && row.target != index + 1) { continue }
+        let value = match row.source {
+            SOURCE_VELOCITY => voice.velocity,
+            SOURCE_KEY => ((voice.key - KEY_FOLLOW_PIVOT) / KEY_SPAN).clamp(-1.0, 1.0),
+            source => if source < SOURCE_FIRST_MACRO + MACROS { tone.macros[source - SOURCE_FIRST_MACRO] } else { 0.0 },
+        }
+        offsets[row.dest] += value * row.amount
+    }
+    offsets
+}
+
+/// Refreshes pitch, filter, LFOs and gains, once per control tick.
+priv fn Voice.control(mut voice: Voice, tone: Tone) {
+    if voice.glide_pos < voice.glide_len {
+        voice.glide_pos += CONTROL_FRAMES.to_f64()
+        let at = (voice.glide_pos / voice.glide_len).min(1.0)
+        voice.key = voice.glide_from + (voice.glide_to - voice.glide_from) * at
+    }
+    for index in 0..PARTIALS { if voice.partials[index].running { voice.control_partial(tone, index) } }
+}
+
+priv fn Voice.control_partial(mut voice: Voice, tone: Tone, index: u64) {
+    let mods = voice.mods(tone, index)
+    let patch = tone.partials[index]
+    let rate = tone.rate
+    voice.drift[index] = (voice.drift[index] + voice.drift_step[index]).fract()
+    let wobble = kit.sine(voice.drift[index])
+    let analog_cents = tone.analog * (DRIFT_CENTS * wobble + STATIC_DETUNE_CENTS * voice.offset[index])
+    let structure = tone.structures[index / 2]
+    let pitch_env = voice.partials[index].pitch_env.next(patch.pitch_env)
+    let filter_env = voice.partials[index].filter_env.next(patch.filter_env)
+    let lfo = voice.partials[index].tick_lfos(patch)
+    let is_slave = index % 2 == 1
+    let sync_sweep = if structure.kind == STRUCTURE_SYNC && is_slave { structure.amount * SYNC_SWEEP } else { 0.0 }
+    let semitones = voice.key
+        + patch.tune
+        + voice.detune
+        + tone.bend
+        + voice.expression.bend()
+        + pitch_env * patch.pitch_depth
+        + lfo.pitch
+        + mods[DEST_PITCH] * MOD_PITCH_RANGE
+        + analog_cents / CENTS_PER_SEMITONE
+        + sync_sweep
+    let octaves = patch.key_follow * (voice.key - KEY_FOLLOW_PIVOT) / 12.0
+        + (patch.filter_depth + mods[DEST_FILTER_ENV]) * FILTER_ENV_OCTAVES * filter_env
+        + lfo.filter
+        + mods[DEST_CUTOFF] * MOD_CUTOFF_OCTAVES
+        + tone.analog * DRIFT_OCTAVES * wobble
+    let level = (patch.level + mods[DEST_LEVEL]).clamp(0.0, 1.0)
+    let tremolo = (1.0 - lfo.amp).clamp(0.0, 1.0)
+    let gain = level * voice.partials[index].velocity_gain * tremolo * PARTIAL_GAIN
+    let pan = (patch.pan + voice.pan + lfo.pan + mods[DEST_PAN]).clamp(-1.0, 1.0)
+    let (sin, cos) = dsp.sin_cos((pan + 1.0) * (std.f64.PI / 4.0))
+    let was = voice.partials[index].gain
+    let frames = CONTROL_FRAMES.to_f64()
+    voice.partials[index].gain_step = [(cos * gain - was[0]) / frames, (sin * gain - was[1]) / frames]
+    voice.partials[index].frame =
+        OscFrame.new(patch.wave, kit.hz(semitones) / rate, patch.wave_mod + mods[DEST_WAVE_MOD])
+    voice.partials[index].coeffs = FilterCoeffs.new(
+        patch.filter,
+        if patch.filter == FILTER_OFF { patch.cutoff } else { patch.cutoff * kit.ratio(12.0 * octaves) },
+        patch.resonance + mods[DEST_RESONANCE],
+        rate,
+    )
+}
+
+/// What the partials play in one control tick. Made once a block: clearing it every tick took a tenth of
+/// the voice's time.
+struct Work {
+    /// The amp envelope of each partial.
+    levels: [[f64; 16]; 4] = [[0.0; 16]; 4]
+    signals: [[f64; 16]; 4] = [[0.0; 16]; 4]
+    /// How many frames of each partial sound.
+    sounds: [u64; 4] = [0; 4]
+}
+
+/// Adds the voice to `left` and `right`.
+fn Voice.render(mut voice: Voice, tone: Tone, bank: WaveBank, mut left: [f32], mut right: [f32]) {
+    let work = Work {}
+    let start = 0
+    while start < left.len() && voice.active() {
+        if voice.countdown == 0 {
+            voice.control(tone)
+            voice.countdown = CONTROL_FRAMES
+        }
+        let end = std.num.min(start + voice.countdown, left.len())
+        voice.countdown -= end - start
+        voice.render_tick(tone, bank, mut work, mut left[start..end], mut right[start..end])
+        start = end
+    }
+    if !voice.active() { voice.note = .None }
+}
+
+/// `render` for frames of one control tick. Rust makes a frame of every partial at a time. Here each step
+/// runs through all the frames before the next, which gives the same sums.
+priv fn Voice.render_tick(
+    mut voice: Voice,
+    tone: Tone,
+    bank: WaveBank,
+    mut work: Work,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let frames = left.len()
+    for index in 0..PARTIALS {
+        if !voice.partials[index].active { continue }
+        let adsr = tone.partials[index].amp_env
+        work.sounds[index] = voice.partials[index].next_levels(adsr, mut work.levels[index][0..frames])
+    }
+    for pair in 0..PARTIALS / 2 {
+        if voice.partials[pair * 2].active || voice.partials[pair * 2 + 1].active {
+            voice.play_pair(pair, tone, bank, frames, mut work)
+        }
+    }
+    voice.filter(frames, mut work)
+    let near: [f64; 16] = [0.0; 16]
+    let far: [f64; 16] = [0.0; 16]
+    for index in 0..PARTIALS {
+        if !voice.partials[index].active { continue }
+        let count = work.sounds[index]
+        voice.partials[index].add(
+            work.levels[index][0..count],
+            work.signals[index][0..count],
+            mut near[0..count],
+            mut far[0..count],
+        )
+        if count < frames {
+            voice.partials[index].active = false
+            voice.partials[index].running = false
+        }
+    }
+    for pair in 0..PARTIALS / 2 {
+        let (first, second) = (pair * 2, pair * 2 + 1)
+        if !voice.partials[first].active && !voice.partials[second].active {
+            voice.partials[first].running = false
+            voice.partials[second].running = false
+        }
+    }
+    for n in 0..frames {
+        left[n] += near[n].to_f32()
+        right[n] += far[n].to_f32()
+    }
+}
+
+/// Filters the sounding frames of each partial, the ladders two at a time.
+priv fn Voice.filter(mut voice: Voice, frames: u64, mut work: Work) {
+    // The ladder that waits for a second one.
+    let waiting: Option<u64> = .None
+    for index in 0..PARTIALS {
+        if !voice.partials[index].active { continue }
+        if voice.partials[index].coeffs.kind != FILTER_LADDER || work.sounds[index] < frames {
+            voice.partials[index].filter.run(voice.partials[index].coeffs, mut work.signals[index][0..work.sounds[index]])
+            continue
+        }
+        let .Some(other) = waiting else {
+            waiting = .Some(index)
+            continue
+        }
+        let (first, second) = (voice.partials[other].filter, voice.partials[index].filter)
+        let (one, two) = (work.signals[other], work.signals[index])
+        let coeffs = (voice.partials[other].coeffs, voice.partials[index].coeffs)
+        run_ladders(mut first, mut second, coeffs, mut one[0..frames], mut two[0..frames])
+        voice.partials[other].filter = first
+        voice.partials[index].filter = second
+        work.signals[other] = one
+        work.signals[index] = two
+        waiting = .None
+    }
+    if waiting is .Some(index) {
+        voice.partials[index].filter.run(voice.partials[index].coeffs, mut work.signals[index][0..frames])
+    }
+}
+
+/// Writes what the oscillators of a pair play to their `signals`.
+priv fn Voice.play_pair(
+    mut voice: Voice,
+    pair: u64,
+    tone: Tone,
+    bank: WaveBank,
+    frames: u64,
+    mut work: Work,
+) {
+    let (first, second) = (pair * 2, pair * 2 + 1)
+    // A partial whose envelope ends still ran its oscillator in that frame.
+    let runs: [u64; 2] = [0; 2]
+    for side in 0..2u64 {
+        if voice.partials[first + side].active { runs[side] = std.num.min(work.sounds[first + side] + 1, frames) }
+    }
+    // One that only runs for its partner stops with it.
+    for side in 0..2u64 {
+        let index = first + side
+        if voice.partials[index].running && !voice.partials[index].active { runs[side] = runs[1 - side] }
+    }
+    let structure = tone.structures[pair]
+    let nothing: [f64; 16] = [0.0; 16]
+    let never: [bool; 16] = [false; 16]
+    let wraps: [bool; 16] = [false; 16]
+    // The second may run longer than the first, which is silent then.
+    for n in runs[0]..runs[1] { work.signals[first][n] = 0.0 }
+    if runs[0] > 0 {
+        let count = runs[0]
+        voice.partials[first].osc.run(
+            voice.partials[first].frame,
+            bank,
+            Link { master: nothing, wraps: never },
+            mut work.signals[first][0..count],
+            mut wraps[0..count],
+        )
+    }
+    if runs[1] > 0 {
+        let count = runs[1]
+        let unused: [bool; 16] = [false; 16]
+        let master = work.signals[first]
+        let link = Link {
+            master,
+            wraps,
+            index: if structure.kind == STRUCTURE_FM { structure.amount * FM_INDEX } else { 0.0 },
+            synced: structure.kind == STRUCTURE_SYNC,
+        }
+        voice.partials[second].osc.run(
+            voice.partials[second].frame,
+            bank,
+            link,
+            mut work.signals[second][0..count],
+            mut unused[0..count],
+        )
+        if structure.kind == STRUCTURE_RING {
+            for n in 0..count {
+                let dry = work.signals[second][n]
+                work.signals[second][n] = dry + (dry * master[n] - dry) * structure.amount
+            }
+        }
+    }
+}

@@ -1,0 +1,213 @@
+/// A partial's oscillator: virtual-analog shapes with polyBLEP edges, a seven-saw stack, the generated
+/// multisample-style waves and noise.
+namespace plugin.xenology
+
+/// Detune of each Super Saw saw, as a share of the full spread.
+priv const SAW_SPREAD: [f64; 7] = [-1.0, -0.62, -0.28, 0.0, 0.28, 0.62, 1.0]
+priv const CENTRE_SAW: u64 = 3
+/// The chiff noise falls to a third in this many milliseconds.
+priv const CHIFF_MS: f64 = 6.0
+/// The triangle of `kit.oscillator`.
+priv const SHARED_TRIANGLE: u64 = 1
+/// The fastest an oscillator runs, in cycles per frame.
+priv const MAX_STEP: f64 = 0.49
+
+/// What a wave needs besides its pitch, worked out once per segment.
+@derive(Copy)
+struct WavePatch {
+    wave: u64
+    /// Decay per frame of the attack-to-body morph and the chiff.
+    morph: f64
+    chiff: f64
+    /// How loud the chiff starts.
+    chiff_level: f64
+}
+
+fn WavePatch.new(wave: u64, rate: f64) -> WavePatch {
+    if !is_table(wave) { return WavePatch { wave, morph: 0.0, chiff: 0.0, chiff_level: 0.0 } }
+    let spec = WAVE_SPECS[wave - WAVE_FIRST_TABLE]
+    WavePatch {
+        wave,
+        morph: decay_per_frame(spec.morph_ms, rate),
+        chiff: decay_per_frame(CHIFF_MS, rate),
+        chiff_level: spec.chiff,
+    }
+}
+
+priv fn is_table(wave: u64) -> bool { wave >= WAVE_FIRST_TABLE && wave < WAVE_NOISE }
+
+/// Coefficient that falls to about 1/e over `ms`.
+priv fn decay_per_frame(ms: f64, rate: f64) -> f64 { (-1.0 / (ms * 0.001 * rate).max(1.0)).exp() }
+
+/// Settings an oscillator reads each frame, worked out at control rate.
+@derive(Copy)
+struct OscFrame {
+    patch: WavePatch = WavePatch { wave: 0, morph: 0.0, chiff: 0.0, chiff_level: 0.0 }
+    /// Phase increment in cycles per frame.
+    step: f64 = 0.0
+    wave_mod: f64 = 0.0
+    /// Table band for `step`.
+    band: u64 = 0
+    /// One-pole coefficient of the noise colour.
+    color: f64 = 0.0
+    /// Phase increment of each Super Saw saw.
+    saw_steps: [f64; 7] = [0.0; 7]
+}
+
+fn OscFrame.new(patch: WavePatch, fast: f64, modulation: f64) -> OscFrame {
+    let step = fast.clamp(0.0, MAX_STEP)
+    let wave_mod = modulation.clamp(0.0, 1.0)
+    let frame = OscFrame { patch, step, wave_mod, color: 0.02 + 0.98 * wave_mod * wave_mod }
+    if is_table(patch.wave) { frame.band = band_of(step) }
+    if patch.wave == WAVE_SUPER_SAW {
+        for saw in 0..SAW_SPREAD.len() {
+            frame.saw_steps[saw] = (step * kit.ratio(SAW_SPREAD[saw] * wave_mod * SUPER_SAW_DETUNE)).min(MAX_STEP)
+        }
+    }
+    frame
+}
+
+@derive(Copy)
+struct Osc {
+    phase: f64
+    saws: [f64; 7]
+    noise: kit.Noise
+    tint: f64 = 0.0
+    morph: f64 = 1.0
+    chiff: f64 = 0.0
+}
+
+fn Osc.new(seed: u32) -> Osc {
+    let noise = kit.Noise.seeded(seed)
+    let saws: [f64; 7] = [0.0; 7]
+    for saw in 0..saws.len() { saws[saw] = 0.5 + 0.5 * noise.next() }
+    Osc { phase: 0.0, saws, noise }
+}
+
+/// Starts a note: restarts the phase and the attack timbre.
+fn Osc.start(mut osc: Osc, patch: WavePatch) {
+    osc.phase = 0.0
+    osc.morph = 1.0
+    osc.chiff = patch.chiff_level
+}
+
+/// What the first partial of a pair does to the second.
+@derive(Copy)
+struct Link {
+    /// Samples of the first, and the frames where its cycle wrapped.
+    master: [f64]
+    wraps: [bool]
+    /// Cycles the phase moves for a master at 1: cross FM.
+    index: f64 = 0.0
+    /// A wrap restarts the second: hard sync.
+    synced: bool = false
+}
+
+/// Writes the next frames to `out`, and to `wraps` where the cycle wrapped.
+fn Osc.run(mut osc: Osc, frame: OscFrame, bank: WaveBank, link: Link, mut out: [f64], mut wraps: [bool]) {
+    // Naming each wave here gives it a loop of its own.
+    match frame.patch.wave {
+        WAVE_SAW => run_wave(mut osc, frame, WAVE_SAW, link, mut out, mut wraps),
+        WAVE_SQUARE => run_wave(mut osc, frame, WAVE_SQUARE, link, mut out, mut wraps),
+        WAVE_TRIANGLE => run_wave(mut osc, frame, WAVE_TRIANGLE, link, mut out, mut wraps),
+        WAVE_SINE => run_wave(mut osc, frame, WAVE_SINE, link, mut out, mut wraps),
+        WAVE_SUPER_SAW => run_saws(mut osc, frame, link, mut out, mut wraps),
+        WAVE_NOISE => run_wave(mut osc, frame, WAVE_NOISE, link, mut out, mut wraps),
+        table => run_table(mut osc, frame, bank.pair(table - WAVE_FIRST_TABLE, frame.band), link, mut out, mut wraps),
+    }
+}
+
+/// Where the cycle is read in frame `n`, after a sync.
+@inline(always)
+priv fn Link.phase(link: Link, phase: f64, n: u64) -> f64 {
+    let offset = link.index * link.master[n]
+    if offset == 0.0 { phase } else { wrap(phase + offset) }
+}
+
+/// `phase` within 0 to 1.
+@inline(always)
+priv fn wrap(phase: f64) -> f64 {
+    let left = phase - phase.trunc()
+    if left < 0.0 { left + 1.0 } else { left }
+}
+
+@inline(always)
+priv fn run_wave(mut place: Osc, frame: OscFrame, wave: u64, link: Link, mut out: [f64], mut wraps: [bool]) {
+    let osc = place
+    let step = frame.step
+    let width = 0.5 + (MAX_PULSE_WIDTH - 0.5) * frame.wave_mod
+    let brighter = 1.0 + 2.0 * (1.0 - frame.color)
+    for n in 0..out.len() {
+        if link.synced && link.wraps[n] { osc.sync() }
+        let phase = link.phase(osc.phase, n)
+        out[n] = match wave {
+            WAVE_SAW => 2.0 * phase - 1.0 - kit.blep(phase, step),
+            WAVE_SQUARE => {
+                let raw = if phase < width { 1.0 } else { -1.0 }
+                raw + kit.blep(phase, step) - kit.blep(wrap(phase - width), step)
+            }
+            WAVE_TRIANGLE => kit.oscillator(SHARED_TRIANGLE, phase, step, mut osc.noise),
+            WAVE_SINE => kit.sine(phase),
+            _ => {
+                osc.tint += (osc.noise.next() - osc.tint) * frame.color
+                osc.tint * brighter
+            }
+        }
+        wraps[n] = osc.advance(step)
+    }
+    place = osc
+}
+
+priv fn run_table(mut place: Osc, frame: OscFrame, pair: WavePair, link: Link, mut out: [f64], mut wraps: [bool]) {
+    let osc = place
+    let least = frame.wave_mod * 0.5
+    for n in 0..out.len() {
+        if link.synced && link.wraps[n] { osc.sync() }
+        let (attack, body) = pair.read(link.phase(osc.phase, n))
+        let bright = if osc.morph > least { osc.morph } else { least }
+        osc.morph *= frame.patch.morph
+        let chiff = osc.chiff * osc.noise.next()
+        osc.chiff *= frame.patch.chiff
+        out[n] = body + (attack - body) * bright + chiff
+        wraps[n] = osc.advance(frame.step)
+    }
+    place = osc
+}
+
+priv fn run_saws(mut place: Osc, frame: OscFrame, link: Link, mut out: [f64], mut wraps: [bool]) {
+    let osc = place
+    let scale = (1.0 + 6.0 * SUPER_SAW_SIDE).sqrt()
+    for n in 0..out.len() {
+        if link.synced && link.wraps[n] { osc.sync() }
+        let offset = link.index * link.master[n]
+        let sum = 0.0f64
+        for index in 0..7u64 {
+            let saw = osc.saws[index]
+            let step = frame.saw_steps[index]
+            let phase = if offset == 0.0 { saw } else { wrap(saw + offset) }
+            let value = 2.0 * phase - 1.0 - kit.blep(phase, step)
+            sum += if index == CENTRE_SAW { value } else { value * SUPER_SAW_SIDE }
+            let next = saw + step
+            osc.saws[index] = if next >= 1.0 { next - 1.0 } else { next }
+        }
+        out[n] = sum / scale
+        wraps[n] = osc.advance(frame.step)
+    }
+    place = osc
+}
+
+/// Hard sync: restarts the cycle.
+@inline(always)
+priv fn Osc.sync(mut osc: Osc) {
+    osc.phase = 0.0
+    osc.saws = [0.0; 7]
+}
+
+/// Moves the phase on and says whether the cycle wrapped.
+@inline(always)
+priv fn Osc.advance(mut osc: Osc, step: f64) -> bool {
+    let next = osc.phase + step
+    let wrapped = next >= 1.0
+    osc.phase = if wrapped { next - 1.0 } else { next }
+    wrapped
+}
