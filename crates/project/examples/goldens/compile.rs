@@ -185,7 +185,7 @@ pub fn print_speed(folder: &Path) -> Result<(), Box<dyn Error>> {
         });
         drop(stretched);
     }
-    Ok(())
+    crate::files::print_speed(&load(SOURCES[0])?)
 }
 
 /// The project that `model` describes.

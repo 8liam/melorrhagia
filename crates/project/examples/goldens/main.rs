@@ -15,6 +15,7 @@ mod compose;
 mod edits;
 mod engine;
 mod extra;
+mod files;
 mod kit;
 mod legacy;
 mod maths;
@@ -29,12 +30,13 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 11] = [
+const PARTS: [(&str, Part); 12] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
     ("project", project::write),
     ("edits", edits::write),
+    ("files", files::write),
     ("media", media::write),
     ("engine", engine::write),
     ("export", engine::write_exports),
@@ -48,6 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     match arguments.as_slice() {
         [flag, ids @ ..] if flag == "--speed" => audio::print_speed(ids),
         [flag] if flag == "--engine-speed" => engine::print_speed(),
+        [flag, folder] if flag == "--read-packages" => files::read_packages(Path::new(folder)),
         [flag, folder] if flag == "--media-speed" => media::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--compile-speed" => compile::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--analysis-speed" => analysis::print_speed(Path::new(folder)),
@@ -63,7 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => Err(
             "usage: goldens FOLDER [PART...] | goldens --speed ID... | goldens --media-speed FOLDER | \
              goldens --analysis-speed FOLDER | goldens --compile-speed FOLDER | \
-             goldens --engine-speed"
+             goldens --engine-speed | goldens --read-packages FOLDER"
                 .into(),
         ),
     }

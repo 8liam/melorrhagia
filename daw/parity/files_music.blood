@@ -1,0 +1,157 @@
+/// The MIDI files, the score log and the controllers of `check_files`.
+namespace parity
+
+@derive(serde.Json)
+struct LogCase {
+    /// Millisecond, key, and velocity in thousandths, 0 for a release.
+    events: Vec<Vec<u64>>
+    now: u64
+    window: Option<u64>
+    bpm: f64
+    to: str
+}
+
+@derive(serde.Json)
+struct LinkCase {
+    demo: u64
+    target: str
+    /// The processor whose parameter it is, empty for none.
+    processor: str
+    position: f64
+    to: str
+}
+
+priv fn bits(value: f64) -> str { std.text.fmt_hex_u64(value.to_bits(), 16) }
+
+priv fn notes_text(notes: [project.midi.MidiNote]) -> str {
+    let text = ""
+    for note in notes {
+        let velocity = std.text.fmt_hex_u64(note.velocity.to_bits().to_u64(), 8)
+        text.push(" ${note.start.raw} ${note.length.raw} ${note.key} $velocity")
+    }
+    text
+}
+
+priv fn song_text(song: project.midi.MidiSong) -> str {
+    let text = ""
+    for tempo in song.tempos { text.push("${tempo.at.raw} ${bits(tempo.bpm.raw)},") }
+    if song.time_signature is .Some(signature) {
+        text.push(" ${signature.numerator}/${signature.denominator}")
+    }
+    for part in song.parts {
+        let name = std.text.join(["$byte" for byte in std.bytes.of_str(part.name)], ", ")
+        text.push("|[$name] ${part.channel}${notes_text(part.notes)}")
+    }
+    text
+}
+
+/// What a MIDI file holds, and what it is written as again.
+priv fn import_text(bytes: [u8]) -> str {
+    let file = project.midi.parse_midi(bytes) catch { error => return "$error" }
+    let song = project.midi.song_from_file(file)
+    "${song_text(song)} ${digest(project.midi.write_midi(project.midi.file_from_song(song)))}"
+}
+
+fn check_midi(root: str, index: FilesIndex, demos: [core.Project]) -> u64
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let exports = FileTally.new("MIDI files written")
+    let at: u64 = 0
+    for i in 0..demos.len() {
+        let scopes: Vec<project.midi.MidiScope> = [.Song]
+        for pattern in demos[i].patterns { scopes.push(.Pattern(pattern.id)) }
+        for scope in scopes {
+            let case = index.exports[at]
+            at += 1
+            let ours = match project.midi.midi_song(demos[i], scope) {
+                .Some(song) => digest(project.midi.write_midi(project.midi.file_from_song(song))),
+                .None => "nothing to write",
+            }
+            exports.add(case.from, ours, case.to)?
+        }
+    }
+    let imports = FileTally.new("MIDI files read")
+    for case in index.imports { imports.add("${case.from}", import_text(case.from), case.to)? }
+    let damaged = FileTally.new("damaged MIDI files")
+    let files = [std.sys.Fs.read(std.path.join(root, "$name.mid"))? for name in DEMO_NAMES]
+    for case in index.damaged_imports {
+        let bytes = files[if case.from == DEMO_NAMES[0] { 0 } else { 1 }].clone()
+        bytes[case.at] = case.with
+        let ours = digest(std.bytes.of_str(import_text(bytes)))
+        damaged.add("${case.from} with ${case.with} at ${case.at}", ours, case.to)?
+    }
+    exports.done()? + imports.done()? + damaged.done()?
+}
+
+priv fn moment(milliseconds: u64) -> std.time.Instant {
+    std.time.Instant { ns: (milliseconds + LOG_START) * LOG_NANOS_PER_MILLI }
+}
+const LOG_NANOS_PER_MILLI: u64 = 1_000_000
+/// Any time after the start of the computer, in milliseconds.
+const LOG_START: u64 = 5_000
+
+fn check_logs(cases: [LogCase]) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tally = FileTally.new("score logs")
+    for case in cases {
+        let log = project.midi.ScoreLog.new()
+        for event in case.events {
+            let at = event[0]
+            let key = event[1].to_u8()
+            let velocity = event[2]
+            if velocity == 0 {
+                log.note_off(key, moment(at))
+            } else {
+                log.note_on(key, velocity.to_f32() / 1_000.0, moment(at))
+            }
+        }
+        let window: Option<std.time.Duration> = match case.window {
+            .Some(length) => .Some(std.time.Duration { ns: (length * LOG_NANOS_PER_MILLI).to_i64() }),
+            .None => .None,
+        }
+        let notes = log.notes(moment(case.now), window, core.Bpm { raw: case.bpm })
+        tally.add("log ${tally.cases}", notes_text(notes), case.to)?
+    }
+    tally.done()?
+}
+
+priv fn some_bits(value: Option<f64>) -> str { if value is .Some(known) { bits(known) } else { "none" } }
+
+fn check_links(cases: [LinkCase], demos: [core.Project], packs: Option<str>) -> u64
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, serde.Error } {
+    let tally = FileTally.new("controller links")
+    // Processors that are not ported yet have none, and their links are left out.
+    let known: Map<str, Vec<plugin.ParamDescriptor>> = Map.new()
+    let missing: Vec<str> = []
+    for case in cases {
+        let target: core.LinkTarget = serde.decode(std.bytes.of_str(case.target))?
+        let param: Option<plugin.ParamDescriptor> = .None
+        if case.processor != "" {
+            if !known.contains(case.processor) {
+                let setup = plugin.ProcessSetup { sample_rate: 48_000, max_block_frames: 64 }
+                let params = params_of(case.processor, packs, setup)
+                if params.is_empty() { missing.push(case.processor.clone()) }
+                known.insert(case.processor.clone(), params)
+            }
+            if missing.contains(case.processor) { continue }
+            if target is .Value(.Processor { param: id, .. }) && known.lookup(case.processor) is .Some(params) {
+                for found in params { if found.id == id { param = .Some(found.clone()) } }
+            }
+        }
+        let song = demos[case.demo]
+        let plain = some_bits(project.controller.link_plain(song, target, param))
+        let current = some_bits(project.controller.link_current(song, target, param))
+        let ours = "$plain $current"
+        if project.controller.link_edit(song, target, case.position, param) is .Some((edit, value)) {
+            ours.push(" ${bits(value)} ${json_text(edit)}")
+        }
+        tally.add("${case.target} at ${case.position}", ours, case.to)?
+    }
+    for name in missing { std.sys.Stdio.write_out("  $name is not ported, its links are left out\n")? }
+    tally.done()?
+}
+
+/// The parameters of a processor, none when it cannot be made.
+priv fn params_of(id: str, packs: Option<str>, setup: plugin.ProcessSetup) -> Vec<plugin.ParamDescriptor>
+    needs { std.sys.Fs } {
+    let made = plugin.files.instantiate(plugin.ProcessorConfig.new(id), packs, setup) ?? return []
+    made.params.clone()
+}
