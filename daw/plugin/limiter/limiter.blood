@@ -1,0 +1,170 @@
+/// The limiter.
+///
+/// The gain needed to keep each sample under the ceiling is the smallest value
+/// over a window of one lookahead plus a frame (a monotonic deque), then a
+/// release ramp, then a moving average over one lookahead. The audio is
+/// delayed by the same lookahead, so the average has already fallen to the
+/// needed gain when a peak arrives. A final clamp covers rounding.
+namespace plugin.limiter
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.LIMITER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.db_param(GAIN, GAIN_NAME, GAIN_RANGE, GAIN_DEFAULT),
+        kit.db_param(CEILING, CEILING_NAME, CEILING_RANGE, CEILING_DEFAULT),
+        kit.ms_param(RELEASE, RELEASE_NAME, RELEASE_RANGE, RELEASE_DEFAULT),
+        kit.ms_linear_param(LOOKAHEAD, LOOKAHEAD_NAME, LOOKAHEAD_RANGE, LOOKAHEAD_DEFAULT),
+    ]
+}
+
+/// The limiter as a processor.
+pub fn new() -> kit.EffectProcessor<Limiter> { kit.EffectProcessor.metered(Limiter.new()) }
+
+/// The last three samples of a channel, for the peak between two of them.
+@derive(Copy)
+struct History {
+    oldest: f32 = 0.0
+    middle: f32 = 0.0
+    newest: f32 = 0.0
+}
+
+/// Takes in `sample` and returns the largest magnitude near it, including the estimated
+/// value between the two samples before it.
+@inline(always)
+priv fn History.peak(mut history: History, sample: f32) -> f32 {
+    let between = MIDPOINT_OUTER * (history.oldest + sample) + MIDPOINT_INNER * (history.middle + history.newest)
+    history.oldest = history.middle
+    history.middle = history.newest
+    history.newest = sample
+    dsp.louder(sample, between)
+}
+
+pub struct Limiter {
+    priv rate: f64 = 0.0
+    priv input: dsp.SmoothedParam
+    priv ceiling: f32
+    priv release_ms: f64 = RELEASE_DEFAULT
+    priv release: f32 = 0.0
+    priv lookahead_ms: f64 = LOOKAHEAD_DEFAULT
+    /// Lookahead in frames, at least 1 once prepared.
+    priv lookahead: u64 = 1
+    priv time: u64 = 0
+    priv left: dsp.DelayLine
+    priv right: dsp.DelayLine
+    priv history_left: History = History {}
+    priv history_right: History = History {}
+    priv minimum: SlidingMin = SlidingMin {}
+    priv released: f32 = 1.0
+    priv average: Vec<f32> = []
+    priv average_at: u64 = 0
+    priv average_sum: f64 = 0.0
+    /// Lowest gain since the meter last read it, linear.
+    priv lowest_gain: f32 = 1.0
+}
+
+priv fn Limiter.new() -> Limiter {
+    Limiter {
+        input: .new(dsp.db_to_lin(GAIN_DEFAULT.to_f32())),
+        ceiling: dsp.db_to_lin(CEILING_DEFAULT.to_f32()),
+        left: .new(),
+        right: .new(),
+    }
+}
+
+priv fn Limiter.update(mut e: Limiter) {
+    e.release = dsp.time_coef(e.release_ms, e.rate)
+    let wanted = std.num.max(dsp.ms_to_frames(e.lookahead_ms, e.rate), 1)
+    let room = e.average.len().saturating_sub(2)
+    let lookahead = if room == 0 { wanted } else { std.num.min(wanted, room) }
+    if lookahead != e.lookahead {
+        e.lookahead = lookahead
+        e.clear_gain()
+    }
+}
+
+priv fn Limiter.clear_gain(mut e: Limiter) {
+    e.minimum.clear()
+    e.released = 1.0
+    for i in 0..e.average.len() { e.average[i] = 1.0 }
+    e.average_sum = e.lookahead.to_f64()
+}
+
+impl kit.Effect for Limiter {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.input.set_rate(sample_rate)
+        e.input.snap()
+        e.rate = sample_rate
+        let frames = dsp.ms_to_frames(LOOKAHEAD_RANGE.1, sample_rate) + 2
+        e.left.allocate(frames)
+        e.right.allocate(frames)
+        e.minimum.allocate(frames)
+        e.average = Vec.filled(frames, 1.0)
+        // Preparing again at a lower rate can leave it past the end.
+        e.average_at = 0
+        e.lookahead = 0
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.clear()
+        e.right.clear()
+        e.history_left = History {}
+        e.history_right = History {}
+        e.clear_gain()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            GAIN => e.input.set(dsp.db_to_lin(kit.within(value, GAIN_RANGE).to_f32())),
+            CEILING => e.ceiling = dsp.db_to_lin(kit.within(value, CEILING_RANGE).to_f32()),
+            RELEASE => e.release_ms = kit.within(value, RELEASE_RANGE),
+            LOOKAHEAD => e.lookahead_ms = kit.within(value, LOOKAHEAD_RANGE),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let ring = e.average.len()
+        let (lookahead, ceiling, release, input) = (e.lookahead, e.ceiling, e.release, e.input)
+        let (history_left, history_right) = (e.history_left, e.history_right)
+        let (released, average_at, average_sum) = (e.released, e.average_at, e.average_sum)
+        let lowest_gain = e.lowest_gain
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        for frame in 0..block.frames {
+            let gain_in = input.peek(frame)
+            let (sample_left, sample_right) = (in_left[frame] * gain_in, in_right[frame] * gain_in)
+            let loudest = dsp.larger(history_left.peak(sample_left), history_right.peak(sample_right))
+            let needed: f32 = if loudest > ceiling { ceiling / loudest } else { 1.0 }
+            let lowest = e.minimum.push(e.time, needed, lookahead)
+            e.time += 1
+            released = if lowest < released { lowest } else { lowest + (released - lowest) * release }
+            let oldest = e.average[wrapped(average_at + ring - lookahead, ring)]
+            average_sum += released.to_f64() - oldest.to_f64()
+            e.average[average_at] = released
+            average_at = wrapped(average_at + 1, ring)
+            let gain = (average_sum / lookahead.to_f64()).to_f32()
+            if gain < lowest_gain { lowest_gain = gain }
+            left[frame] = (e.left.delayed(sample_left, lookahead) * gain).clamp(-ceiling, ceiling)
+            right[frame] = (e.right.delayed(sample_right, lookahead) * gain).clamp(-ceiling, ceiling)
+        }
+        e.history_left = history_left
+        e.history_right = history_right
+        e.released = released
+        e.average_at = average_at
+        e.average_sum = average_sum
+        e.lowest_gain = lowest_gain
+        e.input.advance(block.frames)
+    }
+
+    fn latency(e: Self) -> u32 { e.lookahead.to_u32() }
+
+    fn take_reduction_db(mut e: Self) -> f32 {
+        let lowest = e.lowest_gain
+        e.lowest_gain = 1.0
+        -(dsp.lin_to_db(lowest).min(0.0))
+    }
+}

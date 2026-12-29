@@ -1,0 +1,163 @@
+/// The multiband dynamics: an input gain, a 3 to 5 band
+/// Linkwitz-Riley split with an upward and downward compressor or a limiter
+/// per band and a shared lookahead, a dry blend and output gain, then a
+/// brickwall limiter at the ceiling.
+namespace plugin.multiband
+
+/// The multiband as a processor.
+pub fn new() -> kit.EffectProcessor<Multiband> { kit.EffectProcessor.metered(Multiband.new()) }
+
+pub struct Multiband {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv input: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    priv depth: dsp.SmoothedParam
+    /// Whether the detectors listen to the sidechain input.
+    priv external: bool = false
+    priv bands: u64
+    priv crossovers: [f64; 4] = CROSSOVER_DEFAULTS
+    priv lookahead_ms: f64 = LOOKAHEAD_DEFAULT
+    priv ceiling_db: f64 = CEILING_DEFAULT
+    priv release_ms: f64 = RELEASE_DEFAULT
+    /// `dynamics.MAX_BANDS` of them.
+    priv band_params: Vec<BandParams>
+    priv engine: dynamics.BandEngine
+    priv limiter: dynamics.PeakLimiter
+    /// Each band's gain change, for the editor. NaN for bands not in use.
+    priv gains: kit.GainMeters
+    /// The output, for the editor's spectrum.
+    priv spectrum: dsp.SpectrumTap
+}
+
+priv fn Multiband.new() -> Multiband {
+    let multiband = Multiband {
+        input: .new(dsp.db_to_lin(INPUT_DEFAULT.to_f32())),
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        depth: .new(DEPTH_DEFAULT.to_f32()),
+        bands: BANDS_DEFAULT.to_u64(),
+        band_params: [BandParams {} for _ in 0..dynamics.MAX_BANDS],
+        engine: .new(),
+        limiter: .new(),
+        gains: .new(),
+        spectrum: .new(),
+    }
+    multiband.update()
+    multiband
+}
+
+priv fn Multiband.update(mut e: Multiband) {
+    e.engine.configure(e.bands, e.crossovers, e.rate)
+    let soloing = false
+    for band in 0..e.bands { soloing = soloing || e.band_params[band].solo }
+    for band in 0..dynamics.MAX_BANDS {
+        let audible = e.band_params[band].solo || !soloing
+        e.engine.set_band(band, dynamics.BandSettings { audible, ..e.band_params[band].settings(e.rate) })
+    }
+    e.engine.set_lookahead(dsp.ms_to_frames(e.lookahead_ms, e.rate))
+    e.limiter.set_ceiling(dsp.db_to_lin(e.ceiling_db.to_f32()))
+    e.limiter.set_release(dsp.time_coef(e.release_ms, e.rate))
+    e.limiter.set_lookahead(dsp.ms_to_frames(LIMITER_LOOKAHEAD_MS, e.rate))
+}
+
+/// Sets the ramp for `sample_rate` and jumps to the target.
+priv fn dsp.SmoothedParam.settle(mut param: dsp.SmoothedParam, sample_rate: f64) {
+    param.set_rate(sample_rate)
+    param.snap()
+}
+
+/// Sets a crossover or a parameter of a band. Returns false for an unknown id.
+priv fn Multiband.set_other(mut e: Multiband, id: u32, value: f64) -> bool {
+    if id >= CROSSOVER_BASE && id - CROSSOVER_BASE < dynamics.MAX_CROSSOVERS.to_u32() {
+        e.crossovers[(id - CROSSOVER_BASE).to_u64()] = kit.within(value, CROSSOVER_RANGE)
+        return true
+    }
+    if band_param(id) is .Some(place) && place.0 < dynamics.MAX_BANDS {
+        return e.band_params[place.0].set(place.1, value)
+    }
+    false
+}
+
+impl kit.Effect for Multiband {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        e.spectrum.set_rate(sample_rate)
+        e.input.settle(sample_rate)
+        e.output.settle(sample_rate)
+        e.mix.settle(sample_rate)
+        e.depth.settle(sample_rate)
+        e.engine.allocate(dsp.ms_to_frames(LOOKAHEAD_RANGE.1, sample_rate), sample_rate)
+        e.limiter.allocate(dsp.ms_to_frames(LIMITER_LOOKAHEAD_MS, sample_rate))
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.engine.reset()
+        e.limiter.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            INPUT => e.input.set(dsp.db_to_lin(kit.within(value, INPUT_RANGE).to_f32())),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            DEPTH => e.depth.set(kit.within(value, DEPTH_RANGE).to_f32()),
+            SIDECHAIN => e.external = kit.is_external(value, SIDECHAIN_EXTERNAL),
+            BANDS => e.bands = kit.within(value, BANDS_RANGE).round().to_u64(),
+            LOOKAHEAD => e.lookahead_ms = kit.within(value, LOOKAHEAD_RANGE),
+            CEILING => e.ceiling_db = kit.within(value, CEILING_RANGE),
+            RELEASE => e.release_ms = kit.within(value, RELEASE_RANGE),
+            _ => { if !e.set_other(id, value) { return } }
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (input, output, mix, depth) = (e.input, e.output, e.mix, e.depth)
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        for frame in 0..block.frames {
+            let gain_in = input.peek(frame)
+            let key: Option<(f32, f32)> = .None
+            if e.external {
+                // External with no sidechain is silence, as in the compressor.
+                key = .Some(
+                    if block.sidechain is .Some(sides) { (sides.left[frame], sides.right[frame]) } else { (0.0, 0.0) },
+                )
+            }
+            let sums = e.engine.process_keyed(
+                in_left[frame] * gain_in,
+                in_right[frame] * gain_in,
+                key,
+                depth.peek(frame),
+            )
+            let (wet, gain_out) = (mix.peek(frame), output.peek(frame))
+            let limited = e.limiter.process(
+                (sums.wet.0 * wet + sums.dry.0 * (1.0 - wet)) * gain_out,
+                (sums.wet.1 * wet + sums.dry.1 * (1.0 - wet)) * gain_out,
+            )
+            left[frame] = limited.0
+            right[frame] = limited.1
+        }
+        e.input.advance(block.frames)
+        e.output.advance(block.frames)
+        e.mix.advance(block.frames)
+        e.depth.advance(block.frames)
+        for band in 0..dynamics.MAX_BANDS {
+            e.gains.set(band, if band < e.engine.bands() { e.engine.change_db(band) } else { std.f32.NAN })
+        }
+        e.spectrum.push(left, right)
+    }
+
+    fn sidechain_input(_e: Self) -> bool { true }
+
+    fn latency(e: Self) -> u32 { (e.engine.latency() + e.limiter.latency()).to_u32() }
+
+    fn take_reduction_db(mut e: Self) -> f32 { e.engine.take_reduction_db() + e.limiter.take_reduction_db() }
+
+    fn report(e: Self, mut live: plugin.Live) {
+        live.readout = .Some(e.gains.readout(METER_LABELS))
+        live.output.fill(e.spectrum)
+    }
+}
