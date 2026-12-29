@@ -829,20 +829,20 @@ Rust keeps large tables in a `static` and hands every instance an `Arc`. `std.sy
 - The generated tables stay until the host closes. Kernels of the convolver and files go when `sweep` finds that no instance reads them. A file is known by path, time and length, so a changed one is read again.
 - Read once for each block or voice, not for each sample: a read costs about 25 ns.
 
-`daw/parity.sh instances` measures it. Ten instances in one host, memory over an empty program, the fastest of ten runs each:
+`daw/parity.sh instances` measures it. Milliseconds for the first and the second instance in one host, the fastest of ten runs on a busy Mac, and the growth of the resident memory by ten instances, the median. Before means before they shared:
 
 | Processor | First, Rust ms | Before | Now | Second, Rust ms | Before | Now | Ten, Rust MB | Before | Now |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Prism | 21 | 7.58 | 7.19 | 0.34 | 7.13 | 0.30 | 49 | 110 | 39 |
-| Convolver | 16 | 23 | 23 | 0.18 | 23 | 0.17 | 44 | 124 | 47 |
-| Filament | 6.79 | 6.63 | 6.21 | 0.03 | 6.50 | 0.05 | 9 | 38 | 11 |
-| Wavetable | 20 | 25 | 24 | 0.01 | 25 | 0.02 | 18 | 156 | 18 |
+| Convolver | 16 | 23 | 23 | 0.18 | 23 | 0.17 | 45 | 126 | 47 |
+| Filament | 6.79 | 6.63 | 6.21 | 0.03 | 6.50 | 0.05 | 10 | 38 | 11 |
+| Wavetable | 20 | 25 | 24 | 0.01 | 25 | 0.02 | 18 | 157 | 18 |
 | Xenology | 8.90 | 1.15 | 1.11 | 0.22 | 1.02 | 0.21 | 46 | 55 | 46 |
 | Atlas | 3.36 | 4.14 | 4.31 | 0.13 | 4.49 | 0.16 | 29 | 39 | 30 |
-| Atlas, SFZ file | 1.29 | 2.17 | 2.07 | 0.14 | 1.74 | 0.12 | 32 | 74 | 36 |
-| Sampler | 1.27 | 3.48 | 3.85 | 1.09 | 3.08 | 1.53 | 39 | 46 | 12 |
-| Drum Pads, one file on every pad | 18 | 1.91 | 1.94 | 18 | 1.65 | 0.03 | 285 | 46 | 13 |
-| Grain Cloud | 1.39 | 3.33 | 3.37 | 1.12 | 3.14 | 1.56 | 39 | 46 | 12 |
+| Atlas, SFZ file | 1.29 | 2.17 | 2.07 | 0.14 | 1.74 | 0.12 | 32 | 75 | 36 |
+| Sampler | 1.27 | 3.48 | 3.85 | 1.09 | 3.08 | 1.53 | 40 | 50 | 12 |
+| Drum Pads, one file on every pad | 18 | 1.91 | 1.94 | 18 | 1.65 | 0.03 | 594 | 50 | 13 |
+| Grain Cloud | 1.39 | 3.33 | 3.37 | 1.12 | 3.14 | 1.56 | 40 | 47 | 12 |
 
 The memory that is left belongs to the instances: voices, delay lines and reverbs. Rust decodes the file of a sampler, the pads or Grain Cloud for each instance, and the pads for each layer.
 
