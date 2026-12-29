@@ -1,0 +1,172 @@
+/// Compares what both sides make of the other files of users: settings, templates, presets, MIDI files and
+/// packages. Also what controllers do to a project, and the notes of the score log.
+namespace parity
+
+@derive(serde.Json)
+struct FilesIndex {
+    /// The installed packs.
+    packs: Option<str>
+    /// The factory presets.
+    factory: Option<str>
+    settings: Vec<FileCase>
+    templates: Vec<FileCase>
+    presets: Vec<FileCase>
+    damaged_presets: Vec<DamagedFile>
+    lists: Vec<FileCase>
+    exports: Vec<FileCase>
+    imports: Vec<ByteCase>
+    damaged_imports: Vec<DamagedFile>
+    logs: Vec<LogCase>
+    links: Vec<LinkCase>
+}
+
+/// An input, or the name of one, and the text or digest that Rust makes of it.
+@derive(serde.Json)
+struct FileCase { from: str, to: str }
+
+@derive(serde.Json)
+struct ByteCase { from: Vec<u8>, to: str }
+
+/// The file `from` with the byte at `at` replaced.
+@derive(serde.Json)
+struct DamagedFile { from: str, at: u64, with: u8, to: str }
+
+/// What Rust writes for a file it refuses.
+const REFUSED: str = "refused"
+const DEMO_NAMES: [str; 2] = ["night-drive", "black-ice"]
+const MEMORY_CONFIG: str = "/config"
+
+/// Counts the cases of one kind and prints the first that differ.
+struct FileTally { name: str, cases: u64 = 0, wrong: u64 = 0 }
+
+fn FileTally.new(name: str) -> FileTally { FileTally { name: name.clone() } }
+
+fn FileTally.add(mut tally: FileTally, label: str, ours: str, theirs: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    tally.cases += 1
+    if ours == theirs { return }
+    tally.wrong += 1
+    if tally.wrong <= SHOWN { std.sys.Stdio.write_out("  $label\n    ours   $ours\n    theirs $theirs\n")? }
+}
+
+/// Prints the count and returns how many differ.
+fn FileTally.done(tally: FileTally) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${tally.name}, ${tally.cases} compared, ${tally.wrong} differ\n")?
+    tally.wrong
+}
+
+/// Compares everything in `folder` and returns how many cases differ.
+fn check_files(folder: str) -> u64
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails {
+        std.sys.IoError, serde.Error, project.ProjectError, project.templates.TemplateError,
+        project.package.PackageError,
+    } {
+    let root = std.sys.Fs.resolve(folder)?
+    let index: FilesIndex = serde.decode(std.sys.Fs.read(std.path.join(root, "index.json"))?)?
+    let demos: Vec<core.Project> = []
+    for name in DEMO_NAMES {
+        let loaded = project.load_project("assets/demo/$name.osp", index.packs)?
+        demos.push(loaded.project.clone())
+    }
+    let failed = check_settings(index.settings)?
+    failed += check_templates(root, index, demos[1])?
+    failed += check_presets(index)?
+    failed += check_lists(index)?
+    failed += check_midi(root, index, demos)?
+    failed += check_logs(index.logs)?
+    failed += check_links(index.links, demos, index.packs)?
+    failed + check_packages(root)?
+}
+
+priv fn check_settings(cases: [FileCase]) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tally = FileTally.new("settings")
+    provide { std.sys.MemFs, std.sys.Env.Test, std.Log.Null } {
+        std.sys.Env.Test.set(utils.paths.CONFIG_DIR_ENV, MEMORY_CONFIG)
+        std.sys.Fs.make_dir_all(MEMORY_CONFIG)?
+        for case in cases {
+            std.sys.write_text("$MEMORY_CONFIG/settings.json", case.from)?
+            tally.add(case.from, settings_again(), case.to)?
+        }
+    }
+    tally.done()?
+}
+
+/// The settings file, read and written.
+priv fn settings_again() -> str needs { std.Log, std.sys.Env, std.sys.Fs } {
+    let settings = project.settings.load_settings() ?? return REFUSED
+    project.settings.save_settings(settings) ?? return "not written"
+    std.sys.Fs.read_text("$MEMORY_CONFIG/settings.json") ?? "not text"
+}
+
+priv fn check_templates(root: str, index: FilesIndex, demo: core.Project) -> u64
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, project.ProjectError, project.templates.TemplateError } {
+    let tally = FileTally.new("templates")
+    for case in index.templates {
+        let ours = match project.templates.BuiltinTemplate.from_name(case.from) {
+            .Some(template) => std.bytes.to_str(serde.encode(template.project())) ?? "",
+            .None => {
+                let folder = std.path.join(root, "template-blood")
+                let path = project.templates.save_user_template(demo, folder, "Größe 1.2", index.packs)?
+                if path.ends_with("/${case.from}") { digest(std.sys.Fs.read(path)?) } else { path }
+            }
+        }
+        tally.add(case.from, ours, case.to)?
+    }
+    tally.done()?
+}
+
+/// A preset read and written again.
+priv fn preset_again(bytes: [u8]) -> str {
+    let preset = plugin.preset.Preset.from_json(bytes) ?? return REFUSED
+    digest(serde.encode(preset, .Pretty))
+}
+
+priv fn check_presets(index: FilesIndex) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = index.factory.clone() ?? ""
+    let whole = FileTally.new("factory presets")
+    for case in index.presets {
+        whole.add(case.from, preset_again(std.sys.Fs.read(std.path.join(root, case.from))?), case.to)?
+    }
+    let damaged = FileTally.new("damaged presets")
+    for case in index.damaged_presets {
+        let bytes = std.sys.Fs.read(std.path.join(root, case.from))?
+        bytes[case.at] = case.with
+        damaged.add("${case.from} with ${case.with} at ${case.at}", preset_again(bytes), case.to)?
+    }
+    whole.done()? + damaged.done()?
+}
+
+/// Lists the presets of every processor, with those that Rust saved in the config directory.
+priv fn check_lists(index: FilesIndex) -> u64
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tally = FileTally.new("preset lists")
+    let user = std.sys.Fs.resolve(library.presets.user_root() ?? "")?
+    let factory = index.factory.clone() ?? ""
+    let presets = project.presets.PresetLibrary.new(index.factory.clone())
+    for case in index.lists {
+        if case.from == "favourites.json" {
+            tally.add(case.from, favourites_again(std.path.join(user, case.from)), case.to)?
+            continue
+        }
+        let ours = ""
+        let processor = plugin.ProcessorConfig.new(case.from).processor
+        for entry in move presets.list(processor, { _ => [] }) {
+            let base = if entry.source == .Factory { factory } else { user }
+            let place = project.path_below(std.sys.Fs.resolve(entry.path)?, base) ?? entry.path
+            ours.push("${entry.name} $place ${entry.is_favourite}\n")
+        }
+        tally.add(case.from, ours, case.to)?
+    }
+    tally.done()?
+}
+
+/// The favourites file after this code took one out and put it back.
+priv fn favourites_again(path: str) -> str needs { std.Log, std.sys.Env, std.sys.Fs } {
+    let keys = project.presets.load_favourites()
+    if keys.is_empty() { return "no favourites" }
+    project.presets.set_favourite(keys[0], false) ?? return "not written"
+    project.presets.set_favourite(keys[0], true) ?? return "not written"
+    std.sys.Fs.read_text(path) ?? "not text"
+}
