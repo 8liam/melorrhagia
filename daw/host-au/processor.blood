@@ -1,0 +1,150 @@
+/// The audio-thread half of an Audio Unit.
+namespace host.au
+
+/// Where the render callback finds the input of the block.
+@repr(C) @derive(Copy)
+struct RenderInput { channels: [u64; 2], frames: u64 }
+
+/// Renders blocks through the unit.
+pub linear struct Processor {
+    priv pool: native.Pool
+    priv it: Unit
+    /// Address of the `RenderInput`, 0 for an instrument.
+    priv input: u64
+    /// The buffers of the output and the list that names them.
+    priv outputs: [u64; 2]
+    priv list: u64
+    /// Whether the unit takes MIDI.
+    priv listens: bool
+    priv latency: u32
+    priv max_frames: u64
+    priv sample_rate: u32
+    priv position: f64
+}
+
+fn Processor.new(move pool: native.Pool, it: Unit, input: u64, listens: bool, setup: plugin.ProcessSetup) -> Processor
+needs { Native, std.Unsafe } {
+    let max_frames = std.num.min(setup.max_block_frames, std.i32.MAX.to_u64())
+    let bytes = std.num.max(max_frames, 1) * 4
+    let outputs: [u64; 2] = [pool.zeroed(bytes), pool.zeroed(bytes)]
+    let list = pool.zeroed(std.mem.size_of<BufferList>())
+    let latency = it.frames_of(LATENCY, setup.sample_rate)
+    Processor {
+        pool: move pool, it, input, outputs, list, listens, latency, max_frames, sample_rate: setup.sample_rate
+        position: 0.0
+    }
+}
+
+/// Sends the plain key. The fine pitch of a note is left out: MIDI 1.0 bends one note only on a channel of
+/// its own, which needs the unit in MPE mode, and the host cannot tell whether it is.
+priv fn Processor.note(p: Processor, note: plugin.NoteEvent, on: bool, offset: u32) needs { Toolbox } {
+    let status = if on { MIDI_NOTE_ON } else { MIDI_NOTE_OFF }
+    let velocity = (note.velocity.clamp(0.0, 1.0) * MIDI_DATA_MAX).round().to_u32()
+    p.midi(status | (note.channel & 0x0F).to_u32(), (note.key & 0x7F).to_u32(), velocity, offset)
+}
+
+priv fn Processor.midi(p: Processor, status: u32, first: u32, second: u32, offset: u32) needs { Toolbox } {
+    if p.listens { let _ = Toolbox.midi(p.it.raw, status, first, second, offset) }
+}
+
+priv fn Processor.send(p: Processor, event: plugin.Event) needs { Toolbox } {
+    match event.kind {
+        .Param { id, value } => p.it.set_parameter(id.raw, value, event.offset)
+        .NoteOn(note) => p.note(note, true, event.offset)
+        .NoteOff(note) => p.note(note, false, event.offset)
+        // MIDI cannot bend one note of a channel.
+        .NoteExpression(_) => {}
+        .PitchBend { channel, value } => {
+            let bytes = plugin.pitch_bend_to_midi(value)
+            let status = (plugin.MIDI_PITCH_BEND | channel & 0x0F).to_u32()
+            p.midi(status, bytes[0].to_u32(), bytes[1].to_u32(), event.offset)
+        }
+        .AllNotesOff => p.midi(MIDI_CONTROL_CHANGE, MIDI_ALL_NOTES_OFF, 0, event.offset)
+    }
+}
+
+/// Renders one block. The unit takes its input through `on_input` before this returns. This side
+/// allocates nothing and takes no lock, but the unit may, so it is not safe to call where that is
+/// forbidden. A unit that fails plays silence.
+pub fn Processor.process(mut p: Processor, block: plugin.Block, mut left: [f32], mut right: [f32])
+needs { Native, std.Unsafe } {
+    let frames = std.num.min(block.frames, p.max_frames)
+    native.write(p.it.clock, native.read<Clock>(p.it.clock).after(block.transport))
+    if p.input != 0 {
+        let input = native.read<RenderInput>(p.input)
+        native.copy_in(input.channels[0], block.input.left[..frames])
+        native.copy_in(input.channels[1], block.input.right[..frames])
+        native.write(p.input, RenderInput { frames, ..input })
+    }
+    for event in block.events { p.send(event) }
+    let played = p.render(frames)
+    for i in 0..left.len() { left[i] = 0.0 }
+    for i in 0..right.len() { right[i] = 0.0 }
+    if !played { return }
+    // A unit may answer with buffers of its own.
+    let made = native.read<BufferList>(p.list)
+    if made.buffers[0].data == 0 || made.buffers[1].data == 0 { return }
+    native.copy_out(mut left[..frames], made.buffers[0].data)
+    native.copy_out(mut right[..frames], made.buffers[1].data)
+}
+
+priv fn Processor.render(mut p: Processor, frames: u64) -> bool needs { Native, std.Unsafe } {
+    let bytes = frames.to_u32() * 4
+    native.write(p.list, BufferList {
+        count: 2
+        buffers: [
+            Buffer { channels: 1, bytes, data: p.outputs[0] }, Buffer { channels: 1, bytes, data: p.outputs[1] }
+        ]
+    })
+    let flags: u32 = 0
+    let time = TimeStamp {
+        sample_time: p.position, host_time: 0, rate_scalar: 0.0, word_clock: 0, smpte: [0; 6], flags: SAMPLE_TIME_VALID
+        reserved: 0
+    }
+    p.position += frames.to_f64()
+    Toolbox.render(p.it.raw, mut flags, time, 0, frames.to_u32(), p.list) == 0
+}
+
+/// `AURenderCallback`: fills the unit's buffers with the block's input, on the thread that renders. What
+/// the unit wants beyond the block is silence.
+@c_fn("host_au_input")
+priv fn on_input(context: u64, _flags: u64, _time: u64, _bus: u32, frames: u32, list: u64) -> i32 {
+    if context == 0 || list == 0 { return 0 }
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            let input = native.read<RenderInput>(context)
+            for i in 0..native.read<u32>(list).to_u64() {
+                let buffer = native.read_at<Buffer>(list + BUFFERS_AT, i)
+                if buffer.data == 0 { continue }
+                let room = (buffer.bytes / 4).to_u64()
+                let copied = std.num.min(std.num.min(frames.to_u64(), input.frames), room)
+                native.copy_raw(buffer.data, input.channels[std.num.min(i, 1)], copied * 4)
+                native.clear(buffer.data + copied * 4, (room - copied) * 4)
+            }
+        }
+    }
+    0
+}
+
+/// Clears voices and tails.
+pub fn Processor.reset(p: Processor) needs { Native } { let _ = Toolbox.reset(p.it.raw, SCOPE_GLOBAL, 0) }
+
+/// Sets a value for the next block.
+pub fn Processor.set_param(p: Processor, id: plugin.ParamId, value: f64) needs { Native } {
+    p.it.set_parameter(id.raw, value, 0)
+}
+
+pub fn Processor.latency(p: Processor) -> u32 { p.latency }
+
+/// Units get the main input only.
+pub fn Processor.sidechain_input(_p: Processor) -> bool { false }
+
+/// Frames that sound after the input ends. `u32.MAX` is without end.
+pub fn Processor.tail(p: Processor) -> u32 needs { Native, std.Unsafe } { p.it.frames_of(TAIL_TIME, p.sample_rate) }
+
+pub fn Processor.close(move p: Processor) needs { Native, std.Unsafe } {
+    let Processor { pool, it, input, .. } = move p
+    // The controller may keep the unit open: stop it reading the input.
+    if input != 0 { let _ = it.set_input(0) }
+    it.leave(move pool, true)
+}
