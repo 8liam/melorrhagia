@@ -1,0 +1,321 @@
+/// Turns audio into the notes of a pattern.
+namespace control.chop
+
+/// What was heard, in frames from the start of the file.
+@derive(Eq, Show)
+priv enum Heard {
+    Notes(Vec<core.HeardNote>),
+    Hits(Vec<analysis.notes.DrumHit>),
+}
+
+/// A conversion worked out from the audio, ready to apply.
+@derive(Eq)
+pub struct AudioToMidiPlan {
+    priv spec: control.AudioToMidiSpec
+    priv heard: Heard
+    priv sample_rate: u32
+    priv name: str
+}
+
+/// The rack's kick, snare and hat channels by name, a clap standing in for a missing snare. A channel
+/// that only plays audio clips never counts.
+pub fn drum_channels(model: core.Project) -> [Option<core.ChannelId>; 3] {
+    [
+        named_channel(model, [.Kick]),
+        named_channel(model, [.Snare, .Clap]),
+        named_channel(model, [.Hat, .OpenHat]),
+    ]
+}
+
+/// The first channel whose name says the first of `classes`, or else the next.
+priv fn named_channel(model: core.Project, classes: [analysis.features.SampleClass]) -> Option<core.ChannelId> {
+    for class in classes {
+        for channel in model.channels {
+            if channel.kind is .AudioClip { .. } { continue }
+            if analysis.features.class_from_name(channel.name) == .Some(class) { return .Some(channel.id) }
+        }
+    }
+    .None
+}
+
+/// Decodes the audio that `spec` names and finds its notes. Changes nothing. Takes a while.
+pub fn plan_audio_to_midi(model: core.Project, spec: control.AudioToMidiSpec, files: control.apply.Files)
+    -> AudioToMidiPlan needs { std.sys.Fs } fails { control.ControlError } {
+    check(model, spec)?
+    let sound = read_source(resolve(model, spec.source, files)?)?
+    let rate = sound.buffer.sample_rate
+    let (first, end) = (sound.heard.start, sound.heard.end)
+    if end <= first { fail .Invalid(.EmptyAudio(sound.path)) }
+    let length = (end - first).to_f64() / rate.to_f64()
+    if length > TO_MIDI_MAX_SECS { fail .Invalid(.AudioTooLong(length, TO_MIDI_MAX_SECS)) }
+    let heard = listen(sound.samples[first..end], rate, spec) catch {
+        error => fail control.outside.of_analysis(.Sound(error))
+    }
+    let empty = match heard { .Notes(notes) => notes.is_empty(), .Hits(hits) => hits.is_empty() }
+    if empty { fail .Invalid(.NoNotesHeard(sound.path)) }
+    AudioToMidiPlan {
+        spec: spec.clone(),
+        heard: heard.later(first),
+        sample_rate: rate,
+        name: stem(sound.path),
+    }
+}
+
+priv fn listen(samples: [f32], rate: u32, spec: control.AudioToMidiSpec) -> Heard
+    fails { analysis.features.SoundError } {
+    let min_note_secs = if spec.min_note_ms is .Some(ms) { ms / MS_PER_SEC }
+        else { analysis.notes.DEFAULT_MIN_NOTE_SECS }
+    let sensitivity = spec.sensitivity ?? analysis.slices.DEFAULT_SENSITIVITY
+    match spec.mode {
+        .Melodic => .Notes(analysis.notes.melodic_notes(
+            samples,
+            rate,
+            analysis.notes.MelodicOptions { min_note_secs, bends: spec.bends },
+        )?),
+        .Chords => {
+            let voices = if spec.voices is .Some(most) { most.to_u64() } else { analysis.notes.DEFAULT_CHORD_VOICES }
+            let options = analysis.notes.ChordOptions { voices, min_note_secs, sensitivity }
+            .Notes(analysis.notes.chord_notes(samples, rate, options)?)
+        }
+        .Drums => .Hits(analysis.notes.drum_hits(samples, rate, analysis.notes.DrumOptions { sensitivity })?),
+    }
+}
+
+/// The same sounds `frames` later.
+priv fn Heard.later(heard: Heard, frames: u64) -> Heard {
+    match heard {
+        .Hits(hits) => .Hits([analysis.notes.DrumHit { start: hit.start + frames, ..hit } for hit in hits]),
+        .Notes(notes) => .Notes([
+            core.HeardNote {
+                start: note.start + frames,
+                end: note.end + frames,
+                key: note.key,
+                velocity: note.velocity,
+                bend: [core.HeardBend { frame: point.frame + frames, ..point } for point in note.bend],
+            }
+            for note in notes
+        ]),
+    }
+}
+
+/// Refuses settings out of range and targets that cannot play notes, before any slow work.
+priv fn check(model: core.Project, spec: control.AudioToMidiSpec) fails { control.ControlError } {
+    if spec.min_note_ms is .Some(value) { within(value, MIN_NOTE_MS)? }
+    if spec.voices is .Some(value) { within(value.to_f64(), VOICES)? }
+    if spec.sensitivity is .Some(value) { within(value.to_f64(), SENSITIVITY)? }
+    if spec.grid is .Some(value) { within(value.to_f64(), GRID)? }
+    if spec.root is .Some(value) { within(value.to_f64(), ROOT)? }
+    if spec.pattern is .Some(pattern) && model.pattern(pattern).is_none() { fail .Edit(.PatternNotFound(pattern)) }
+    let targets = [target_of(spec, part) for part in analysis.notes.DrumPart.ALL]
+    for target in targets { if target.key is .Some(key) { within(key.to_f64(), KEY)? } }
+    for target in targets { check_target(model, target.channel)? }
+    check_target(model, spec.channel)?
+    // Backwards audio has its notes in the wrong places.
+    let .Some(id) = clip_of(spec) else { return }
+    let .Some(clip) = model.clip(id) else { return }
+    if clip.source is .Audio { audio, .. } && audio.reverse { fail .Edit(.ReversedClip(id)) }
+}
+
+priv fn within(value: f64, setting: Setting) fails { control.ControlError } {
+    if value >= setting.min && value <= setting.max { return }
+    fail .Invalid(.NoteTool { name: setting.name.clone(), value, min: setting.min, max: setting.max })
+}
+
+/// Checks that a channel exists and plays notes, when one is given.
+priv fn check_target(model: core.Project, target: Option<core.ChannelId>) fails { control.ControlError } {
+    let .Some(id) = target else { return }
+    let .Some(channel) = model.channel(id) else { fail .Edit(.ChannelNotFound(id)) }
+    if channel.kind is .AudioClip { .. } { fail .Edit(.NoPianoRoll(id)) }
+}
+
+/// Where hits of `part` go, when that is not the channel of the request.
+priv fn target_of(spec: control.AudioToMidiSpec, part: analysis.notes.DrumPart) -> control.DrumTargetSpec {
+    let given = match part { .Kick => spec.kick, .Snare => spec.snare, .Hat => spec.hat }
+    given ?? control.DrumTargetSpec {}
+}
+
+priv fn clip_of(spec: control.AudioToMidiSpec) -> Option<core.ClipId> {
+    match spec.source { .Clip { clip } => .Some(clip), .File { .. } | .Channel { .. } => .None }
+}
+
+/// Notes of one drum, or of the whole voice, for one channel.
+priv struct Lane {
+    channel: core.ChannelId
+    drum: Option<analysis.notes.DrumPart>
+    notes: Vec<core.Note>
+}
+
+/// Writes the notes into the pattern, or into a new one, as one undo step. With a clip as the source
+/// they line up with it when the pattern starts where the clip does.
+pub fn AudioToMidiPlan.apply(plan: AudioToMidiPlan, mut model: core.Project) -> control.apply.Applied
+    fails { control.ControlError } {
+    // The project may have changed while the audio was read.
+    check(model, plan.spec)?
+    let edits: Vec<core.Edit> = []
+    let lanes = match plan.heard {
+        .Notes(heard) => plan.pitched(mut model, heard, mut edits)?,
+        .Hits(hits) => plan.drums(mut model, hits, mut edits)?,
+    }
+    if lanes.is_empty() { fail .Invalid(.NoNotesHeard(plan.name.clone())) }
+    let pattern = plan.pattern(mut model, lanes, mut edits)
+    let parts = [part_view(lane) for lane in lanes]
+    for lane in lanes { edits.push(.AddNotes { pattern, channel: lane.channel, notes: lane.notes.clone() }) }
+    control.apply.apply_edits(mut model, TO_MIDI_LABEL, edits, .AudioToMidi { pattern, parts })?
+}
+
+priv fn part_view(lane: Lane) -> control.MidiPartView {
+    let low: Option<u8> = .None
+    let high: u8 = 0
+    for note in lane.notes {
+        low = .Some(std.num.min(low ?? note.key, note.key))
+        high = std.num.max(high, note.key)
+    }
+    let drum: Option<control.DrumPartView> = .None
+    if lane.drum is .Some(part) { drum = .Some(match part { .Kick => .Kick, .Snare => .Snare, .Hat => .Hat }) }
+    control.MidiPartView { channel: lane.channel, drum, low: low ?? 0, high, notes: lane.notes.len() }
+}
+
+priv fn AudioToMidiPlan.pitched(
+    plan: AudioToMidiPlan,
+    mut model: core.Project,
+    heard: [core.HeardNote],
+    mut edits: Vec<core.Edit>,
+) -> Vec<Lane> fails { control.ControlError } {
+    let notes = plan.place(mut model, heard)?
+    plan.quantize(mut notes, .StartEnd)
+    if plan.spec.scale is .Some(kind) {
+        let scale = core.Scale { root: plan.spec.root ?? 0, kind: control.apply.scale_kind(kind) }
+        transform(mut notes, .SnapToScale { scale })
+    }
+    // Two short notes of one voice can land on the same grid line.
+    let kept = loudest(notes, plan.spec.mode == .Melodic)
+    if kept.is_empty() { return [] }
+    let channel = plan.spec.channel ?? add_channel(mut model, plan.name, plugin.SYNTH_ID, mut edits)
+    [Lane { channel, drum: .None, notes: kept }]
+}
+
+/// One lane per drum heard, of notes one step long.
+priv fn AudioToMidiPlan.drums(
+    plan: AudioToMidiPlan,
+    mut model: core.Project,
+    hits: [analysis.notes.DrumHit],
+    mut edits: Vec<core.Edit>,
+) -> Vec<Lane> fails { control.ControlError } {
+    let length = (HIT_SECS * plan.sample_rate.to_f64()).to_u64()
+    let kit = plan.spec.channel
+    let lanes: Vec<Lane> = []
+    for part in analysis.notes.DrumPart.ALL {
+        let heard = [
+            core.HeardNote {
+                start: hit.start,
+                end: hit.start + length,
+                key: core.DEFAULT_ROOT_KEY,
+                velocity: hit.velocity,
+                bend: [],
+            }
+            for hit in hits if hit.part == part
+        ]
+        let notes = plan.place(mut model, heard)?
+        if notes.is_empty() { continue }
+        let target = target_of(plan.spec, part)
+        let channel = target.channel ?? kit ?? add_channel(mut model, plan.name, plugin.DRUMS_ID, mut edits)
+        // The kit is shared by the drums without a channel of their own.
+        if target.channel.is_none() { kit = .Some(channel) }
+        let key = target.key ?? drum_key(model, channel, part)
+        for i in 0..notes.len() {
+            notes[i].key = key
+            notes[i].length = core.ticks_per_step()
+        }
+        plan.quantize(mut notes, .Start)
+        lanes.push(Lane { channel, drum: .Some(part), notes: loudest(notes, true) })
+    }
+    lanes
+}
+
+priv fn AudioToMidiPlan.place(plan: AudioToMidiPlan, mut model: core.Project, heard: [core.HeardNote])
+    -> Vec<core.Note> fails { control.ControlError } {
+    core.place_heard_notes(mut model, clip_of(plan.spec), plan.sample_rate, heard) catch {
+        error => fail .Edit(error)
+    }
+}
+
+priv fn AudioToMidiPlan.quantize(plan: AudioToMidiPlan, mut notes: Vec<core.Note>, parts: core.QuantizeParts) {
+    let usual = match plan.spec.mode { .Drums => DRUM_GRID_TICKS, .Melodic | .Chords => 0 }
+    let grid = core.Tick { raw: plan.spec.grid ?? usual }
+    // A grid of 0 or 1 ticks moves nothing.
+    transform(mut notes, .Quantize { grid, parts, strength: FULL_STRENGTH, swing: 0 })
+}
+
+/// The pattern that the notes go to, with the edits that add it or empty the lanes of `lanes` in it.
+priv fn AudioToMidiPlan.pattern(
+    plan: AudioToMidiPlan,
+    mut model: core.Project,
+    lanes: [Lane],
+    mut edits: Vec<core.Edit>,
+) -> core.PatternId {
+    let .Some(id) = plan.spec.pattern else {
+        let new = model.allocate_pattern_id()
+        let index = model.patterns.len()
+        let pattern = core.Pattern.numbered(new, index + 1)
+        pattern.name = plan.name.clone()
+        edits.push(.AddPattern { pattern, index })
+        return new
+    }
+    if plan.spec.replace && model.pattern(id) is .Some(pattern) {
+        for lane in pattern.lanes {
+            if !lanes.any({ new => new.channel == lane.channel }) { continue }
+            edits.push(.RemoveNotes { pattern: id, channel: lane.channel, ids: [note.id for note in lane.notes] })
+        }
+    }
+    id
+}
+
+/// Runs a note tool that only gives notes new values.
+priv fn transform(mut notes: Vec<core.Note>, op: core.NoteOp) {
+    for changed in core.transform_notes(notes, notes, op).replaced {
+        for i in 0..notes.len() {
+            if notes[i].id == changed.id {
+                notes[i] = changed.clone()
+                break
+            }
+        }
+    }
+}
+
+/// The loudest of the notes that start together, on each key or, for `one_voice`, on any.
+priv fn loudest(notes: [core.Note], one_voice: bool) -> Vec<core.Note> {
+    let kept: Vec<core.Note> = Vec.with_capacity(notes.len())
+    for note in notes {
+        let rival: Option<u64> = .None
+        let at = kept.len()
+        while at > 0 && rival.is_none() && kept[at - 1].start == note.start {
+            at -= 1
+            if one_voice || kept[at].key == note.key { rival = .Some(at) }
+        }
+        if rival is .Some(index) {
+            if kept[index].velocity < note.velocity { kept[index] = note.clone() }
+        } else {
+            kept.push(note.clone())
+        }
+    }
+    kept
+}
+
+/// Adds an instrument channel after the last one to `edits` and returns its id.
+priv fn add_channel(mut model: core.Project, name: str, processor: str, mut edits: Vec<core.Edit>)
+    -> core.ChannelId {
+    let id = model.allocate_channel_id()
+    let channel = core.Channel.instrument(id, name, plugin.ProcessorConfig.new(processor))
+    edits.push(.AddChannel { channel, index: model.channels.len() })
+    id
+}
+
+/// The key that `part` plays on: a sampler's own, else the General MIDI one.
+priv fn drum_key(model: core.Project, id: core.ChannelId, part: analysis.notes.DrumPart) -> u8 {
+    if model.channel(id) is .Some(channel) && channel.kind is .Sampler { root_key, .. } { return root_key }
+    match part {
+        .Kick => plugin.drums.GM_KICK,
+        .Snare => plugin.drums.GM_SNARE,
+        .Hat => plugin.drums.GM_CLOSED_HAT,
+    }
+}
