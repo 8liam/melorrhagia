@@ -1,0 +1,60 @@
+/// The render callback, on Apple's audio thread.
+namespace rtaudio
+
+priv const ENGINE_KEY: std.hot.BoxKey<Engine> = std.hot.box_key<Engine>()
+
+extern service Callbacks {
+    @c_symbol("rtaudio_render")
+    fn render() -> std.ffi.CFn<fn(u64, Option<std.ffi.MutPtr<u32>>, TimeStamp, u32, u32, Option<std.ffi.MutPtr<BufferList>>) -> i32>
+    @c_symbol("rtaudio_overload")
+    fn overload() -> std.ffi.CFn<fn(u32, u32, std.ffi.Ptr<PropertyAddress>, u64) -> i32>
+}
+
+/// Zeroes the host's buffer. First thing in the callback, so a later trap leaves silence.
+priv fn silence(list: std.ffi.MutPtr<BufferList>) needs { std.Unsafe } {
+    let buffer = list.read()
+    for i in 0..(buffer.bytes / 4).to_u64() { buffer.data.write_at(i, 0.0) }
+}
+
+/// Copies as many samples as the host's buffer holds.
+priv fn fill(list: std.ffi.MutPtr<BufferList>, samples: [f32]) needs { std.Unsafe } {
+    let buffer = list.read()
+    for i in 0..std.num.min((buffer.bytes / 4).to_u64(), samples.len()) { buffer.data.write_at(i, samples[i]) }
+}
+
+/// `AURenderCallback`. `context` is the `std.hot` handle of the `Engine`.
+@c_fn("rtaudio_render")
+pub fn render_callback(context: u64, _flags: Option<std.ffi.MutPtr<u32>>, time: TimeStamp, _bus: u32, frames: u32, list: Option<std.ffi.MutPtr<BufferList>>) -> i32 {
+    let .Some(list) = list else { return 0 }
+    provide { std.Unsafe } { silence(list) }
+    let started = std.perf.now_ns()
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    match std.hot.try_box_lease<Engine>(context, ENGINE_KEY) {
+        .Claimed(pair) => {
+            let (lease, engine) = move pair
+            provide { std.Unsafe } { fill(list, engine.process(frames.to_u64())) }
+            if engine.stats.callbacks > 1 && time.sample_time != engine.stats.next_sample_time { engine.stats.gaps += 1 }
+            engine.stats.next_sample_time = time.sample_time + frames.to_f64()
+            engine.stats.min_block = std.num.min(engine.stats.min_block, frames.to_u64())
+            engine.stats.max_block = std.num.max(engine.stats.max_block, frames.to_u64())
+            engine.stats.allocs += std.perf.heap_allocs() - allocs
+            engine.stats.copies += std.perf.buffer_copies() - copies
+            engine.stats.record(std.perf.now_ns() - started, frames.to_u64() * 1_000_000_000 / 48_000)
+            std.hot.box_restore(move lease, move engine)
+        }
+        // The engine is gone: a callback trapped, or the box was dropped. Stay silent.
+        .Busy | .Invalid => {}
+    }
+    0
+}
+
+/// `AudioObjectPropertyListenerProc` for `kAudioDeviceProcessorOverload`. `context` is the
+/// handle of a shared box with its own `Shared<Links>`.
+@c_fn("rtaudio_overload")
+pub fn overload_callback(_object: u32, _count: u32, _addresses: std.ffi.Ptr<PropertyAddress>, context: u64) -> i32 {
+    let _ = std.hot.try_with_box<std.sync.Shared<Links>, ()>(context) { links =>
+        links.with { l => let _ = l.overloads.fetch_add(1, .Relaxed) }
+    }
+    0
+}

@@ -1,0 +1,104 @@
+/// CoreMIDI input through a C read procedure on CoreMIDI's own thread.
+namespace rtaudio
+
+extern service CoreMidi {
+    fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn release(object: u64) = "CFRelease"
+    fn client_create(name: u64, notify: u64, context: u64, mut out: u32) -> i32 = "MIDIClientCreate"
+    fn client_dispose(client: u32) -> i32 = "MIDIClientDispose"
+    fn input_port(client: u32, name: u64, proc: std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64)>, context: u64, mut out: u32) -> i32 = "MIDIInputPortCreate"
+    fn connect(port: u32, source: u32, context: u64) -> i32 = "MIDIPortConnectSource"
+    fn source_count() -> u64 = "MIDIGetNumberOfSources"
+    fn source(index: u64) -> u32 = "MIDIGetSource"
+    fn virtual_source(client: u32, name: u64, mut out: u32) -> i32 = "MIDISourceCreate"
+    fn received(source: u32, packets: PacketList) -> i32 = "MIDIReceived"
+}
+
+extern service MidiCallbacks {
+    @c_symbol("rtaudio_midi")
+    fn read() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64)>
+}
+
+/// `MIDIPacketList` with one packet of up to 256 bytes. Apple packs it to 4 bytes, so the
+/// 64-bit time stamp is two words here.
+@repr(C)
+pub struct PacketList { count: u32, time_lo: u32, time_hi: u32, length: u16, data: [u8; 256] }
+
+const PACKET_HEAD: u64 = 10
+const UTF8: u32 = 0x0800_0100
+
+/// Bytes in a message that starts with `status`. Zero for a data byte or SysEx, which this
+/// spike skips.
+pub fn midi_length(status: u8) -> u64 {
+    if status < 0x80 || status == 0xF0 || status == 0xF7 { return 0 }
+    if status < 0xF0 { return if (status & 0xE0) == 0xC0 { 2 } else { 3 } }
+    match status { 0xF1 | 0xF3 => 2, 0xF2 => 3, _ => 1 }
+}
+
+/// Queues every short message with its length and host time. CoreMIDI joins messages that share
+/// a time stamp into one packet, so a packet is a run of messages.
+priv fn read_packets(list: std.ffi.Ptr<u8>, queue: Spsc) needs { std.Unsafe } {
+    let count = std.ffi.Ptr.from_raw<u32>(list.raw()).read()
+    let at = list.byte_add(4)
+    for _ in 0..count {
+        let words = std.ffi.Ptr.from_raw<u32>(at.raw())
+        let time = words.read().to_u64() | (words.read_at(1).to_u64() << 32)
+        let length = std.ffi.Ptr.from_raw<u16>(at.byte_add(8).raw()).read().to_u64()
+        let bytes = at.byte_add(PACKET_HEAD)
+        let i: u64 = 0
+        while i < length {
+            let size = midi_length(bytes.read_at(i))
+            if size == 0 || i + size > length { i += 1; continue }
+            let packed: u64 = 0
+            for k in 0..size { packed = packed | (bytes.read_at(i + k).to_u64() << (8 * k)) }
+            let _ = queue.push([packed, size, time, 0])
+            i += size
+        }
+        // Packets start on 4-byte boundaries on arm64.
+        at = at.byte_add((PACKET_HEAD + length + 3) & ~3)
+    }
+}
+
+/// `MIDIReadProc`. `context` is the handle of a shared box with a `Shared<Spsc>`.
+@c_fn("rtaudio_midi")
+pub fn midi_callback(list: std.ffi.Ptr<u8>, context: u64, _source: u64) {
+    provide { std.Unsafe } {
+        let _ = std.hot.try_with_box<std.sync.Shared<Spsc>, ()>(context) { queue =>
+            queue.with { q => read_packets(list, q) }
+        }
+    }
+}
+
+/// Sends `messages` notes from a virtual source to our own input port and returns what arrived,
+/// with the number of real sources present.
+pub fn midi_loopback(messages: u8) -> (Vec<[u64; 4]>, u64) needs { CoreMidi, MidiCallbacks, std.tasks.Tasks, std.mem.Arena } fails { DeviceError } {
+    let queue = std.sync.Shared.new(Spsc.new(256))
+    defer queue.release()
+    let context = match std.hot.try_box_new_shared(queue.share()) { .Ok(h) => h, .Err(back) => { back.release(); 0 } }
+    defer { match std.hot.try_box_into_inner<std.sync.Shared<Spsc>>(context) { .Some(q) => q.release(), .None => {} } }
+    let name = CoreMidi.string(0, c"melorrhagia-spike", UTF8)
+    defer CoreMidi.release(name)
+    let client: u32 = 0
+    let port: u32 = 0
+    let source: u32 = 0
+    check(40, CoreMidi.client_create(name, 0, 0, mut client))?
+    defer { let _ = CoreMidi.client_dispose(client) }
+    let real = CoreMidi.source_count()
+    check(41, CoreMidi.input_port(client, name, MidiCallbacks.read(), context, mut port))?
+    check(42, CoreMidi.virtual_source(client, name, mut source))?
+    check(43, CoreMidi.connect(port, source, 0))?
+    for note in 0..messages {
+        let data: [u8; 256] = [0; 256]
+        data[0] = 0x90
+        data[1] = note
+        data[2] = 100
+        check(44, CoreMidi.received(source, PacketList { count: 1, time_lo: 0, time_hi: 0, length: 3, data }))?
+    }
+    let got: Vec<[u64; 4]> = []
+    for _ in 0..100 {
+        while (queue.with { q => q.pop() }) is .Some(m) { got.push(m) }
+        if got.len() >= messages.to_u64() { break }
+        nap(5)
+    }
+    (got, real)
+}

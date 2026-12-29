@@ -1,0 +1,118 @@
+/// The main thread's half: opens the stream, sends commands, reads state, frees garbage.
+namespace rtaudio
+
+/// A running output stream. End it with `Output.close`, which gives the counters back.
+pub linear struct Output {
+    priv unit: AudioUnit
+    priv device: u32
+    priv engine: u64
+    priv listener: u64
+    priv links: std.sync.Shared<Links>
+    priv reader: LatestReader
+    /// Commands refused because the queue was full.
+    pub refused: u64
+    pub block: u32
+}
+
+priv const OVERLOAD: PropertyAddress = PropertyAddress { selector: PROCESSOR_OVERLOAD }
+
+/// Puts the engine where the callback can claim it. The slot table holds 65,535 boxes; when it is
+/// full the engine is freed and the handle is 0, which plays silence.
+priv fn box_engine(move engine: Engine) -> u64 {
+    match std.hot.try_box_new_shared(move engine) {
+        .Ok(handle) => handle
+        .Err(back) => { let _ = Engine.close(move back); 0 }
+    }
+}
+
+priv fn drop_engine(handle: u64) -> Option<Stats> {
+    match std.hot.try_box_into_inner<Engine>(handle) {
+        .Some(engine) => .Some(Engine.close(move engine))
+        .None => .None
+    }
+}
+
+priv fn drop_listener(handle: u64) {
+    match std.hot.try_box_into_inner<std.sync.Shared<Links>>(handle) {
+        .Some(links) => links.release()
+        .None => {}
+    }
+}
+
+/// Starts the default output device at `rate` with buffers of about `frames`.
+pub fn Output.open(rate: f64, frames: u32) -> Output needs { CoreAudio, Callbacks } fails { DeviceError } {
+    let device = default_device(false)?
+    let block = set_buffer_frames(device, frames)?
+    let links = std.sync.Shared.new(Links.new())
+    let engine = box_engine(Engine.new(rate.to_f32(), links.share()))
+    let listener = match std.hot.try_box_new_shared(links.share()) {
+        .Ok(handle) => handle
+        .Err(back) => { back.release(); 0 }
+    }
+    let opened = try {
+        let unit = open_output(device, rate, RenderCallback { proc: Callbacks.render(), context: engine })?
+        errdefer close(unit)
+        start(unit)?
+        unit
+    }
+    match opened {
+        .Ok(unit) => {
+            let _ = CoreAudio.listen(device, OVERLOAD, Callbacks.overload(), listener)
+            Output { unit, device, engine, listener, links, reader: LatestReader {}, refused: 0, block }
+        }
+        .Err(e) => {
+            let _ = drop_engine(engine)
+            drop_listener(listener)
+            links.release()
+            fail e
+        }
+    }
+}
+
+/// Queues a command. Never waits; a full queue is counted and answered with `false`.
+pub fn Output.send(mut o: Output, command: Command) -> bool {
+    let words = command.to_words()
+    let sent = o.links.with { l => l.commands.push(words) }
+    if !sent { o.refused += 1 }
+    sent
+}
+
+/// Sends a new table. The old one comes back through `collect`.
+pub fn Output.send_table(mut o: Output, move table: Vec<f32>) -> bool {
+    let handle = std.hot.box_new_shared(move table)
+    if o.send(.SwapTable { handle }) { return true }
+    std.hot.box_drop<Vec<f32>>(handle)
+    false
+}
+
+/// Frees what the audio thread gave back. Returns how many boxes.
+pub fn Output.collect(o: Output) -> u64 {
+    let freed: u64 = 0
+    while (o.links.with { l => l.garbage.pop() }) is .Some(words) {
+        if std.hot.try_box_drop<Vec<f32>>(words[0]) { freed += 1 }
+    }
+    freed
+}
+
+/// The newest state from the audio thread, if there is one since the last call.
+pub fn Output.state(mut o: Output) -> Option<[u64; 8]> {
+    let reader = o.reader
+    let out = o.links.with { l => reader.take(l.state) }
+    o.reader = reader
+    out
+}
+
+pub fn Output.beats(o: Output) -> u64 { o.links.with { l => l.beats.load(.Relaxed) } }
+pub fn Output.overloads(o: Output) -> u64 { o.links.with { l => l.overloads.load(.Relaxed) } }
+
+/// Stops the stream, frees everything, and returns the audio thread's counters. `.None` when
+/// the callback trapped and took the engine with it.
+pub fn Output.close(move o: Output) -> Option<Stats> needs { CoreAudio, Callbacks } {
+    let Output { unit, device, engine, listener, links, .. } = move o
+    let _ = CoreAudio.unlisten(device, OVERLOAD, Callbacks.overload(), listener)
+    close(unit)
+    let stats = drop_engine(engine)
+    drop_listener(listener)
+    links.release()
+    stats
+}

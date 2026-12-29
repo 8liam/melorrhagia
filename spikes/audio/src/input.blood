@@ -1,0 +1,95 @@
+/// CoreAudio input: the callback pulls samples from the unit and puts them in a ring.
+namespace rtaudio
+
+/// The capture thread's state.
+pub linear struct Capture {
+    priv unit: u64
+    priv ring: std.sync.Shared<SampleRing>
+    priv scratch: Vec<f32>
+    pub frames: u64
+    pub dropped: u64
+    pub last_error: i32
+}
+
+/// `AudioBufferList` for `AudioUnitRender`, which writes the address. Blood refuses a pointer type
+/// in a `mut` record that C fills, so the address is a plain word.
+@repr(C)
+@derive(Copy)
+priv struct PullList { count: u32, pad: u32 = 0, channels: u32, bytes: u32, data: u64 }
+
+extern service Pull {
+    fn render(unit: AudioUnit, flags: Option<std.ffi.MutPtr<u32>>, time: TimeStamp, bus: u32, frames: u32, mut list: PullList) -> i32 = "AudioUnitRender"
+}
+
+extern service InputCallbacks {
+    @c_symbol("rtaudio_input")
+    fn input() -> std.ffi.CFn<fn(u64, Option<std.ffi.MutPtr<u32>>, TimeStamp, u32, u32, Option<std.ffi.MutPtr<BufferList>>) -> i32>
+}
+
+priv const CAPTURE_KEY: std.hot.BoxKey<Capture> = std.hot.box_key<Capture>()
+
+pub fn Capture.new(unit: u64, move ring: std.sync.Shared<SampleRing>) -> Capture {
+    Capture { unit, ring, scratch: Vec.filled(MAX_FRAMES * 2, 0.0), frames: 0, dropped: 0, last_error: 0 }
+}
+
+pub fn Capture.close(move c: Capture) -> (u64, u64, i32) {
+    let Capture { ring, frames, dropped, last_error, .. } = move c
+    ring.release()
+    (frames, dropped, last_error)
+}
+
+/// The capture side of [[box_engine]].
+priv fn box_capture(move capture: Capture) -> u64 {
+    match std.hot.try_box_new_shared(move capture) {
+        .Ok(handle) => handle
+        .Err(back) => { let _ = Capture.close(move back); 0 }
+    }
+}
+
+/// One capture callback. The unit owns the sample memory: a null `data` asks it to lend its own.
+priv fn Capture.pull(mut c: Capture, flags: Option<std.ffi.MutPtr<u32>>, time: TimeStamp, bus: u32, frames: u32) needs { Pull, std.Unsafe } {
+    let list = PullList { count: 1, channels: 2, bytes: frames * 8, data: 0 }
+    let status = Pull.render(AudioUnit { raw: c.unit }, flags, time, bus, frames, mut list)
+    if status != 0 { c.last_error = status; return }
+    if list.data == 0 { return }
+    let data = std.ffi.Ptr.from_raw<f32>(list.data)
+    let n = std.num.min((list.bytes / 4).to_u64(), c.scratch.len())
+    for i in 0..n { c.scratch[i] = data.read_at(i) }
+    let written = c.ring.with { r => r.write(c.scratch.view_of()[0..n]) }
+    c.frames += n / 2
+    c.dropped += n - written
+}
+
+/// `kAudioOutputUnitProperty_SetInputCallback`. `context` is the handle of a `Capture`.
+@c_fn("rtaudio_input")
+pub fn input_callback(context: u64, flags: Option<std.ffi.MutPtr<u32>>, time: TimeStamp, bus: u32, frames: u32, _list: Option<std.ffi.MutPtr<BufferList>>) -> i32 {
+    match std.hot.try_box_lease<Capture>(context, CAPTURE_KEY) {
+        .Claimed(pair) => {
+            let (lease, capture) = move pair
+            provide { std.Unsafe } { provide { Pull } { capture.pull(flags, time, bus, frames) } }
+            std.hot.box_restore(move lease, move capture)
+        }
+        .Busy | .Invalid => {}
+    }
+    0
+}
+
+/// A HAL unit that records from `device`. `Output`'s way of building the box applies: create the
+/// unit, box a `Capture` with its address, then set the callback.
+pub fn open_input(device: u32, sample_rate: f64) -> AudioUnit needs { CoreAudio } fails { DeviceError } {
+    let unit = new_hal_unit()?
+    errdefer { let _ = CoreAudio.dispose(unit) }
+    check(30, CoreAudio.set_word(unit, UNIT_ENABLE_IO, UNIT_INPUT, 1, Word { v: 1 }, 4))?
+    check(31, CoreAudio.set_word(unit, UNIT_ENABLE_IO, UNIT_OUTPUT, 0, Word { v: 0 }, 4))?
+    check(32, CoreAudio.set_word(unit, UNIT_CURRENT_DEVICE, UNIT_GLOBAL, 0, Word { v: device }, 4))?
+    check(33, CoreAudio.set_format(unit, UNIT_STREAM_FORMAT, UNIT_OUTPUT, 1, stereo_f32(sample_rate), 40))?
+    unit
+}
+
+/// Points `unit`'s input callback at the `Capture` box and starts it. macOS may ask the person
+/// for microphone access here.
+pub fn start_input(unit: AudioUnit, capture: u64) needs { CoreAudio, InputCallbacks } fails { DeviceError } {
+    check(34, CoreAudio.set_callback(unit, UNIT_INPUT_CALLBACK, UNIT_GLOBAL, 0, RenderCallback { proc: InputCallbacks.input(), context: capture }, 16))?
+    check(35, CoreAudio.initialize(unit))?
+    start(unit)?
+}
