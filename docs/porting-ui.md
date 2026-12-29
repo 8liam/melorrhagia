@@ -423,9 +423,9 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 | `cx.request_animation_frame` | `advance` returns true while something moves, and the canvas is `live` |
 | `cx.subscribe`, `cx.emit` | a message, or a return value of the function that handled the event |
 | `Tooltip` | `touch.tip_owner()` and `bloodkit.Tip` |
-| `PopupMenu`, `ContextMenu` | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control` |
+| `PopupMenu`, `ContextMenu` | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control`. A glyph before a label is `m.picture(bloodkit.picture_of(glyph))` |
 | `Dropdown` | an `Lcd` with `menu: true`, and `touch.drop_down(e)` |
-| `TextInput` | `v.field` with `theme.field(..)` |
+| `TextInput` | `v.field` with `theme.field(..)`, and three points of room around it for the glow of the focus |
 | `FloatingPanel` | `bloodkit.Panel` |
 | `uniform_list` | one canvas that paints the rows that show, see [Speed](#speed) |
 | `overflow_y_scroll` | `v.scroll` for boxes, an offset in the state for a canvas |
@@ -445,6 +445,8 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 `touch.drop_down(e)` opens a menu on any event it is given, so write `if touch.press(e) { touch.drop_down(e) }`. Menus hang from menus up to four deep, and one that is taller than the window scrolls. The last argument of `menu_view` sets a smaller limit, as the mixer does for its lists of tracks.
 
 A list that keeps its own scroll offset uses `v.open_list` with a `ui.ListAt`, and lays only the rows that show. See `list_view` in the rack.
+
+To scroll sideways, or both ways, use a row as `open_page` does in [the mixer](../daw/panels/mixer/view.blood). A negative `pad` does not work: the layout takes it as zero, without a word.
 
 Always call `touch.hear(e, ..)` first. It keeps hover, focus, cursor, tooltip and the open menu. Then hand the event to the one reader for its family: `turn`, `press`, `steps`, `pulled`, `panel`, `pick` or `menu_bar`. The reader is also what ends a drag, so an editor that reads `Act.Up` by itself calls `touch.press(e)` there.
 

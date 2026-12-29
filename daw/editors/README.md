@@ -63,6 +63,6 @@ The time of the graphics card is in neither table.
 
 - `Editor.asks` holds what the app has to do: open the pitch editor or the automation editor, turn audio into notes, consolidate, find the tempo. `App.answer_asks` orders it from the rig. The search for a tempo gives its result to `tempo_found`.
 - A press on another panel does not close an open property popover.
-- The entry "Glue" in a menu has no glyph, because `ui.MenuNode` has none.
 - An edit that is refused says why in the hint of the app.
-- Menus, text fields and the colors of a project are drawn by the kit and differ a little from the Rust app: menus have a texture, smaller rows and a splat as the check mark, and pools have no dark streak.
+- The streaks in a clip and the smear of its caption are the same pictures as in the Rust app, but another seed picks them, so each clip has another one of them.
+- Glyphs show their whole brush edge. The Rust app cuts it off at the box of the glyph.

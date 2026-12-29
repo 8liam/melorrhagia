@@ -85,9 +85,20 @@ A release build takes 19.5 s with an empty cache and 2.6 s after a changed const
 
 ## What differs from the Rust kit
 
-- The steps of the ages of blood (`AGES` in `age.blood`) are not those of the unfinished branch `feat/blood-panels`.
-- Accented steps and played keys are blood. In Rust they are candy pink (`step_on_alt`), and so are the channel buttons, whose colors `channel_row.rs` lifts. Use `Theme.project_color` without a lift.
-- Flesh has darker surfaces, wide low pads have no dark line in the middle, and arcs and curves have the edge of a brush.
+- Accented steps are blood. In Rust they are candy pink (`step_on_alt`), and so are the channel buttons, whose colors `channel_row.rs` lifts. Use `Theme.project_color` without a lift.
+- The stains of Flesh are a little darker, or muted text on the lightest spot of one would fall to 3.8:1.
+- What is wet keeps its blood, as [docs/blood.md](../../docs/blood.md) asks: lit steps, the fill of faders, meters and level bars, and the line around a control with the keyboard. The Rust app draws these plain.
+- The glow of a button with the keyboard lies inside its edge, because a canvas ends there. The one of a text field lies outside, as in Rust.
+
+Everything else that is plain in the Rust app is plain here: buttons, menus, tooltips, panels, number displays, steps that are off, keys, caps, dots, the dials of knobs, and curves with their handles. `Brush.path`, `Brush.bow` and `Brush.rule` draw such smooth lines, and `Brush.trace` and `Brush.arc` the wet ones.
+
+## Plain boxes, dots and signs
+
+`Brush.plate` is a box with smooth round corners, `Brush.edged` the same with a line around it, `Brush.dot` a smooth dot. `Brush.sign` draws the check mark and the chevrons of assets/icons/blood. A plate is seven sprites and a dot is one.
+
+A menu item with a glyph before its label sets `m.picture(bloodkit.picture_of(glyph))` right after `m.item(..)`.
+
+Number displays use `FACE_DIGITS`: Menlo, Consolas or DejaVu Sans Mono, as in the Rust app. `upload_atlas` registers it.
 
 ## Limits
 
