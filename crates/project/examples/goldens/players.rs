@@ -6,8 +6,8 @@ use std::path::Path;
 
 use studio_media::decode_file;
 use studio_plugin::builtin::{
-    DRUMS_ID, FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, PRISM_ID, SAMPLER_ID,
-    SLICER_ID, STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TRIOSC_ID,
+    DRUMS_ID, FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, SAMPLER_ID, SLICER_ID,
+    STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TRIOSC_ID,
 };
 use studio_plugin::{ParamDescriptor, ProcessorState};
 
@@ -22,12 +22,11 @@ const PLAYED_KEYS: [f64; 6] = [48.0, 55.0, 64.0, 60.0, 67.0, 36.0];
 const SILENCING: [&str; 5] = ["Gain", "Level", "Attack", "Start Offset", "Freeze"];
 /// Synths and grain players that are given no state, most of them silent at their lowest and highest
 /// settings.
-const FAINT: [&str; 9] = [
+const FAINT: [&str; 8] = [
     FM_ID,
     GRAIN_ID,
     GRAINHAZE_ID,
     HEXFM_ID,
-    PRISM_ID,
     STEPBASS_ID,
     STRAND_ID,
     THUMP_ID,
