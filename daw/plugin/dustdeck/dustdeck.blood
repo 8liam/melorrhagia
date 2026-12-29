@@ -1,0 +1,440 @@
+/// The Dust Deck processor.
+///
+/// Per frame, the tape half: the input goes into a delay line and each
+/// channel reads it back around a fixed base delay, swung by wow (sine plus
+/// random drift) and flutter. Stereo wobble runs the right channel's LFOs
+/// behind the left's. Then saturation, the head bump, hiss, and the high
+/// roll-off of the tape speed. The vinyl half adds crackle, fine dust, pops
+/// and rumble. Output gain and mix close the chain. The dry signal is read
+/// from the same line at the base delay, so the two stay aligned and the
+/// whole effect has the base delay as latency. Settings that the macro or
+/// ramps move are worked out once per control block.
+namespace plugin.dustdeck
+
+/// Dust Deck as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<DustDeck> { kit.EffectProcessor.metered(DustDeck.new()) }
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.DUSTDECK_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.percent_param(WEAR, WEAR_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        .choice(TAPE_SPEED, TAPE_SPEED_NAME, TAPE_SPEED_LABELS, TAPE_SPEED_DEFAULT),
+        kit.percent_param(WOW, WOW_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.hz_param(WOW_RATE, WOW_RATE_NAME, WOW_RATE_RANGE, WOW_RATE_DEFAULT),
+        kit.percent_param(FLUTTER, FLUTTER_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.hz_param(FLUTTER_RATE, FLUTTER_RATE_NAME, FLUTTER_RATE_RANGE, FLUTTER_RATE_DEFAULT),
+        kit.percent_param(WOBBLE, WOBBLE_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.percent_param(SATURATION, SATURATION_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.db_param(HEAD_BUMP, HEAD_BUMP_NAME, HEAD_BUMP_RANGE, HEAD_BUMP_DEFAULT),
+        kit.percent_param(HISS, HISS_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.percent_param(CRACKLE, CRACKLE_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.hz_param(DENSITY, DENSITY_NAME, DENSITY_RANGE, DENSITY_DEFAULT),
+        kit.percent_param(DUST, DUST_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.percent_param(POPS, POPS_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.percent_param(RUMBLE, RUMBLE_NAME, AMOUNT_RANGE, AMOUNT_DEFAULT),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+    ]
+}
+
+/// Delay swing in frames that bends pitch by `cents` at `hz`.
+priv fn swing_frames(cents: f64, hz: f64, rate: f64) -> f64 {
+    let octave = dsp.CENTS_PER_SEMITONE * dsp.SEMITONES_PER_OCTAVE
+    (std.f64.pow(2.0, cents / octave) - 1.0) * rate / (std.f64.TAU * hz)
+}
+
+/// Settings of one control block, worked out from the parameters.
+@derive(Copy)
+struct Settings {
+    wow_swing: f32 = 0.0
+    flutter_swing: f32 = 0.0
+    wow_increment: f32 = 0.0
+    flutter_increment: f32 = 0.0
+    /// LFO phase of the right channel behind the left, in cycles.
+    wobble: f32 = 0.0
+    saturation: f32 = 0.0
+    drive: f32 = 1.0
+    drive_norm: f32 = 1.0
+    bump: bool = false
+    rolloff: bool = false
+    hiss: f32 = 0.0
+    crackle_chance: f32 = 0.0
+    crackle_level: f32 = 0.0
+    dust_chance: f32 = 0.0
+    dust_level: f32 = 0.0
+    pop_chance: f32 = 0.0
+    pop_level: f32 = 0.0
+    rumble: f32 = 0.0
+    gain: f32 = 1.0
+    mix: f32 = 1.0
+}
+
+/// The state of one channel.
+struct Channel {
+    line: dsp.DelayLine
+    /// Where the wet signal is read now, in frames.
+    delay: f32
+    dc: dsp.DcBlocker
+    bump: dsp.Biquad
+    rolloff: dsp.Biquad
+    hiss: f32
+    crackle: dsp.Biquad
+    dust: dsp.Biquad
+}
+
+priv fn Channel.new() -> Channel {
+    Channel {
+        line: .new(),
+        delay: 0.0,
+        dc: dsp.DcBlocker.default(),
+        bump: .new(),
+        rolloff: .new(),
+        hiss: 0.0,
+        crackle: .new(),
+        dust: .new(),
+    }
+}
+
+priv fn Channel.clear(mut c: Channel, base: u64) {
+    c.line.clear()
+    c.delay = base.to_f32()
+    c.dc.reset()
+    c.bump.reset()
+    c.rolloff.reset()
+    c.hiss = 0.0
+    c.crackle.reset()
+    c.dust.reset()
+}
+
+/// Zeroes filter state that has decayed to nearly nothing.
+priv fn Channel.flush(mut c: Channel) {
+    c.bump.flush(DENORMAL_FLOOR)
+    c.rolloff.flush(DENORMAL_FLOOR)
+    c.crackle.flush(DENORMAL_FLOOR)
+    c.dust.flush(DENORMAL_FLOOR)
+}
+
+/// Frames worked on at a time: each kind of maths gets its own loop over them.
+priv const STAGE: u64 = 32
+
+/// The vinyl and the movement of a stage.
+struct Stage {
+    /// Sines of the wow and the flutter for one channel.
+    wow: [f32; 32] = [0.0; 32]
+    flutter: [f32; 32] = [0.0; 32]
+    drift: [f32; 32] = [0.0; 32]
+    /// White noise under the hiss, by channel.
+    hiss: [[f32; 32]; 2] = [[0.0; 32]; 2]
+    crackle: [[f32; 32]; 2] = [[0.0; 32]; 2]
+    dust: [[f32; 32]; 2] = [[0.0; 32]; 2]
+    /// Pops and rumble.
+    floor: [f32; 32] = [0.0; 32]
+}
+
+pub struct DustDeck {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv speed: u64 = TAPE_SPEED_DEFAULT
+    priv wow_rate: f64 = WOW_RATE_DEFAULT
+    priv flutter_rate: f64 = FLUTTER_RATE_DEFAULT
+    priv density: f64 = DENSITY_DEFAULT
+    /// The parameters that glide, by parameter id. The entries of the others rest.
+    priv smooth: [dsp.SmoothedParam; 17]
+    /// Settings changed since the last control block.
+    priv dirty: bool = true
+    priv settings: Settings = Settings {}
+    /// Base delay in frames, also the latency.
+    priv base: u64
+    priv wow_lfo: dsp.Lfo
+    priv flutter_lfo: dsp.Lfo
+    priv swell_lfo: dsp.Lfo
+    priv swell_increment: f32 = 0.0
+    priv drift: Drift = Drift {}
+    priv noise: dsp.WhiteNoise
+    priv hiss_coef: f32 = 0.0
+    /// Shared by both channels: pops and rumble are mono, like a warped
+    /// record.
+    priv pop: dsp.Biquad
+    priv rumble_filter: dsp.Biquad
+    priv channels: [Channel; 2]
+    priv stage: Stage = Stage {}
+}
+
+priv fn DustDeck.new() -> DustDeck {
+    let smooth = [dsp.SmoothedParam.new(AMOUNT_DEFAULT.to_f32()); 17]
+    smooth[HEAD_BUMP.to_u64()] = .new(HEAD_BUMP_DEFAULT.to_f32())
+    smooth[OUTPUT.to_u64()] = .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32()))
+    smooth[MIX.to_u64()] = .new(MIX_DEFAULT.to_f32())
+    let deck = DustDeck {
+        smooth,
+        base: dsp.ms_to_frames(BASE_DELAY_MS, kit.DEFAULT_RATE),
+        wow_lfo: dsp.Lfo.default(),
+        flutter_lfo: dsp.Lfo.default(),
+        swell_lfo: dsp.Lfo.default(),
+        noise: .new(NOISE_SEED),
+        pop: .new(),
+        rumble_filter: .new(),
+        channels: [Channel.new(), Channel.new()],
+    }
+    deck.update()
+    deck
+}
+
+/// Parameter `id` where its glide is now.
+priv fn DustDeck.now(e: DustDeck, id: u32) -> f32 { e.smooth[id.to_u64()].current() }
+
+/// Amount `id` with what Wear adds to it.
+priv fn DustDeck.worn(e: DustDeck, id: u32, add: f64) -> f64 {
+    (e.now(id).to_f64() + e.now(WEAR).to_f64() * add).min(AMOUNT_RANGE.1)
+}
+
+/// Works out the block settings from the current parameter values.
+priv fn DustDeck.update(mut e: DustDeck) {
+    let rate = e.rate
+    let wear = e.now(WEAR).to_f64()
+    let wow = e.worn(WOW, WEAR_WOW)
+    let flutter = e.worn(FLUTTER, WEAR_FLUTTER)
+    let saturation = e.worn(SATURATION, WEAR_SATURATION)
+    let hiss = e.worn(HISS, WEAR_HISS)
+    let crackle = e.worn(CRACKLE, WEAR_CRACKLE)
+    let dust = e.worn(DUST, WEAR_DUST)
+    let pops = e.worn(POPS, WEAR_POPS)
+    let rumble = e.worn(RUMBLE, WEAR_RUMBLE)
+    let bump_db = (e.now(HEAD_BUMP).to_f64() + wear * WEAR_HEAD_BUMP_DB).min(HEAD_BUMP_RANGE.1)
+
+    // Wow and flutter, scaled down together if they would leave the line.
+    let wow_swing = swing_frames(wow * WOW_MAX_CENTS, e.wow_rate, rate)
+    let flutter_swing = swing_frames(flutter * FLUTTER_MAX_CENTS, e.flutter_rate, rate)
+    let total = wow_swing * (1.0 + DRIFT_SHARE.to_f64()) + flutter_swing
+    let most = MAX_SWING_MS / dsp.MS_PER_SECOND * rate
+    if total > most {
+        wow_swing *= most / total
+        flutter_swing *= most / total
+    }
+
+    let cutoff = worn_cutoff(e.speed, wear)
+    let rolloff = dsp.Coeffs.low_pass(cutoff.min(rate * 0.45), ROLLOFF_Q, rate)
+    let bump = dsp.Coeffs.peaking(SPEED_BUMP_HZ[e.speed], HEAD_BUMP_Q, bump_db, rate)
+    for index in 0..2 {
+        e.channels[index].rolloff.set(rolloff)
+        e.channels[index].bump.set(bump)
+    }
+
+    let drive = 1.0 + saturation * SATURATION_DRIVE * SPEED_DRIVE[e.speed]
+    e.settings = Settings {
+        wow_swing: wow_swing.to_f32(),
+        flutter_swing: flutter_swing.to_f32(),
+        wow_increment: (e.wow_rate / rate).to_f32(),
+        flutter_increment: (e.flutter_rate / rate).to_f32(),
+        wobble: e.now(WOBBLE) * WOBBLE_PHASE,
+        saturation: saturation.to_f32(),
+        drive: drive.to_f32(),
+        drive_norm: (drive * drive.tanh()).sqrt().to_f32(),
+        bump: bump_db > 0.0,
+        rolloff: cutoff < ROLLOFF_OPEN,
+        hiss: hiss.to_f32() * dsp.db_to_lin(HISS_MAX_DB),
+        crackle_chance: (e.density / rate).to_f32(),
+        crackle_level: crackle.to_f32() * CRACKLE_LEVEL,
+        dust_chance: (dust * DUST_RATE / rate).to_f32(),
+        dust_level: dust.to_f32() * DUST_LEVEL,
+        pop_chance: (pops * POP_RATE / rate).to_f32(),
+        pop_level: pops.to_f32() * POP_LEVEL,
+        rumble: rumble.to_f32() * RUMBLE_LEVEL,
+        gain: e.now(OUTPUT),
+        mix: e.now(MIX),
+    }
+    e.dirty = false
+}
+
+/// Draws the noise of `count` frames and runs what both channels share.
+priv fn DustDeck.draw(mut e: DustDeck, count: u64) {
+    let s = e.settings
+    let (noise, drift, pop, rumble) = (e.noise, e.drift, e.pop, e.rumble_filter)
+    let swell = e.swell_lfo
+    let sines: [f32; 32] = [0.0; 32]
+    for n in 0..STAGE {
+        sines[n] = swell.phase()
+        if n < count { swell.advance(e.swell_increment) }
+    }
+    dsp.sines(mut sines)
+    for n in 0..count {
+        e.stage.drift[n] = drift.next(mut noise)
+        e.stage.hiss[0][n] = noise.next()
+        e.stage.hiss[1][n] = noise.next()
+        let crackle = strike(mut noise, s.crackle_chance, CRACKLE_FLOOR) * s.crackle_level
+        let pan = unit(mut noise)
+        let dust = strike(mut noise, s.dust_chance, 0.0) * s.dust_level
+        let dust_left = unit(mut noise) < 0.5
+        let thump = strike(mut noise, s.pop_chance, POP_FLOOR) * s.pop_level
+        let rolling = rumble.process(noise.next()) * s.rumble * (1.0 + RUMBLE_SWELL * sines[n])
+        e.stage.crackle[0][n] = crackle * (1.0 - pan)
+        e.stage.crackle[1][n] = crackle * pan
+        e.stage.dust[0][n] = if dust_left { dust } else { 0.0 }
+        e.stage.dust[1][n] = if dust_left { 0.0 } else { dust }
+        e.stage.floor[n] = pop.process(thump) + rolling
+    }
+    e.noise = noise
+    e.drift = drift
+    e.pop = pop
+    e.rumble_filter = rumble
+    e.swell_lfo = swell
+}
+
+/// The wow and flutter sines of one stage, `lag` cycles behind the LFOs.
+priv fn DustDeck.turn(mut e: DustDeck, lag: f32) {
+    let (wow, flutter) = (e.wow_lfo, e.flutter_lfo)
+    for n in 0..STAGE {
+        e.stage.wow[n] = wow.phase() - lag
+        wow.advance(e.settings.wow_increment)
+    }
+    for n in 0..STAGE {
+        e.stage.flutter[n] = flutter.phase() - lag
+        flutter.advance(e.settings.flutter_increment)
+    }
+    dsp.sines(mut e.stage.wow)
+    dsp.sines(mut e.stage.flutter)
+}
+
+/// Runs channel `index` over one stage of `input`.
+priv fn Channel.render(
+    mut c: Channel,
+    stage: Stage,
+    s: Settings,
+    index: u64,
+    base: u64,
+    hiss_coef: f32,
+    input: [f32],
+    mut output: [f32],
+) {
+    let bias_offset = SATURATION_BIAS.tanh()
+    let middle = base.to_f32()
+    let dry: [f32; 32] = [0.0; 32]
+    let wet: [f32; 32] = [0.0; 32]
+    let shaped: [f32; 32] = [0.0; 32]
+    let delay = c.delay
+    for n in 0..input.len() {
+        let swing = s.wow_swing * (stage.wow[n] + DRIFT_SHARE * stage.drift[n]) + s.flutter_swing * stage.flutter[n]
+        delay += (middle + swing - delay).clamp(-DELAY_SLEW, DELAY_SLEW)
+        dry[n] = c.line.read(base)
+        wet[n] = c.line.read_frac(delay)
+        c.line.push(input[n])
+    }
+    c.delay = delay
+    for n in 0..STAGE { shaped[n] = (dsp.tanh_near(s.drive * wet[n] + SATURATION_BIAS) - bias_offset) / s.drive_norm }
+
+    let (dc, bump, rolloff) = (c.dc, c.bump, c.rolloff)
+    let (crackle, dust, hiss) = (c.crackle, c.dust, c.hiss)
+    for n in 0..input.len() {
+        let x = wet[n]
+        x += s.saturation * dc.process(shaped[n] - x)
+        let bumped = bump.process(x)
+        if s.bump { x = bumped }
+        let white = stage.hiss[index][n]
+        hiss = dsp.flush_denormal(white + (hiss - white) * hiss_coef)
+        x += s.hiss * hiss
+        let rolled = rolloff.process(x)
+        if s.rolloff { x = rolled }
+        x += crackle.process(stage.crackle[index][n]) + dust.process(stage.dust[index][n]) + stage.floor[n]
+        output[n] = dsp.flush_denormal(dry[n] * (1.0 - s.mix) + x * s.gain * s.mix)
+    }
+    c.dc = dc
+    c.bump = bump
+    c.rolloff = rolloff
+    c.crackle = crackle
+    c.dust = dust
+    c.hiss = hiss
+}
+
+impl kit.Effect for DustDeck {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        for index in 0..e.smooth.len() {
+            e.smooth[index].set_rate(sample_rate)
+            e.smooth[index].snap()
+        }
+        e.smooth[WEAR.to_u64()].set_ramp(sample_rate, WEAR_GLIDE_SECONDS)
+        e.rate = sample_rate
+        e.base = dsp.ms_to_frames(BASE_DELAY_MS, sample_rate)
+        let longest = dsp.ms_to_frames(BASE_DELAY_MS + MAX_SWING_MS, sample_rate) + 4
+        let crackle = dsp.Coeffs.band_pass(CRACKLE_HZ, CRACKLE_Q, sample_rate)
+        let dust = dsp.Coeffs.band_pass(DUST_HZ.min(sample_rate * 0.45), DUST_Q, sample_rate)
+        for index in 0..2 {
+            e.channels[index].line.allocate(longest)
+            e.channels[index].crackle.set(crackle)
+            e.channels[index].dust.set(dust)
+            e.channels[index].dc.set_rate(sample_rate)
+        }
+        e.pop.set(dsp.Coeffs.band_pass(POP_HZ, POP_Q, sample_rate))
+        e.rumble_filter.set(dsp.Coeffs.low_pass(RUMBLE_HZ, RUMBLE_Q, sample_rate))
+        e.swell_increment = (RUMBLE_SWELL_HZ / sample_rate).to_f32()
+        e.hiss_coef = dsp.one_pole_coef(HISS_TONE_HZ, sample_rate)
+        e.drift.coef = dsp.one_pole_coef(DRIFT_GLIDE_HZ, sample_rate)
+        e.drift.hold = (DRIFT_HOLD_SECONDS * sample_rate).max(1.0).to_u64()
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.wow_lfo.reset()
+        e.flutter_lfo.reset()
+        e.swell_lfo.reset()
+        Drift.reset(mut e.drift)
+        e.noise = .new(NOISE_SEED)
+        e.pop.reset()
+        e.rumble_filter.reset()
+        for index in 0..2 { e.channels[index].clear(e.base) }
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            WEAR | WOW | FLUTTER | WOBBLE | SATURATION | HISS | CRACKLE | DUST | POPS | RUMBLE => {
+                e.smooth[id.to_u64()].set(kit.within(value, AMOUNT_RANGE).to_f32())
+            }
+            TAPE_SPEED => e.speed = kit.choice_of(value, TAPE_SPEED_LABELS.len()),
+            WOW_RATE => e.wow_rate = kit.within(value, WOW_RATE_RANGE),
+            FLUTTER_RATE => e.flutter_rate = kit.within(value, FLUTTER_RATE_RANGE),
+            HEAD_BUMP => e.smooth[id.to_u64()].set(kit.within(value, HEAD_BUMP_RANGE).to_f32()),
+            DENSITY => e.density = kit.within(value, DENSITY_RANGE),
+            OUTPUT => e.smooth[id.to_u64()].set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.smooth[id.to_u64()].set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => return,
+        }
+        e.dirty = true
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let start = 0
+        while start < block.frames {
+            let ramping = e.smooth.any({ param => param.is_ramping() })
+            let length = dsp.control_block(block.frames - start, ramping)
+            if ramping || e.dirty { e.update() }
+            let end = start + length
+            let from = start
+            while from < end {
+                let to = std.num.min(from + STAGE, end)
+                e.draw(to - from)
+                e.turn(0.0)
+                e.channels[0].render(
+                    e.stage, e.settings, 0, e.base, e.hiss_coef, block.input.left[from..to], mut left[from..to],
+                )
+                if e.settings.wobble != 0.0 { e.turn(e.settings.wobble) }
+                e.channels[1].render(
+                    e.stage, e.settings, 1, e.base, e.hiss_coef, block.input.right[from..to], mut right[from..to],
+                )
+                for _ in from..to {
+                    e.wow_lfo.advance(e.settings.wow_increment)
+                    e.flutter_lfo.advance(e.settings.flutter_increment)
+                }
+                from = to
+            }
+            e.pop.flush(DENORMAL_FLOOR)
+            e.rumble_filter.flush(DENORMAL_FLOOR)
+            e.channels[0].flush()
+            e.channels[1].flush()
+            for index in 0..e.smooth.len() { e.smooth[index].advance(length) }
+            start = end
+        }
+    }
+
+    fn latency(e: Self) -> u32 { e.base.to_u32() }
+}
