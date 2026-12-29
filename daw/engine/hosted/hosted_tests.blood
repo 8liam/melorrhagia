@@ -1,0 +1,132 @@
+/// The test plugin of `hosting` in whole songs, in this process and in a helper.
+///
+/// The test program is its own helper, as in the tests of `hosting`: it starts itself with the
+/// arguments it got, and the copy finds `HELPER_VARIABLE` and serves instead of testing.
+namespace engine.hosted
+
+const RATE: u32 = 48_000
+const HELPER_VARIABLE: std.ffi.CStr = c"ENGINE_HOSTED_TEST_HELPER"
+const BUILT_IN: str = "/built/in.clap"
+const EFFECT_SLOT: u32 = 0
+const SYNTH_SLOT: u32 = 1
+const BLOCK: u64 = 256
+/// Longer than any wait in the sandbox except a hang.
+const SOON_NS: u64 = 20_000_000_000
+
+layer Testing = { hosting.Native, clap_tone.Lib }
+
+fn about() -> host.PluginDescriptor {
+    host.PluginDescriptor {
+        format: .Clap,
+        format_id: "net.melorrhagia.clap-tone",
+        name: "Blood Tone",
+        vendor: "Melorrhagia",
+        version: "0.1.0",
+        kind: .Instrument,
+        category: "Synthesizer",
+        path: BUILT_IN,
+    }
+}
+
+fn loaded() -> host.Modules needs { Testing, std.Unsafe } {
+    let modules = host.Modules.new()
+    let _ = modules.keep(BUILT_IN, native.Library.from_raw(0), host.ModuleEntry { factory: clap_tone.factory() })
+    modules
+}
+
+/// The helper for a test. In the copy that is the helper this serves the app and ends the process.
+fn helper_or_serve() -> hosting.Helper
+    needs { Testing, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
+    if clap_tone.has_variable(HELPER_VARIABLE) {
+        let modules = loaded()
+        let code = hosting.serve_sandbox(mut modules)
+        modules.close()
+        native.exit_now(code.to_i32())
+    }
+    clap_tone.set_variable(HELPER_VARIABLE)
+    hosting.Helper { program: native.executable_path(), args: std.os.args() }
+}
+
+/// The plugins of one test and their controllers.
+linear struct Rack {
+    list: GuestList
+    controllers: Vec<hosting.Controller>
+    modules: host.Modules
+}
+
+fn Rack.new() -> Rack needs { Testing, std.Unsafe } {
+    Rack { list: GuestList.new(), controllers: Vec.new_linear(), modules: loaded() }
+}
+
+/// Makes a plugin with this gain and returns its handle.
+fn Rack.add(mut rack: Rack, helper: Option<hosting.Helper>, gain: f64, offline: bool) -> u64
+    needs { Testing, std.sys.Fs, std.sys.Process, std.Unsafe } fails { plugin.PluginError } {
+    let state = plugin.ProcessorState {}
+    let _ = state.set_param(plugin.ParamId { raw: tone.PARAM_GAIN }, .Some(gain))
+    let setup = plugin.ProcessSetup { sample_rate: RATE, max_block_frames: engine.MAX_BLOCK_FRAMES }
+    let (processor, controller) = match helper {
+        .Some(program) => hosting.create_sandboxed(program, about(), state, setup)?,
+        .None => hosting.create_in_process(mut rack.modules, about(), state, setup)?,
+    }
+    rack.controllers.push_linear(move controller)
+    rack.list.add(move processor, offline) ?? 0
+}
+
+fn Rack.close(move rack: Rack) needs { Testing, std.sys.Process, std.Unsafe } {
+    let Rack { list, controllers, modules } = move rack
+    Vec.drain_with(move controllers, { move controller => controller.close() })
+    list.close()
+    modules.close()
+}
+
+/// The song of the engine's own tests. With plugins, one is on the master and one plays a channel.
+fn song(hosted: bool) -> core.RenderSong {
+    let played = engine.fixtures.dense_song(8, 0, 0)
+    if hosted {
+        played.mixer[0].effects[0] = .Some(core.RenderEffect.on(EFFECT_SLOT, 1.0))
+        played.channels[1].instrument = .Some(SYNTH_SLOT)
+    } else {
+        played.channels[1].muted = true
+    }
+    played
+}
+
+fn samples() -> Vec<std.sync.Shared<core.SampleBuffer>> {
+    [
+        std.sync.Shared.new(engine.fixtures.tone(engine.fixtures.TONE_FRAMES)),
+        std.sync.Shared.new(engine.fixtures.tone(engine.fixtures.STRETCHED_FRAMES)),
+    ]
+}
+
+/// The song through two plugins, rendered as an export.
+fn exported(helper: Option<hosting.Helper>) -> Vec<f32>
+    needs { Testing, Calls, std.sys.Fs, std.sys.Process, std.Unsafe }
+    fails { engine.export.ExportError, plugin.PluginError } {
+    let rack = Rack.new()
+    defer rack.close()
+    let effect = rack.add(helper, 0.5, true)?
+    let synth = rack.add(helper, 1.0, true)?
+    provide { HostedGuests } {
+        let processors: Vec<engine.export.Installed> = [
+            engine.export.Installed { slot: EFFECT_SLOT, processor: .Guest(effect) },
+            engine.export.Installed { slot: SYNTH_SLOT, processor: .Guest(synth) },
+        ]
+        let setup = engine.export.Setup.new(samples(), processors)
+        let options = engine.export.ExportOptions { sample_rate: RATE }
+        let audio = engine.export.render_song(song(true), setup, options, { _ => true })?
+        // The render let go of both, and only this thread closes them.
+        assert rack.list.count() == 2 && rack.list.collect() == 2 && rack.list.count() == 0
+        if audio is .Some(rendered) { rendered.samples } else { [] }
+    }
+}
+
+test "a plugin in a helper renders a song like one in this process" {
+    provide { std.Unsafe } { provide { Testing, Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let helper = helper_or_serve()
+        let inside = exported(.None)?
+        let outside = exported(.Some(helper))?
+        assert inside.len() > RATE.to_u64() && inside.len() == outside.len()
+        assert inside == outside
+        assert inside.any { x => x.abs() > 0.05 }
+    } }
+}

@@ -1,0 +1,167 @@
+/// The live input: opening its device, and hearing it through mixer tracks.
+namespace engine.driver
+
+/// Which input to open.
+@derive(Eq, Show)
+pub struct InputConfig {
+    /// The id or the name of the device. `.None` is the system's default.
+    pub device: Option<str> = .None
+    /// The rate asked for. An input that cannot convert runs at its own.
+    pub rate: u32 = core.DEFAULT_SAMPLE_RATE
+    pub buffer_frames: u32 = core.DEFAULT_BUFFER_FRAMES
+}
+
+/// Why there is no input, or no take.
+@derive(Eq)
+pub enum InputError {
+    Device(audio_io.AudioError),
+    /// The device has more channels than monitoring has room for.
+    TooManyChannels(u32),
+    /// The writer was too slow and the queue overflowed. A take with a hole would be out of time.
+    SamplesLost,
+    /// No folder for takes of a project that was never saved.
+    Folder(utils.paths.PathsError),
+    File(engine.export.ExportError),
+}
+
+impl std.Show for InputError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Device(e) => match e {
+                .NoDevice => s.push("the audio input is not available"),
+                .WrongDirection => s.push("the device has no input"),
+                .System { call, status } => s.push("the system refused the input: $call answered $status"),
+            },
+            .TooManyChannels(count) =>
+                s.push("the input has $count channels, monitoring supports ${core.MAX_MONITOR_CHANNELS}"),
+            .SamplesLost => s.push("the audio input lost samples"),
+            .Folder(e) => s.push("$e"),
+            .File(e) => s.push("$e"),
+        }
+    }
+}
+
+/// How many channels the device of `config` has. A callback has to know before the stream opens.
+priv fn input_channels(config: InputConfig) -> u32 needs { audio_io.AudioHost } fails { InputError } {
+    let devices = audio_io.AudioHost.devices() catch { e => fail .Device(e) }
+    let named: Option<u32> = .None
+    for device in devices {
+        match config.device {
+            .Some(wanted) => {
+                if device.id == wanted { return device.input_channels }
+                if device.name == wanted && named is .None { named = .Some(device.input_channels) }
+            }
+            .None => if device.default_input { return device.input_channels },
+        }
+    }
+    let .Some(channels) = named else { fail .Device(.NoDevice) }
+    channels
+}
+
+/// Opens the input for a callback that expects `channels`.
+priv fn open_input(
+    config: InputConfig,
+    channels: u32,
+    callback: std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>,
+    state: u64,
+) -> audio_io.Stream needs { audio_io.AudioHost } fails { InputError } {
+    let wanted = audio_io.StreamConfig {
+        device: config.device.clone(),
+        rate: .Some(std.num.max(config.rate, 1).to_f64()),
+        channels: .Some(channels),
+        buffer_frames: config.buffer_frames,
+    }
+    audio_io.AudioHost.open_input(wanted, callback, state) catch { e => fail .Device(e) }
+}
+
+/// Whether `stream` delivers nothing more. Late buffers and a new default device do not end it.
+fn input_ended(stream: audio_io.Stream) -> bool {
+    let events = stream.events()
+    events.device_lost || events.format_changed || events.callback_failed
+}
+
+/// The least power of two that is not under `count`.
+fn ring_capacity(count: u64) -> u64 {
+    let capacity: u64 = 1
+    while capacity < count { capacity *= 2 }
+    capacity
+}
+
+priv const MONITOR: std.hot.BoxKey<std.sync.Shared<realtime.SampleRing>> =
+    std.hot.box_key<std.sync.Shared<realtime.SampleRing>>()
+
+/// Queues the input for the engine. A full ring drops the rest of the block, and the engine trims what
+/// it holds, so the input never lags behind by more than a few buffers.
+@c_fn("engine_driver_monitor")
+priv fn queue_monitor(state: u64, input: [f32], info: audio_io.BlockInfo) -> u32 {
+    match std.hot.try_box_lease<std.sync.Shared<realtime.SampleRing>>(state, MONITOR) {
+        .Claimed(pair) => {
+            let (lease, ring) = move pair
+            let channels = std.num.max(info.channels, 1).to_u64()
+            ring.with { it =>
+                // Whole frames only, or the channels would change places from here on.
+                let fits = std.num.min(it.free() / channels * channels, input.len())
+                let _ = it.write(input[0..fits])
+            }
+            std.hot.box_restore(move lease, move ring)
+            1
+        }
+        .Busy | .Invalid => 0,
+    }
+}
+
+/// A running input for monitoring.
+pub linear struct MonitorStream {
+    priv stream: audio_io.Stream
+    /// The hot box of the ring's other end.
+    priv state: u64
+    priv ended: bool = false
+}
+
+/// Opens the input. Give the second half to `EngineHandle.set_monitor_input`. The engine does not
+/// convert rates, so ask for the rate it plays at and compare [[MonitorStream.rate]].
+pub fn open_monitor(config: InputConfig) -> (MonitorStream, engine.MonitorInput)
+    needs { audio_io.AudioHost, Callbacks } fails { InputError } {
+    let channels = input_channels(config)?
+    if channels == 0 { fail .Device(.WrongDirection) }
+    if channels.to_u64() > core.MAX_MONITOR_CHANNELS { fail .TooManyChannels(channels) }
+    let samples = config.buffer_frames.to_u64() * channels.to_u64() * MONITOR_BUFFERS
+    let ring = std.sync.Shared.new(realtime.SampleRing.new(ring_capacity(samples)))
+    match std.hot.try_box_new_shared<std.sync.Shared<realtime.SampleRing>>(ring.share()) {
+        .Ok(state) => match try open_input(config, channels, Callbacks.monitor(), state) {
+            .Ok(stream) => (
+                MonitorStream { stream, state },
+                engine.MonitorInput.new(ring, channels.to_u64()),
+            ),
+            .Err(e) => {
+                release_ring(state)
+                ring.release()
+                fail e
+            }
+        },
+        .Err(back) => {
+            back.release()
+            ring.release()
+            fail .Device(no_box())
+        }
+    }
+}
+
+priv fn release_ring(state: u64) {
+    if std.hot.try_box_into_inner<std.sync.Shared<realtime.SampleRing>>(state) is .Some(ring) { ring.release() }
+}
+
+pub fn MonitorStream.rate(monitor: MonitorStream) -> u32 { monitor.stream.info.rate.round().to_u32() }
+
+/// Whether the input went away. Close it and open another then.
+pub fn MonitorStream.lost(mut monitor: MonitorStream) -> bool {
+    if input_ended(monitor.stream) { monitor.ended = true }
+    monitor.ended
+}
+
+/// Stops the input. Tell the engine with `set_monitor_input(.None)`.
+pub fn MonitorStream.close(move monitor: MonitorStream) needs { audio_io.AudioHost } {
+    let MonitorStream { stream, state, .. } = move monitor
+    audio_io.AudioHost.close(move stream)
+    release_ring(state)
+}

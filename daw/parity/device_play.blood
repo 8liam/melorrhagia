@@ -1,0 +1,260 @@
+/// A golden song through the driver and the real output, in silence: the engine renders it, and the
+/// callback throws the audio away before the device gets it.
+namespace parity
+
+const DEVICE_SECONDS: u64 = 60
+const DEVICE_FRAMES: u64 = 64
+/// Callbacks between two visits of the main thread have to fit: 1.4 s in buffers of 16 frames.
+const TAPE_RECORDS: u64 = 4_096
+const VISIT_NS: u64 = 5_000_000
+/// `CLOCK_THREAD_CPUTIME_ID` of macOS.
+const MAC_THREAD_CLOCK: u32 = 16
+/// Slowest callbacks the report names.
+const SLOWEST_SHOWN: u64 = 5
+/// A callback that starts later after the one before than this many buffers counts as late.
+const LATE_BUFFERS: f64 = 2.0
+
+/// What the callback notes. The word of a record are its start, the time it took, the time the
+/// processor worked for it, and its [[Record.marks]].
+priv linear struct Tape {
+    /// The state that the driver gave its stream.
+    driver: u64 = 0
+    records: std.sync.Shared<realtime.Spsc>
+    loudest: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+priv fn Tape.release(move tape: Tape) {
+    let Tape { records, loudest, .. } = move tape
+    records.release()
+    loudest.release()
+}
+
+@derive(Copy)
+struct Record {
+    started: u64
+    wall: u64
+    /// Nanoseconds the thread ran on a core. Without a clock for that, the same as `wall`.
+    worked: u64
+    gap: bool
+    allocations: u64
+}
+
+const TAPE: std.hot.BoxKey<Tape> = std.hot.box_key<Tape>()
+
+pub extern service MutedCallbacks {
+    @c_symbol("parity_muted_render")
+    fn render() -> std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>
+}
+
+extern service MacClock {
+    fn thread_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+priv fn thread_ns() -> u64 needs { MacClock } {
+    if std.os.target() is .MacOs { return MacClock.thread_ns(MAC_THREAD_CLOCK) }
+    std.perf.now_ns()
+}
+
+/// The driver's callback, timed and with silence in place of its audio.
+@c_fn("parity_muted_render")
+pub fn render_muted(state: u64, mut out: [f32], info: audio_io.BlockInfo) -> u32 {
+    provide { engine.NoGuests, MacClock } {
+        let started = std.perf.now_ns()
+        let worked = thread_ns()
+        let allocations = std.perf.heap_allocs()
+        match std.hot.try_box_lease<Tape>(state, TAPE) {
+            .Claimed(pair) => {
+                let (lease, tape) = move pair
+                let answer = engine.driver.fill(tape.driver, mut out, info)
+                let loudest: f32 = 0.0
+                for i in 0..out.len() {
+                    loudest = loudest.max(out[i].abs())
+                    out[i] = 0.0
+                }
+                tape.loudest.with { it =>
+                    let before = std.f32.from_bits(it.load(.Relaxed))
+                    it.store(std.f32.to_bits(before.max(loudest)), .Relaxed)
+                }
+                let marks = info.gap.to_u64() | ((std.perf.heap_allocs() - allocations) << 1)
+                let words = [started, std.perf.now_ns() - started, thread_ns() - worked, marks]
+                let _ = tape.records.with { it => it.push(words) }
+                std.hot.box_restore(move lease, move tape)
+                answer
+            }
+            .Busy | .Invalid => 0,
+        }
+    }
+}
+
+/// The system's audio with every output muted and timed on the tape in the hot box `tape`.
+layer Muted(tape: u64): audio_io.AudioHost needs { audio_io.AudioHost, MutedCallbacks } {
+    fn devices() -> Vec<audio_io.Device> fails { audio_io.AudioError } { audio_io.AudioHost.devices()? }
+    fn open_output(
+        config: audio_io.StreamConfig,
+        _callback: std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>,
+        state: u64,
+    ) -> audio_io.Stream fails { audio_io.AudioError } {
+        match std.hot.try_box_claim<Tape>(tape) {
+            .Claimed(held) => {
+                held.driver = state
+                if std.hot.try_box_put(tape, move held) is .Some(back) { back.release() }
+            }
+            .Busy | .Invalid => fail audio_io.AudioError.NoDevice
+        }
+        audio_io.AudioHost.open_output(config, MutedCallbacks.render(), tape)?
+    }
+    fn open_input(
+        _config: audio_io.StreamConfig,
+        _callback: std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>,
+        _state: u64,
+    ) -> audio_io.Stream fails { audio_io.AudioError } { fail audio_io.AudioError.NoDevice }
+    fn close(move stream: audio_io.Stream) { audio_io.AudioHost.close(move stream) }
+    fn watch() -> audio_io.DeviceWatch fails { audio_io.AudioError } { audio_io.AudioHost.watch()? }
+    fn changed(watch: audio_io.DeviceWatch) -> bool { audio_io.AudioHost.changed(watch) }
+    fn unwatch(move watch: audio_io.DeviceWatch) { audio_io.AudioHost.unwatch(move watch) }
+}
+
+/// What the main thread saw of the engine.
+struct Watched {
+    device: str = ""
+    /// Nanoseconds of audio in one buffer.
+    budget: u64 = 0
+    records: Vec<Record> = []
+    load: f32 = 0.0
+    xruns: u32 = 0
+    faults: Vec<str> = []
+}
+
+/// Plays one song and prints its line. 0 is success.
+pub fn play_on_device(arguments: [str]) -> u8
+    needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, MutedCallbacks, std.sys.Fs, std.sys.Process,
+        std.sys.Stdio, std.tasks.Tasks
+    }
+    fails { audio_io.AudioError, std.sys.IoError, serde.Error, plugin.PluginError } {
+    if arguments.len() < 2 {
+        std.sys.Stdio.eprintln("usage: parity_device FOLDER SONG [SECONDS] [FRAMES]")
+        return 1
+    }
+    let seconds = number(arguments, 2, DEVICE_SECONDS)
+    let frames = number(arguments, 3, DEVICE_FRAMES)
+    let case = read_song_case(std.path.join(arguments[0], "engine"), arguments[1])?
+    let instances = case.instances()?
+    let records = std.sync.Shared.new(realtime.Spsc.new(TAPE_RECORDS))
+    defer records.release()
+    let loudest = std.sync.Shared.new(std.sync.Atomic<u32>.new(0))
+    defer loudest.release()
+    let tape = match std.hot.try_box_new_shared<Tape>(Tape { records: records.share(), loudest: loudest.share() }) {
+        .Ok(box) => box
+        .Err(back) => {
+            back.release()
+            0
+        }
+    }
+    defer free_tape(tape)
+    let watched = provide { Muted(tape) } { play_case(case, instances, records, seconds, frames.to_u32())? }
+    let peak = std.f32.from_bits(loudest.with { it => it.load(.Relaxed) })
+    std.sys.Stdio.write_out("${arguments[1]}, muted, on ${watched.device}\n${watched.report()}")?
+    std.sys.Stdio.write_out("loudest sample before the mute, ${std.text.fmt_f64_fixed_ties_even(peak.to_f64(), 3)}\n")?
+    0
+}
+
+priv fn free_tape(tape: u64) {
+    if std.hot.try_box_into_inner<Tape>(tape) is .Some(held) { held.release() }
+}
+
+/// Opens the default output, plays the song from its start and closes it again.
+priv fn play_case(
+    case: SongCase,
+    move instances: Vec<(u32, plugin.builtins.AnyProcessor)>,
+    records: std.sync.Shared<realtime.Spsc>,
+    seconds: u64,
+    frames: u32,
+) -> Watched
+    needs { audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, std.tasks.Tasks }
+    fails { audio_io.AudioError } {
+    let config = engine.driver.EngineConfig { rate: SONG_RATE, buffer_frames: frames }
+    let (playing, handle) = engine.driver.start(config, engine.driver.Callbacks.render())?
+    assert playing.rate == SONG_RATE
+    case.load(mut handle, instances)
+    for timing in case.script { if timing.callback == 0 { assert handle.send(timing.command) } }
+    let watched = watch_playing(mut playing, mut handle, records, seconds)
+    watched.device = "${playing.device} in buffers of ${playing.buffer_frames} frames"
+    watched.budget = playing.buffer_frames.to_u64() * 1_000_000_000 / SONG_RATE.to_u64()
+    playing.close()
+    handle.close()
+    watched
+}
+
+priv fn number(arguments: [str], index: u64, fallback: u64) -> u64 {
+    if index >= arguments.len() { return fallback }
+    std.num.parse_u64(arguments[index]) ?? fallback
+}
+
+/// The main thread's part of an app: asks the driver for news and frees what comes back.
+priv fn watch_playing(
+    mut playing: engine.driver.AudioEngine,
+    mut handle: engine.EngineHandle,
+    records: std.sync.Shared<realtime.Spsc>,
+    seconds: u64,
+) -> Watched needs { engine.Guests, std.tasks.Tasks } {
+    let watched = Watched {}
+    let end = std.perf.now_ns() + seconds * 1_000_000_000
+    while std.perf.now_ns() < end {
+        let news = playing.poll(mut handle, std.perf.now_ns())
+        if news.fault is .Some(fault) { watched.faults.push("$fault") }
+        if news.default_moved { watched.faults.push("default moved") }
+        if news.realtime_denied { watched.faults.push("no real-time priority") }
+        let _ = handle.collect_garbage()
+        let state = handle.latest_state()
+        watched.load = watched.load.max(state.cpu_load)
+        watched.xruns = state.xruns
+        while (records.with { it => it.pop() }) is .Some(words) {
+            let gap = words[3] & 1 == 1
+            let record = Record { started: words[0], wall: words[1], worked: words[2], gap, allocations: words[3] >> 1 }
+            watched.records.push(record)
+        }
+        if (try std.tasks.sleep(std.time.nanos(VISIT_NS))).is_err() { break }
+    }
+    watched
+}
+
+/// The report, a `label, value` line each, and one for each of the slowest callbacks.
+priv fn Watched.report(watched: Watched) -> str {
+    let records = watched.records
+    let budget = watched.budget
+    let count = records.len()
+    if count == 0 { return "the device asked for nothing\n" }
+    let walls = [each.wall for each in records]
+    walls.sort()
+    let gaps: u64 = 0
+    let late: u64 = 0
+    let latest: u64 = 0
+    let allocations: u64 = 0
+    let worked: u64 = 0
+    for i in 0..count {
+        if records[i].gap { gaps += 1 }
+        allocations += records[i].allocations
+        worked = std.num.max(worked, records[i].worked)
+        if i == 0 { continue }
+        let since = records[i].started - records[i - 1].started
+        latest = std.num.max(latest, since)
+        if since.to_f64() > budget.to_f64() * LATE_BUFFERS { late += 1 }
+    }
+    let load = std.text.fmt_f64_fixed_ties_even(watched.load.to_f64() * 100.0, 1)
+    let out = "callbacks, $count of ${micros(budget)} us\n"
+    out.push("median, 99th percentile, longest, ${micros(walls[(count - 1) / 2])}, ${micros(walls[(count - 1) * 99 / 100])}, ${micros(walls[count - 1])} us\n")
+    out.push("longest on the core, ${micros(worked)} us\n")
+    out.push("highest load, $load %\n")
+    out.push("dropouts, ${watched.xruns} counted by the engine, $gaps gaps in the device clock\n")
+    out.push("late starts, $late, the longest wait ${micros(latest)} us\n")
+    out.push("heap allocations in callbacks, $allocations\n")
+    for fault in watched.faults { out.push("fault, $fault\n") }
+    let slowest = [i for i in 0..count]
+    slowest.sort_by_key { i => std.u64.MAX - records[i].wall }
+    for i in slowest[..std.num.min(SLOWEST_SHOWN, count)] {
+        let at = (records[i].started - records[0].started).to_f64() / 1e9
+        out.push("callback $i at ${std.text.fmt_f64_fixed_ties_even(at, 3)} s, ${micros(records[i].wall)} us, ${micros(records[i].worked)} us on the core\n")
+    }
+    out
+}

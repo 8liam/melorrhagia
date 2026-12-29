@@ -1,0 +1,149 @@
+/// The sound buffers a song names, in the engine.
+namespace project.processors
+
+/// Knows which buffers the engine holds, so an edit loads only what is new. It outlives the songs and
+/// belongs to one engine: make a new one when the engine restarts.
+pub struct SoundBank {
+    priv samples: Vec<HeldSample> = []
+    priv stretched: Vec<HeldStretch> = []
+    /// Slots that the last loaded song does not name.
+    priv unused: Vec<core.SampleSlot> = []
+    /// Whether the engine took every buffer of the last `load`.
+    priv complete: bool = true
+}
+
+@derive(Copy)
+struct HeldSample {
+    id: core.SampleId
+    facts: core.SampleFacts
+    slot: core.SampleSlot
+}
+
+@derive(Copy)
+struct HeldStretch {
+    key: project.compile.StretchKey
+    slot: core.SampleSlot
+}
+
+pub fn SoundBank.new() -> SoundBank { SoundBank {} }
+
+/// Whether the engine took every buffer of the last `load`. When it did not, its queue was full: load
+/// and compile again soon.
+pub fn SoundBank.is_complete(bank: SoundBank) -> bool { bank.complete }
+
+/// Number of buffers it holds in the engine for the last song.
+pub fn SoundBank.len(bank: SoundBank) -> u64 { bank.samples.len() + bank.stretched.len() }
+
+/// Whether it holds none.
+pub fn SoundBank.is_empty(bank: SoundBank) -> bool { bank.len() == 0 }
+
+/// Loads the buffers that a song of `model` needs and the engine lacks. Compile the song with what it
+/// returns, swap it in, then call `drop_unused`. Stretched buffers come from `cache`; one that is not
+/// there yet is left out.
+pub fn SoundBank.load(
+    mut bank: SoundBank,
+    model: core.Project,
+    pool: core.SamplePool,
+    mut cache: project.compile.StretchCache,
+    mut handle: engine.EngineHandle,
+) -> project.compile.Sounds needs { engine.Guests } {
+    let sounds = project.compile.Sounds.new()
+    bank.complete = true
+    bank.load_samples(model, pool, mut handle, mut sounds)
+    bank.load_stretches(model, pool, mut cache, mut handle, mut sounds)
+    sounds
+}
+
+priv fn SoundBank.load_samples(
+    mut bank: SoundBank,
+    model: core.Project,
+    pool: core.SamplePool,
+    mut handle: engine.EngineHandle,
+    mut sounds: project.compile.Sounds,
+) needs { engine.Guests } {
+    let held: Map<core.SampleId, HeldSample> = Map.with_capacity(bank.samples.len())
+    for sample in bank.samples { held.insert(sample.id, sample) }
+    bank.samples.clear()
+    for id in used_samples(model) {
+        let .Some(facts) = pool.facts(id) else { continue }
+        if held.lookup(id) is .Some(sample) && sample.facts == facts {
+            let _ = held.remove(id)
+            bank.keep(sample, mut sounds)
+            continue
+        }
+        let .Some(buffer) = pool.share(id) else { continue }
+        match handle.load_sample(buffer) {
+            .Some(slot) => bank.keep(HeldSample { id, facts, slot }, mut sounds),
+            .None => bank.complete = false,
+        }
+    }
+    for (_, sample) in held.entries() { bank.unused.push(sample.slot) }
+}
+
+priv fn SoundBank.keep(mut bank: SoundBank, sample: HeldSample, mut sounds: project.compile.Sounds) {
+    bank.samples.push(sample)
+    sounds.put_sample(sample.id, sample.facts, sample.slot)
+}
+
+priv fn SoundBank.load_stretches(
+    mut bank: SoundBank,
+    model: core.Project,
+    pool: core.SamplePool,
+    mut cache: project.compile.StretchCache,
+    mut handle: engine.EngineHandle,
+    mut sounds: project.compile.Sounds,
+) needs { engine.Guests } {
+    let held: Map<project.compile.StretchKey, core.SampleSlot> = Map.with_capacity(bank.stretched.len())
+    for each in bank.stretched { held.insert(each.key, each.slot) }
+    bank.stretched.clear()
+    for need in project.compile.needed_stretches(model, pool) {
+        let slot: Option<core.SampleSlot> = held.lookup(need.key)
+        if slot.is_some() {
+            let _ = held.remove(need.key)
+        } else if cache.share(need.key) is .Some(buffer) {
+            slot = handle.load_sample(buffer)
+            if slot.is_none() { bank.complete = false }
+        }
+        if slot is .Some(found) {
+            bank.stretched.push(HeldStretch { key: need.key, slot: found })
+            sounds.put_stretched(need.key, found)
+        }
+    }
+    for (_, slot) in held.entries() { bank.unused.push(slot) }
+}
+
+/// The samples that channels play, each once.
+priv fn used_samples(model: core.Project) -> Vec<core.SampleId> {
+    let found: Vec<core.SampleId> = []
+    let seen: Set<core.SampleId> = Set.new()
+    for channel in model.channels {
+        let sample: Option<core.SampleId> = match channel.kind {
+            .Sampler { sample: played, .. } => played,
+            .AudioClip { sample: played } => .Some(played),
+            .Instrument { .. } | .Layer { .. } => .None,
+        }
+        if sample is .Some(id) && seen.insert(id) { found.push(id) }
+    }
+    found
+}
+
+/// Takes back the buffers that the last loaded song does not name. Call it once that song is with the
+/// engine. What does not fit in the queue is taken back by the next call.
+pub fn SoundBank.drop_unused(mut bank: SoundBank, mut handle: engine.EngineHandle) needs { engine.Guests } {
+    let left: Vec<core.SampleSlot> = []
+    for slot in bank.unused { if !handle.drop_sample(slot) { left.push(slot) } }
+    bank.unused = left
+}
+
+/// Makes every pending buffer at once, on all cores, and keeps it. Returns how many there were. Blocks
+/// until all are done, so call it off the UI thread.
+pub fn run_stretches(model: core.Project, pool: core.SamplePool, mut cache: project.compile.StretchCache) -> u64
+    needs { std.tasks.Tasks } {
+    let pending = project.compile.pending_stretches(model, pool, cache)
+    let count = pending.len()
+    let places = [i for i in 0..count]
+    let made = utils.parallel.map(places, utils.parallel.all_cores(), { i => pending[i].run() })
+    for each in move made { cache.insert(each) }
+    Vec.drain_with(move pending) { move each => project.compile.PendingStretch.release(move each) }
+    count
+}

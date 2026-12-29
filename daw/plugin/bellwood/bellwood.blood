@@ -1,0 +1,201 @@
+/// The Bellwood processor.
+namespace plugin.bellwood
+
+struct Slot {
+    /// The note holding this voice, while its key is down.
+    note: Option<plugin.NoteEvent> = .None
+    /// The key is up but Sustain holds the body ringing.
+    sustained: bool = false
+    voice: Voice = Voice {}
+    age: u64 = 0
+}
+
+/// The instrument, with the sines of its motor from `M`.
+pub struct Bellwood<M> {
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    /// Always `POLYPHONY` long.
+    priv slots: Vec<Slot>
+    priv age: u64 = 0
+    /// Pitch bend in semitones.
+    priv bend: f64 = 0.0
+    priv tone_left: f64 = 0.0
+    priv tone_right: f64 = 0.0
+    priv motor_phase: f64 = 0.0
+}
+
+/// What follows the sum of the voices, worked out once per segment.
+@derive(Copy)
+struct Finish {
+    level: f64
+    tone: f64
+    motor: f64
+    motor_step: f64
+    motor_offset: f64
+}
+
+pub fn info() -> plugin.ProcessorInfo { kit.instrument_info(plugin.BELLWOOD_ID, NAME) }
+pub fn params() -> Vec<plugin.ParamDescriptor> { kit.descriptors(SPECS) }
+pub fn new() -> Bellwood<kit.Fast> { made() }
+
+/// The instrument with the maths that its type names.
+fn made<M>() -> Bellwood<M> {
+    Bellwood { params: kit.defaults(SPECS), slots: [Slot {} for _ in 0..POLYPHONY] }
+}
+
+priv fn Bellwood.sustain<M>(p: Bellwood<M>) -> bool { p.params[SUSTAIN] >= 0.5 }
+
+/// Whether this voice is a better one to take than `other`: a silent one, then a released one, then
+/// the oldest.
+priv fn Slot.frees_before(slot: Slot, other: Slot) -> bool {
+    let (sounds, other_sounds) = (slot.voice.sounding(), other.voice.sounding())
+    if sounds != other_sounds { return other_sounds }
+    if slot.note.is_some() != other.note.is_some() { return slot.note.is_none() }
+    slot.age < other.age
+}
+
+/// The voice for `key`: the body still ringing there, which is struck again, else the one to take.
+priv fn Bellwood.slot_for<M>(p: Bellwood<M>, key: u8) -> u64 {
+    let best: u64 = 0
+    for i in 0..p.slots.len() {
+        if p.slots[i].voice.rings_at(key) { return i }
+        if p.slots[i].frees_before(p.slots[best]) { best = i }
+    }
+    best
+}
+
+priv fn Bellwood.start<M>(mut p: Bellwood<M>, note: plugin.NoteEvent) {
+    let shared = Shared.new(p.params, p.rate, p.bend)
+    let i = p.slot_for(note.key)
+    p.age = p.age.saturating_add(1)
+    p.slots[i].note = .Some(note)
+    p.slots[i].sustained = false
+    p.slots[i].age = p.age
+    p.slots[i].voice.strike(note.key, note.velocity.to_f64(), kit.strike_seed(p.age, note.key), shared)
+}
+
+priv fn Bellwood.stop<M>(mut p: Bellwood<M>, off: plugin.NoteEvent) {
+    let sustain = p.sustain()
+    for i in 0..p.slots.len() {
+        if !(p.slots[i].note is .Some(start) && start.is_ended_by(off)) { continue }
+        p.slots[i].note = .None
+        if sustain { p.slots[i].sustained = true } else { p.slots[i].voice.release() }
+    }
+}
+
+priv fn Bellwood.stop_all<M>(mut p: Bellwood<M>) {
+    for i in 0..p.slots.len() {
+        p.slots[i].note = .None
+        p.slots[i].sustained = false
+        p.slots[i].voice.release()
+    }
+}
+
+/// Sustain lifted: every body whose key is up is damped.
+priv fn Bellwood.release_sustained<M>(mut p: Bellwood<M>) {
+    for i in 0..p.slots.len() {
+        if !p.slots[i].sustained { continue }
+        p.slots[i].sustained = false
+        p.slots[i].voice.release()
+    }
+}
+
+impl<M: kit.Maths> kit.Segmented for Bellwood<M> {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.start(note),
+            .NoteOff(note) => p.stop(note),
+            .AllNotesOff => p.stop_all(),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(_) => {}
+            .PitchBend { value, .. } => p.bend = kit.bend_semitones(value),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let shared = Shared.new(p.params, p.rate, p.bend)
+        let finish = Finish {
+            level: p.params[LEVEL],
+            tone: lowpass(p.params[TONE], p.rate),
+            motor: p.params[MOTOR],
+            motor_step: p.params[MOTOR_RATE] / p.rate,
+            motor_offset: MOTOR_SPREAD * p.params[SPREAD],
+        }
+        let start: u64 = 0
+        while start < left.len() {
+            let end = std.num.min(start + MIX_FRAMES, left.len())
+            p.mix(shared, finish, mut left[start..end], mut right[start..end])
+            start = end
+        }
+    }
+}
+
+/// At most `MIX_FRAMES` frames.
+priv fn Bellwood.mix<M: kit.Maths>(
+    mut p: Bellwood<M>,
+    shared: Shared,
+    finish: Finish,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let (lefts, rights): ([f64; 64], [f64; 64]) = ([0.0; 64], [0.0; 64])
+    let count = std.num.min(left.len(), MIX_FRAMES)
+    for i in 0..p.slots.len() {
+        if p.slots[i].voice.sounding() { p.slots[i].voice.render(shared, mut lefts[..count], mut rights[..count]) }
+    }
+    p.tone_left = soften(p.tone_left, finish.tone, mut lefts[..count])
+    p.tone_right = soften(p.tone_right, finish.tone, mut rights[..count])
+    let phases: [f64; 64] = [0.0; 64]
+    let phase = p.motor_phase
+    for n in 0..count {
+        phases[n] = phase
+        phase = (phase + finish.motor_step).fract()
+    }
+    p.motor_phase = phase
+    let half = finish.motor * 0.5
+    for n in 0..count {
+        let gain = 1.0 - half * (1.0 - M.sine(phases[n]))
+        left[n] = kit.output(lefts[n] * gain * finish.level)
+    }
+    for n in 0..count {
+        let gain = 1.0 - half * (1.0 - M.sine(phases[n] + finish.motor_offset))
+        right[n] = kit.output(rights[n] * gain * finish.level)
+    }
+}
+
+/// The tone low-pass over `samples` from `state`, which it returns as it is afterwards.
+priv fn soften(state: f64, coefficient: f64, mut samples: [f64]) -> f64 {
+    let now = state
+    for n in 0..samples.len() {
+        now += (samples[n] - now) * coefficient
+        if now.abs() < FLUSH { now = 0.0 }
+        samples[n] = now
+    }
+    now
+}
+
+impl<M: kit.Maths> plugin.Processor for Bellwood<M> {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.rate = std.num.max(setup.sample_rate, 1).to_f64()
+        plugin.Processor.reset(mut p)
+    }
+
+    fn reset(mut p: Self) {
+        for i in 0..p.slots.len() { p.slots[i] = Slot {} }
+        p.bend = 0.0
+        p.tone_left = 0.0
+        p.tone_right = 0.0
+        p.motor_phase = 0.0
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        let held = p.sustain()
+        kit.set(SPECS, mut p.params[..], id, value)
+        if held && !p.sustain() { p.release_sustained() }
+    }
+}

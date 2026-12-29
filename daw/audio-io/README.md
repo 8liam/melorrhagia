@@ -7,6 +7,7 @@ Sound in and out for Blood programs, with no C. One API covers CoreAudio on macO
 | `stream.blood` | `AudioHost`, the service that lists devices and opens streams. `Stream`, `StallCheck`, and `open_output_or_default`. |
 | `device.blood` | `Device`, `StreamConfig`, `StreamInfo`, `BlockInfo` and `AudioError`. |
 | `capture.blood` | `CaptureQueue` and `Take`: a recording that starts exactly where playback did. |
+| `fake.blood` | `FakeHost` and the layer `FakeAudio`: made-up devices for the tests of other packages. |
 | `macos/`, `linux/`, `windows/` | One host each. |
 | `examples/player/` | 64 synth voices and a reverb, with the measuring tools. |
 | `examples/launcher/` | An executable that only loads a library and calls it. |
@@ -97,7 +98,7 @@ Device latency is 108 frames plus the 64-frame buffer, 3.6 ms in total.
 
 ### Stalls
 
-Three earlier runs on the same day lost audio, with 32, 40 and 51 gaps. `control.c` ran beside them: a C callback that only writes silence, on the same device at the same time. It had 33, 33 and 51 gaps in those runs, and one of its callbacks came 3.1 s late. So those stalls came from the machine, where a virtual machine was running four CI jobs. With the virtual machine stopped, the run in the table had none. Run 1 of the spike had no control, so its cause is unknown.
+Three earlier runs on the same day lost audio, with 32, 40 and 51 gaps. `control.c` ran beside them: a C callback that only writes silence, on the same device at the same time. It had 33, 33 and 51 gaps in those runs, and one of its callbacks came 3.1 s late. So those stalls came from the machine, where a virtual machine was running four CI jobs. With the virtual machine stopped, the run in the table had none. Run 1 of the spike had no control, so its cause is unknown. It did not come back: the engine played the two demos through this package in 12 runs of 60 s, see [the engine](../engine/README.md#on-a-device). `control.c` ran beside them and had no gap either.
 
 ### Reaching the state from the callback
 

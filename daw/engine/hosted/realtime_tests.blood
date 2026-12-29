@@ -1,0 +1,140 @@
+/// Hosted plugins on a running engine: late, hung, replaced, and through the callback of a device.
+namespace engine.hosted
+
+priv const COMMAND: plugin.ParamId = plugin.ParamId { raw: tone.PARAM_COMMAND }
+
+/// A renderer that plays the song through the plugin `effect` on its master.
+priv linear struct Stage {
+    renderer: engine.Renderer
+    handle: engine.EngineHandle
+}
+
+priv fn Stage.new(effect: u64) -> Stage needs { engine.Guests } {
+    let (renderer, handle) = engine.Renderer.new(RATE, engine.MAX_BLOCK_FRAMES)
+    start_song(mut handle, effect)
+    Stage { renderer, handle }
+}
+
+priv fn start_song(mut handle: engine.EngineHandle, effect: u64) needs { engine.Guests } {
+    for sample in move samples() { assert handle.load_sample(sample) is .Some(_) }
+    assert handle.install_processor(EFFECT_SLOT, .Guest(effect))
+    let played = song(true)
+    played.channels[1].instrument = .None
+    assert handle.swap_song(played)
+    assert handle.send(.SetPlayMode(.Song)) && handle.send(.Play)
+}
+
+priv fn Stage.close(move stage: Stage) needs { engine.Guests } {
+    let Stage { renderer, handle } = move stage
+    renderer.close()
+    handle.close()
+}
+
+/// Renders one buffer and returns its peak. Fails when anything came from the heap.
+priv fn Stage.block(mut stage: Stage) -> f32 needs { engine.Guests } {
+    let out: [f32; 512] = [9.0; 512]
+    let before = std.perf.heap_allocs()
+    stage.renderer.render(mut out)
+    assert std.perf.heap_allocs() == before
+    let peak: f32 = 0.0
+    for x in out { peak = peak.max(x.abs()) }
+    peak
+}
+
+/// Renders until something is heard, with time between the blocks for the helper to catch up.
+priv fn Stage.until_heard(mut stage: Stage) needs { Testing, engine.Guests, std.Unsafe } {
+    let started = std.perf.now_ns()
+    while stage.block() < 0.001 {
+        assert std.perf.now_ns() - started < SOON_NS
+        native.sleep_ns(2_000_000)
+    }
+}
+
+test "a late plugin costs silence and an underrun, not the callback" {
+    provide { std.Unsafe } { provide { Testing, Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let helper = helper_or_serve()
+        let rack = Rack.new()
+        defer rack.close()
+        let effect = rack.add(.Some(helper), 1.0, false)?
+        provide { HostedGuests } {
+            let stage = Stage.new(effect)
+            stage.until_heard()
+            for command in [tone.COMMAND_SLOW, tone.COMMAND_HANG] {
+                let missed = stage.handle.latest_state().xruns
+                assert stage.handle.send(.SetProcessorParam { slot: EFFECT_SLOT, param: COMMAND, value: command })
+                let started = std.perf.now_ns()
+                let _ = stage.block()
+                // The first block waits until its deadline. While the plugin is behind, none waits.
+                for _ in 0..100 { assert stage.block() == 0.0 }
+                assert std.perf.now_ns() - started < tone.SLOW_NS / 2
+                assert stage.handle.latest_state().xruns > missed
+                if command == tone.COMMAND_SLOW {
+                    assert stage.handle.send(.SetProcessorParam { slot: EFFECT_SLOT, param: COMMAND, value: 0.0 })
+                    stage.until_heard()
+                }
+            }
+            stage.close()
+        }
+    } }
+}
+
+test "a replaced plugin closes on the thread that collects it" {
+    provide { std.Unsafe } { provide { Testing, Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let rack = Rack.new()
+        defer rack.close()
+        let first = rack.add(.None, 1.0, false)?
+        let second = rack.add(.None, 0.5, false)?
+        provide { HostedGuests } {
+            let stage = Stage.new(first)
+            let _ = stage.block()
+            assert stage.handle.install_processor(EFFECT_SLOT, .Guest(second))
+            assert rack.list.collect() == 0
+            let _ = stage.block()
+            // The engine let go of it, and nobody took it back yet.
+            assert rack.list.collect() == 0
+            assert stage.handle.collect_garbage() > 0
+            assert rack.list.collect() == 1 && rack.list.count() == 1
+            for _ in 0..8 { let _ = stage.block() }
+            assert stage.block() > 0.0
+            stage.close()
+            assert rack.list.collect() == 1 && rack.list.count() == 0
+            // A handle that is gone is silent.
+            let gone = Stage.new(second)
+            for _ in 0..8 { assert gone.block() == 0.0 }
+            gone.close()
+        }
+    } }
+}
+
+test "a device plays a plugin through the callback of this package" {
+    let device = audio_io.FakeHost.new()
+    device.plug("Speakers", RATE.to_f64(), 2, 0)
+    provide { std.Unsafe } { provide {
+        Testing, Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, HostedCallbacks,
+        audio_io.AppCallback, audio_io.FakeAudio(device)
+    } {
+        let peaks: Vec<f32> = []
+        for gain in [1.0f64, 0.5] {
+            let rack = Rack.new()
+            defer rack.close()
+            let effect = rack.add(.None, gain, false)?
+            provide { HostedGuests } {
+                let config = engine.driver.EngineConfig {}
+                match try engine.driver.start(config, HostedCallbacks.render()) {
+                    .Ok(pair) => {
+                        let (running, handle) = move pair
+                        start_song(mut handle, effect)
+                        let peak: f32 = 0.0
+                        for _ in 0..8 { for x in device.pump(BLOCK) { peak = peak.max(x.abs()) } }
+                        peaks.push(peak)
+                        running.close()
+                        handle.close()
+                    }
+                    .Err(_) => assert false,
+                }
+            }
+        }
+        assert peaks[0] > 0.0 && (peaks[1] / peaks[0] - 0.5).abs() < 1e-3
+    } }
+    device.free()
+}

@@ -22,12 +22,14 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{sampler,pads,slicer,drums,kick}` | `daw/plugin/{sampler,pads,slicer,drums,kick}`, `daw/plugin/files` | Done. `plugin.files` reads and decodes the files a saved processor names, no host calls it yet |
 | `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done. Presets are B14 |
 | `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. B11 uses the shape too |
+| `builtin/{slackline,drawbar,bellwood,tines}` | `daw/plugin/{slackline,drawbar,bellwood,tines}` | Done. Presets are B14. No host hands Slackline a curve drawn while it plays yet, see [porting.md](porting.md#a-curve-drawn-while-the-song-plays) |
 | `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `builtin/weave` | `daw/plugin/weave`, and `chain.blood` in `daw/plugin/builtins` | Done for chains of built-in processors. A chain cannot run a hosted plugin yet: that belongs to C2 |
 | `builtin/tideline` | `daw/plugin/tideline` | Done. It shares a partitioned convolution with the convolver, `daw/plugin/dsp/convolution.blood` |
 | `builtin/prism`, `builtin/wavetable_file.rs` | `daw/plugin/prism`, `daw/plugin/wavetable_file` | Done. `plugin.files` reads the imported files. Presets are B14 |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
+| `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except the tests of chains and the layer that hosts plugins |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders. B6 adds Wavetable's ids to `file_params` in `wavetable_file/state.blood`, the file reader is done |
@@ -35,8 +37,10 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
-| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. A layer of `engine.Guests` for `hosting.Processor` belongs to C2 |
-| `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. Missing are the device driver and the export (C2). Tests that need a processor of another task are named in their files |
+| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C3. `daw/engine/hosted` plays its processors in the engine |
+| `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. |
+| `crates/engine/src/driver` | `daw/engine/driver`, the layer for hosted plugins in `daw/engine/hosted` | Done. Only the output of a Mac played for real. Inputs, MIDI and lost devices ran on made-up devices |
+| `crates/engine/src/export` | `daw/engine/export` | Done for a compiled song. Compiling a project for it belongs to C3 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
@@ -54,6 +58,17 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `RenderSong` with `Arc<SampleBuffer>` | `SampleSlot`, an index into the list of buffers the engine holds |
 | `Arc<NoteCurves>` | `Box<NoteCurves>` |
 | `load_project(path)`, `save_project(project, path)` | both take the folder of the packs as their last argument |
+
+### What changed in the song compiler and the processor host
+
+| Rust | Blood |
+|---|---|
+| `compile_song(&project, &pool, slots)` | `project.compile.compile_song(model, sounds, host.slots())`. `sounds` comes from `SoundBank.load`, which gives the engine the buffers it lacks |
+| the global cache of stretched buffers | a `StretchCache` that the app owns. `run_stretches` fills it off the UI thread, `trim` drops what no song plays |
+| `host.sync(&project)` returns `EngineCommand`s | it returns `HostCommand`s. `deliver` sends them, then comes `confirm_delivered` or, when the queue was full, `reinstall_all` |
+| `compile_offline`, `compile_offline_hosted` | `load_offline(model, pool, packs, setup, mut renderer, mut handle)` |
+| `host.defer_analysis`, `take_pending`, `analyze_resynthesis(path, ..)` | the same, and `keep_analysis` takes what `analyze_resynthesis` returns: the host owns the list of analyzed files |
+| `Registry` with hosted plugins | the service `project.processors.Plugins`. `NoPlugins` refuses them all |
 
 ### What changed in media and library
 
@@ -89,6 +104,8 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | B2, B13 | `port/effects-b` |
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
+| C2 | `port/engine-driver` |
+| C3 | `port/project` |
 | B8, B5 | `port/synths-b` |
 
 ## Order
@@ -159,7 +176,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B6 | wavetable with its file reader, xenology | 7,348 | 45 |
 | B7 | atlas, stack | 7,147 | 41 |
 | B8, done | weave, tideline | 4,933 | 45 |
-| B9 | slackline, drawbar, bellwood, tines | 6,373 | 73 |
+| B9, done | slackline, drawbar, bellwood, tines | 6,373 | 73 |
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze (done) | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
 | B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |

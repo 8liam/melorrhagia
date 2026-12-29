@@ -1,0 +1,150 @@
+/// The UI thread's part: a stream that plays a renderer.
+namespace engine.driver
+
+/// A running output. To change the device, its rate or its buffer size, close this one and start
+/// another: some systems let one stream at a time use a device.
+pub linear struct AudioEngine {
+    priv stream: audio_io.Stream
+    priv plug: Plug
+    /// The name of the device it plays on, or its id when the system does not list it.
+    pub device: str
+    /// The rate it renders at. Samples and processors are prepared for this one.
+    pub rate: u32
+    pub buffer_frames: u32
+    /// Device latency plus safety offset in frames, without the buffer itself.
+    pub latency_frames: u32
+    /// Whether the config named no device.
+    priv on_default: bool
+    priv stall: audio_io.StallCheck = audio_io.StallCheck.new()
+    priv stalled: bool = false
+    priv overloads: u64 = 0
+}
+
+/// What [[start_or_fall_back]] opened.
+pub linear struct Started {
+    pub engine: AudioEngine
+    pub handle: engine.EngineHandle
+    /// The device asked for, when the default plays in its place. Look for it in the device list now
+    /// and then, and start again when it is back.
+    pub missing: Option<str>
+}
+
+pub fn Started.split(move started: Started) -> (AudioEngine, engine.EngineHandle, Option<str>) {
+    let Started { engine, handle, missing } = move started
+    (engine, handle, missing)
+}
+
+/// Opens the device `config` names and plays an engine on it. `callback` is `Callbacks.render()`, or
+/// the one of a package that adds hosted plugins. A device that fails can take seconds, so keep this
+/// off the UI thread.
+pub fn start(config: EngineConfig, callback: std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>)
+    -> (AudioEngine, engine.EngineHandle)
+    needs { audio_io.AudioHost, engine.Guests } fails { audio_io.AudioError } {
+    let .Some(plug) = Plug.new() else { fail no_box() }
+    match try audio_io.AudioHost.open_output(config.stream(), callback, plug.state) {
+        .Ok(stream) => connect(move stream, move plug, config.device is .None)?
+        .Err(e) => {
+            plug.close()
+            fail e
+        }
+    }
+}
+
+/// The error for a process that has used up its 65,000 hot boxes.
+fn no_box() -> audio_io.AudioError { .System { call: "std.hot", status: 0 } }
+
+/// Makes the renderer for the format the device agreed to.
+priv fn connect(move stream: audio_io.Stream, move plug: Plug, on_default: bool)
+    -> (AudioEngine, engine.EngineHandle)
+    needs { audio_io.AudioHost, engine.Guests } fails { audio_io.AudioError } {
+    let rate = stream.info.rate.round().to_u32()
+    let (renderer, handle) = engine.Renderer.new(rate, engine.MAX_BLOCK_FRAMES)
+    if !plug.insert(Playback.new(move renderer, stream.info.channels)) {
+        audio_io.AudioHost.close(move stream)
+        plug.close()
+        handle.close()
+        fail no_box()
+    }
+    let running = AudioEngine {
+        device: device_name(stream.info.device),
+        rate,
+        buffer_frames: stream.info.buffer_frames,
+        latency_frames: stream.info.latency_frames,
+        on_default,
+        stream,
+        plug,
+    }
+    (running, handle)
+}
+
+priv fn device_name(id: str) -> str needs { audio_io.AudioHost } {
+    if (try audio_io.AudioHost.devices()) is .Ok(devices) {
+        for device in devices { if device.id == id { return device.name.clone() } }
+    }
+    id.clone()
+}
+
+/// [[start]] on the device `config` names, or on the default when that one cannot be opened.
+pub fn start_or_fall_back(
+    config: EngineConfig,
+    callback: std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>,
+) -> Started needs { audio_io.AudioHost, engine.Guests } fails { audio_io.AudioError } {
+    match try start(config, callback) {
+        .Ok(pair) => {
+            let (engine, handle) = move pair
+            Started { engine, handle, missing: .None }
+        }
+        .Err(e) => {
+            let .Some(wanted) = config.device else { fail e }
+            let (engine, handle) = start(EngineConfig { device: .None, ..config }, callback)?
+            Started { engine, handle, missing: .Some(wanted.clone()) }
+        }
+    }
+}
+
+/// What happened to the stream since the last call. Ask regularly, with the time from
+/// `std.perf.now_ns`. Underruns the device reports go to `handle`, whose state counts them.
+pub fn AudioEngine.poll(mut engine: AudioEngine, mut handle: engine.EngineHandle, now: u64) -> StreamNews {
+    let overloads = engine.stream.overloads()
+    if overloads > engine.overloads {
+        handle.add_device_xruns(overloads - engine.overloads)
+        engine.overloads = overloads
+    }
+    let events = engine.stream.events()
+    let stalled = engine.stall.stalled(engine.stream, now, STALL_NS)
+    // A device that stays asleep is reported once, and again when it woke up in between.
+    let fresh_stall = stalled && !engine.stalled
+    engine.stalled = stalled
+    let fault: Option<StreamFault> = .None
+    if events.format_changed { fault = .Some(.FormatChanged) }
+    if fresh_stall { fault = .Some(.Stalled) }
+    if events.device_lost { fault = .Some(.DeviceLost) }
+    if events.callback_failed { fault = .Some(.RendererFailed) }
+    StreamNews {
+        fault,
+        default_moved: events.default_changed && engine.on_default,
+        realtime_denied: events.realtime_denied,
+    }
+}
+
+/// Stops the stream and frees the renderer with the plugins in it, on this thread: they belong to the
+/// UI thread.
+pub fn AudioEngine.close(move engine: AudioEngine) needs { audio_io.AudioHost, engine.Guests } {
+    let AudioEngine { stream, plug, .. } = move engine
+    audio_io.AudioHost.close(move stream)
+    plug.close()
+}
+
+/// Where playback is, for the engine that follows this one.
+pub fn resume_point(mut handle: engine.EngineHandle) -> ResumePoint {
+    let state = handle.latest_state()
+    ResumePoint { position: state.playhead, playing: state.playing }
+}
+
+/// Goes on at `point`. Load the samples, install the processors and send the song first. After a
+/// [[StreamFault.RendererFailed]] pass `playing: false`: what made it fail would do so again. False
+/// when the queue is full.
+pub fn resume(mut handle: engine.EngineHandle, point: ResumePoint) -> bool {
+    let moved = handle.send(.SetPosition(point.position))
+    moved && (!point.playing || handle.send(.Play))
+}
