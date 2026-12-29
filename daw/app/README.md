@@ -15,7 +15,7 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
 | `unsaved.blood` | the question about unsaved changes |
-| `measure.blood` | pictures and measurements without a window |
+| `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
 
@@ -38,6 +38,7 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | --- | --- |
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
+| `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 
 `--capture` and `--bench` still need a graphics card and an output device.
