@@ -1,0 +1,148 @@
+/// Decoding whole files.
+namespace media
+
+/// Decodes a file to planar audio at `target_sample_rate`. A rate of 0 keeps the file's own.
+/// Damaged packets are left out; the rest of the file is still usable.
+pub fn decode_file(path: str, target_sample_rate: u32) -> core.SampleBuffer needs { std.sys.Fs } fails { MediaError } {
+    let data = std.sys.Fs.read(path) catch { e => fail .Io(e) }
+    decode_bytes(data, target_sample_rate)?
+}
+
+/// `decode_file` for a file that is in memory.
+pub fn decode_bytes(data: [u8], target_sample_rate: u32) -> core.SampleBuffer fails { MediaError } {
+    let planes = decode_planes(data, move open_source(data, container_of(data))?)?
+    if planes.rate == 0 || planes.left.is_empty() { fail .NoAudio }
+    let (rate, channels) = (planes.rate, if planes.stereo { 2u16 } else { 1u16 })
+    let Planes { left, right, .. } = move planes
+    if target_sample_rate != 0 && target_sample_rate != rate {
+        let resampler = media.signal.Resampler.new(rate, target_sample_rate)
+        left = resampler.run(left)
+        if channels == 2 { right = resampler.run(right) }
+        rate = target_sample_rate
+    }
+    let frames = left.len()
+    left.append_copy(right)
+    core.SampleBuffer { sample_rate: rate, channels, frames, data: left }
+}
+
+/// Audio that is being decoded, one or two channels of it.
+struct Planes {
+    rate: u32
+    stereo: bool
+    left: Vec<f32>
+    right: Vec<f32>
+}
+
+/// Room for `declared` frames, which a file of `bytes` bytes may not be able to fill. The first
+/// plane has room for the second one, so that joining them copies only that.
+priv fn Planes.new(rate: u32, channels: u64, declared: u64, bytes: u64) -> Planes {
+    let frames = std.num.min(declared, bytes.saturating_mul(MAX_RESERVED_FRAMES_PER_BYTE))
+    let stereo = channels > 1
+    Planes {
+        rate,
+        stereo,
+        left: Vec.with_capacity(if stereo { 2 * frames } else { frames }),
+        right: Vec.with_capacity(if stereo { frames } else { 0 }),
+    }
+}
+
+priv fn decode_planes(data: [u8], move source: Source) -> Planes fails { MediaError } {
+    let piece: Vec<f32> = []
+    match move source {
+        .Plain(stream) => {
+            let planes = Planes.new(stream.sample_rate, stream.channels, stream.frames(), data.len())
+            while stream.next(data, DECODE_PIECE, mut piece) { planes.take(mut piece, stream.channels) }
+            planes
+        }
+        .Packets(reader) => {
+            let planes = Planes.new(reader.sample_rate, reader.channels, 0, data.len())
+            while reader.next(data, mut piece) { planes.take(mut piece, reader.channels) }
+            planes
+        }
+        .Flac(reader) => {
+            let format = reader.info.format
+            let planes = Planes.new(format.sample_rate, format.channels.to_u64(), reader.info.frames, data.len())
+            while reader.next(data, mut piece) { planes.take(mut piece, format.channels.to_u64()) }
+            planes
+        }
+        .Vorbis(vorbis) => decode_vorbis(data, move vorbis)?,
+        .Mp3(decoder) => {
+            let info = mp3_info(mut decoder)?
+            let planes = Planes.new(info.format.sample_rate, info.format.channels, info.samples ?? 0, data.len())
+            while (decoder.next_frame() catch { _ => fail .NoAudio }) is .Some(_) {
+                planes.left.append_copy(decoder.samples(0))
+                if planes.stereo { planes.right.append_copy(decoder.samples(1)) }
+            }
+            planes
+        }
+        .Decoded(audio) => {
+            let planes = Planes.new(audio.sample_rate, audio.channels, audio.frames(), data.len())
+            planes.append_downmixed(audio.samples, audio.channels)
+            planes
+        }
+    }
+}
+
+priv fn decode_vorbis(data: [u8], move source: VorbisSource) -> Planes fails { MediaError } {
+    let VorbisSource { decoder, at } = move source
+    let planes: Option<Planes> = .None
+    let piece: Vec<f32> = []
+    try {
+        while at < data.len() {
+            let end = std.num.min(at + DECODE_PIECE, data.len())
+            decoder.push(data[at..end], mut piece)?
+            at = end
+            if piece.is_empty() { continue }
+            let .Some(format) = decoder.format() else { continue }
+            let channels = format.channels.to_u64()
+            let found = std.mem.take(mut planes)
+                ?? Planes.new(format.sample_rate, channels, last_granule(data), data.len())
+            found.take(mut piece, channels)
+            planes = .Some(move found)
+        }
+        // Says why when there was no Vorbis stream at all.
+        let _ = decoder.finish()?
+    } catch { e => fail .Decode(vorbis_error(e)) }
+    let .Some(found) = move planes else { fail .NoAudio }
+    found
+}
+
+/// Moves a decoded piece into the planes and empties it.
+priv fn Planes.take(mut planes: Planes, mut piece: Vec<f32>, channels: u64) {
+    planes.append_downmixed(piece, channels)
+    piece.clear()
+}
+
+/// Appends interleaved audio to one or two planes. Extra channels are folded
+/// equally into both sides.
+priv fn Planes.append_downmixed(mut planes: Planes, interleaved: [f32], channels: u64) {
+    if channels == 1 {
+        planes.left.append_copy(interleaved)
+        return
+    }
+    let frames = interleaved.len() / channels
+    let start = planes.left.len()
+    planes.left.resize(start + frames, 0.0)
+    planes.right.resize(start + frames, 0.0)
+    if channels == 2 {
+        split_stereo(interleaved, mut planes.left[start..], mut planes.right[start..])
+        return
+    }
+    let scale = 1.0 / (1.0 + DOWNMIX_EXTRA_GAIN * (channels - 2).to_f32())
+    for index in 0..frames {
+        let frame = interleaved[index * channels..(index + 1) * channels]
+        let folded = 0.0f32
+        for sample in frame[2..] { folded += sample }
+        planes.left[start + index] = (frame[0] + folded * DOWNMIX_EXTRA_GAIN) * scale
+        planes.right[start + index] = (frame[1] + folded * DOWNMIX_EXTRA_GAIN) * scale
+    }
+}
+
+priv fn split_stereo(interleaved: [f32], mut left: [f32], mut right: [f32]) {
+    let frames = std.num.min(left.len(), right.len())
+    let input = interleaved[0..2 * frames]
+    for i in 0..frames {
+        left[i] = input[2 * i]
+        right[i] = input[2 * i + 1]
+    }
+}
