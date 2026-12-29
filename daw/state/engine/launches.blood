@@ -1,0 +1,214 @@
+/// Performance mode from the side of the interface: pressing slots, and recording what was launched
+/// into the playlist.
+namespace state
+
+/// Launches being recorded.
+struct LaunchCapture {
+    /// Playhead when recording was turned on.
+    from: core.Tick
+    /// Clips that already played then. They are recorded from `from` on.
+    carried: Vec<(core.PlaylistTrackId, core.LaunchPlaying)>
+    /// Launches of the engine's log already taken.
+    seen: u64
+    /// What each cell held last, so a slot cleared mid-take is still recorded.
+    slots: Map<(core.PlaylistTrackId, u8), core.LaunchSlot> = Map.new()
+    spans: Vec<core.LaunchSpan> = []
+}
+
+/// Takes the launches that ended since the last call.
+priv fn LaunchCapture.take_ended(mut take: LaunchCapture, launch: core.LaunchState) {
+    for span in launch.ended_since(take.seen) { take.spans.push(span) }
+    take.seen = launch.ended_count
+}
+
+priv fn LaunchCapture.remember_slots(mut take: LaunchCapture, model: core.Project) {
+    for slot in model.performance.slots { take.slots.insert(slot.cell(), slot) }
+}
+
+/// When `span` starts to count.
+priv fn LaunchCapture.start_of(take: LaunchCapture, span: core.LaunchSpan) -> core.Tick {
+    for (track, playing) in take.carried {
+        if track == span.track && playing.scene == span.scene && playing.start == span.start { return take.from }
+    }
+    span.start
+}
+
+/// The playlist clips of everything recorded, without ids.
+priv fn LaunchCapture.clips(take: LaunchCapture, model: core.Project, sample_rate: u32) -> Vec<core.Clip> {
+    let clips: Vec<core.Clip> = []
+    for span in take.spans {
+        if model.track(span.track) is .None { continue }
+        let .Some(slot) = take.slots.lookup((span.track, span.scene)) else { continue }
+        if slot.content is .Clip { source, .. } {
+            span_clips(model, span, take.start_of(span), source, sample_rate, mut clips)
+        }
+    }
+    clips
+}
+
+/// Lays a launch out as clips from `from` to its end: one clip when the pattern repeats inside a clip just
+/// like the loop did, else one per pass.
+fn span_clips(
+    model: core.Project,
+    span: core.LaunchSpan,
+    from: core.Tick,
+    source: core.ClipSource,
+    sample_rate: u32,
+    mut clips: Vec<core.Clip>,
+) {
+    let loop_ticks = std.num.max(span.length.raw, 1)
+    let start = std.num.max(from.raw, span.start.raw)
+    let repeats_itself = pattern_fits(model, source, loop_ticks)
+    while start < span.end.raw {
+        let inside = (start - span.start.raw) % loop_ticks
+        let end = if repeats_itself { span.end.raw } else { std.num.min(start + loop_ticks - inside, span.end.raw) }
+        clips.push(core.Clip {
+            id: core.ClipId { raw: 0 },
+            track: span.track,
+            start: core.Tick { raw: start },
+            length: core.Tick { raw: end - start },
+            source: skip(source, core.Tick { raw: inside }, model.tempo, sample_rate),
+            muted: false,
+        })
+        start = end
+    }
+}
+
+/// Whether `source` is a pattern that comes out even in a loop of `loop_ticks`.
+priv fn pattern_fits(model: core.Project, source: core.ClipSource, loop_ticks: u64) -> bool {
+    let .Pattern { pattern: id, .. } = source else { return false }
+    let .Some(pattern) = model.pattern(id) else { return false }
+    loop_ticks % std.num.max(pattern.length_ticks(model.time_signature).raw, 1) == 0
+}
+
+/// `source` with its first `ticks` left out.
+priv fn skip(source: core.ClipSource, ticks: core.Tick, tempo: core.Bpm, sample_rate: u32) -> core.ClipSource {
+    match source {
+        .Pattern { pattern, offset } => .Pattern { pattern, offset: core.Tick { raw: offset.raw + ticks.raw } },
+        .Audio { channel, offset_frames, audio } => {
+            let scale = core.frames_per_tick(sample_rate, tempo)
+            let skipped = core.stretched_frames(ticks, scale, audio.time_ratio(tempo))
+            .Audio { channel, offset_frames: offset_frames + skipped.round().to_u64(), audio }
+        }
+        other => other,
+    }
+}
+
+/// Whether pressing slots does anything: performance mode is on and there is an engine to play them.
+pub fn Studio.can_launch(s: Studio) -> bool { s.engine.attached && s.store.model.performance.enabled }
+
+/// Presses a slot or scene. `.None` uses the project's launch grid. Starts playback when stopped. Returns
+/// whether launches are possible.
+pub fn Studio.launch(mut s: Studio, target: core.LaunchTarget, quantize: Option<core.LaunchQuantize>) -> bool {
+    if !s.can_launch() { return false }
+    s.orders.push(.Launch { target, quantize })
+    true
+}
+
+/// Lets go of a slot or scene, which ends gate slots.
+pub fn Studio.release_launch(mut s: Studio, target: core.LaunchTarget) { s.send(.ReleaseLaunch(target)) }
+
+/// Stops one track of the grid, or all of them, on the launch grid.
+pub fn Studio.stop_launches(
+    mut s: Studio,
+    track: Option<core.PlaylistTrackId>,
+    quantize: Option<core.LaunchQuantize>,
+) { s.send(.StopLaunches { track, quantize }) }
+
+/// Whether launches are being recorded into the playlist.
+pub fn Studio.recording_launches(s: Studio) -> bool { s.engine.take.is_some() }
+
+/// Starts recording launches, or ends the take and adds its clips to the playlist as one undo step. Clips
+/// land where they were heard, on top of what is there. Stopping playback ends the take too. Returns the
+/// clips added.
+pub fn Studio.record_launches(mut s: Studio, on: bool) -> Vec<core.ClipId> {
+    if on == s.recording_launches() { return [] }
+    s.revs.transport += 1
+    if !on { return s.finish_launches() }
+    let carried: Vec<(core.PlaylistTrackId, core.LaunchPlaying)> = []
+    for slot in s.engine.state.launch.lanes {
+        let .Some(lane) = slot else { continue }
+        if lane.playing is .Some(playing) { carried.push((lane.track, playing)) }
+    }
+    let take = LaunchCapture { from: s.engine.state.playhead, carried, seen: s.engine.state.launch.ended_count }
+    take.remember_slots(s.store.model)
+    s.engine.take = .Some(take)
+    []
+}
+
+/// Follows the engine's log. `stopped` says playback just ended.
+fn Studio.follow_launches(mut s: Studio, stopped: bool) {
+    let .Some(take) = move std.mem.replace(mut s.engine.take, .None) else { return }
+    take.take_ended(s.engine.state.launch)
+    take.remember_slots(s.store.model)
+    s.engine.take = .Some(take)
+    if stopped { let _ = s.finish_launches() }
+}
+
+priv fn Studio.finish_launches(mut s: Studio) -> Vec<core.ClipId> {
+    let .Some(take) = move std.mem.replace(mut s.engine.take, .None) else { return [] }
+    take.take_ended(s.engine.state.launch)
+    for slot in s.engine.state.launch.lanes {
+        let .Some(lane) = slot else { continue }
+        let .Some(playing) = lane.playing else { continue }
+        take.spans.push(core.LaunchSpan {
+            track: lane.track,
+            scene: playing.scene,
+            start: playing.start,
+            end: s.engine.state.playhead,
+            length: playing.length,
+        })
+    }
+    let clips = take.clips(s.store.model, s.engine.sample_rate)
+    if clips.is_empty() { return [] }
+    for clip in mut clips { clip.id = s.store.model.allocate_clip_id() }
+    let ids = [clip.id for clip in clips]
+    match try s.apply_all(core.LABEL_RECORD_LAUNCHES, [.AddClips { clips }]) {
+        .Ok(_) => ids,
+        .Err(refused) => {
+            s.warn("recorded launches were not added: $refused")
+            []
+        }
+    }
+}
+
+/// Arms "Learn MIDI key": the next MIDI key presses this slot from then on.
+pub fn Studio.start_launch_learn(mut s: Studio, track: core.PlaylistTrackId, scene: u8) {
+    s.workspace.launch_learn = .Some((track, scene))
+    s.revs.workspace += 1
+    s.set_hint(LAUNCH_LEARN_HINT)
+}
+
+/// Gives `key` to the slot that waits for one, taking it from any other slot. Returns whether a slot was
+/// waiting.
+pub fn Studio.learn_launch_key(mut s: Studio, key: u8) -> bool {
+    let .Some((track, scene)) = s.workspace.launch_learn else { return false }
+    s.workspace.launch_learn = .None
+    s.revs.workspace += 1
+    // The slot may have been cleared while it waited.
+    let .Some(chosen) = s.store.model.performance.slot(track, scene) else { return true }
+    let slot = chosen.to_owned()
+    let changed = [
+        core.LaunchSlot { key: .None, ..other } for other in s.store.model.performance.slots
+        if other.key == .Some(key) && other.cell() != slot.cell()
+    ]
+    changed.push(core.LaunchSlot { key: .Some(key), ..slot })
+    let edits: Vec<core.Edit> = [
+        .SetLaunchSlot { track: each.track, scene: each.scene, slot: .Some(each) } for each in changed
+    ]
+    match try s.apply_all(core.LABEL_SET_LAUNCH_SLOT, edits) {
+        .Ok(_) => s.set_hint(KEY_LEARNED_HINT),
+        .Err(refused) => s.warn("could not set the launch key: $refused"),
+    }
+    true
+}
+
+/// Presses the slot a MIDI key is assigned to while performance mode is on. Returns the slot, to release
+/// when the key goes up.
+pub fn Studio.press_launch_key(mut s: Studio, key: u8) -> Option<core.LaunchTarget> {
+    if !s.store.model.performance.enabled { return .None }
+    let slot = s.store.model.performance.slot_of_key(key)?
+    let target = core.LaunchTarget.Slot { track: slot.track, scene: slot.scene }
+    let _ = s.launch(target, .None)
+    .Some(target)
+}

@@ -14,6 +14,7 @@ mod audio;
 mod chains;
 mod compile;
 mod compose;
+mod control;
 mod edits;
 mod engine;
 mod extra;
@@ -36,7 +37,7 @@ use std::path::Path;
 /// Writes one kind of golden data into a folder.
 type Part = fn(&Path) -> Result<(), Box<dyn Error>>;
 
-const PARTS: [(&str, Part); 16] = [
+const PARTS: [(&str, Part); 17] = [
     ("maths", maths::write),
     ("kit", kit::write),
     ("audio", audio::write),
@@ -51,6 +52,7 @@ const PARTS: [(&str, Part); 16] = [
     ("analysis", analysis::write),
     ("presets", presets::write),
     ("preset-sound", presets::write_sounds),
+    ("control", control::write),
     ("flp", flp::write),
     ("instances", instances::write),
 ];

@@ -39,6 +39,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. What instances share is in [porting.md](porting.md#what-instances-share) |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
+| `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `rich_responses_round_trip` waits for `apply` (D3) and the snapshot (D4). `control` has no capabilities, so conversions to types of `engine.export` and `analysis` belong to D4 |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
 | `crates/hosting` | `daw/hosting` | Done. `daw/engine/hosted` plays its processors in the engine. `tests/export_render.rs` is `daw/project/hosted/real_plugin_tests.blood` |
@@ -137,6 +138,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | C2 | `port/engine-driver` |
 | C3 | `port/project` |
 | B8, B5 | `port/synths-b` |
+| D1 | `port/state` |
 | B18 | `port/flp` |
 | B14 | `port/presets` |
 
@@ -247,8 +249,8 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
-| D1 | `state` | 7,977 | 55 | C3 |
-| D2 | `control`: command, view, model, protocol, error, library, hints | 6,900 | 20 | C3, C4 |
+| D1, done, with the first panels in `daw/app` | `state` | 7,977 | 55 | C3 |
+| D2, done | `control`: command, view, model, protocol, error, library, hints | 6,900 | 20 | C3, C4 |
 | D3 | `control`: apply | 8,445 | 53 | D2 |
 | D4 | `control`: session, render, chop, query, catalog | 8,500 | 73 | D2 |
 

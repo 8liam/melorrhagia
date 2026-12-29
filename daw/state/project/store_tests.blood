@@ -1,0 +1,140 @@
+namespace state
+
+fn tempo_edit(bpm: f64) -> core.Edit { .SetTempo { tempo: core.Bpm { raw: bpm } } }
+
+/// Two mixer tracks, for the tests of sends.
+fn insert(index: u16) -> core.MixerTrackIndex { core.MixerTrackIndex { raw: index } }
+
+test "batch scope is the shared scope or all" {
+    let label = core.EditLabel { raw: "Test" }
+    let clips = core.Edit.RemoveClips { ids: [] }
+    assert change_scope(.Batch { label: label.clone(), edits: [tempo_edit(90.0), tempo_edit(90.0)] }) == .Tempo
+    assert change_scope(.Batch { label: label.clone(), edits: [tempo_edit(90.0), clips] }) == .All
+    assert change_scope(.Batch { label, edits: [] }) == .All
+}
+
+test "apply marks dirty and rejects bad edits" {
+    let s = Studio.new()
+    let revs = s.revs
+    assert !s.is_dirty()
+    assert (try s.apply(.RemoveChannel { id: core.ChannelId { raw: 999 } })) is .Err(_)
+    assert !s.is_dirty() && s.revs == revs
+    s.apply(tempo_edit(100.0))?
+    assert s.is_dirty() && s.project().tempo.raw == 100.0
+    assert s.revs.tempo == revs.tempo + 1 && s.revs.channels == revs.channels
+}
+
+test "undoing every step clears dirty" {
+    let s = Studio.new()
+    s.apply(tempo_edit(100.0))?
+    s.apply(tempo_edit(110.0))?
+    assert s.undo() == .Some("Change tempo")
+    assert s.is_dirty()
+    let _ = s.undo()
+    assert s.history_len() == 0 && !s.is_dirty()
+    let _ = s.redo()
+    assert s.is_dirty()
+}
+
+test "a refused apply_with restores the id counter" {
+    let s = Studio.new()
+    let ids = s.project().id_counter()
+    let refused = s.apply_with<(), core.EditError>({ mut model =>
+        let _ = model.allocate_id()
+        .Err(.ChannelNotFound(core.ChannelId { raw: 1 }))
+    })
+    assert refused is .Err(_)
+    assert s.project().id_counter() == ids
+}
+
+test "a change built by the caller is one undo step" {
+    let s = Studio.new()
+    let done = s.apply_with<u8, core.EditError>({ mut model =>
+        let undo = core.apply(mut model, tempo_edit(77.0)) catch { refused => return .Err(refused) }
+        .Ok(Undoable { value: 7u8, undo: .Some((core.EditLabel { raw: "Outside" }, undo)) })
+    })
+    assert done is .Ok(7)
+    assert s.project().tempo.raw == 77.0 && s.engine.is_song_stale()
+    assert s.undo() == .Some("Outside")
+    assert s.project().tempo.raw == 130.0
+}
+
+test "song details leave the song alone" {
+    let s = Studio.new()
+    s.song_sent()
+    s.apply(.SetMpe { mpe: core.MpeSettings {} })?
+    assert !s.engine.is_song_stale()
+    s.apply(tempo_edit(90.0))?
+    assert s.engine.is_song_stale()
+}
+
+test "time signature changes are validated and undone" {
+    let s = Studio.new()
+    let six_eight = core.TimeSignature { numerator: 6, denominator: 8 }
+    s.set_time_signature(six_eight)?
+    assert s.project().time_signature == six_eight
+    assert (try s.set_time_signature(core.TimeSignature { numerator: 6, denominator: 7 })) is .Err(_)
+    let _ = s.undo()
+    assert s.project().time_signature == core.TimeSignature.default()
+}
+
+test "sends are set, changed, removed and undone" {
+    let s = Studio.new()
+    s.set_mixer_send(insert(1), insert(2), 0.5)?
+    s.set_mixer_send(insert(1), insert(2), 0.8)?
+    let sends = s.project().mixer.tracks[1].sends.clone()
+    assert sends.len() == 1 && sends[0].level == 0.8
+    assert (try s.set_mixer_send(insert(2), insert(1), 1.0)) is .Err(.MixerCycle(_))
+    s.remove_mixer_send(insert(1), insert(2))?
+    assert s.project().mixer.tracks[1].sends.is_empty()
+    let _ = s.undo()
+    assert s.project().mixer.tracks[1].sends[0].level == 0.8
+}
+
+test "a sidechain switch keeps the level and a level keeps the kind" {
+    let s = Studio.new()
+    s.set_mixer_send(insert(1), insert(2), 0.5)?
+    s.set_mixer_sidechain(insert(1), insert(2), true)?
+    s.set_mixer_send(insert(1), insert(2), 0.7)?
+    let send = s.project().mixer.tracks[1].sends[0]
+    assert send.sidechain && send.level == 0.7
+
+    s.set_mixer_sidechain(insert(1), insert(3), true)?
+    let added = s.project().mixer.tracks[1].sends[1]
+    assert added.to == insert(3) && added.sidechain && added.level == core.DEFAULT_MIXER_SEND_LEVEL
+    // A sidechain send still counts as an edge, so it cannot loop.
+    assert (try s.set_mixer_sidechain(insert(2), insert(1), true)) is .Err(.MixerCycle(_))
+}
+
+test "a loop rounded to a sample stays on the bar" {
+    let scale = core.frames_per_tick(48_000, core.Bpm { raw: 130.0 })
+    assert audio_length(177_231, scale).raw == 768
+    assert audio_length(177_232, scale).raw == 769
+    assert audio_length(1, scale).raw == 1
+}
+
+test "a placed file takes the first free track and plays from its offset" {
+    let s = Studio.new()
+    let part = AudioPart { path: "/music/loop.wav", offset: 100, frames: 48_000, sample_rate: 48_000 }
+    let first = s.place_audio(part, core.Tick.ZERO, "Place")
+    let second = s.place_audio(part, core.Tick.ZERO, "Place")
+    let clips = s.project().playlist.clips.clone()
+    assert clips.len() == 2 && first == .Some(clips[0].id) && second == .Some(clips[1].id)
+    assert clips[0].track == s.project().playlist.tracks[0].id
+    assert clips[1].track == s.project().playlist.tracks[1].id
+    assert clips[0].source is .Audio { offset_frames: 100, .. }
+    // One file is one sample, and each clip a channel of its own.
+    assert s.project().samples.len() == 1
+    assert s.project().channels[s.project().channels.len() - 1].name == "loop"
+    assert s.undo() == .Some("Place")
+    assert s.project().playlist.clips.len() == 1
+}
+
+test "the starter kit fills empty drum channels only" {
+    let s = Studio.new()
+    s.load_starter_kit("/packs", { path => path.ends_with("Kick - Deep.wav") })
+    assert s.project().samples.len() == 1 && !s.is_dirty()
+    assert s.project().channels[0].kind is .Sampler { sample: .Some(_), .. }
+    s.load_starter_kit("/packs", { _ => true })
+    assert s.project().samples.len() == 1
+}

@@ -1,0 +1,178 @@
+/// Linking MIDI controls, what they move, and what goes back to them.
+namespace state
+
+const NOW: u64 = 5_000_000_000
+
+fn cc(number: u8, value: u16) -> core.ControlInput { core.ControlInput { channel: 0, source: .Cc, number, value } }
+
+fn mixer_value(track: u16, param: core.MixerAutomation) -> core.AutomationTarget {
+    .MixerTrack { track: insert(track), param }
+}
+
+fn link_on(number: u8, target: core.AutomationTarget) -> core.ControllerLink { core.ControllerLink.on_cc(number, .Value(target)) }
+
+fn pan_of(s: Studio, track: u64) -> f32 { s.project().mixer.tracks[track].pan }
+
+test "learning links the moved control and later moves drive it" {
+    let s = Studio.new()
+    let volume = mixer_value(0, .Volume)
+    s.start_controller_learn(.Value(volume))
+    assert s.workspace.hint == LEARN_HINT && s.take_news() == [.OpenLinkDialog]
+    s.update_controller_learn({ mut learn => learn.update({ mut draft => draft.max = 0.25 }) })
+    // The dialog takes the move.
+    assert s.control_input(cc(74, 10), NOW).consumed
+    let link = s.accept_controller_learn(false)?
+    assert link.cc == 74 && link.midi_channel == .Some(0) && s.workspace.hint == "Linked controller 74"
+
+    let before = s.project().mixer.tracks[0].volume
+    let moved = s.control_input(cc(74, 127), NOW)
+    assert moved.consumed && moved.transport.is_empty()
+    let after = s.project().mixer.tracks[0].volume
+    // The most of 0.25 is a quarter of the range of the volume.
+    let expected = project.controller.link_scale(.Value(volume), .None).get()?.to_plain(0.25).to_f32()
+    assert before != after && (after - expected).abs() < 1e-4
+    // An unlinked control passes through.
+    assert !s.control_input(cc(75, 127), NOW).consumed
+}
+
+test "pickup waits, and transport links press buttons" {
+    let s = Studio.new()
+    let pan = link_on(1, mixer_value(1, .Pan))
+    pan.pickup = true
+    let stop = core.ControllerLink.on_cc(2, .Action(.Transport(.Stop)))
+    s.apply(.SetControllerLinks { links: [pan, stop] })?
+    // Pan sits at the center, and the knob far to the left is ignored.
+    let _ = s.control_input(cc(1, 0), NOW)
+    assert pan_of(s, 1) == 0.0
+    // Crossing the center catches it.
+    let _ = s.control_input(cc(1, 127), NOW)
+    assert pan_of(s, 1) == 1.0
+    assert s.control_input(cc(2, 127), NOW).transport == [.Stop]
+    // It is held.
+    assert s.control_input(cc(2, 127), NOW).transport.is_empty()
+}
+
+test "project links override global links, and both can be removed" {
+    let s = Studio.new()
+    let tempo = link_on(7, .Tempo)
+    let pan = link_on(7, mixer_value(0, .Pan))
+    s.set_global_links([pan])
+    assert s.settings.controller_links == [pan]
+    let _ = s.control_input(cc(7, 127), NOW)
+    assert pan_of(s, 0) == 1.0
+
+    s.apply(.SetControllerLinks { links: [tempo] })?
+    let _ = s.control_input(cc(7, 0), NOW)
+    // The link of the project wins.
+    assert pan_of(s, 0) == 1.0
+
+    s.remove_controller_link(pan, true)?
+    assert s.settings.controller_links.is_empty()
+    s.remove_controller_link(tempo, false)?
+    assert s.project().controller_links.is_empty()
+    let kept = [change.clone() for order in s.take_orders() if order is .KeepSetting(change)]
+    assert kept == [.Links([pan]), .Links([])]
+}
+
+test "linking the last tweaked control needs a tweak" {
+    let s = Studio.new()
+    assert !s.start_last_tweaked_learn() && s.workspace.hint == NOTHING_TWEAKED_HINT
+    s.touch_automation(.Tempo, 120.0)
+    assert s.start_last_tweaked_learn()
+    assert s.workspace.controller_learn.draft().get()?.target == .Value(.Tempo)
+}
+
+test "editing a link replaces it, and undo brings it back" {
+    let s = Studio.new()
+    let old = link_on(74, mixer_value(0, .Volume))
+    s.apply(.SetControllerLinks { links: [old] })?
+    // Learning again: the dialog opens on the saved link and another control fills it.
+    s.update_controller_learn({ mut learn => { learn.edit(old, false); learn.set_auto_detect(true) } })
+    assert s.control_input(cc(75, 10), NOW).consumed
+    let new = s.accept_controller_learn(false)?
+    assert new.cc == 75 && s.project().controller_links == [new]
+    // The old control no longer moves the value.
+    assert !s.control_input(cc(74, 127), NOW).consumed
+
+    // Typing another number in and turning on pickup replaces it too.
+    s.update_controller_learn({ mut learn => {
+        learn.edit(new, false)
+        learn.update({ mut draft => { draft.cc = 76; draft.pickup = true } })
+    } })
+    let typed = s.accept_controller_learn(false)?
+    assert s.project().controller_links == [typed]
+
+    let _ = s.undo()
+    assert s.project().controller_links == [new]
+    let _ = s.undo()
+    assert s.project().controller_links == [old]
+    assert s.control_input(cc(74, 127), NOW).consumed
+
+    // Moving a global link into the project removes the global one.
+    s.set_global_links([old])
+    s.update_controller_learn({ mut learn => { learn.edit(old, true); learn.update({ mut draft => draft.cc = 80 }) } })
+    let _ = s.accept_controller_learn(false)?
+    assert s.settings.controller_links.is_empty()
+    let links = s.project().controller_links.clone()
+    assert links[links.len() - 1].cc == 80
+}
+
+test "feedback sends moved values once, and not back to the moving hand" {
+    let s = Studio.new()
+    let quiet = link_on(20, mixer_value(2, .Pan))
+    let link = link_on(10, mixer_value(1, .Pan))
+    link.midi_channel = .Some(3)
+    link.feedback = true
+    let turn: core.Edit = .SetMixerTrack { index: insert(1), field: .Pan(1.0) }
+    assert s.controller_feedback(NOW).is_empty()
+    s.apply(.SetControllerLinks { links: [link, quiet] })?
+    // The first call brings the controller up to date: pan at the center.
+    assert s.controller_feedback(NOW) == [LinkFeedback { link, message: [0xb3, 10, 64] }]
+    // Nothing moved.
+    assert s.controller_feedback(NOW).is_empty()
+
+    s.apply(turn)?
+    assert s.controller_feedback(NOW) == [LinkFeedback { link, message: [0xb3, 10, 127] }]
+
+    // The control moves the value: no echo while the hand is on it.
+    let _ = s.control_input(core.ControlInput { channel: 3, source: .Cc, number: 10, value: 0 }, NOW)
+    assert s.controller_feedback(NOW).is_empty()
+    s.apply(.SetMixerTrack { index: insert(1), field: .Pan(0.0) })?
+    // After the hold the value is sent again.
+    assert s.controller_feedback(NOW + 1_000_000_000) == [LinkFeedback { link, message: [0xb3, 10, 64] }]
+}
+
+test "one movement of a control is one undo step" {
+    let s = Studio.new()
+    s.apply(.SetControllerLinks { links: [link_on(1, mixer_value(1, .Pan))] })?
+    let steps = s.history_len()
+    for value in 0..10u16 { let _ = s.control_input(cc(1, 60 + value * 5), NOW + value.to_u64()) }
+    assert s.history_len() == steps + 1
+    // A pause starts another step.
+    let _ = s.control_input(cc(1, 0), NOW + CONTROLLER_BURST_NS + 100)
+    assert s.history_len() == steps + 2
+    let _ = s.undo()
+    let _ = s.undo()
+    assert pan_of(s, 1) == 0.0
+}
+
+fn at(ms: u64) -> std.time.Instant { std.time.Instant { ns: ms * 1_000_000 } }
+
+test "the score log goes into the pattern as one step" {
+    let s = Studio.new()
+    let empty = s.dump_score_log(.None, at(0))?
+    assert empty.notes == 0 && s.history_len() == 0
+    // Half a second is one beat.
+    s.apply(tempo_edit(120.0))?
+    s.workspace.score_log.note_on(60, 0.5, at(1000))
+    s.workspace.score_log.note_off(60, at(1500))
+    s.workspace.score_log.note_on(64, 1.0, at(1500))
+    s.workspace.score_log.note_off(64, at(2000))
+    let done = s.dump_score_log(.None, at(3000))?
+    assert done.notes == 2 && s.history_len() == 2
+    let lane = s.project().pattern(done.pattern).get()?.lane(done.channel).get()?
+    assert [(note.key, note.start.raw) for note in lane.notes] == [(60, 0), (64, core.PPQ.to_u64())]
+    // Nothing that takes notes is selected.
+    s.select_channels([])
+    assert (try s.dump_score_log(.None, at(3000))) is .Err(.NoChannel)
+}

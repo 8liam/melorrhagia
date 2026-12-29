@@ -1,0 +1,121 @@
+/// The jobs themselves. Nothing here knows the engine or the state.
+namespace state.rig
+
+fn run(move what: Job, done: std.sync.Channel<Done>, scan: std.sync.Atomic<u64>)
+    needs { std.Log, std.sys.Fs } {
+    match move what {
+        .Locate(job) => answer(done, locate(job)),
+        .Decode { job, rate, cache } => answer(done, decode(job, rate, cache)),
+        .Preview { path, full, request, rate, cache } => answer(done, preview(path, full, request, rate, cache)),
+        .Stretch { box } => {
+            let .Some(pending) = std.hot.try_box_into_inner<project.compile.PendingStretch>(box) else { return }
+            let made = pending.run()
+            pending.release()
+            answer(done, .Stretched(made))
+        }
+        .Analyze { path, packs } => analyze(path, packs, done),
+        .Scan { folders, builtin, generation } => scan_folders(folders, builtin, generation, done, scan),
+        .Save { job, packs } => answer(done, save(job, packs)),
+        .Open { ticket, path, roots, packs } => answer(done, open(ticket, path, roots, packs)),
+    }
+}
+
+/// The queue refuses only when the window is gone.
+priv fn answer(done: std.sync.Channel<Done>, move what: Done) { let _ = done.send(what) }
+
+priv fn locate(move job: state.SampleJob) -> Done needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(job.path)?
+        // A missing last part resolves too, so ask what is there.
+        let _ = std.sys.Fs.stat(real)?
+        job.real = real
+        .Located(job)
+    } catch { e => .NotDecoded { job, reason: "$e" } }
+}
+
+priv fn decode(move job: state.SampleJob, rate: u32, cache: Option<media.PeakCache>) -> Done
+    needs { std.Log, std.sys.Fs } {
+    let buffer = media.decode_file(job.real, rate) catch { e => return .NotDecoded { job, reason: "$e" } }
+    let facts = core.SampleFacts.of(buffer)
+    let peaks = peaks_of(job.real, buffer, cache)
+    .Decoded { job, buffer, facts, peaks }
+}
+
+priv fn preview(path: str, full: bool, request: u64, rate: u32, cache: Option<media.PeakCache>) -> Done
+    needs { std.Log, std.sys.Fs } {
+    let buffer = media.decode_file(path, rate) catch {
+        e => return .NotPreviewed { path: path.clone(), request, reason: "$e" }
+    }
+    let peaks = peaks_of(path, buffer, cache)
+    .Previewed { path: path.clone(), full, request, buffer, peaks }
+}
+
+/// From the cache on disk, or computed when that one is out of reach.
+priv fn peaks_of(path: str, buffer: core.SampleBuffer, cache: Option<media.PeakCache>) -> core.WaveformPeaks
+    needs { std.Log, std.sys.Fs } {
+    let .Some(known) = cache else { return media.signal.compute_peaks(buffer) }
+    known.get_or_compute(path, buffer) catch {
+        e => {
+            std.Log.warn("peak cache unavailable: $e")
+            media.signal.compute_peaks(buffer)
+        }
+    }
+}
+
+priv fn analyze(path: str, packs: Option<str>, done: std.sync.Channel<Done>) needs { std.sys.Fs } {
+    let told: u64 = 0
+    let analysis = project.processors.analyze_resynthesis(path, packs, { share =>
+        let now = std.perf.now_ns()
+        if now.saturating_sub(told) >= ANALYSIS_REPORT_NS {
+            told = now
+            answer(done, .AnalysisMoved { path: path.clone(), share })
+        }
+    })
+    answer(done, .Analyzed { path: path.clone(), analysis })
+}
+
+priv fn scan_folders(
+    folders: [library.LibraryFolder],
+    builtin: bool,
+    generation: u64,
+    done: std.sync.Channel<Done>,
+    scan: std.sync.Atomic<u64>,
+) needs { std.Log, std.sys.Fs } {
+    for folder in folders {
+        let outcome = try folder.scan_until(
+            { => scan.load(.Relaxed) != generation },
+            { move batch => done.send(.Scanned { batch, builtin, generation }).is_ok() },
+        )
+        let error: Option<str> = match outcome {
+            .Ok(.Some(_)) => .None,
+            .Ok(.None) => return,
+            .Err(e) => .Some("$e"),
+        }
+        answer(done, .FolderDone { error, builtin, generation })
+    }
+}
+
+priv fn save(move job: state.SaveJob, packs: Option<str>) -> Done needs { std.sys.Fs } {
+    let path = absolute(job.path) catch { e => return .Failed { ticket: job.ticket, reason: "$e" } }
+    project.save_project(job.model, path, packs) catch {
+        e => return .Failed { ticket: job.ticket, reason: "$e" }
+    }
+    .Saved { job, path }
+}
+
+priv fn open(ticket: state.Ticket, path: str, roots: [str], packs: Option<str>) -> Done
+    needs { std.Log, std.sys.Fs } {
+    let whole = absolute(path) catch { e => return .Failed { ticket, reason: "$e" } }
+    try {
+        let loaded = project.load_project(whole, packs)?
+        loaded.resolve_samples(whole, packs, roots)?
+        let missing = loaded.missing_samples.len()
+        .Opened(state.Opened { ticket, path: whole, model: loaded.project, missing })
+    } catch { e => .Failed { ticket, reason: "$e" } }
+}
+
+/// `path` from the root, without following links.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.is_abs(path) { return path.clone() }
+    std.path.join(std.sys.Fs.resolve(".")?, path)
+}

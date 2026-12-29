@@ -1,0 +1,366 @@
+/// JSON Schemas from the descriptions of types, as the Rust crate schemars writes them.
+namespace serde
+
+/// The dialect the schemas are written in.
+pub const SCHEMA_DIALECT: str = "https://json-schema.org/draft/2020-12/schema"
+
+/// The keywords that come first, and the one that comes last. The others follow by the alphabet.
+priv const FIRST_KEYWORDS: [str; 7] = ["$$id", "$$schema", "title", "description", "type", "format", "properties"]
+priv const LAST_KEYWORD: str = "$$defs"
+
+/// A schema under construction.
+struct Draft { fields: Vec<(str, Value)> = [] }
+
+fn Draft.set(mut d: Draft, name: str, move value: Value) {
+    match d.find(name) {
+        .Some(i) => d.fields[i].1 = value,
+        .None => d.fields.push((name.clone(), value)),
+    }
+}
+
+fn Draft.find(d: Draft, name: str) -> Option<u64> {
+    for i in 0..d.fields.len() { if d.fields[i].0 == name { return .Some(i) } }
+    .None
+}
+
+fn Draft.text(mut d: Draft, name: str, value: str) { d.set(name, .Str(value.clone())) }
+
+/// Adds `description`, unless there is none.
+fn Draft.describe(mut d: Draft, doc: str) {
+    let text = std.text.trim(doc)
+    if text != "" { d.text("description", text) }
+}
+
+priv fn keyword_rank(name: str) -> u64 {
+    if name == LAST_KEYWORD { return FIRST_KEYWORDS.len() + 1 }
+    FIRST_KEYWORDS.find_index { word => word == name } ?? FIRST_KEYWORDS.len()
+}
+
+fn Draft.finish(move d: Draft) -> Value {
+    let Draft { fields } = move d
+    fields.sort_by { (a: (str, Value), b: (str, Value)) -> Ordering =>
+        let (first, second) = (keyword_rank(a.0), keyword_rank(b.0))
+        if first == second { a.0.cmp(b.0) } else { first.cmp(second) }
+    }
+    .Object(fields)
+}
+
+/// The definitions a schema refers to.
+struct Drafts {
+    done: Vec<(str, Value)> = []
+    /// The type the whole schema is about.
+    root: str = ""
+}
+
+fn Drafts.has(d: Drafts, name: str) -> bool {
+    for (known, _) in d.done { if known == name { return true } }
+    false
+}
+
+/// The JSON Schema of `T` with every type it uses.
+pub fn schema_of<T: Json>() -> Value {
+    let b = Book.new()
+    let shape = Json.shape<T>(mut b)
+    b.schema(shape)
+}
+
+/// The JSON Schema of `shape` with every type it uses.
+pub fn Book.schema(b: Book, shape: Shape) -> Value {
+    let name = match b.node(shape) {
+        .Defined { def } => b.defs[def].name.clone(),
+        .Alias { name, .. } => name.clone(),
+        _ => "",
+    }
+    let defs = Drafts { root: name.clone() }
+    let root = b.body(shape, mut defs)
+    root.text("$$schema", SCHEMA_DIALECT)
+    if name != "" { root.text("title", name) }
+    if defs.done.len() > 0 {
+        let all = std.mem.take(mut defs.done)
+        all.sort_by { (a: (str, Value), b: (str, Value)) -> Ordering => a.0.cmp(b.0) }
+        root.set(LAST_KEYWORD, .Object(all))
+    }
+    root.finish()
+}
+
+/// The schema of `shape` as it stands in another one: a reference when the type has a name.
+fn Book.part(b: Book, shape: Shape, mut defs: Drafts) -> Draft {
+    let name = match b.node(shape) {
+        .Defined { def } => b.defs[def].name.clone(),
+        .Alias { name, .. } => name.clone(),
+        _ => return b.body(shape, mut defs),
+    }
+    let out = Draft { }
+    if name == defs.root {
+        out.text("$$ref", "#")
+        return out
+    }
+    if !defs.has(name) {
+        // The place is taken first, for a type that contains itself.
+        let at = defs.done.len()
+        defs.done.push((name.clone(), .Null))
+        let body = b.body(shape, mut defs)
+        defs.done[at].1 = body.finish()
+    }
+    out.text("$$ref", "#/$$defs/$name")
+    out
+}
+
+/// The schema of `shape` itself.
+fn Book.body(b: Book, shape: Shape, mut defs: Drafts) -> Draft {
+    let out = Draft { }
+    match b.node(shape) {
+        .Any => {},
+        .Bool => out.text("type", "boolean"),
+        .Text { .. } => out.text("type", "string"),
+        .Whole { kind } => describe_whole(mut out, kind),
+        .Real { kind } => {
+            out.text("type", "number")
+            out.text("format", if kind == "f32" { "float" } else { "double" })
+        },
+        .Optional { inner } => return b.nullable(inner, mut defs),
+        .List { item } => {
+            out.text("type", "array")
+            out.set("items", b.part(item, mut defs).finish())
+        },
+        .Array { item, len } => {
+            out.text("type", "array")
+            out.set("items", b.part(item, mut defs).finish())
+            set_length(mut out, len)
+        },
+        .Tuple { items } => {
+            out.text("type", "array")
+            out.set("prefixItems", .List([b.part(item, mut defs).finish() for item in items]))
+            set_length(mut out, items.len())
+        },
+        .Alias { doc, inner, .. } => {
+            out = b.body(inner, mut defs)
+            out.describe(doc)
+        },
+        .Defined { def } => return b.defined(b.defs[def], mut defs),
+    }
+    out
+}
+
+priv fn set_length(mut out: Draft, len: u64) {
+    out.set("minItems", Value.number(len.to_i64()))
+    out.set("maxItems", Value.number(len.to_i64()))
+}
+
+/// The limits of the small types only: a reader in JavaScript cannot hold the others.
+priv fn describe_whole(mut out: Draft, kind: str) {
+    let (lowest, highest) = bounds(kind)
+    out.text("type", "integer")
+    out.text("format", match kind {
+        "usize" => "uint",
+        "u8" | "u16" | "u32" | "u64" => "uint${kind[1..kind.len()]}",
+        _ => "int${kind[1..kind.len()]}",
+    })
+    let small = kind == "u8" || kind == "u16" || kind == "i8" || kind == "i16"
+    if lowest == 0 || small { out.set("minimum", Value.number(lowest)) }
+    if small { out.set("maximum", Value.number(highest.to_i64())) }
+}
+
+/// The schema of a value that may be null.
+fn Book.nullable(b: Book, inner: Shape, mut defs: Drafts) -> Draft {
+    let part = b.part(inner, mut defs)
+    let type_at = part.find("type")
+    if type_at is .Some(at) {
+        let kind = part.fields[at].1.clone()
+        part.set("type", .List([kind, .Str("null")]))
+        return part
+    }
+    let nothing = Draft { }
+    nothing.text("type", "null")
+    let out = Draft { }
+    out.set("anyOf", .List([part.finish(), nothing.finish()]))
+    out
+}
+
+fn Book.defined(b: Book, d: Definition, mut defs: Drafts) -> Draft {
+    let out = if d.is_enum { b.choice(d, mut defs) } else { b.object(d.fields, d.strict, mut defs) }
+    out.describe(d.doc)
+    out
+}
+
+/// The schema of an object with these fields.
+fn Book.object(b: Book, fields: Vec<Member>, strict: bool, mut defs: Drafts) -> Draft {
+    let out = Draft { }
+    out.text("type", "object")
+    let properties: Vec<(str, Value)> = []
+    let required: Vec<Value> = []
+    for field in fields {
+        if !field.flat {
+            properties.push((field.name.clone(), b.field(field, mut defs)))
+            if !field.optional && !is_optional(b, field.shape) { required.push(.Str(field.name.clone())) }
+            continue
+        }
+        for (name, value) in b.body(field.shape, mut defs).fields {
+            match value {
+                .Object(more) => if name == "properties" { for one in more { properties.push(one.clone()) } },
+                .List(more) => if name == "required" {
+                    for one in more { required.push(one.clone()) }
+                } else {
+                    out.set(name, value.clone())
+                },
+                _ => {},
+            }
+        }
+    }
+    if properties.len() > 0 { out.set("properties", .Object(properties)) }
+    if required.len() > 0 { out.set("required", .List(required)) }
+    if strict { out.set("additionalProperties", .Bool(false)) }
+    out
+}
+
+fn Book.field(b: Book, field: Member, mut defs: Drafts) -> Value {
+    let out = b.part(field.looks ?? field.shape, mut defs)
+    out.describe(field.doc)
+    if field.lowest is .Some(value) { out.set("minimum", Value.number(value)) }
+    if field.highest is .Some(value) { out.set("maximum", Value.number(value)) }
+    if field.fallback is .Some(text) { out.set("default", Value.parse(text) ?? .Null) }
+    out.finish()
+}
+
+/// The schema of an enum.
+fn Book.choice(b: Book, d: Definition, mut defs: Drafts) -> Draft {
+    let out = Draft { }
+    match d.tagging {
+        .Untagged => {
+            let options: Vec<Value> = []
+            for case in d.cases {
+                let part = b.part(case.items[0], mut defs)
+                part.describe(case.doc)
+                options.push(part.finish())
+            }
+            out.set("anyOf", .List(options))
+        },
+        .Internal { tag } => {
+            out.set("oneOf", .List([b.tagged_case(d, case, tag, mut defs) for case in d.cases]))
+        },
+        .Adjacent { tag, content } => {
+            out.set("oneOf", .List([b.adjacent_case(d, case, tag, content, mut defs) for case in d.cases]))
+        },
+        .External => b.names(d, mut out, mut defs),
+    }
+    out
+}
+
+/// The schema of a text that must be `name`.
+priv fn exactly(name: str) -> Draft {
+    let out = Draft { }
+    out.text("type", "string")
+    out.text("const", name)
+    out
+}
+
+/// Variants without a value and without a description stand together, before the others.
+fn Book.names(b: Book, d: Definition, mut out: Draft, mut defs: Drafts) {
+    let plain: Vec<Value> = []
+    let options: Vec<Value> = []
+    for case in d.cases {
+        if case.payload != .Empty {
+            let part = b.payload(d, case, mut defs)
+            let whole = Draft { }
+            whole.text("type", "object")
+            whole.set("properties", .Object([(case.name.clone(), part.finish())]))
+            whole.set("required", .List([.Str(case.name.clone())]))
+            whole.set("additionalProperties", .Bool(false))
+            whole.describe(case.doc)
+            options.push(whole.finish())
+        } else if std.text.trim(case.doc) != "" {
+            let one = exactly(case.name)
+            one.describe(case.doc)
+            options.push(one.finish())
+        } else {
+            plain.push(.Str(case.name.clone()))
+        }
+    }
+    if plain.len() == 0 {
+        out.set("oneOf", .List(options))
+        return
+    }
+    let together = Draft { }
+    together.text("type", "string")
+    together.set("enum", .List(plain))
+    if options.len() == 0 {
+        out = together
+        return
+    }
+    let all: Vec<Value> = [together.finish()]
+    for option in move options { all.push(option) }
+    out.set("oneOf", .List(all))
+}
+
+/// The schema of what belongs to a variant.
+fn Book.payload(b: Book, d: Definition, case: Case, mut defs: Drafts) -> Draft {
+    match case.payload {
+        .Empty => Draft { },
+        .One => b.part(case.items[0], mut defs),
+        .Items => {
+            let out = Draft { }
+            out.text("type", "array")
+            out.set("prefixItems", .List([b.part(item, mut defs).finish() for item in case.items]))
+            set_length(mut out, case.items.len())
+            out
+        },
+        .Fields => b.object(case.fields, d.strict, mut defs),
+    }
+}
+
+/// The schema of a variant whose name is one of its fields.
+fn Book.tagged_case(b: Book, d: Definition, case: Case, tag: str, mut defs: Drafts) -> Value {
+    let out = match case.payload {
+        .One => b.open_part(case.items[0], mut defs),
+        .Empty => b.object([], d.strict, mut defs),
+        _ => b.payload(d, case, mut defs),
+    }
+    let properties: Vec<(str, Value)> = [(tag.clone(), exactly(case.name).finish())]
+    let required: Vec<Value> = [.Str(tag.clone())]
+    for (name, value) in out.fields {
+        match value {
+            .Object(more) => if name == "properties" { for one in more { properties.push(one.clone()) } },
+            .List(more) => if name == "required" { for one in more { required.push(one.clone()) } },
+            _ => {},
+        }
+    }
+    out.text("type", "object")
+    out.set("properties", .Object(properties))
+    out.set("required", .List(required))
+    out.describe(case.doc)
+    out.finish()
+}
+
+/// The schema of a value that stands in an object with a tag: in full when it refuses other
+/// fields, else as a reference.
+fn Book.open_part(b: Book, shape: Shape, mut defs: Drafts) -> Draft {
+    let strict = match b.node(shape) {
+        .Defined { def } => b.defs[def].strict,
+        _ => true,
+    }
+    if strict { b.body(shape, mut defs) } else { b.part(shape, mut defs) }
+}
+
+/// The schema of a variant whose name and value are two fields.
+fn Book.adjacent_case(
+    b: Book,
+    d: Definition,
+    case: Case,
+    tag: str,
+    content: str,
+    mut defs: Drafts,
+) -> Value {
+    let out = Draft { }
+    out.text("type", "object")
+    let properties: Vec<(str, Value)> = [(tag.clone(), exactly(case.name).finish())]
+    let required: Vec<Value> = [.Str(tag.clone())]
+    if case.payload != .Empty {
+        properties.push((content.clone(), b.payload(d, case, mut defs).finish()))
+        required.push(.Str(content.clone()))
+    }
+    out.set("properties", .Object(properties))
+    out.set("required", .List(required))
+    if d.strict { out.set("additionalProperties", .Bool(false)) }
+    out.describe(case.doc)
+    out.finish()
+}

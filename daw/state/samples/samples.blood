@@ -1,0 +1,250 @@
+/// The decoded samples of the project and the files the browser auditioned. The audio itself lies in
+/// `state.rig`, next to the engine; here is what views and edits need to know about it.
+namespace state
+
+pub struct Samples {
+    /// Rate, length and content of every sample whose audio is loaded.
+    facts: Map<core.SampleId, core.SampleFacts> = Map.new()
+    peaks: Map<core.SampleId, core.WaveformPeaks> = Map.new()
+    /// Loaded files by where they really are.
+    ids: Map<str, core.SampleId> = Map.new()
+    /// Samples asked for since the project was opened, so that a slow or failed decode is not started
+    /// again on every edit.
+    requested: Set<core.SampleId> = Set.new()
+    /// Files auditioned last, most recent last.
+    previews: Vec<PreviewFile> = []
+    /// Why the latest preview failed.
+    pub preview_error: Option<str> = .None
+    /// Number of the latest preview, so that a slow decode cannot take over from it.
+    preview_request: u64 = 0
+    /// Counts the projects that were opened.
+    generation: u64 = 0
+}
+
+struct PreviewFile { path: str, peaks: core.WaveformPeaks }
+
+/// Audio that `state.rig` decoded, without the audio.
+pub struct Decoded {
+    pub job: SampleJob
+    pub facts: core.SampleFacts
+    pub peaks: core.WaveformPeaks
+}
+
+/// Rate, length and content of a loaded sample.
+pub fn Samples.facts(all: Samples, id: core.SampleId) -> Option<core.SampleFacts> { all.facts.lookup(id) }
+
+/// Waveform of a loaded sample.
+pub fn Samples.peaks(all: Samples, id: core.SampleId) -> Option<view core.WaveformPeaks> from { all } {
+    all.peaks.get_view(id)
+}
+
+/// Waveform of a recently auditioned file.
+pub fn Samples.preview_peaks(all: Samples, path: str) -> Option<view core.WaveformPeaks> from { all } {
+    for i in 0..all.previews.len() { if all.previews[i].path == path { return .Some(all.previews[i].peaks) } }
+    .None
+}
+
+/// Whether the audio of an auditioned file is still worth keeping.
+pub fn Samples.keeps_preview(all: Samples, path: str) -> bool { all.previews.any({ file => file.path == path }) }
+
+/// Counts the projects that were opened. The audio of an earlier one is no longer wanted.
+pub fn Samples.generation(all: Samples) -> u64 { all.generation }
+
+/// The id of a file whose audio is loaded, by where the file really is.
+fn Samples.loaded(all: Samples, real: str) -> Option<core.SampleId> { all.ids.lookup_str(real) }
+
+/// Decodes a file in the background. [[News.SampleReady]] with the ticket brings its id; a file that is
+/// loaded already keeps its id. Whoever asked adds the sample to the project if it is not there yet.
+pub fn Studio.load_sample(mut s: Studio, path: str) -> Ticket {
+    let ticket = s.next_ticket()
+    s.orders.push(.Locate(SampleJob { ticket, path: path.clone(), generation: s.samples.generation }))
+    ticket
+}
+
+/// The answer to `Order.Locate`: the file of `job` really is at `job.real`. Decodes it unless it is
+/// loaded.
+pub fn Studio.located(mut s: Studio, move job: SampleJob) {
+    if job.id is .None && s.samples.loaded(job.real) is .Some(id) {
+        s.finish_load(job.ticket, id)
+    } else if s.awaits(job) {
+        s.orders.push(.Decode(job))
+    }
+}
+
+/// Whether the audio of `job` still belongs somewhere.
+priv fn Studio.awaits(s: Studio, job: SampleJob) -> bool {
+    job.id.is_none() || job.generation == s.samples.generation
+}
+
+/// The answer to `Order.Decode`. Returns the id to keep the audio under, `.None` to drop it.
+pub fn Studio.decoded(mut s: Studio, move done: Decoded) -> Option<core.SampleId> {
+    if !s.awaits(done.job) { return .None }
+    let Decoded { job, facts, peaks } = move done
+    let id = match job.id {
+        .Some(id) => id,
+        .None => {
+            // The same file may have finished loading while this one decoded.
+            if s.samples.loaded(job.real) is .Some(id) {
+                s.finish_load(job.ticket, id)
+                return .None
+            }
+            s.id_for(job)
+        }
+    }
+    // The device rate changed while this one decoded.
+    if facts.sample_rate != s.engine.sample_rate { s.decode_again(id, job.real) }
+    s.samples.facts.insert(id, facts)
+    s.samples.peaks.insert(id, move peaks)
+    s.samples.ids.insert(job.real.clone(), id)
+    // Channels that use this sample can sound now.
+    s.engine.song_stale = true
+    s.revs.audio += 1
+    if job.id is .None { s.finish_load(job.ticket, id) }
+    .Some(id)
+}
+
+/// The file of `job` could not be found or decoded.
+pub fn Studio.not_decoded(mut s: Studio, job: SampleJob, reason: str) {
+    if job.id is .None {
+        s.news.push(.Finished { ticket: job.ticket, failure: .Some(.Failed(reason.clone())) })
+    } else {
+        s.warn("could not load a sample: ${job.path}: $reason")
+    }
+}
+
+priv fn Studio.finish_load(mut s: Studio, ticket: Ticket, id: core.SampleId) {
+    s.news.push(.SampleReady { ticket, id })
+}
+
+/// The project's id for this file, or a new one.
+priv fn Studio.id_for(mut s: Studio, job: SampleJob) -> core.SampleId {
+    for sample in s.store.model.samples {
+        if sample.path == job.path || sample.path == job.real { return sample.id }
+    }
+    s.store.model.allocate_sample_id()
+}
+
+/// Drops everything and decodes the samples of a newly opened project.
+fn Studio.reload_samples(mut s: Studio) {
+    s.samples.generation += 1
+    s.samples.facts.clear()
+    s.samples.peaks.clear()
+    s.samples.ids.clear()
+    s.samples.requested.clear()
+    s.revs.audio += 1
+    s.load_missing()
+}
+
+/// Decodes the project's samples that are neither loaded nor asked for since the project was opened. A
+/// file that fails is not tried again until the next open.
+fn Studio.load_missing(mut s: Studio) {
+    let missing: Vec<core.SampleRef> = [
+        sample.clone() for sample in s.store.model.samples
+        if !s.samples.facts.contains(sample.id) && library.packs.relative_reference(sample.path) is .None
+    ]
+    for sample in missing { s.load_project_sample(sample) }
+}
+
+/// Loads a sample of the project under the id it was saved with. Does nothing when that id was asked for
+/// since the project was opened.
+pub fn Studio.load_project_sample(mut s: Studio, sample: core.SampleRef) {
+    if !s.samples.requested.insert(sample.id) { return }
+    s.orders.push(.Locate(SampleJob {
+        path: sample.path.clone(),
+        id: .Some(sample.id),
+        generation: s.samples.generation,
+    }))
+}
+
+/// Decodes `path` again after its file was replaced. The old audio plays until the new one is ready.
+pub fn Studio.reload_file(mut s: Studio, path: str) {
+    s.samples.previews.retain({ file => file.path != path })
+    let used: Vec<core.SampleRef> = [sample.clone() for sample in s.store.model.samples if sample.path == path]
+    for sample in used {
+        let _ = s.samples.requested.remove(sample.id)
+        s.load_project_sample(sample)
+    }
+}
+
+/// The device runs at another rate: every sample is decoded again. Until one is done its old audio plays
+/// on, converted by the engine.
+pub fn Studio.set_sample_rate(mut s: Studio, rate: u32) {
+    s.engine.sample_rate = rate
+    s.engine.song_stale = true
+    s.samples.previews.clear()
+    let stale: Vec<(str, core.SampleId)> = []
+    for (path, id) in s.samples.ids.entries() {
+        if s.samples.facts.lookup(id) is .Some(facts) {
+            if facts.sample_rate != rate { stale.push((path.clone(), id)) }
+        }
+    }
+    for (path, id) in stale { s.decode_again(id, path) }
+}
+
+priv fn Studio.decode_again(mut s: Studio, id: core.SampleId, real: str) {
+    s.orders.push(.Decode(SampleJob {
+        path: real.clone(),
+        real: real.clone(),
+        id: .Some(id),
+        generation: s.samples.generation,
+    }))
+}
+
+/// Auditions a file. `full` plays past the short preview length.
+pub fn Studio.preview(mut s: Studio, path: str, full: bool) {
+    s.samples.preview_request += 1
+    s.samples.preview_error = .None
+    let known = s.samples.previews.find_index { file => file.path == path }
+    if known is .Some(at) {
+        // Already checked: there is one at `at`.
+        let file = s.samples.previews.remove(at) catch { std.NotFound { .. } => return }
+        s.samples.previews.push(file)
+    }
+    s.orders.push(.Preview { path: path.clone(), full, request: s.samples.preview_request })
+}
+
+/// A file was decoded for a preview. Returns whether it is still the latest one, and plays.
+pub fn Studio.previewed(mut s: Studio, path: str, move peaks: core.WaveformPeaks, request: u64) -> bool {
+    s.samples.previews.retain({ file => file.path != path })
+    s.samples.previews.push(PreviewFile { path: path.clone(), peaks })
+    s.samples.previews.drop_front(s.samples.previews.len().saturating_sub(PREVIEW_CACHE_SIZE))
+    s.revs.audio += 1
+    request == s.samples.preview_request
+}
+
+/// A file could not be decoded for a preview.
+pub fn Studio.not_previewed(mut s: Studio, path: str, reason: str, request: u64) {
+    s.warn("could not preview the file: $path: $reason")
+    if request != s.samples.preview_request { return }
+    s.samples.preview_error = .Some(reason.clone())
+    s.revs.audio += 1
+}
+
+/// Auditions `frames` of a loaded sample from frame `start`, as a playlist clip plays it before
+/// stretching. False when the sample is not loaded or the range is empty.
+pub fn Studio.preview_range(mut s: Studio, id: core.SampleId, start: u64, frames: u64) -> bool {
+    let .Some(facts) = s.samples.facts(id) else { return false }
+    if frames == 0 || start >= facts.frames { return false }
+    s.orders.push(.PreviewRange { id, start, frames })
+    true
+}
+
+/// Auditions audio that is in no file.
+pub fn Studio.preview_buffer(mut s: Studio, move buffer: core.SampleBuffer) { s.orders.push(.PreviewBuffer(buffer)) }
+
+/// Frames `start..start + frames` of `buffer`, cut short at its end. `.None` when nothing is left.
+pub fn slice(buffer: core.SampleBuffer, start: u64, frames: u64) -> Option<core.SampleBuffer> {
+    let end = std.num.min(start.saturating_add(frames), buffer.frames)
+    if start >= end { return .None }
+    let data: Vec<f32> = Vec.with_capacity((end - start) * buffer.channels.to_u64())
+    for channel in 0..buffer.channels.to_u64() {
+        let base = channel * buffer.frames
+        for at in base + start..base + end { data.push(buffer.data[at]) }
+    }
+    .Some(core.SampleBuffer {
+        sample_rate: buffer.sample_rate,
+        channels: buffer.channels,
+        frames: end - start,
+        data,
+    })
+}
