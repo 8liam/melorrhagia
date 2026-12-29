@@ -1,0 +1,230 @@
+/// The reverb processor: eight damped comb filters in parallel and four all-passes in series per
+/// channel, after a predelay and beside a set of early reflection taps. The input of every comb is
+/// scaled so the wet level does not move with the decay time.
+///
+/// Cloud mode swaps the combs for a sixteen-line feedback delay network. Shimmer pitch-shifts the
+/// tail, band-limits it and feeds it back into either engine. The band limit lets shifted energy
+/// leave the loop: up past the low-pass, or down past the high-pass, where a pitch shifter would
+/// otherwise keep DC circling forever.
+namespace plugin.reverb
+
+pub struct Reverb {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv tempo: f64 = 0.0
+    priv size: f64 = SIZE_DEFAULT
+    priv decay_ms: f64 = DECAY_DEFAULT
+    priv damping: f32
+    priv predelay_ms: f64 = PREDELAY_DEFAULT
+    priv predelay_sync: u64 = PREDELAY_SYNC_DEFAULT
+    priv predelay: u64 = 0
+    priv width: f32
+    priv mix: dsp.SmoothedParam
+    priv diffusion: f32
+    priv mod_depth: f64 = MOD_DEPTH_DEFAULT
+    priv mod_rate: f64 = MOD_RATE_DEFAULT
+    /// Comb swing in frames at the current depth.
+    priv swing: f32 = 0.0
+    priv lfo: dsp.Lfo
+    priv low_damping: f32
+    priv low_coef: f32 = 0.0
+    priv early: f32
+    priv late: f32
+    priv freeze: bool = false
+    priv decay_scale: f64 = DECAY_SCALE_DEFAULT
+    /// Loop gain of the shimmer return, zero when off.
+    priv shimmer: f32
+    priv shimmer_pitch: u64 = SHIMMER_PITCH_DEFAULT
+    priv shimmer_taps: dsp.TapShifter
+    priv shimmer_speed: f64 = 0.0
+    priv shimmer_high_coef: f32 = 0.0
+    priv mode: Mode
+    priv cloud: Cloud
+    priv pre: dsp.DelayLine
+    priv left: Channel
+    priv right: Channel
+}
+
+/// The reverb as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Reverb> { kit.EffectProcessor.metered(Reverb.new()) }
+
+priv fn Reverb.new() -> Reverb {
+    Reverb {
+        damping: DAMPING_DEFAULT.to_f32() * DAMPING_MAX_COEF,
+        width: WIDTH_DEFAULT.to_f32(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        diffusion: DIFFUSION_DEFAULT.to_f32(),
+        lfo: dsp.Lfo.default(),
+        low_damping: LOW_DAMPING_DEFAULT.to_f32(),
+        early: EARLY_DEFAULT.to_f32(),
+        late: LATE_DEFAULT.to_f32(),
+        shimmer: SHIMMER_DEFAULT.to_f32(),
+        shimmer_taps: .new(),
+        mode: MODES[MODE_DEFAULT],
+        cloud: .new(),
+        pre: .new(),
+        left: .new(0),
+        right: .new(1),
+    }
+}
+
+priv fn Reverb.update(mut e: Reverb) {
+    let size_scale = SIZE_SCALE_MIN + e.size
+    let decay = e.decay_ms * e.decay_scale / dsp.MS_PER_SECOND
+    let predelay_ms = if dsp.note_seconds(e.predelay_sync, e.tempo) is .Some(seconds) {
+        seconds * dsp.MS_PER_SECOND
+    } else {
+        e.predelay_ms
+    }
+    let room = e.pre.capacity().saturating_sub(1)
+    let early_room = dsp.ms_to_frames(EARLY_MAX_MS, e.rate) + 1
+    e.predelay = std.num.min(dsp.ms_to_frames(predelay_ms, e.rate), room.saturating_sub(early_room))
+    e.swing = (e.mod_depth * MOD_SWING_MS / dsp.MS_PER_SECOND * e.rate).to_f32()
+    e.low_coef = dsp.one_pole_coef(LOW_DAMPING_HZ, e.rate)
+    let cloud_swing = e.swing.max((CLOUD_SWING_MS / dsp.MS_PER_SECOND * e.rate).to_f32())
+    e.cloud.set(size_scale, decay, e.rate, e.freeze, cloud_swing)
+    let guard = dsp.Coeffs.low_pass(SHIMMER_LOW_PASS_HZ, SHIMMER_LOW_PASS_Q, e.rate)
+    e.left.update(EARLY_TAPS[0], size_scale, decay, e.rate, e.freeze, guard)
+    e.right.update(EARLY_TAPS[1], size_scale, decay, e.rate, e.freeze, guard)
+    e.shimmer_high_coef = dsp.one_pole_coef(SHIMMER_HIGH_PASS_HZ, e.rate)
+    let semitones = SHIMMER_PITCH_SEMITONES[e.shimmer_pitch]
+    e.shimmer_speed = e.shimmer_taps.speed(std.f64.pow(2.0, semitones / dsp.SEMITONES_PER_OCTAVE))
+}
+
+/// Clears the shimmer's pitch shifters.
+priv fn Reverb.clear_shimmer(mut e: Reverb) {
+    e.left.shimmer.clear()
+    e.right.shimmer.clear()
+    e.shimmer_taps.reset()
+}
+
+/// Switches the engine. The one coming in starts silent.
+priv fn Reverb.set_mode(mut e: Reverb, mode: Mode) {
+    if mode == e.mode { return }
+    e.cloud.clear()
+    e.left.combs.clear()
+    e.right.combs.clear()
+    e.mode = mode
+}
+
+impl kit.Effect for Reverb {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.rate = sample_rate
+        e.left.allocate(0, sample_rate)
+        e.right.allocate(STEREO_SPREAD, sample_rate)
+        let longest = PREDELAY_RANGE.1.max(PREDELAY_SYNC_MAX_MS) + EARLY_MAX_MS
+        e.pre.allocate(dsp.ms_to_frames(longest, sample_rate) + 4)
+        e.shimmer_taps.set_half(dsp.ms_to_frames(SHIMMER_WINDOW_MS, sample_rate) / 2)
+        e.cloud.allocate(sample_rate)
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.pre.clear()
+        e.lfo.reset()
+        e.cloud.clear()
+        e.clear_shimmer()
+        e.left.combs.clear()
+        e.left.clear_allpasses()
+        e.right.combs.clear()
+        e.right.clear_allpasses()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            SIZE => e.size = kit.within(value, SIZE_RANGE),
+            DECAY => e.decay_ms = kit.within(value, DECAY_RANGE),
+            DAMPING => e.damping = kit.within(value, DAMPING_RANGE).to_f32() * DAMPING_MAX_COEF,
+            PREDELAY => e.predelay_ms = kit.within(value, PREDELAY_RANGE),
+            WIDTH => e.width = kit.within(value, WIDTH_RANGE).to_f32(),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            PREDELAY_SYNC => e.predelay_sync = dsp.note_index(value),
+            DIFFUSION => e.diffusion = kit.within(value, DIFFUSION_RANGE).to_f32(),
+            MOD_DEPTH => e.mod_depth = kit.within(value, MOD_DEPTH_RANGE),
+            MOD_RATE => e.mod_rate = kit.within(value, MOD_RATE_RANGE),
+            LOW_DAMPING => e.low_damping = kit.within(value, LOW_DAMPING_RANGE).to_f32() * LOW_DAMPING_MAX,
+            EARLY => e.early = kit.within(value, EARLY_RANGE).to_f32(),
+            LATE => e.late = kit.within(value, LATE_RANGE).to_f32(),
+            FREEZE => e.freeze = kit.is_on(value),
+            DECAY_SCALE => e.decay_scale = kit.within(value, DECAY_SCALE_RANGE),
+            SHIMMER => {
+                let shimmer = kit.within(value, SHIMMER_RANGE).to_f32()
+                if shimmer > 0.0 && e.shimmer <= 0.0 { e.clear_shimmer() }
+                e.shimmer = shimmer
+            }
+            SHIMMER_PITCH => e.shimmer_pitch = kit.choice_of(value, SHIMMER_PITCH_SEMITONES.len()),
+            MODE => e.set_mode(MODES[kit.choice_of(value, MODES.len())]),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        if block.transport.tempo != e.tempo {
+            e.tempo = block.transport.tempo
+            e.update()
+        }
+        let norm = 1.0 / COMB_LENGTHS.len().to_f32().sqrt()
+        let near = e.width / 2.0 + 0.5
+        let far = (1.0 - e.width) / 2.0
+        // Frozen, the loops neither lose level nor change tone.
+        let shared = Loop {
+            damping: if e.freeze { 0.0 } else { e.damping },
+            low_damping: if e.freeze { 0.0 } else { e.low_damping },
+            low_coef: e.low_coef,
+        }
+        let mod_step = (e.mod_rate / e.rate).to_f32()
+        let cloud = e.mode == .Cloud
+        let moving = e.swing > 0.0 || cloud
+        let shimmering = e.shimmer > 0.0
+        let reflecting = e.early > 0.0
+        let shimmer_gain = e.shimmer * SHIMMER_MAX_GAIN
+        let cloud_diffusion = CLOUD_ALLPASS_MIN + e.diffusion * CLOUD_DIFFUSION_SCALE
+        // What moves with every frame lives in locals until the end.
+        let (phase, shifter, mix) = (e.lfo, e.shimmer_taps, e.mix)
+        let (predelay, swing, diffusion, early, late) = (e.predelay, e.swing, e.diffusion, e.early, e.late)
+        for frame in 0..block.frames {
+            let in_left = block.input.left[frame]
+            let in_right = block.input.right[frame]
+            let lfo = if moving { phase.sin_cos() } else { (0.0f32, 1.0f32) }
+            e.pre.push((in_left + in_right) * 0.5)
+            let fed = e.pre.read(predelay + 1)
+            let (fed_left, fed_right) = if shimmering {
+                (fed + e.left.shimmer.back, fed + e.right.shimmer.back)
+            } else {
+                (fed, fed)
+            }
+            let (tail_left, tail_right) = if cloud {
+                e.cloud.process((fed_left, fed_right), shared, cloud_diffusion, lfo)
+            } else {
+                let ring_left = e.left.combs.process(fed_left, shared, swing, lfo)
+                let ring_right = e.right.combs.process(fed_right, shared, swing, lfo)
+                (ring_left * norm, ring_right * norm)
+            }
+            tail_left = e.left.diffuse(tail_left, diffusion)
+            tail_right = e.right.diffuse(tail_right, diffusion)
+            let (wet_left, wet_right) = (tail_left * late, tail_right * late)
+            if reflecting {
+                wet_left += e.left.reflections(e.pre, predelay) * early
+                wet_right += e.right.reflections(e.pre, predelay) * early
+            }
+            if shimmering {
+                e.left.shimmer.line.push(e.left.shimmer.guard.process(tail_left))
+                e.right.shimmer.line.push(e.right.shimmer.guard.process(tail_right))
+                let taps = shifter.taps()
+                e.left.shimmer.shift(taps, e.shimmer_high_coef, shimmer_gain)
+                e.right.shimmer.shift(taps, e.shimmer_high_coef, shimmer_gain)
+                shifter.advance(e.shimmer_speed)
+            }
+            if moving { phase.advance(mod_step) }
+            let share = mix.peek(frame)
+            left[frame] = in_left * (1.0 - share) + (wet_left * near + wet_right * far) * share
+            right[frame] = in_right * (1.0 - share) + (wet_right * near + wet_left * far) * share
+        }
+        e.lfo = phase
+        e.shimmer_taps = shifter
+        e.mix.advance(block.frames)
+    }
+}

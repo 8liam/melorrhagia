@@ -1,0 +1,124 @@
+/// Finding CLAP files and listing the plugins inside.
+namespace host.clap
+
+/// Folders searched for CLAP plugins: `CLAP_PATH`, then the standard ones.
+pub fn search_paths() -> Vec<str> needs { std.sys.Env } {
+    let defaults: Vec<str> = []
+    match std.os.target() {
+        .MacOs => {
+            if host.home_join("Library/Audio/Plug-Ins/CLAP") is .Some(own) { defaults.push(own) }
+            defaults.push("/Library/Audio/Plug-Ins/CLAP")
+        }
+        .Windows => {
+            if host.under(["COMMONPROGRAMFILES"], "CLAP") is .Some(common) { defaults.push(common) }
+            if host.under(["LOCALAPPDATA"], "Programs/Common/CLAP") is .Some(own) { defaults.push(own) }
+        }
+        _ => {
+            if host.home_join(".clap") is .Some(own) { defaults.push(own) }
+            defaults.push("/usr/lib/clap")
+        }
+    }
+    host.search_paths(PATH_ENV, defaults)
+}
+
+/// Every `.clap` file or bundle in `roots`.
+pub fn find_plugins(roots: [str]) -> Vec<str> needs { std.sys.Fs } { host.find_bundles(roots, "clap") }
+
+/// The plugin factory of the file at `path`, loading the file when no plugin uses it yet.
+priv fn load(mut modules: host.Modules, path: str) -> host.Module
+needs { Native, std.sys.Fs, std.Unsafe } fails { native.HostError } {
+    if modules.reuse(path) is .Some(module) { return module }
+    let library = native.Library.open(host.library_path(path)?)?
+    match (try start(library, path)) {
+        .Ok(entry) => modules.keep(path, move library, entry)
+        .Err(error) => {
+            library.close()
+            fail error
+        }
+    }
+}
+
+/// Runs the entry of a library.
+priv fn start(library: native.Library, path: str) -> host.ModuleEntry
+needs { Native, std.Unsafe } fails { native.HostError } {
+    let at = library.symbol("clap_entry")
+    if at == 0 { fail native.HostError { reason: "the file has no CLAP entry" } }
+    let entry = native.read<plugabi.clap.Entry>(at)
+    if entry.version.major < 1 { fail native.HostError { reason: "the plugin is made for an older CLAP" } }
+    let started = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(path)) {
+            .Ok(text) => Calls.entry_init(entry.init.raw(), text)
+            .Err(_) => false
+        }
+    }
+    if !started { fail native.HostError { reason: "the plugin entry did not start" } }
+    let factory = Calls.entry_factory(entry.get_factory.raw(), c"clap.plugin-factory")
+    if factory == 0 {
+        Calls.entry_deinit(entry.deinit.raw())
+        fail native.HostError { reason: "no plugin factory" }
+    }
+    host.ModuleEntry { factory, stop: Callbacks.stop().raw(), context: entry.deinit.raw() }
+}
+
+/// Ends the entry of a file before it is unloaded.
+@c_fn("host_clap_stop")
+priv fn on_stop(deinit: u64) { provide { std.Unsafe } { provide { Calls } { Calls.entry_deinit(deinit) } } }
+
+/// Loads `path` and lists its plugins. Runs plugin code: call it from a scanner process.
+pub fn scan_file(mut modules: host.Modules, path: str) -> Vec<host.PluginDescriptor>
+needs { Native, std.sys.Fs, std.Unsafe }
+fails { host.ScanError } {
+    let module = load(mut modules, path) catch {
+        native.HostError { reason } => fail host.ScanError { path: path.clone(), reason }
+    }
+    defer module.release()
+    let at = module.factory()
+    let factory = native.read<plugabi.clap.Factory>(at)
+    let found: Vec<host.PluginDescriptor> = []
+    for i in 0..std.num.min(Calls.factory_count(factory.count.raw(), at), host.MAX_ITEMS) {
+        let descriptor = Calls.factory_descriptor(factory.descriptor.raw(), at, i)
+        if descriptor == 0 { continue }
+        if describe(native.read<plugabi.clap.Descriptor>(descriptor), path) is .Some(about) { found.push(about) }
+    }
+    found
+}
+
+/// `.None` for a plugin without an id, or one that neither plays notes nor processes audio.
+priv fn describe(d: plugabi.clap.Descriptor, path: str) -> Option<host.PluginDescriptor>
+needs { native.Memory, std.Unsafe } {
+    let id = native.text_at(d.id.raw(), host.MAX_NAME_BYTES)
+    if id.is_empty() { return .None }
+    let features = features_at(d.features.raw())
+    let kind: host.PluginKind = if has(features, FEATURE_INSTRUMENT) {
+        .Instrument
+    } else if has(features, FEATURE_EFFECT) || has(features, FEATURE_ANALYZER) {
+        .Effect
+    } else {
+        return .None
+    }
+    let name = native.text_at(d.name.raw(), host.MAX_NAME_BYTES)
+    .Some(host.PluginDescriptor {
+        format: .Clap
+        name: if name.is_empty() { id.clone() } else { name }
+        format_id: id
+        vendor: native.text_at(d.vendor.raw(), host.MAX_NAME_BYTES)
+        version: native.text_at(d.release.raw(), host.MAX_NAME_BYTES)
+        kind
+        category: host.category_from_tags(features, NON_CATEGORY_FEATURES)
+        path: path.clone()
+    })
+}
+
+priv fn has(features: [str], name: str) -> bool { features.any { feature => feature == name } }
+
+/// The texts of a `NULL`-terminated array of C strings.
+priv fn features_at(list: u64) -> Vec<str> needs { native.Memory, std.Unsafe } {
+    let features: Vec<str> = []
+    if list == 0 { return features }
+    for i in 0..MAX_FEATURES {
+        let feature = native.read_at<u64>(list, i)
+        if feature == 0 { break }
+        features.push(native.text_at(feature, host.MAX_NAME_BYTES))
+    }
+    features
+}

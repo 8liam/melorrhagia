@@ -1,0 +1,195 @@
+/// Hosting the plugin of `fixtures/vst3-tone`. It is part of the test program, so this runs on every
+/// system without a plugin file. `daw/hosting/run.sh` hosts real files.
+///
+/// `scans_and_renders` of the Rust tests needs installed plugins, so `run.sh` does its work. `pitch bend plays through the
+/// parameter the plugin maps` stands for `pitch_bend_reaches_a_synth_through_its_midi_mapping`, which
+/// needs a synth from the VST3 SDK.
+namespace host.vst3
+
+const FRAMES: u64 = 256
+const TEST_SETUP: plugin.ProcessSetup = plugin.ProcessSetup { sample_rate: 48_000, max_block_frames: 256 }
+
+priv fn about() -> host.PluginDescriptor {
+    host.PluginDescriptor {
+        format: .Vst3, format_id: vst3_tone.CLASS_ID, name: "Blood Tone", vendor: "Melorrhagia", version: "0.1.0"
+        kind: .Instrument, category: "Synth", path: "/built/in.vst3"
+    }
+}
+
+/// A list that takes the fixture for a loaded file. Library 0 is nothing to unload.
+priv fn with_fixture() -> host.Modules needs { Native, vst3_tone.Lib, std.Unsafe } {
+    let modules = host.Modules.new()
+    let entry = host.ModuleEntry { factory: vst3_tone.factory() }
+    let _ = modules.keep("/built/in.vst3", native.Library.from_raw(0), entry)
+    modules
+}
+
+priv fn param(id: u32) -> plugin.ParamId { plugin.ParamId { raw: id } }
+
+priv fn at_start(kind: plugin.EventKind) -> plugin.Event { plugin.Event { offset: 0, kind } }
+
+priv fn play(mut p: Processor, events: [plugin.Event], input: [f32], sidechain: Option<plugin.Stereo>) -> Vec<f32>
+needs { Native, std.Unsafe } {
+    let left: Vec<f32> = Vec.filled(FRAMES, 9.0)
+    let right: Vec<f32> = Vec.filled(FRAMES, 9.0)
+    let transport = plugin.TransportInfo { playing: true, tempo: 120.0, position_beats: 4.0, beats_per_bar: 4 }
+    let before = std.perf.heap_allocs()
+    p.process(
+        plugin.Block {
+            frames: FRAMES, input: plugin.Stereo { left: input, right: input }, sidechain, events, transport
+        }, mut left, mut right
+    )
+    // The host allocates nothing in a block.
+    assert std.perf.heap_allocs() == before
+    assert left == right
+    left
+}
+
+test "a file is scanned" {
+    provide { std.Unsafe } {
+        provide { Native, vst3_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            assert scan_file(mut modules, "/built/in.vst3")? == [about()]
+        }
+    }
+}
+
+test "a missing file is an error" {
+    provide { std.Unsafe } {
+        provide { Native, std.sys.MemFs } {
+            let modules = host.Modules.new()
+            defer modules.close()
+            match (try scan_file(mut modules, "/none.vst3")) {
+                .Ok(_) => assert false
+                .Err(error) => assert error.path == "/none.vst3" && !error.reason.is_empty()
+            }
+        }
+    }
+}
+
+test "notes, values, sidechain and reports reach the other side" {
+    provide { std.Unsafe } {
+        provide { Native, vst3_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            let (p, c) = create(mut modules, about(), plugin.ProcessorState {}, TEST_SETUP)?
+            assert p.latency() == tone.LATENCY && p.tail() == tone.TAIL && p.sidechain_input()
+            // The bend is hidden.
+            assert [param.name.clone() for param in c.params()] == ["Gain", "Pitch", "Command"]
+            assert c.format_value(param(tone.PARAM_GAIN), 0.5) == "100 %"
+            assert c.format_value(param(tone.PARAM_PITCH), 3.0) == "3.00"
+            // The component told the controller through a message of the host.
+            assert c.format_value(param(tone.PARAM_COMMAND), 0.0) == vst3_tone.GREETING
+            let quiet: Vec<f32> = Vec.filled(FRAMES, 0.0)
+            let note = plugin.NoteEvent { key: 69, velocity: 0.5 }
+            let plain = play(mut p, [at_start(.NoteOn(note))], quiet, .None)
+            assert plain[0] == 0.5
+            p.set_param(param(tone.PARAM_GAIN), 0.0)
+            assert play(mut p, [], quiet, .None) == quiet
+            // Reset lets go of the key in the next block.
+            p.reset()
+            let quarter: Vec<f32> = Vec.filled(FRAMES, 0.25)
+            let half: Vec<f32> = Vec.filled(FRAMES, 0.5)
+            let louder = at_start(.Param { id: param(tone.PARAM_GAIN), value: 0.5 })
+            let mixed = play(mut p, [louder], quarter, .Some(plugin.Stereo { left: half, right: half }))
+            assert mixed[FRAMES - 1] == 0.75
+            p.close()
+            c.close()
+        }
+    }
+}
+
+test "pitch bend plays through the parameter the plugin maps" {
+    provide { std.Unsafe } {
+        provide { Native, vst3_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            let (p, c) = create(mut modules, about(), plugin.ProcessorState {}, TEST_SETUP)?
+            let quiet: Vec<f32> = Vec.filled(FRAMES, 0.0)
+            let note = at_start(.NoteOn(plugin.NoteEvent { key: 60, velocity: 0.5 }))
+            let up = play(mut p, [at_start(.PitchBend { channel: 0, value: 1.0 }), note], quiet, .None)
+            let next = at_start(.NoteOn(plugin.NoteEvent { key: 62, velocity: 0.5 }))
+            let centre = at_start(.PitchBend { channel: 0, value: 0.0 })
+            // Two semitones up are the key two higher. The first note is let go in between.
+            assert play(mut p, [at_start(.AllNotesOff), centre, next], quiet, .None) == up
+            p.close()
+            c.close()
+        }
+    }
+}
+
+test "the plugin's own changes reach the app, the processor and its interface" {
+    provide { std.Unsafe } {
+        provide { Native, vst3_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            let (p, c) = create(mut modules, about(), plugin.ProcessorState {}, TEST_SETUP)?
+            let quiet: Vec<f32> = Vec.filled(FRAMES, 0.0)
+            let ones: Vec<f32> = Vec.filled(FRAMES, 1.0)
+            c.host_param_changed(param(tone.PARAM_COMMAND), tone.COMMAND_TURN)
+            let changes: Vec<host.ParamChange> = []
+            c.drain_param_changes(mut changes)
+            let id = param(tone.PARAM_GAIN)
+            assert changes == [.Begin { id }, .Value { id, value: tone.TURNED_GAIN / 2.0 }, .End { id }]
+            assert play(mut p, [], ones, .None)[0] == 0.25
+            // A value the audio half reports shows in the interface without an edit of the project.
+            c.host_param_changed(id, 1.0)
+            let turn = at_start(.Param { id: param(tone.PARAM_COMMAND), value: tone.COMMAND_TURN })
+            let _ = play(mut p, [turn], quiet, .None)
+            assert saved_gain(c) == 1.0
+            c.idle()
+            assert saved_gain(c) == tone.TURNED_GAIN / 2.0
+            changes.clear()
+            c.drain_param_changes(mut changes)
+            assert changes.is_empty()
+            c.close()
+            p.close()
+        }
+    }
+}
+
+/// The gain the controller of the fixture wrote in its part of the blob.
+priv fn saved_gain(c: Controller) -> f64 needs { Native, std.Unsafe } {
+    let blob = c.save_blob() ?? plugin.StateBlob {}
+    let bits: u64 = 0
+    for i in 0..8 { bits |= blob.bytes[BLOB_START + 16 + i].to_u64() << (i * 8) }
+    std.f64.from_bits(bits)
+}
+
+test "state survives save and restore" {
+    provide { std.Unsafe } {
+        provide { Native, vst3_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            let first = plugin.ProcessorState {}
+            let _ = first.set_param(param(tone.PARAM_PITCH), .Some(29.0))
+            let (p, c) = create(mut modules, about(), first, TEST_SETUP)?
+            // Saved values reach the audio half with its first block.
+            let quiet: Vec<f32> = Vec.filled(FRAMES, 0.0)
+            let _ = play(mut p, [], quiet, .None)
+            let saved = c.save_blob() ?? plugin.StateBlob {}
+            assert saved.bytes.len() == BLOB_START + 32
+            c.close()
+            p.close()
+            let (again, control) = create(
+                mut modules, about(), plugin.ProcessorState { blob: saved.clone() }, TEST_SETUP
+            )?
+            assert control.save_blob() == .Some(saved)
+            again.close()
+            control.close()
+            for bad in ["nope", "OSV3\u{1}\u{0}\u{0}\u{0}x"] {
+                let state = plugin.ProcessorState { blob: plugin.StateBlob { bytes: std.bytes.of_str(bad).clone() } }
+                match move (try create(mut modules, about(), state, TEST_SETUP)) {
+                    .Ok(accepted) => {
+                        let (left, right) = move accepted
+                        left.close()
+                        right.close()
+                        assert false
+                    }
+                    .Err(error) => assert "$error".contains("state")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,403 @@
+/// Complex Fourier transforms of any length, four at a time.
+///
+/// The resampler cuts audio into hundreds of short blocks whose length follows from the two sample
+/// rates, such as 588 and 640. Four blocks go through every step together, one in each lane of a
+/// vector, so no step has to move values between lanes and every radix runs at full width.
+namespace media.signal
+
+/// Transforms of one length.
+struct Fourier {
+    size: u64
+    passes: Vec<Pass>
+    /// Turns a length with a large prime factor into a convolution. Empty for all others.
+    chirp: Vec<Chirp>
+    next_re: Vec<simd<f32, 4>>
+    next_im: Vec<simd<f32, 4>>
+}
+
+/// One step of a mixed radix transform (Stockham, so the output comes in order).
+struct Pass {
+    radix: u64
+    /// `radix - 1` turns for each group.
+    cos: Vec<f32>
+    sin: Vec<f32>
+    /// The turns of a transform of `radix` values, for the radices without code of their own.
+    unit_cos: Vec<f32>
+    unit_sin: Vec<f32>
+}
+
+/// Bluestein's method: a transform as a convolution with a chirp, done with longer transforms.
+struct Chirp {
+    inner: Fourier
+    cos: Vec<f32>
+    sin: Vec<f32>
+    /// Spectrum of the conjugate chirp, divided by the inner length.
+    kernel_re: Vec<f32>
+    kernel_im: Vec<f32>
+    re: Vec<simd<f32, 4>>
+    im: Vec<simd<f32, 4>>
+}
+
+/// Plans transforms of `size` values. Allocates.
+fn Fourier.new(size: u64) -> Fourier requires size > 0 {
+    let zero = std.simd.f32x4.splat(0.0)
+    let radices: Vec<u64> = []
+    let left = size
+    for radix in [4u64, 2, 3, 5, 7, 11, 13] {
+        while left % radix == 0 {
+            radices.push(radix)
+            left /= radix
+        }
+    }
+    if left > 1 {
+        return Fourier {
+            size,
+            passes: [],
+            chirp: [Chirp.new(size)],
+            next_re: [],
+            next_im: [],
+        }
+    }
+    let passes: Vec<Pass> = Vec.with_capacity(radices.len())
+    let length = size
+    for radix in radices {
+        passes.push(Pass.new(radix, length))
+        length /= radix
+    }
+    Fourier { size, passes, chirp: [], next_re: Vec.filled(size, zero), next_im: Vec.filled(size, zero) }
+}
+
+priv fn Pass.new(radix: u64, length: u64) -> Pass {
+    let groups = length / radix
+    let cos: Vec<f32> = Vec.with_capacity(length)
+    let sin: Vec<f32> = Vec.with_capacity(length)
+    for group in 0..groups {
+        for k in 1..radix {
+            let (s, c) = turn(group * k, length)
+            cos.push(c.to_f32())
+            sin.push(s.to_f32())
+        }
+    }
+    Pass {
+        radix,
+        cos,
+        sin,
+        unit_cos: [turn(k, radix).1.to_f32() for k in 0..radix],
+        unit_sin: [turn(k, radix).0.to_f32() for k in 0..radix],
+    }
+}
+
+/// Sine and cosine of `step` steps backwards on a circle of `length`.
+priv fn turn(step: u64, length: u64) -> (f64, f64) {
+    let (s, c) = (std.f64.TAU * (step % length).to_f64() / length.to_f64()).sin_cos()
+    (-s, c)
+}
+
+/// Transforms `re` and `im` in place. Exchange them for the inverse, which comes `size` times too
+/// large.
+fn Fourier.run(mut plan: Fourier, mut re: Vec<simd<f32, 4>>, mut im: Vec<simd<f32, 4>>)
+    requires re.len() == plan.size && im.len() == plan.size {
+    if !plan.chirp.is_empty() {
+        plan.chirp[0].run(mut re, mut im)
+        return
+    }
+    let stride = 1
+    for i in 0..plan.passes.len() {
+        plan.passes[i].run(re, im, stride, mut plan.next_re, mut plan.next_im)
+        std.mem.swap(mut re, mut plan.next_re)
+        std.mem.swap(mut im, mut plan.next_im)
+        stride *= plan.passes[i].radix
+    }
+}
+
+priv fn Pass.run(
+    pass: Pass,
+    re: [simd<f32, 4>],
+    im: [simd<f32, 4>],
+    stride: u64,
+    mut to_re: [simd<f32, 4>],
+    mut to_im: [simd<f32, 4>],
+) {
+    match pass.radix {
+        2 => pass.two(re, im, stride, mut to_re, mut to_im),
+        3 => pass.three(re, im, stride, mut to_re, mut to_im),
+        4 => pass.four(re, im, stride, mut to_re, mut to_im),
+        5 => pass.five(re, im, stride, mut to_re, mut to_im),
+        _ => pass.odd(re, im, stride, mut to_re, mut to_im),
+    }
+}
+
+priv fn Pass.two(
+    pass: Pass,
+    re: [simd<f32, 4>],
+    im: [simd<f32, 4>],
+    s: u64,
+    mut to_re: [simd<f32, 4>],
+    mut to_im: [simd<f32, 4>],
+) {
+    let part = re.len() / 2
+    for group in 0..part / s {
+        let (c1, s1) = (std.simd.f32x4.splat(pass.cos[group]), std.simd.f32x4.splat(pass.sin[group]))
+        let from = s * group
+        let to = 2 * from
+        for q in 0..s {
+            let (ar, ai) = (re[from + q], im[from + q])
+            let (br, bi) = (re[from + part + q], im[from + part + q])
+            let (xr, xi) = (ar - br, ai - bi)
+            to_re[to + q] = ar + br
+            to_im[to + q] = ai + bi
+            to_re[to + s + q] = xr * c1 - xi * s1
+            to_im[to + s + q] = xr * s1 + xi * c1
+        }
+    }
+}
+
+priv fn Pass.three(
+    pass: Pass,
+    re: [simd<f32, 4>],
+    im: [simd<f32, 4>],
+    s: u64,
+    mut to_re: [simd<f32, 4>],
+    mut to_im: [simd<f32, 4>],
+) {
+    let part = re.len() / 3
+    let half = std.simd.f32x4.splat(0.5)
+    let high = std.simd.f32x4.splat(pass.unit_sin[1])
+    for group in 0..part / s {
+        let (c1, s1) = (std.simd.f32x4.splat(pass.cos[2 * group]), std.simd.f32x4.splat(pass.sin[2 * group]))
+        let (c2, s2) = (std.simd.f32x4.splat(pass.cos[2 * group + 1]), std.simd.f32x4.splat(pass.sin[2 * group + 1]))
+        let from = s * group
+        let to = 3 * from
+        for q in 0..s {
+            let (ar, ai) = (re[from + q], im[from + q])
+            let (br, bi) = (re[from + part + q], im[from + part + q])
+            let (cr, ci) = (re[from + 2 * part + q], im[from + 2 * part + q])
+            let (tr, ti) = (br + cr, bi + ci)
+            let (mr, mi) = (ar - tr * half, ai - ti * half)
+            let (nr, ni) = ((br - cr) * high, (bi - ci) * high)
+            let (xr, xi, yr, yi) = (mr - ni, mi + nr, mr + ni, mi - nr)
+            to_re[to + q] = ar + tr
+            to_im[to + q] = ai + ti
+            to_re[to + s + q] = xr * c1 - xi * s1
+            to_im[to + s + q] = xr * s1 + xi * c1
+            to_re[to + 2 * s + q] = yr * c2 - yi * s2
+            to_im[to + 2 * s + q] = yr * s2 + yi * c2
+        }
+    }
+}
+
+priv fn Pass.four(
+    pass: Pass,
+    re: [simd<f32, 4>],
+    im: [simd<f32, 4>],
+    s: u64,
+    mut to_re: [simd<f32, 4>],
+    mut to_im: [simd<f32, 4>],
+) {
+    let part = re.len() / 4
+    for group in 0..part / s {
+        let at = 3 * group
+        let (c1, s1) = (std.simd.f32x4.splat(pass.cos[at]), std.simd.f32x4.splat(pass.sin[at]))
+        let (c2, s2) = (std.simd.f32x4.splat(pass.cos[at + 1]), std.simd.f32x4.splat(pass.sin[at + 1]))
+        let (c3, s3) = (std.simd.f32x4.splat(pass.cos[at + 2]), std.simd.f32x4.splat(pass.sin[at + 2]))
+        let from = s * group
+        let to = 4 * from
+        for q in 0..s {
+            let (ar, ai) = (re[from + q], im[from + q])
+            let (br, bi) = (re[from + part + q], im[from + part + q])
+            let (cr, ci) = (re[from + 2 * part + q], im[from + 2 * part + q])
+            let (dr, di) = (re[from + 3 * part + q], im[from + 3 * part + q])
+            let (sum_r, sum_i, dif_r, dif_i) = (ar + cr, ai + ci, ar - cr, ai - ci)
+            let (two_r, two_i, jr, ji) = (br + dr, bi + di, di - bi, br - dr)
+            let (xr, xi) = (dif_r - jr, dif_i - ji)
+            let (yr, yi) = (sum_r - two_r, sum_i - two_i)
+            let (zr, zi) = (dif_r + jr, dif_i + ji)
+            to_re[to + q] = sum_r + two_r
+            to_im[to + q] = sum_i + two_i
+            to_re[to + s + q] = xr * c1 - xi * s1
+            to_im[to + s + q] = xr * s1 + xi * c1
+            to_re[to + 2 * s + q] = yr * c2 - yi * s2
+            to_im[to + 2 * s + q] = yr * s2 + yi * c2
+            to_re[to + 3 * s + q] = zr * c3 - zi * s3
+            to_im[to + 3 * s + q] = zr * s3 + zi * c3
+        }
+    }
+}
+
+priv fn Pass.five(
+    pass: Pass,
+    re: [simd<f32, 4>],
+    im: [simd<f32, 4>],
+    s: u64,
+    mut to_re: [simd<f32, 4>],
+    mut to_im: [simd<f32, 4>],
+) {
+    let part = re.len() / 5
+    let (u1, v1) = (std.simd.f32x4.splat(pass.unit_cos[1]), std.simd.f32x4.splat(pass.unit_sin[1]))
+    let (u2, v2) = (std.simd.f32x4.splat(pass.unit_cos[2]), std.simd.f32x4.splat(pass.unit_sin[2]))
+    for group in 0..part / s {
+        let at = 4 * group
+        let (c1, s1) = (std.simd.f32x4.splat(pass.cos[at]), std.simd.f32x4.splat(pass.sin[at]))
+        let (c2, s2) = (std.simd.f32x4.splat(pass.cos[at + 1]), std.simd.f32x4.splat(pass.sin[at + 1]))
+        let (c3, s3) = (std.simd.f32x4.splat(pass.cos[at + 2]), std.simd.f32x4.splat(pass.sin[at + 2]))
+        let (c4, s4) = (std.simd.f32x4.splat(pass.cos[at + 3]), std.simd.f32x4.splat(pass.sin[at + 3]))
+        let from = s * group
+        let to = 5 * from
+        for q in 0..s {
+            let (ar, ai) = (re[from + q], im[from + q])
+            let (br, bi) = (re[from + part + q], im[from + part + q])
+            let (cr, ci) = (re[from + 2 * part + q], im[from + 2 * part + q])
+            let (dr, di) = (re[from + 3 * part + q], im[from + 3 * part + q])
+            let (er, ei) = (re[from + 4 * part + q], im[from + 4 * part + q])
+            let (pr, pi, mr, mi) = (br + er, bi + ei, br - er, bi - ei)
+            let (or, oi, nr, ni) = (cr + dr, ci + di, cr - dr, ci - di)
+            let (fr, fi) = (ar + pr * u1 + or * u2, ai + pi * u1 + oi * u2)
+            let (gr, gi) = (ar + pr * u2 + or * u1, ai + pi * u2 + oi * u1)
+            let (hr, hi) = (mr * v1 + nr * v2, mi * v1 + ni * v2)
+            let (kr, ki) = (mr * v2 - nr * v1, mi * v2 - ni * v1)
+            let (wr, wi, zr, zi) = (fr - hi, fi + hr, fr + hi, fi - hr)
+            let (xr, xi, yr, yi) = (gr - ki, gi + kr, gr + ki, gi - kr)
+            to_re[to + q] = ar + pr + or
+            to_im[to + q] = ai + pi + oi
+            to_re[to + s + q] = wr * c1 - wi * s1
+            to_im[to + s + q] = wr * s1 + wi * c1
+            to_re[to + 2 * s + q] = xr * c2 - xi * s2
+            to_im[to + 2 * s + q] = xr * s2 + xi * c2
+            to_re[to + 3 * s + q] = yr * c3 - yi * s3
+            to_im[to + 3 * s + q] = yr * s3 + yi * c3
+            to_re[to + 4 * s + q] = zr * c4 - zi * s4
+            to_im[to + 4 * s + q] = zr * s4 + zi * c4
+        }
+    }
+}
+
+/// Any odd radix up to 13, the last one `Fourier.new` tries.
+priv fn Pass.odd(
+    pass: Pass,
+    re: [simd<f32, 4>],
+    im: [simd<f32, 4>],
+    s: u64,
+    mut to_re: [simd<f32, 4>],
+    mut to_im: [simd<f32, 4>],
+) {
+    let radix = pass.radix
+    let half = radix / 2
+    let part = re.len() / radix
+    let zero = std.simd.f32x4.splat(0.0)
+    // Sums and differences of the values that lie opposite each other, from 1 to half the radix.
+    let sum_r: [simd<f32, 4>; 7] = [zero; 7]
+    let sum_i: [simd<f32, 4>; 7] = [zero; 7]
+    let dif_r: [simd<f32, 4>; 7] = [zero; 7]
+    let dif_i: [simd<f32, 4>; 7] = [zero; 7]
+    for group in 0..part / s {
+        let from = s * group
+        let to = radix * from
+        for q in 0..s {
+            let (first_r, first_i) = (re[from + q], im[from + q])
+            let (all_r, all_i) = (first_r, first_i)
+            for k in 1..half + 1 {
+                let near = from + k * part + q
+                let far = from + (radix - k) * part + q
+                sum_r[k] = re[near] + re[far]
+                sum_i[k] = im[near] + im[far]
+                dif_r[k] = re[near] - re[far]
+                dif_i[k] = im[near] - im[far]
+                all_r = all_r + sum_r[k]
+                all_i = all_i + sum_i[k]
+            }
+            to_re[to + q] = all_r
+            to_im[to + q] = all_i
+            for k in 1..half + 1 {
+                let (even_r, even_i, odd_r, odd_i) = (first_r, first_i, zero, zero)
+                let step = 0
+                for n in 1..half + 1 {
+                    step += k
+                    if step >= radix { step -= radix }
+                    let (u, v) = (std.simd.f32x4.splat(pass.unit_cos[step]), std.simd.f32x4.splat(pass.unit_sin[step]))
+                    even_r = even_r + sum_r[n] * u
+                    even_i = even_i + sum_i[n] * u
+                    odd_r = odd_r + dif_r[n] * v
+                    odd_i = odd_i + dif_i[n] * v
+                }
+                let (xr, xi) = (even_r - odd_i, even_i + odd_r)
+                let (yr, yi) = (even_r + odd_i, even_i - odd_r)
+                let near = group * (radix - 1) + k - 1
+                let far = group * (radix - 1) + radix - k - 1
+                let (c1, s1) = (std.simd.f32x4.splat(pass.cos[near]), std.simd.f32x4.splat(pass.sin[near]))
+                let (c2, s2) = (std.simd.f32x4.splat(pass.cos[far]), std.simd.f32x4.splat(pass.sin[far]))
+                to_re[to + k * s + q] = xr * c1 - xi * s1
+                to_im[to + k * s + q] = xr * s1 + xi * c1
+                to_re[to + (radix - k) * s + q] = yr * c2 - yi * s2
+                to_im[to + (radix - k) * s + q] = yr * s2 + yi * c2
+            }
+        }
+    }
+}
+
+/// Whether `length` has a factor of 4 and otherwise only 2, 3 and 5, which have fast steps.
+priv fn is_smooth(length: u64) -> bool {
+    let left = length
+    for radix in [2u64, 3, 5] { while left % radix == 0 { left /= radix } }
+    left == 1 && length % 4 == 0
+}
+
+priv fn Chirp.new(size: u64) -> Chirp {
+    let zero = std.simd.f32x4.splat(0.0)
+    let length = 2 * size - 1
+    while !is_smooth(length) { length += 1 }
+    let inner = Fourier.new(length)
+    let cos: Vec<f32> = Vec.with_capacity(size)
+    let sin: Vec<f32> = Vec.with_capacity(size)
+    let re: Vec<simd<f32, 4>> = Vec.filled(length, zero)
+    let im: Vec<simd<f32, 4>> = Vec.filled(length, zero)
+    // `k * k`, kept below one turn so that it never loses a digit.
+    let square = 0u64
+    for k in 0..size {
+        let (s, c) = turn(square, 2 * size)
+        cos.push(c.to_f32())
+        sin.push(s.to_f32())
+        re[k] = std.simd.f32x4.splat(c.to_f32())
+        im[k] = std.simd.f32x4.splat(-s.to_f32())
+        re[(length - k) % length] = re[k]
+        im[(length - k) % length] = im[k]
+        square = (square + 2 * k + 1) % (2 * size)
+    }
+    inner.run(mut re, mut im)
+    let scale = 1.0 / length.to_f32()
+    Chirp {
+        inner,
+        cos,
+        sin,
+        kernel_re: [value.lane(0) * scale for value in re],
+        kernel_im: [value.lane(0) * scale for value in im],
+        re,
+        im,
+    }
+}
+
+priv fn Chirp.run(mut chirp: Chirp, mut re: [simd<f32, 4>], mut im: [simd<f32, 4>]) {
+    let size = re.len()
+    for k in 0..size {
+        let (c, s) = (std.simd.f32x4.splat(chirp.cos[k]), std.simd.f32x4.splat(chirp.sin[k]))
+        chirp.re[k] = re[k] * c - im[k] * s
+        chirp.im[k] = re[k] * s + im[k] * c
+    }
+    for k in size..chirp.re.len() {
+        chirp.re[k] = std.simd.f32x4.splat(0.0)
+        chirp.im[k] = std.simd.f32x4.splat(0.0)
+    }
+    chirp.inner.run(mut chirp.re, mut chirp.im)
+    for k in 0..chirp.re.len() {
+        let (c, s) = (std.simd.f32x4.splat(chirp.kernel_re[k]), std.simd.f32x4.splat(chirp.kernel_im[k]))
+        let (r, i) = (chirp.re[k], chirp.im[k])
+        chirp.re[k] = r * c - i * s
+        chirp.im[k] = r * s + i * c
+    }
+    // Exchanged, so this is the way back.
+    chirp.inner.run(mut chirp.im, mut chirp.re)
+    for k in 0..size {
+        let (c, s) = (std.simd.f32x4.splat(chirp.cos[k]), std.simd.f32x4.splat(chirp.sin[k]))
+        re[k] = chirp.re[k] * c - chirp.im[k] * s
+        im[k] = chirp.re[k] * s + chirp.im[k] * c
+    }
+}

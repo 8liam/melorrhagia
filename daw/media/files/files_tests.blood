@@ -1,0 +1,135 @@
+namespace media
+
+priv const RAMP_FILE: str = "/samples/source.wav"
+
+priv fn ramp(channels: u64, frames: u64) -> media.edit.AudioDoc {
+    let planes = [
+        [(frame.to_f32() + 1.0) * (if channel == 0 { 0.1f32 } else { -0.1f32 }) for frame in 0..frames]
+        for channel in 0..channels
+    ]
+    media.edit.AudioDoc { sample_rate: 44_100, planes }
+}
+
+test "saving a session round trips and keeps the rate" {
+    provide { std.sys.MemFs } {
+        let doc = ramp(2, 64)
+        std.sys.Fs.make_dir_all("/samples")?
+        save_wav(doc, RAMP_FILE)?
+        let session = open_session(RAMP_FILE)?
+        assert session.doc() == doc
+        session.apply(.Reverse { range: doc.all() })?
+        assert session.is_dirty()
+        let report = save_session(mut session, "/samples/edited.wav", false)?
+        assert !session.is_dirty()
+        assert (report.frames, report.channels, report.sample_rate) == (64u64, 2u16, 44_100u32)
+        let reread = load_audio("/samples/edited.wav")?
+        assert reread == session.doc()
+        assert reread.planes[0][0] == doc.planes[0][63]
+        assert load_audio(RAMP_FILE)? == doc
+        assert load_audio_at(RAMP_FILE, 88_200)?.frames() == 128
+    }
+}
+
+test "saving over the source needs overwrite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("media-files")?
+        defer dir.close_quiet()
+        let source = std.path.join(dir.path(), "source.wav")
+        let doc = ramp(1, 8)
+        save_wav(doc, source)?
+        let session = open_session(source)?
+        session.apply(.Silence { range: doc.all() })?
+        let sneaky = "${dir.path()}/./source.wav"
+        assert (try save_session(mut session, sneaky, false)) is .Err(.OverwriteSource(_))
+        assert load_audio(source)? == doc
+        let _ = save_session(mut session, source, true)?
+        assert load_audio(source)?.peak() == 0.0
+    }
+}
+
+test "outputs must be absolute wav paths" {
+    provide { std.sys.MemFs } {
+        for path in ["relative.wav", "/tmp/out.mp3"] {
+            assert (try check_output(.None, path, false)) is .Err(.OutputPath(_))
+        }
+        check_output(.None, "/tmp/OUT.WAV", false)?
+    }
+}
+
+test "editing a file runs the ops in order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/samples")?
+        save_wav(ramp(1, 4), RAMP_FILE)?
+        let ops: Vec<media.edit.EditOp> = [
+            .Cut { range: media.edit.FrameRange.new(0, 1) },
+            .Paste { at: 3 },
+            .InsertSilence { at: 0, frames: 2 },
+        ]
+        assert edit_file(RAMP_FILE, "/samples/out.wav", ops, false)?.frames == 6
+        let plane = load_audio("/samples/out.wav")?.planes[0].clone()
+        let expected: Vec<f32> = [0.0, 0.0, 0.2, 0.3, 0.4, 0.1]
+        for n in 0..6 { assert (plane[n] - expected[n]).abs() < 1e-5 }
+        assert (try edit_file(RAMP_FILE, "/samples/failed.wav", [.Paste { at: 0 }], false)) is .Err(.Edit(_))
+        assert !std.sys.Fs.exists("/samples/failed.wav")?
+    }
+}
+
+test "edited copies are numbered and never reuse a name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/samples")?
+        assert unused_output("/samples", "/kits/Kick.wav")? == "/samples/Kick edit.wav"
+        std.sys.write_text("/samples/Kick edit.wav", "x")?
+        for source in ["/kits/Kick.flac", "Kick edit.wav", "Kick edit 7.wav"] {
+            assert unused_output("/samples", source)? == "/samples/Kick edit 2.wav"
+        }
+        assert unused_output("/samples", "Vox editor.wav")? == "/samples/Vox editor edit.wav"
+    }
+}
+
+test "a render never replaces a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/samples")?
+        let source = "/samples/Vox.wav"
+        let tone = [(std.f64.TAU * 220.0 * frame.to_f64() / 48_000.0).sin().to_f32() * 0.5 for frame in 0..19_200]
+        save_wav(media.edit.AudioDoc { sample_rate: 48_000, planes: [tone] }, source)?
+        let before = std.sys.Fs.read(source)?
+        let (audio, doc) = open_voice(source)?
+        assert doc.notes.len() == 1
+        let output = free_output("/samples", source) ?? ""
+        assert output == "/samples/Vox tuned.wav"
+        assert save_render(audio, doc, source, output)?.frames == audio.frames()
+        assert load_audio(output)?.frames() == audio.frames()
+        assert free_output("/samples", output) == .Some("/samples/Vox tuned 2.wav")
+        assert (try save_render(audio, doc, source, source)) is .Err(.OverwriteSource(_))
+        assert (try save_render(audio, doc, source, output)) is .Err(.OutputExists(_))
+        assert std.sys.Fs.read(source)? == before
+    }
+}
+
+test "a clip opens the recording behind its render while the file is there" {
+    provide { std.sys.MemFs } {
+        let project = core.Project.new_default()
+        let sample = project.allocate_sample_id()
+        project.samples.push(core.SampleRef { id: sample, path: "/vox.wav", relative_path: .None })
+        let channel = core.Channel.sampler(project.allocate_channel_id(), "Vox")
+        channel.kind = core.ChannelKind.AudioClip { sample }
+        let clip = core.Clip {
+            id: core.ClipId { raw: 501 },
+            track: project.playlist.tracks[0].id,
+            start: core.Tick.ZERO,
+            length: core.Tick { raw: 384 },
+            source: .Audio { channel: channel.id, offset_frames: 0, audio: core.AudioClipParams {} },
+            muted: false,
+        }
+        project.channels.push(channel)
+        project.playlist.clips = [clip]
+        assert clip_voice(project, clip.id)? == ("/vox.wav", Option<core.PitchSheet>.None)
+        let sheet = core.PitchSheet { frames: 96_000, settings: core.PitchSettings.default(), notes: [] }
+        let (edits, _) = core.swap_clip_file(mut project, clip.id, "/tuned.wav", "/vox.wav", sheet)?
+        for edit in edits { let _ = core.apply(mut project, edit.clone())? }
+        // The recording is missing.
+        assert clip_voice(project, clip.id)? == ("/tuned.wav", Option<core.PitchSheet>.None)
+        std.sys.write_text("/vox.wav", "x")?
+        assert clip_voice(project, clip.id)? == ("/vox.wav", Option<core.PitchSheet>.Some(sheet))
+    }
+}

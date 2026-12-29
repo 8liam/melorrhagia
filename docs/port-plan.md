@@ -16,11 +16,16 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/dynamics_kit` | `daw/plugin/dynamics`, the oversampler in `daw/plugin/dsp` | Done |
 | `builtin/display` | `daw/plugin/display` | Done |
 | `crates/plugin/src/{layout,visual}` | `daw/plugin/{layout,visual}` | Done |
-| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B2 to B4 |
+| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players waits for B2 and B3 |
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
+| `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
-| Saved state of `builtin/{pads,slicer,wavetable,convolver,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,convolver,atlas}` | The blobs that projects hold. The sound is missing: B3, B4, B6 and B7 go on in the same folders |
+| `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
+| The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
+| Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
+| `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
+| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. The case of `hosting.Processor` in the enum of processors belongs to C2 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
@@ -39,6 +44,17 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `Arc<NoteCurves>` | `Box<NoteCurves>` |
 | `load_project(path)`, `save_project(project, path)` | both take the folder of the packs as their last argument |
 
+### What changed in media and library
+
+| Rust | Blood |
+|---|---|
+| `studio_media::{compute_peaks, time_stretch, ..}` | `media.signal`, a package without capabilities |
+| `edit::{AudioDoc, EditSession, apply_op}`, `pitch::PitchDoc` | `media.edit` and `media.pitch`, without capabilities too. Reading and saving files is in `media`: `load_audio`, `save_session`, `open_voice`, `save_render` |
+| one `AudioEditError` | `media.edit.AudioEditError` and `media.pitch.PitchError` for the audio, `media.AudioFileError` for the files |
+| `Arc<PitchTrack>` in a `PitchDoc` | a field. For undo keep the `sheet()` and `restore` it |
+| a thread per channel for noise reduction | one thread, with the same processor time |
+| `walkdir` and its order | the order of a scan is the one of the file system |
+
 ## Taken
 
 A task is taken when its branch is on `origin` or it is listed here. Add a line when you start one.
@@ -46,13 +62,10 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | Task | Branch |
 |---|---|
 | B17 | `port/ui-base` |
-| B19, C5 | `port/hosting` |
 | The device driver for C2 | `port/audio-io` |
-| Decoding MP3, part of B15 | `port/codec-mp3` |
-| Decoding Vorbis, AAC and PCM, part of B15 | `port/codecs` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
-| The rest of B15 | `port/media` |
 | The rest of B1, and B12 | `port/effects-a` |
+| B4 | `port/reverbs` |
 
 ## Order
 
@@ -117,7 +130,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B1, done | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
 | B2 | filter, eq, filament | 5,874 | 45 |
 | B3 | sampler, pads, slicer, drums, kick | 3,623 | 36 |
-| B4 | reverb, plate, spring, shimmer, convolver, undertow | 5,560 | 69 |
+| B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
 | B5 | prism | 6,532 | 49 |
 | B6 | wavetable with its file reader, xenology | 7,348 | 45 |
 | B7 | atlas, stack | 7,147 | 41 |
@@ -145,7 +158,7 @@ These need only `core`.
 
 B17 fixes how a gpui view becomes a Blood view, so its author should write that chapter of the guide before wave D starts.
 
-Hosting needs no C: a spike loaded plug-ins of all formats from Blood. A trait in Blood cannot ask for services, and a hosted plug-in needs some, so it enters the engine as its own case of the enum of processors.
+Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Blood cannot ask for services, and a hosted plugin needs some, so `hosting.Processor` enters the engine as its own case of the enum of processors. `daw/hosting/run.sh compare` compares it with the Rust hosts.
 
 ### Wave C: engine and project
 

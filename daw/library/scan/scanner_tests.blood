@@ -1,0 +1,166 @@
+namespace library
+
+/// The root of the trees below, in memory.
+priv const ROOT: str = "/samples"
+/// Time allowed for a search among 100,000 entries. Tests run unoptimised next to other builds, so
+/// the 20 ms that a release build must meet are checked by `daw/parity.sh media-speed`.
+priv const SEARCH_BUDGET_NS: u64 = 250_000_000
+/// Files in each of the 100 folders of the large scan.
+priv const LARGE_FOLDER_FILES: u32 = 500
+
+priv fn plant(paths: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(ROOT)?
+    for path in paths {
+        let whole = "$ROOT/$path"
+        std.sys.Fs.make_dir_all(std.path.parent(whole) ?? ROOT)?
+        std.sys.write_text(whole, "")?
+    }
+}
+
+priv fn planted() -> LibraryFolder needs { std.sys.Fs } fails { LibraryError } {
+    let config = LibraryConfig {}
+    let _ = config.add_folder(ROOT)?
+    config.folders[0].clone()
+}
+
+priv fn scanned(mut entries: Vec<LibraryEntry>) -> ScanSummary
+    needs { std.Log, std.sys.Fs } fails { LibraryError } {
+    scan_folder(planted()?, { move batch => for entry in batch.entries { entries.push(entry.clone()) } })?
+}
+
+test "scan filters and prunes" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        plant([
+            "used/kit/Kick.WaV", "used/kit/Snare.aif", "used/hit.aiff", "used/loop.FLAC", "voice.mp3",
+            "mix.ogg", "stem.wave", "dead/info.txt", "used/.hidden.wav", ".hidden/other.wav",
+        ])?
+        std.sys.Fs.make_dir_all("$ROOT/used/empty")?
+        std.sys.Fs.symlink("$ROOT/used", "$ROOT/linked")?
+
+        let entries: Vec<LibraryEntry> = []
+        assert scanned(mut entries)? == ScanSummary { folders: 3, files: 7, errors: 0 }
+        assert entries.len() == 10
+        for at in 0..entries.len() {
+            let entry = entries[at]
+            assert entry.name != "empty" && entry.name != "dead" && entry.name != "linked"
+            if entry.parent is .Some(parent) { assert (entries[..at].any { above => above.id == parent }) }
+        }
+    }
+}
+
+test "scan prunes a root with no audio" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        plant(["notes.txt"])?
+        let batches: Vec<ScanBatch> = []
+        let summary = scan_folder(planted()?, { move batch => batches.push(batch) })?
+        assert summary == ScanSummary {}
+        assert batches.is_empty()
+    }
+}
+
+test "scan stops when told to" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        plant(["a.wav", "b.wav"])?
+        let folder = planted()?
+        assert folder.scan_until({ => true }, { move _ => true })? == .None
+        assert folder.scan_until({ => false }, { move _ => false })? == .None
+    }
+}
+
+test "scan refuses a root that is no folder" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        plant(["a.wav"])?
+        let file = LibraryFolder { id: LibraryFolderId {}, path: "$ROOT/a.wav", display_name: "a" }
+        let refused = try file.scan_until({ => false }, { move _ => true })
+        assert refused is .Err(.NotDirectory(_))
+        let gone = LibraryFolder { id: LibraryFolderId {}, path: "/gone", display_name: "gone" }
+        let missing = try gone.scan_until({ => false }, { move _ => true })
+        assert missing is .Err(.Io { .. })
+    }
+}
+
+priv fn open_names(index: LibraryIndex, open: Set<EntryId>) -> Vec<(str, u16)> {
+    let rows = index.visible_rows(open, .None)
+    [(name_of(index, row.entry), row.depth) for row in rows[1..]]
+}
+
+test "sorts and flattens expanded folders" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        plant(["Z Kits/Hat.wav", "kick 10.wav", "KICK 2.wav", "Kick 1.wav"])?
+        let index = LibraryIndex.new()
+        let _ = scan_folder(planted()?, { move batch => index.apply_batch(move batch) })?
+        let open: Set<EntryId> = Set.new()
+        assert open_names(index, open).is_empty()
+        let _ = open.insert(index.visible_rows(open, .None)[0].entry)
+        let _ = open.insert(index.visible_rows(open, .None)[1].entry)
+        assert open_names(index, open) == [
+            ("Z Kits", 1u16),
+            ("Hat.wav", 2u16),
+            ("Kick 1.wav", 1u16),
+            ("KICK 2.wav", 1u16),
+            ("kick 10.wav", 1u16),
+        ]
+    }
+}
+
+priv fn audio(id: u32, name: str) -> LibraryEntry {
+    LibraryEntry { id: EntryId { raw: id }, parent: .None, name: name.clone(), kind: .Audio(.Wav), path: name.clone() }
+}
+
+test "search ranks prefixes and matches all words" {
+    let index = LibraryIndex.new()
+    index.apply_batch(ScanBatch {
+        folder: LibraryFolderId {},
+        entries: [
+            audio(0, "processed KICK soft.wav"),
+            audio(1, "KICK Soft 2.wav"),
+            audio(2, "Soft hat.wav"),
+            audio(3, "Soft kick.wav"),
+        ],
+    })
+    let query = SearchQuery { text: "  KiCk Soft " }
+    assert index.search(query, 2) == [EntryId { raw: 1 }, EntryId { raw: 0 }]
+    assert index.search(query, 10) == [EntryId { raw: 1 }, EntryId { raw: 0 }, EntryId { raw: 3 }]
+}
+
+test "search among 100,000 entries stays in its budget" {
+    let index = LibraryIndex.new()
+    index.apply_batch(ScanBatch {
+        folder: LibraryFolderId {},
+        entries: [audio(id, "sample $id Kick.wav") for id in 0u32..100_000],
+    })
+    let start = std.perf.now_ns()
+    let found = index.search(SearchQuery { text: "kick 99999" }, 100)
+    let elapsed = std.perf.now_ns() - start
+    assert found == [EntryId { raw: 99_999 }]
+    assert elapsed < SEARCH_BUDGET_NS
+}
+
+test "scan of 50,000 files sends whole batches" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        for directory in 0..100 {
+            std.sys.Fs.make_dir_all("$ROOT/kit $directory")?
+            for file in 0..LARGE_FOLDER_FILES { std.sys.write_text("$ROOT/kit $directory/sample $file.wav", "")? }
+        }
+        let entries = 0u64
+        let index = LibraryIndex.new()
+        let summary = scan_folder(planted()?, { move batch =>
+            assert batch.entries.len() <= SCAN_BATCH_SIZE
+            entries += batch.entries.len()
+            index.apply_batch(move batch)
+        })?
+        assert summary == ScanSummary { folders: 101, files: 50_000, errors: 0 }
+        assert entries == 50_101
+    }
+}
+
+test "scan lists feather and fl projects" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        plant(["Song.osp", "Old.FLP", "notes.txt"])?
+        let entries: Vec<LibraryEntry> = []
+        let _ = scanned(mut entries)?
+        let projects = [entry.name.clone() for entry in entries if entry.kind == .Project]
+        projects.sort()
+        assert projects == ["Old.FLP", "Song.osp"]
+    }
+}

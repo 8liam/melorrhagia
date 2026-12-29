@@ -1,0 +1,88 @@
+namespace hosting
+
+const TEST_FRAMES: u64 = 32
+
+priv fn note() -> plugin.NoteEvent {
+    plugin.NoteEvent { key: 60, velocity: 0.5, channel: 3, note_id: .Some(0), fine_pitch: -12.0 }
+}
+
+test "events survive the shared form" {
+    let expression = plugin.NoteExpressionEvent { key: 61, channel: 4, note_id: .Some(7), kind: .Bend, value: 0.25 }
+    let kinds: Vec<plugin.EventKind> = [
+        .NoteOn(note()), .NoteOff(plugin.NoteEvent { note_id: .None, ..note() }), .AllNotesOff
+        .PitchBend { channel: 2, value: -0.5 }, .Param { id: plugin.ParamId { raw: 9 }, value: 0.75 }
+        .NoteExpression(plugin.NoteExpressionEvent { key: 62, channel: 5, kind: .Bend, value: -2.5 })
+    ]
+    for kind in plugin.EXPRESSION_KINDS {
+        kinds.push(.NoteExpression(plugin.NoteExpressionEvent { kind, ..expression }))
+    }
+    for kind in kinds {
+        let event = plugin.Event { offset: 5, kind }
+        assert WireEvent.encode(event).decode(64) == .Some(event)
+    }
+}
+
+test "broken events are dropped or held in the block" {
+    let none: Option<plugin.Event> = .None
+    assert WireEvent { kind: 99 }.decode(64) == none
+    assert WireEvent { kind: NOTE_ON, id: 256 }.decode(64) == none
+    assert WireEvent { kind: PITCH_BEND, channel: 300 }.decode(64) == none
+    let late = plugin.Event { offset: 63, kind: .AllNotesOff }
+    assert WireEvent { kind: ALL_NOTES_OFF, offset: std.u32.MAX }.decode(64) == .Some(late)
+}
+
+test "a block crosses the ring and wraps" {
+    provide { std.Unsafe } {
+        provide { Native } {
+            let name = memory_name()
+            let app = BlockMemory.create(name, TEST_FRAMES)?
+            defer app.close()
+            defer native.unlink(name)
+            let helper = BlockMemory.open(name, TEST_FRAMES)?
+            defer helper.close()
+            let input: Vec<f32> = Vec.filled(TEST_FRAMES, 0.25)
+            let rendering = Rendering.new(TEST_FRAMES)
+            let kept = [WireEvent.encode(plugin.Event { offset: 0, kind: .AllNotesOff })]
+            for number in 1u32..RING_BLOCKS * 2 + 2 {
+                let left: Vec<f32> = Vec.filled(TEST_FRAMES, 0.0)
+                let right: Vec<f32> = Vec.filled(TEST_FRAMES, 0.0)
+                let block = plugin.Block {
+                    frames: 16, input: plugin.Stereo { left: input, right: input }, events: []
+                    transport: plugin.TransportInfo { tempo: 120.0 }
+                }
+                app.blocks.post(number, block, 16, kept, number == 1)
+                assert helper.blocks.behind() == 1
+                assert helper.blocks.wait_for_request(number, { => true })
+                helper.blocks.render(number, mut rendering, { reset, got, mut out, mut other =>
+                    assert reset == (number == 1)
+                    assert got.frames == 16 && got.events.len() == 1 && got.transport.tempo == 120.0
+                    assert got.sidechain is .None
+                    for i in 0..got.frames {
+                        out[i] = got.input.left[i]
+                        other[i] = got.input.right[i]
+                    }
+                    out[0] = number.to_f32()
+                })
+                assert app.blocks.behind() == 0
+                app.blocks.read_output(number, mut left[..16], mut right[..16])
+                assert left[0] == number.to_f32() && left[15] == 0.25 && left[16] == 0.0 && right[15] == 0.25
+            }
+        }
+    }
+}
+
+test "messages round trip" {
+    let sent: ToHelper = .ParamChanged { id: plugin.ParamId { raw: 7 }, value: 0.25 }
+    let frame = frame_of(sent, [1, 2, 3])
+    let .Some((text, chunk)) = frame_lengths(frame) else { assert false }
+    assert chunk == 3 && frame.len() == LENGTHS_BYTES + text + chunk
+    assert serde.decode<ToHelper>(frame[LENGTHS_BYTES..LENGTHS_BYTES + text])? == sent
+    let changes: Vec<host.ParamChange> = [.Begin { id: plugin.ParamId { raw: 1 } }]
+    let back = frame_of<FromHelper>(.Params { changes: changes.clone() }, [])
+    assert serde.decode<FromHelper>(back[LENGTHS_BYTES..])? == .Params { changes }
+}
+
+test "a length no message has is refused" {
+    let none: Option<(u64, u64)> = .None
+    assert frame_lengths([255, 255, 255, 255, 0, 0, 0, 0]) == none
+}

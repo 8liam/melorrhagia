@@ -1,0 +1,285 @@
+/// Tests of the reverb. The timing test of the Rust version is not here: `daw/parity.sh speed`
+/// measures the same thing.
+namespace plugin.reverb
+
+const SECOND: u64 = 48_000
+/// Positions of the engines in the mode choice.
+const CLASSIC: f64 = 0.0
+const CLOUD: f64 = 1.0
+
+priv fn rig(decay_ms: f64) -> testkit.Rig<kit.EffectProcessor<Reverb>> {
+    let rig = testkit.Rig.new(new(), params())
+    rig.set(MIX, 1.0)
+    rig.set(DECAY, decay_ms)
+    rig.set(PREDELAY, 0.0)
+    rig
+}
+
+priv fn cloud(decay_ms: f64) -> testkit.Rig<kit.EffectProcessor<Reverb>> {
+    let rig = rig(decay_ms)
+    rig.set(MODE, CLOUD)
+    rig
+}
+
+priv fn window(samples: [f32], from_ms: u64, to_ms: u64) -> f32 { testkit.rms(samples[from_ms * 48..to_ms * 48]) }
+
+/// `signal`, then silence up to `frames`.
+priv fn then_silence(signal: [f32], frames: u64) -> Vec<f32> {
+    let input = signal.to_vec()
+    input.append_move(testkit.silence(frames - signal.len()))
+    input
+}
+
+/// The value of the sync choice called `label`.
+priv fn note_position(label: str) -> f64 {
+    for index in 0..dsp.NOTE_LABELS.len() {
+        if dsp.NOTE_LABELS[index] == label { return index.to_f64() }
+    }
+    assert false
+    0.0
+}
+
+priv fn is_zero(samples: [f32]) -> bool { samples.all({ sample => sample == 0.0 }) }
+
+test "the impulse response decays by sixty decibels per decay time" {
+    let rig = rig(1000.0)
+    let response = rig.mono(testkit.impulse(0, 4 * SECOND))
+    assert testkit.is_finite(response)
+    let early = window(response, 100, 200)
+    assert early > 1.0e-4
+    // Damping speeds the fall, so ask for at least 40 dB.
+    assert testkit.db(early) - testkit.db(window(response, 1100, 1200)) > 40.0
+}
+
+test "a longer decay keeps the tail longer" {
+    let short = rig(500.0)
+    let long = rig(8000.0)
+    let brief = short.mono(testkit.impulse(0, 3 * SECOND))
+    let lasting = long.mono(testkit.impulse(0, 3 * SECOND))
+    assert window(lasting, 1500, 2000) > 10.0 * window(brief, 1500, 2000)
+}
+
+test "noise keeps its level across decay times" {
+    for decay in [300.0f64, 3000.0] {
+        let rig = rig(decay)
+        rig.set(DAMPING, 0.0)
+        let input = testkit.noise(0.3, 4 * SECOND, 2)
+        let output = rig.mono(input)
+        assert testkit.gain_db(input[SECOND..], output[SECOND..]).abs() < 4.0
+    }
+}
+
+test "predelay holds the tail back" {
+    let rig = rig(1000.0)
+    rig.set(PREDELAY, 50.0)
+    let response = rig.mono(testkit.impulse(0, SECOND))
+    assert is_zero(response[..2400])
+    assert testkit.peak(response[2400..]) > 0.0
+}
+
+test "zero mix is the dry signal" {
+    let rig = rig(1000.0)
+    rig.set(MIX, 0.0)
+    let input = testkit.noise(0.5, 4096, 6)
+    assert rig.mono(input) == input
+}
+
+test "zero width makes the wet signal mono" {
+    let rig = rig(1000.0)
+    rig.set(WIDTH, 0.0)
+    let input = testkit.noise(0.5, SECOND / 2, 8)
+    let output = rig.run(plugin.Stereo { left: input, right: input }, [])
+    assert output.left == output.right
+    assert testkit.peak(output.left) > 0.01
+}
+
+test "size and extreme settings stay finite" {
+    let rig = rig(20_000.0)
+    for size in [0.0f64, 1.0, 0.3] {
+        rig.set(SIZE, size)
+        rig.set(DAMPING, 0.0)
+        assert testkit.is_finite(rig.mono(testkit.noise(1.0, SECOND / 2, 3)))
+    }
+}
+
+test "freeze sustains the tail and ignores new input" {
+    let rig = rig(1000.0)
+    let _ = rig.mono(testkit.noise(0.5, SECOND / 2, 3))
+    rig.change(FREEZE, 1.0)
+    // New input while frozen does not get in.
+    let held = rig.mono(testkit.noise(0.5, 3 * SECOND, 9))
+    assert testkit.is_finite(held)
+    let start = window(held, 100, 300)
+    let end = window(held, 2700, 2900)
+    assert start > 1.0e-3
+    assert (testkit.db(end) - testkit.db(start)).abs() < 1.5
+    // Unfrozen, it decays again.
+    rig.change(FREEZE, 0.0)
+    let released = rig.mono(testkit.silence(2 * SECOND))
+    assert window(released, 1800, 2000) < start * 0.01
+}
+
+test "early reflections arrive before the late tail" {
+    let rig = rig(2000.0)
+    rig.set(EARLY, 1.0)
+    rig.set(LATE, 0.0)
+    let response = rig.mono(testkit.impulse(0, SECOND))
+    // The first tap is 4.3 ms after the impulse, the last 51.2 ms.
+    let first = (4.3f64 * 48.0).round().to_u64()
+    assert response[first] > 0.5
+    assert testkit.peak(response[..first]) < 1.0e-6
+    assert testkit.peak(response[100 * 48..]) < 1.0e-6
+}
+
+test "a synced predelay follows the tempo" {
+    let rig = rig(500.0)
+    rig.set(PREDELAY_SYNC, note_position("1/8"))
+    rig.transport.tempo = 120.0
+    // An eighth at 120 bpm is 250 ms.
+    let response = rig.mono(testkit.impulse(0, SECOND))
+    assert testkit.peak(response[..240 * 48]) < 1.0e-6
+    assert testkit.peak(response[250 * 48..400 * 48]) > 1.0e-3
+}
+
+test "modulation changes the tail and stays finite" {
+    let still = rig(2000.0)
+    let plain = still.mono(testkit.impulse(0, SECOND))
+    let moving = rig(2000.0)
+    moving.set(MOD_DEPTH, 1.0)
+    moving.set(MOD_RATE, 3.0)
+    let modulated = moving.mono(testkit.impulse(0, SECOND))
+    assert testkit.is_finite(modulated)
+    let diff = [plain[i] - modulated[i] for i in SECOND / 2..SECOND]
+    assert testkit.rms(diff) > testkit.rms(plain[SECOND / 2..]) * 0.1
+}
+
+test "low damping thins the low end of the tail" {
+    let input = testkit.sine(80.0, 0.5, SECOND / 2)
+    let full = rig(3000.0)
+    let _ = full.mono(input)
+    let full_tail = full.mono(testkit.silence(SECOND))
+    let thin = rig(3000.0)
+    thin.set(LOW_DAMPING, 1.0)
+    let _ = thin.mono(input)
+    let thin_tail = thin.mono(testkit.silence(SECOND))
+    assert window(thin_tail, 500, 700) < window(full_tail, 500, 700) * 0.3
+}
+
+/// Frames with real energy in the first 60 ms of the response at `diffusion`.
+priv fn busy_frames(diffusion: f64) -> u64 {
+    let rig = rig(1000.0)
+    rig.set(DIFFUSION, diffusion)
+    let response = rig.mono(testkit.impulse(0, SECOND / 4))
+    let count = 0
+    for sample in response[..60 * 48] {
+        if sample.abs() > 1.0e-3 { count += 1 }
+    }
+    count
+}
+
+test "diffusion changes the echo density" {
+    assert busy_frames(0.8) > busy_frames(0.0)
+}
+
+test "the cloud tail decays by its decay time" {
+    let rig = cloud(1000.0)
+    let response = rig.mono(testkit.impulse(0, 3 * SECOND))
+    assert testkit.is_finite(response)
+    let early = window(response, 150, 250)
+    assert early > 1.0e-4
+    assert testkit.db(early) - testkit.db(window(response, 1150, 1250)) > 40.0
+}
+
+test "cloud noise keeps its level across decay times" {
+    for decay in [500.0f64, 5000.0] {
+        let rig = cloud(decay)
+        rig.set(DAMPING, 0.0)
+        let input = testkit.noise(0.3, 4 * SECOND, 2)
+        let output = rig.mono(input)
+        assert testkit.gain_db(input[2 * SECOND..], output[2 * SECOND..]).abs() < 6.0
+    }
+}
+
+test "a hundred second decay stays bounded and falls" {
+    for mode in [CLASSIC, CLOUD] {
+        for (shimmer, pitch) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (1.0, 2.0)] {
+            let rig = rig(DECAY_RANGE.1)
+            rig.set(SHIMMER_PITCH, pitch)
+            rig.set(DECAY_SCALE, DECAY_SCALE_RANGE.1)
+            rig.set(SIZE, 1.0)
+            rig.set(DAMPING, 0.0)
+            rig.set(MODE, mode)
+            rig.set(SHIMMER, shimmer)
+            let response = rig.mono(then_silence(testkit.noise(0.5, SECOND / 2, 4), 10 * SECOND))
+            assert testkit.is_finite(response)
+            let start = window(response, 1000, 2000)
+            assert testkit.peak(response) < 2.0
+            assert start > 1.0e-3
+            assert window(response, 8000, 9000) < start
+        }
+    }
+}
+
+test "the scale keeps the tail longer" {
+    let plain = rig(4000.0)
+    let short = plain.mono(testkit.impulse(0, 4 * SECOND))
+    let scaled = rig(4000.0)
+    scaled.set(DECAY_SCALE, 5.0)
+    let long = scaled.mono(testkit.impulse(0, 4 * SECOND))
+    assert window(long, 3000, 3500) > 10.0 * window(short, 3000, 3500)
+}
+
+/// Tail power at `freq` after a 440 Hz tone.
+priv fn tail_power(mode: f64, pitch: f64, freq: f64, shimmer: f64) -> f64 {
+    let rig = rig(4000.0)
+    rig.set(MODE, mode)
+    rig.set(SHIMMER, shimmer)
+    rig.set(SHIMMER_PITCH, pitch)
+    let output = rig.mono(then_silence(testkit.sine(440.0, 0.5, SECOND), 3 * SECOND))
+    assert testkit.is_finite(output)
+    testkit.tone_power(output[3 * SECOND / 2..], freq)
+}
+
+test "shimmer adds energy at the shifted interval" {
+    let fifth = 440.0 * std.f64.pow(2.0, 7.0 / 12.0)
+    for mode in [CLASSIC, CLOUD] {
+        for (pitch, freq) in [(0.0f64, 880.0f64), (1.0, fifth), (2.0, 220.0)] {
+            assert tail_power(mode, pitch, freq, 1.0) > 4.0 * tail_power(mode, pitch, freq, 0.0).max(1.0e-30)
+        }
+    }
+}
+
+test "silence stays silent in every mode" {
+    for mode in [CLASSIC, CLOUD] {
+        let rig = rig(DECAY_RANGE.1)
+        rig.set(DECAY_SCALE, DECAY_SCALE_RANGE.1)
+        rig.set(MODE, mode)
+        rig.set(SHIMMER, 1.0)
+        rig.set(MOD_DEPTH, 1.0)
+        rig.set(EARLY, 1.0)
+        assert is_zero(rig.mono(testkit.silence(SECOND)))
+    }
+}
+
+test "cloud freeze holds the tail" {
+    let rig = cloud(1000.0)
+    let _ = rig.mono(testkit.noise(0.5, SECOND / 2, 3))
+    rig.change(FREEZE, 1.0)
+    let held = rig.mono(testkit.noise(0.5, 2 * SECOND, 9))
+    assert testkit.is_finite(held)
+    let start = window(held, 100, 300)
+    let end = window(held, 1700, 1900)
+    assert start > 1.0e-3
+    assert (testkit.db(end) - testkit.db(start)).abs() < 3.0
+}
+
+test "switching modes stays finite" {
+    let rig = rig(3000.0)
+    rig.set(SHIMMER, 0.7)
+    for mode in [CLOUD, CLASSIC, CLOUD] {
+        rig.change(MODE, mode)
+        let output = rig.mono(testkit.noise(0.5, SECOND / 4, 5))
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < 4.0
+    }
+}

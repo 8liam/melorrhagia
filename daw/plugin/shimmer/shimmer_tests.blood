@@ -1,0 +1,124 @@
+/// Tests of the shimmer.
+namespace plugin.shimmer
+
+const SECOND: u64 = 48_000
+
+priv fn rig(decay_ms: f64, amount: f64) -> testkit.Rig<kit.EffectProcessor<Shimmer>> {
+    let rig = testkit.Rig.new(new(), params())
+    rig.set(MIX, 1.0)
+    rig.set(DECAY, decay_ms)
+    rig.set(AMOUNT, amount)
+    rig.set(DAMPING, 0.0)
+    rig
+}
+
+priv fn window(samples: [f32], from_ms: u64, to_ms: u64) -> f32 { testkit.rms(samples[from_ms * 48..to_ms * 48]) }
+
+/// A tone burst, then silence.
+priv fn burst(freq: f32) -> Vec<f32> {
+    let input = testkit.sine(freq, 0.5, SECOND / 2)
+    input.append_move(testkit.silence(3 * SECOND))
+    input
+}
+
+priv fn is_zero(samples: [f32]) -> bool { samples.all({ sample => sample == 0.0 }) }
+
+priv fn Return.is_settled(back: Return) -> bool {
+    is_zero(back.line.samples()) && back.guard.state().all({ value => value == 0.0 })
+        && back.tone.state().all({ value => value == 0.0 }) && back.high == 0.0 && back.back == 0.0
+}
+
+/// Whether every value the diffusers, tank lines and returns hold is exactly zero: what silence
+/// after a tail must leave, so it costs no denormal math.
+priv fn Shimmer.is_settled(shimmer: Shimmer) -> bool {
+    let left = shimmer.hall.left.all { each => is_zero(each.stage.samples()) }
+    let right = shimmer.hall.right.all { each => is_zero(each.stage.samples()) }
+    let lines = shimmer.hall.lines.all { line => is_zero(line.delay.samples()) && line.damped == 0.0 }
+    left && right && lines && shimmer.left.is_settled() && shimmer.right.is_settled()
+}
+
+test "the impulse response falls sixty decibels over the decay time" {
+    for decay_ms in [1500.0f64, 4000.0, 10_000.0] {
+        let rig = rig(decay_ms, 0.0)
+        let length = (decay_ms / 1000.0 * 2.5).to_u64() * SECOND
+        let response = rig.mono(testkit.impulse(0, length))
+        assert testkit.is_finite(response)
+        let wanted = decay_ms / 1000.0
+        assert (testkit.decay_seconds(response) - wanted).abs() < 0.25 * wanted
+    }
+}
+
+priv fn octave_power(amount: f64) -> f64 {
+    let rig = rig(6000.0, amount)
+    let output = rig.mono(burst(440.0))
+    testkit.tone_power(output[SECOND..3 * SECOND], 880.0)
+}
+
+test "the tail rings an octave above the input" {
+    let gain = 10.0 * (octave_power(1.0) / octave_power(0.0).max(std.f64.MIN_POSITIVE)).log10()
+    assert gain > 20.0
+}
+
+test "each interval lands where it should" {
+    for (choice, ratio) in [(1.0f64, 1.5f64), (2.0, 4.0 / 3.0), (3.0, 0.5)] {
+        let rig = rig(6000.0, 1.0)
+        rig.set(PITCH, choice)
+        let output = rig.mono(burst(440.0))
+        let target = testkit.tone_power(output[SECOND..3 * SECOND], 440.0 * ratio)
+        let off = testkit.tone_power(output[SECOND..3 * SECOND], 440.0 * ratio * 1.1)
+        assert target > 10.0 * off
+    }
+}
+
+test "freeze holds the hall and shuts the input" {
+    let rig = rig(3000.0, 0.5)
+    let _ = rig.mono(testkit.noise(0.5, SECOND, 3))
+    rig.change(FREEZE, 1.0)
+    let held = rig.mono(testkit.noise(1.0, 4 * SECOND, 9))
+    assert testkit.is_finite(held)
+    let start = window(held, 200, 500)
+    let end = window(held, 3600, 3900)
+    assert start > 1.0e-3
+    assert (testkit.db(end) - testkit.db(start)).abs() < 1.5
+    assert testkit.peak(held) < 4.0
+    rig.change(FREEZE, 0.0)
+    let released = rig.mono(testkit.silence(8 * SECOND))
+    assert window(released, 7500, 8000) < start * 0.01
+}
+
+test "the longest decay at full shimmer stays bounded and dies away" {
+    let rig = rig(DECAY_RANGE.1, 1.0)
+    rig.set(MODULATION, 1.0)
+    rig.set(SIZE, 1.0)
+    let output = rig.mono(testkit.noise(1.0, 6 * SECOND, 7))
+    assert testkit.is_finite(output)
+    assert testkit.peak(output) < 8.0
+    let tail = rig.mono(testkit.silence(4 * SECOND))
+    assert testkit.is_finite(tail)
+    assert testkit.peak(tail) < 8.0
+}
+
+// Silence after a tail must not cost more than audio. Denormal math is what makes it cost more, so
+// rather than time it on a busy machine the test checks that every value the shimmer holds has
+// settled to zero.
+test "silence after a tail settles every state to zero" {
+    let rig = rig(DECAY_RANGE.1, 1.0)
+    let _ = rig.mono(testkit.noise(0.5, 2 * SECOND, 4))
+    rig.change(DECAY, DECAY_RANGE.0)
+    let _ = rig.mono(testkit.noise(0.5, 10 * SECOND, 5))
+    assert !rig.processor.effect.is_settled()
+    let quiet = rig.mono(testkit.silence(10 * SECOND))
+    assert testkit.has_no_subnormals(quiet)
+    assert is_zero(quiet[quiet.len() - SECOND..])
+    assert rig.processor.effect.is_settled()
+}
+
+test "zero mix is the dry signal and the sides differ" {
+    let input = testkit.noise(0.5, SECOND / 2, 8)
+    let wet = rig(2000.0, 0.5)
+    let out = wet.run(plugin.Stereo { left: input, right: input }, [])
+    assert out.left != out.right
+    let dry = rig(2000.0, 0.5)
+    dry.set(MIX, 0.0)
+    assert dry.mono(input) == input
+}

@@ -1,0 +1,232 @@
+/// The edit operations.
+namespace media.edit
+
+/// Applies `op` to `doc`. Cut and copy fill the clipboard in `memory` and
+/// paste reads it; learning and reducing noise share the profile there. On
+/// an error neither changes.
+pub fn apply_op(mut doc: AudioDoc, mut memory: EditMemory, op: EditOp) fails { AudioEditError } {
+    match op {
+        .Cut { range } => {
+            check_range(doc, range)?
+            check_leaves_audio(doc, range.len())?
+            memory.clipboard = .Some(doc.slice(range))
+            remove(mut doc, range)
+        }
+        .Copy { range } => {
+            check_range(doc, range)?
+            memory.clipboard = .Some(doc.slice(range))
+        }
+        .Paste { at } => {
+            check_position(doc, at)?
+            let .Some(clip) = memory.clipboard else { fail .EmptyClipboard }
+            let planes = match_channels(clip, doc.planes.len())
+            for channel in 0..planes.len() { splice(mut doc.planes[channel], at, 0, planes[channel]) }
+        }
+        .Delete { range } => {
+            check_range(doc, range)?
+            check_leaves_audio(doc, range.len())?
+            remove(mut doc, range)
+        }
+        .Trim { range } => {
+            check_range(doc, range)?
+            for channel in 0..doc.planes.len() {
+                doc.planes[channel].truncate(range.end)
+                doc.planes[channel].drop_front(range.start)
+            }
+        }
+        .Silence { range } => {
+            check_range(doc, range)?
+            for channel in 0..doc.planes.len() { std.slice.fill(mut doc.planes[channel][range.start..range.end], 0.0) }
+        }
+        .Normalize { range, peak_db } => {
+            check_range(doc, range)?
+            let target = level(peak_db ?? DEFAULT_NORMALIZE_DB)?
+            let peak = doc.peak_in(range)
+            if peak > 0.0 {
+                let gain = target / peak
+                gain_range(mut doc, range, gain)
+            }
+        }
+        .NormalizeLoudness { range, lufs } => {
+            check_range(doc, range)?
+            let target = level(lufs)?
+            let .Some(measured) = loudness(doc, range) else { fail .NoLoudness }
+            let gain = target / level(measured)?
+            gain_range(mut doc, range, gain)
+        }
+        .RemoveDc { range } => {
+            check_range(doc, range)?
+            for channel in 0..doc.planes.len() {
+                let part = doc.planes[channel].slice_mut(range.start, range.end)
+                let sum = 0.0f64
+                for sample in part { sum += sample.to_f64() }
+                let mean = (sum / part.len().to_f64()).to_f32()
+                for n in 0..part.len() { part[n] -= mean }
+            }
+        }
+        .CrossfadeLoop { range, fade } => {
+            check_range(doc, range)?
+            crossfade_loop(mut doc, range, fade)?
+        }
+        .LearnNoise { range } => {
+            check_range(doc, range)?
+            if range.len() < NOISE_WINDOW { fail .NoiseTooShort { frames: range.len(), needed: NOISE_WINDOW } }
+            memory.noise = .Some(NoiseProfile.learn(doc.planes, range))
+        }
+        .ReduceNoise { range, amount } => {
+            check_range(doc, range)?
+            if !(amount >= 0.0 && amount <= 1.0) { fail .NoiseAmount(amount) }
+            let .Some(noise) = memory.noise else { fail .NoNoiseProfile }
+            noise.reduce(mut doc.planes, range, amount)
+        }
+        .Reverse { range } => {
+            check_range(doc, range)?
+            for channel in 0..doc.planes.len() {
+                let part = doc.planes[channel].slice_mut(range.start, range.end)
+                for n in 0..part.len() / 2 { part.swap(n, part.len() - 1 - n) }
+            }
+        }
+        .FadeIn { range, curve } => {
+            check_range(doc, range)?
+            fade_range(mut doc, range, curve, false)
+        }
+        .FadeOut { range, curve } => {
+            check_range(doc, range)?
+            fade_range(mut doc, range, curve, true)
+        }
+        .Gain { range, db } => {
+            check_range(doc, range)?
+            let gain = level(db)?
+            gain_range(mut doc, range, gain)
+        }
+        .InsertSilence { at, frames } => {
+            check_position(doc, at)?
+            let silence: Vec<f32> = Vec.filled(frames, 0.0)
+            for channel in 0..doc.planes.len() { splice(mut doc.planes[channel], at, 0, silence) }
+        }
+        .Isolate { range, part } => {
+            check_range(doc, range)?
+            isolate(mut doc, range, part)?
+        }
+    }
+}
+
+priv fn isolate(mut doc: AudioDoc, range: FrameRange, part: IsolatePart) fails { AudioEditError } {
+    if part is .Harmonic | .Percussive {
+        for channel in 0..doc.planes.len() {
+            let samples = doc.planes[channel][range.start..range.end]
+            let layer = split_layer(samples, doc.sample_rate, part == .Percussive)
+            doc.planes[channel].items.copy_from_slice(range.start, layer, 0, layer.len())
+        }
+        return
+    }
+    if doc.planes.len() != 2 { fail .NotStereo(doc.channels()) }
+    let right = doc.planes.remove(1) catch { _ => fail .NotStereo(doc.channels()) }
+    split_width(
+        mut doc.planes[0][range.start..range.end],
+        mut right[range.start..range.end],
+        part,
+    )
+    doc.planes.push(right)
+}
+
+priv fn check_range(doc: AudioDoc, range: FrameRange) fails { AudioEditError } {
+    let frames = doc.frames()
+    if range.start >= range.end || range.end > frames {
+        fail .Range { start: range.start, end: range.end, frames }
+    }
+}
+
+priv fn check_position(doc: AudioDoc, at: u64) fails { AudioEditError } {
+    if at > doc.frames() { fail .Position { at, frames: doc.frames() } }
+}
+
+priv fn check_leaves_audio(doc: AudioDoc, removed: u64) fails { AudioEditError } {
+    if removed >= doc.frames() { fail .WouldEmpty }
+}
+
+/// A linear amplitude for `db`.
+priv fn level(db: f32) -> f32 fails { AudioEditError } {
+    if !db.is_finite() { fail .Level(db) }
+    std.f32.pow(10.0, db / DB_PER_DECADE)
+}
+
+/// The integrated loudness of `range`, in LUFS.
+priv fn loudness(doc: AudioDoc, range: FrameRange) -> Option<f32> {
+    let meter = media.signal.LoudnessMeter.new(range.len(), doc.sample_rate)
+    for plane in doc.planes { meter.add(plane[range.start..range.end]) }
+    meter.integrated()
+}
+
+/// Scales the samples in `range`.
+priv fn gain_range(mut doc: AudioDoc, range: FrameRange, gain: f32) {
+    for channel in 0..doc.planes.len() {
+        let part = doc.planes[channel].slice_mut(range.start, range.end)
+        for n in 0..part.len() { part[n] *= gain }
+    }
+}
+
+/// Ramps `range` up along `curve`, or down with `falling`.
+priv fn fade_range(mut doc: AudioDoc, range: FrameRange, curve: core.FadeCurve, falling: bool) {
+    let length = range.len()
+    for channel in 0..doc.planes.len() {
+        let part = doc.planes[channel].slice_mut(range.start, range.end)
+        for n in 0..length {
+            let t = ramp(n, length)
+            part[n] *= core.fade_gain(curve, if falling { 1.0 - t } else { t })
+        }
+    }
+}
+
+/// 0 at the first frame of a fade, 1 at the last.
+priv fn ramp(index: u64, length: u64) -> f32 {
+    if length <= 1 { 1.0 } else { index.to_f32() / (length - 1).to_f32() }
+}
+
+/// Blends the last `fade` frames of `range` into what comes before its
+/// start, so the jump from the end back to the start continues the wave. At
+/// frame 0 the end is blended into the start instead and then removed.
+priv fn crossfade_loop(mut doc: AudioDoc, range: FrameRange, fade: u64) fails { AudioEditError } {
+    let half = range.len() / 2
+    let longest = if range.start == 0 { half } else { std.num.min(half, range.start) }
+    if fade == 0 || fade > longest { fail .LoopFade { fade, longest } }
+    let tail = range.end - fade
+    // Both cases mix the tail, fading out, with what the loop continues
+    // into, fading in: the last mixed frame is the one before the start.
+    let (from, onto) = if range.start == 0 { (0u64, 0u64) } else { (range.start - fade, tail) }
+    for channel in 0..doc.planes.len() {
+        let plane = doc.planes[channel].view_of()
+        let mixed: Vec<f32> = Vec.with_capacity(fade)
+        for n in 0..fade {
+            let t = (n + 1).to_f32() / fade.to_f32()
+            mixed.push(
+                plane[from + n] * core.fade_gain(.EqualPower, t)
+                    + plane[tail + n] * core.fade_gain(.EqualPower, 1.0 - t),
+            )
+        }
+        doc.planes[channel].items.copy_from_slice(onto, mixed, 0, fade)
+        if range.start == 0 { splice(mut doc.planes[channel], tail, fade, []) }
+    }
+}
+
+priv fn remove(mut doc: AudioDoc, range: FrameRange) {
+    for channel in 0..doc.planes.len() { splice(mut doc.planes[channel], range.start, range.len(), []) }
+}
+
+/// The clipboard's planes for `channels` channels: a mono clip is copied to
+/// every channel, a wider clip is averaged down to mono, and otherwise
+/// planes are taken in order (the last repeats if there are too few).
+priv fn match_channels(clip: AudioDoc, channels: u64) -> Vec<Vec<f32>> {
+    let have = clip.planes.len()
+    if have == 0 { return [[] for _ in 0..channels] }
+    if channels == 1 && have > 1 {
+        let scale = 1.0 / have.to_f32()
+        let mixed: Vec<f32> = Vec.filled(clip.frames(), 0.0)
+        for plane in clip.planes {
+            for frame in 0..mixed.len() { mixed[frame] += plane[frame] }
+        }
+        for frame in 0..mixed.len() { mixed[frame] *= scale }
+        return [mixed]
+    }
+    [clip.planes[std.num.min(channel, have - 1)].clone() for channel in 0..channels]
+}

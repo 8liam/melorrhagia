@@ -1,0 +1,287 @@
+/// `IMessage` and `IAttributeList`, which the two halves of a plugin send each other. A plugin may keep
+/// them as long as it likes, so each has memory of its own that its last release frees.
+namespace host.vst3
+
+/// What a message points to: its id, a C string or 0, and its list.
+@repr(C) @derive(Copy)
+struct MessageData { id: u64, attributes: u64 }
+
+const ATTRIBUTE_INT: u32 = 1
+const ATTRIBUTE_FLOAT: u32 = 2
+const ATTRIBUTE_STRING: u32 = 3
+const ATTRIBUTE_BINARY: u32 = 4
+
+/// One value of a list, and the address of the next. Numbers are in `bits`, the rest at `data`.
+@repr(C) @derive(Copy)
+struct Attribute { next: u64, key: u64, kind: u32, size: u32, bits: u64, data: u64 }
+
+const REFS_AT: u64 = 40
+
+/// Puts a value in memory that `native.release` frees.
+priv fn keep<T: std.Copy>(move value: T) -> u64 needs { native.Memory, std.Unsafe } {
+    let at = native.allocate(std.mem.size_of<T>())
+    native.write(at, move value)
+    at
+}
+
+/// An object that owns its vtable and its data.
+priv fn own_object(iid: plugabi.vst3.Tuid, vtable: u64, data: u64) -> u64 needs { native.Memory, std.Unsafe } {
+    let at = keep(native.com.Object { vtable, iid, next: 0, data, refs: 1 })
+    native.com.join([at])
+    at
+}
+
+/// Gives one reference back. The data of an object nobody holds any more, whose memory is freed but for
+/// that data.
+priv fn drop_object(this: u64) -> (u32, u64) needs { native.Memory, std.Unsafe } {
+    let left = native.sub(this + REFS_AT, 1).wrapping_sub(1)
+    if left != 0 { return (left, 0) }
+    let object = native.read<native.com.Object>(this)
+    native.release(object.vtable)
+    native.release(this)
+    (0, object.data)
+}
+
+priv fn new_attributes() -> u64 needs { native.System, Callbacks, std.Unsafe } {
+    let table = keep(AttributesTable {
+        base: native.com.Unknown { release: Callbacks.list_release(), ..native.com.unknown() }
+        set_int: Callbacks.set_int(), get_int: Callbacks.get_int()
+        set_float: Callbacks.set_float(), get_float: Callbacks.get_float()
+        set_string: Callbacks.set_string(), get_string: Callbacks.get_string()
+        set_binary: Callbacks.set_binary(), get_binary: Callbacks.get_binary()
+    })
+    own_object(plugabi.vst3.iid_attributes(), table, native.allocate(8))
+}
+
+priv fn new_message() -> u64 needs { native.System, Callbacks, std.Unsafe } {
+    let table = keep(MessageTable {
+        base: native.com.Unknown { release: Callbacks.message_release(), ..native.com.unknown() }
+        id: Callbacks.message_id(), set_id: Callbacks.message_set_id(), attributes: Callbacks.message_attributes()
+    })
+    own_object(plugabi.vst3.iid_message(), table, keep(MessageData { id: 0, attributes: new_attributes() }))
+}
+
+priv fn free_attribute(value: Attribute) needs { native.Memory } {
+    native.release(value.key)
+    native.release(value.data)
+}
+
+priv fn drop_list(this: u64) -> u32 needs { native.Memory, std.Unsafe } {
+    let (left, first) = drop_object(this)
+    if first == 0 { return left }
+    let at = native.read<u64>(first)
+    while at != 0 {
+        let value = native.read<Attribute>(at)
+        free_attribute(value)
+        native.release(at)
+        at = value.next
+    }
+    native.release(first)
+    left
+}
+
+@c_fn("host_vst3_list_release")
+priv fn on_list_release(this: u64) -> u32 { provide { std.Unsafe } { provide { native.Memory } { drop_list(this) } } }
+
+@c_fn("host_vst3_message_release")
+priv fn on_message_release(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            let (left, data) = drop_object(this)
+            if data == 0 { return left }
+            let message = native.read<MessageData>(data)
+            native.release(message.id)
+            let _ = drop_list(message.attributes)
+            native.release(data)
+            left
+        }
+    }
+}
+
+/// An empty text for a message without an id: never NULL.
+@c_fn("host_vst3_message_id")
+priv fn on_message_id(this: u64) -> u64 {
+    let id = provide { std.Unsafe } { native.read<MessageData>(native.com.data_of(this)).id }
+    if id == 0 { c"".as_ptr() } else { id }
+}
+
+/// A copy of the C string at `at`, or 0 when there is none or it is too long for a name.
+priv fn copy_name(at: u64) -> u64 needs { native.Memory, std.Unsafe } {
+    let length = native.text_length(at, host.MAX_NAME_BYTES)
+    if at == 0 || length == host.MAX_NAME_BYTES { return 0 }
+    let copy = native.allocate(length + 1)
+    native.copy_raw(copy, at, length)
+    copy
+}
+
+@c_fn("host_vst3_message_set_id")
+priv fn on_message_set_id(this: u64, id: u64) {
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            let copy = copy_name(id)
+            if copy == 0 { return }
+            let at = native.com.data_of(this)
+            let message = native.read<MessageData>(at)
+            native.release(message.id)
+            native.write(at, MessageData { id: copy, ..message })
+        }
+    }
+}
+
+/// The list still belongs to the message.
+@c_fn("host_vst3_message_attributes")
+priv fn on_message_attributes(this: u64) -> u64 {
+    provide { std.Unsafe } { native.read<MessageData>(native.com.data_of(this)).attributes }
+}
+
+priv fn same_name(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    for i in 0..host.MAX_NAME_BYTES {
+        let byte = native.read_at<u8>(a, i)
+        if byte != native.read_at<u8>(b, i) { return false }
+        if byte == 0 { return true }
+    }
+    false
+}
+
+/// The address of the value called `key`, or 0.
+priv fn find(this: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let at = native.read<u64>(native.com.data_of(this))
+    while at != 0 {
+        let value = native.read<Attribute>(at)
+        if same_name(value.key, key) { return at }
+        at = value.next
+    }
+    0
+}
+
+/// Sets the value called `key`, whatever it was before. `value.data` belongs to the list from here on.
+priv fn set(this: u64, key: u64, value: Attribute) -> i32 needs { native.Memory, std.Unsafe } {
+    let name = copy_name(key)
+    if name == 0 {
+        native.release(value.data)
+        return plugabi.vst3.invalid()
+    }
+    let known = find(this, key)
+    let first = native.com.data_of(this)
+    if known == 0 {
+        native.write(first, keep(Attribute { next: native.read<u64>(first), key: name, ..value }))
+    } else {
+        let old = native.read<Attribute>(known)
+        native.write(known, Attribute { next: old.next, key: name, ..value })
+        free_attribute(old)
+    }
+    plugabi.vst3.OK
+}
+
+/// The value called `key` when it is of this kind.
+priv fn get(this: u64, key: u64, kind: u32) -> Option<Attribute> needs { std.Unsafe } {
+    if key == 0 { return .None }
+    let at = find(this, key)
+    if at == 0 { return .None }
+    let value = native.read<Attribute>(at)
+    if value.kind == kind { .Some(value) } else { .None }
+}
+
+/// Copies a number out to `to`.
+priv fn get_number(this: u64, key: u64, kind: u32, to: u64) -> i32 needs { std.Unsafe } {
+    if key == 0 { return plugabi.vst3.invalid() }
+    let .Some(value) = get(this, key, kind) else { return plugabi.vst3.FALSE }
+    if to == 0 { return plugabi.vst3.FALSE }
+    native.write(to, value.bits)
+    plugabi.vst3.OK
+}
+
+@c_fn("host_vst3_set_int")
+priv fn on_set_int(this: u64, key: u64, value: i64) -> i32 {
+    let bits = value.cast_unsigned()
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            set(this, key, Attribute { next: 0, key: 0, kind: ATTRIBUTE_INT, size: 0, bits, data: 0 })
+        }
+    }
+}
+
+@c_fn("host_vst3_get_int")
+priv fn on_get_int(this: u64, key: u64, value: u64) -> i32 {
+    provide { std.Unsafe } { get_number(this, key, ATTRIBUTE_INT, value) }
+}
+
+@c_fn("host_vst3_set_float")
+priv fn on_set_float(this: u64, key: u64, value: f64) -> i32 {
+    let bits = value.to_bits()
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            set(this, key, Attribute { next: 0, key: 0, kind: ATTRIBUTE_FLOAT, size: 0, bits, data: 0 })
+        }
+    }
+}
+
+@c_fn("host_vst3_get_float")
+priv fn on_get_float(this: u64, key: u64, value: u64) -> i32 {
+    provide { std.Unsafe } { get_number(this, key, ATTRIBUTE_FLOAT, value) }
+}
+
+/// A copy of `size` bytes, never 0.
+priv fn copy_bytes(from: u64, size: u64) -> u64 needs { native.Memory, std.Unsafe } {
+    let copy = native.allocate(std.num.max(size, 1))
+    native.copy_raw(copy, from, size)
+    copy
+}
+
+@c_fn("host_vst3_set_string")
+priv fn on_set_string(this: u64, key: u64, text: u64) -> i32 {
+    if key == 0 || text == 0 { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            let units: u64 = 0
+            while units < MAX_ATTRIBUTE_UNITS && native.read_at<u16>(text, units) != 0 { units += 1 }
+            if units == MAX_ATTRIBUTE_UNITS { return plugabi.vst3.invalid() }
+            let size = (units + 1) * 2
+            set(this, key, Attribute {
+                next: 0, key: 0, kind: ATTRIBUTE_STRING, size: size.to_u32(), bits: 0, data: copy_bytes(text, size)
+            })
+        }
+    }
+}
+
+/// Copies as much of the text as fits in `size` bytes, with its NUL.
+@c_fn("host_vst3_get_string")
+priv fn on_get_string(this: u64, key: u64, text: u64, size: u32) -> i32 {
+    if key == 0 { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            let .Some(value) = get(this, key, ATTRIBUTE_STRING) else { return plugabi.vst3.FALSE }
+            let units = std.num.min(value.size, size) / 2
+            if text == 0 || units == 0 { return plugabi.vst3.invalid() }
+            native.copy_raw(text, value.data, units.to_u64() * 2)
+            native.write<u16>(text + (units.to_u64() - 1) * 2, 0)
+        }
+    }
+    plugabi.vst3.OK
+}
+
+@c_fn("host_vst3_set_binary")
+priv fn on_set_binary(this: u64, key: u64, data: u64, size: u32) -> i32 {
+    if key == 0 || size.to_u64() > native.MAX_STREAM { return plugabi.vst3.invalid() }
+    let held = if data == 0 { 0 } else { size }
+    provide { std.Unsafe } {
+        provide { native.Memory } {
+            set(this, key, Attribute {
+                next: 0, key: 0, kind: ATTRIBUTE_BINARY, size: held, bits: 0, data: copy_bytes(data, held.to_u64())
+            })
+        }
+    }
+}
+
+/// The bytes stay the list's.
+@c_fn("host_vst3_get_binary")
+priv fn on_get_binary(this: u64, key: u64, data: u64, size: u64) -> i32 {
+    if key == 0 { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } {
+        let .Some(value) = get(this, key, ATTRIBUTE_BINARY) else { return plugabi.vst3.FALSE }
+        if data == 0 || size == 0 { return plugabi.vst3.invalid() }
+        native.write(data, value.data)
+        native.write(size, value.size)
+    }
+    plugabi.vst3.OK
+}
