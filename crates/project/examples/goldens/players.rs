@@ -48,15 +48,8 @@ fn chromatic() -> Result<SlicerLoop, Box<dyn Error>> {
         .canonicalize()?;
     let audio = decode_file(&path, 0)?;
     let frames = audio.frames as u64;
-    let starts: Vec<u64> = (0..SLICES)
-        .map(|slice| slice * frames / SLICES)
-        .collect();
-    Ok(SlicerLoop::new(
-        &path,
-        audio.sample_rate,
-        frames,
-        &starts,
-    ))
+    let starts: Vec<u64> = (0..SLICES).map(|slice| slice * frames / SLICES).collect();
+    Ok(SlicerLoop::new(&path, audio.sample_rate, frames, &starts))
 }
 
 fn text(cut: &SlicerLoop) -> String {
@@ -142,10 +135,7 @@ pub fn strikes(id: &str) -> Strikes {
 }
 
 /// The state of a speed run. The slicer plays its four slices together.
-pub fn speed_state(
-    id: &str,
-    params: &[ParamDescriptor],
-) -> Result<ProcessorState, Box<dyn Error>> {
+pub fn speed_state(id: &str, params: &[ParamDescriptor]) -> Result<ProcessorState, Box<dyn Error>> {
     let mut state = ProcessorState::default();
     state.blob.0 = blob(id)?.into_bytes();
     if id == SLICER_ID {
