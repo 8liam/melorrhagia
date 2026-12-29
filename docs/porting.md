@@ -80,7 +80,7 @@ daw/project/presets   presets on disk and the favourites among them
 daw/project/package   a project and its files in one zip
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
-daw/panels/*          one package for each panel: `toolbar`, `levels`
+daw/panels/*          one package for each panel: `toolbar`, `channel_rack`, and `parts` for what they share
 daw/editors           the playlist and the piano roll, and the timeline they share
 daw/editors/bench     pictures of both, and what their frames cost in a long song
 daw/app               the window, the loop, the keys and the commands
