@@ -1,6 +1,7 @@
 //! The control protocol: schemas, requests, answers and errors, for the Blood code to repeat.
 
 mod schemas;
+mod wire;
 
 use std::error::Error;
 use std::fs;
@@ -10,5 +11,6 @@ use std::path::Path;
 pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(folder)?;
     schemas::write(folder)?;
+    wire::write(folder)?;
     Ok(())
 }
