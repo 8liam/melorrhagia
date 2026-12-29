@@ -1,0 +1,366 @@
+/// SoundFont 2 reader: one preset becomes a patch. Instrument zones give the sample, key and velocity ranges,
+/// root key, tuning, loop, pan, attenuation and volume envelope. Preset zones narrow the ranges and add tuning
+/// and attenuation. Modulators are ignored. Only the headers and the samples the preset uses are read: a
+/// SoundFont can hold gigabytes of audio.
+///
+/// Nothing here opens a file. Every function takes the length of the file and `read`, which returns the bytes
+/// of a stretch of it, fewer at its end, or why it cannot be read.
+namespace plugin.atlas
+
+/// Bytes of a chunk's id and size.
+priv const CHUNK_HEADER: u64 = 8
+/// Bytes before the first chunk: the RIFF id, size and form type.
+priv const RIFF_HEADER: u64 = 12
+/// Bytes of the type at the start of a list.
+priv const LIST_TYPE: u64 = 4
+priv const PHDR_SIZE: u64 = 38
+priv const BAG_SIZE: u64 = 4
+priv const GEN_SIZE: u64 = 4
+priv const INST_SIZE: u64 = 22
+priv const SHDR_SIZE: u64 = 46
+priv const NAME_SIZE: u64 = 20
+/// Bytes of one 16-bit frame.
+priv const SAMPLE_BYTES: u64 = 2
+priv const ROM_SAMPLE: u16 = 0x8000
+priv const I16_SCALE: f32 = 1.0 / 32_768.0
+priv const COARSE_FRAMES: i64 = 32_768
+/// Timecents of the default envelope stages (about one millisecond).
+priv const DEFAULT_TIMECENTS: i16 = -12_000
+priv const TIMECENTS_PER_OCTAVE: f64 = 1_200.0
+/// Centibels per decibel.
+priv const CENTIBELS: f64 = 10.0
+/// Pan unit: 0.1 percent, so 500 is hard right.
+priv const PAN_RANGE: f64 = 500.0
+
+/// Generator numbers.
+priv const START_OFFSET: u64 = 0
+priv const END_OFFSET: u64 = 1
+priv const LOOP_START_OFFSET: u64 = 2
+priv const LOOP_END_OFFSET: u64 = 3
+priv const START_COARSE: u64 = 4
+priv const END_COARSE: u64 = 12
+priv const PAN: u64 = 17
+priv const DELAY_VOL_ENV: u64 = 33
+priv const ATTACK_VOL_ENV: u64 = 34
+priv const HOLD_VOL_ENV: u64 = 35
+priv const DECAY_VOL_ENV: u64 = 36
+priv const SUSTAIN_VOL_ENV: u64 = 37
+priv const RELEASE_VOL_ENV: u64 = 38
+priv const INSTRUMENT: u64 = 41
+priv const KEY_RANGE: u64 = 43
+priv const VEL_RANGE: u64 = 44
+priv const LOOP_START_COARSE: u64 = 45
+priv const ATTENUATION: u64 = 48
+priv const LOOP_END_COARSE: u64 = 50
+priv const COARSE_TUNE: u64 = 51
+priv const FINE_TUNE: u64 = 52
+priv const SAMPLE_ID: u64 = 53
+priv const SAMPLE_MODES: u64 = 54
+priv const SCALE_TUNING: u64 = 56
+priv const EXCLUSIVE_CLASS: u64 = 57
+priv const ROOT_KEY: u64 = 58
+priv const GENERATORS: u64 = 61
+
+/// Why a SoundFont or its preset cannot be played.
+@derive(Eq)
+pub struct FontError { pub reason: str }
+
+impl std.Show for FontError {
+    fn show(x: Self, mut s: str) { s.push(x.reason) }
+}
+
+/// A stretch of the file, in bytes.
+@derive(Copy)
+pub struct Span {
+    pub start: u64 = 0
+    /// One past the last byte.
+    pub end: u64 = 0
+}
+
+pub fn Span.len(span: Span) -> u64 { span.end.saturating_sub(span.start) }
+
+priv fn bytes_of(move answer: Result<Vec<u8>, str>) -> Vec<u8> fails { FontError } {
+    match move answer {
+        .Ok(bytes) => bytes,
+        .Err(reason) => fail FontError { reason: reason.clone() },
+    }
+}
+
+/// The preset headers, and where the audio is.
+struct Chunks {
+    smpl: Span = Span {}
+    phdr: Vec<u8> = []
+    pbag: Vec<u8> = []
+    pgen: Vec<u8> = []
+    inst: Vec<u8> = []
+    ibag: Vec<u8> = []
+    igen: Vec<u8> = []
+    shdr: Vec<u8> = []
+}
+
+priv fn Chunks.presets(chunks: Chunks) -> u64 { chunks.phdr.len() / PHDR_SIZE - 1 }
+
+/// The number at `at`, 0 past the end.
+priv fn u16_at(data: [u8], at: u64) -> u16 {
+    if at + 2 > data.len() { 0 } else { data[at].to_u16() | (data[at + 1].to_u16() << 8) }
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u32 {
+    if at + 4 > data.len() { 0 } else { u16_at(data, at).to_u32() | (u16_at(data, at + 2).to_u32() << 16) }
+}
+
+priv fn name_at(data: [u8], at: u64) -> str {
+    if at + NAME_SIZE > data.len() { return "" }
+    let end = at
+    while end < at + NAME_SIZE && data[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(data[at..end]).trim()
+}
+
+/// The sub-chunks of a RIFF list body, as id and body. A body that runs past the list is cut there.
+priv fn sub_chunks(list: Span, read: |Span| -> Result<Vec<u8>, str>) -> Vec<(str, Span)> fails { FontError } {
+    let found: Vec<(str, Span)> = []
+    let at = list.start
+    while at + CHUNK_HEADER <= list.end {
+        let start = at + CHUNK_HEADER
+        let header = bytes_of(read(Span { start: at, end: start }))?
+        let size = u32_at(header, 4).to_u64()
+        let id = std.text.from_utf8_lossy(header[..std.num.min(4, header.len())])
+        found.push((id, Span { start, end: std.num.min(start + size, list.end) }))
+        at = start + size + size % 2
+    }
+    found
+}
+
+priv fn find_chunks(length: u64, read: |Span| -> Result<Vec<u8>, str>) -> Chunks fails { FontError } {
+    let riff = bytes_of(read(Span { end: RIFF_HEADER }))?
+    let is_font = riff.len() == RIFF_HEADER && riff[..4] == b"RIFF" && riff[8..12] == b"sfbk"
+    if !is_font { fail FontError { reason: "not a SoundFont 2 file" } }
+    let found = Chunks {}
+    let body = Span { start: RIFF_HEADER, end: std.num.min(u32_at(riff, 4).to_u64() + CHUNK_HEADER, length) }
+    for (id, list) in sub_chunks(body, read)? {
+        if id != "LIST" || list.len() < LIST_TYPE { continue }
+        for (sub, span) in sub_chunks(Span { start: list.start + LIST_TYPE, end: list.end }, read)? {
+            match sub {
+                "smpl" => found.smpl = span,
+                "phdr" => found.phdr = bytes_of(read(span))?,
+                "pbag" => found.pbag = bytes_of(read(span))?,
+                "pgen" => found.pgen = bytes_of(read(span))?,
+                "inst" => found.inst = bytes_of(read(span))?,
+                "ibag" => found.ibag = bytes_of(read(span))?,
+                "igen" => found.igen = bytes_of(read(span))?,
+                "shdr" => found.shdr = bytes_of(read(span))?,
+                _ => {}
+            }
+        }
+    }
+    if found.phdr.len() < 2 * PHDR_SIZE || found.shdr.is_empty() {
+        fail FontError { reason: "the SoundFont has no presets" }
+    }
+    found
+}
+
+/// Preset names in file order.
+pub fn sf2_preset_names(length: u64, read: |Span| -> Result<Vec<u8>, str>) -> Vec<str> fails { FontError } {
+    let chunks = find_chunks(length, read)?
+    [name_at(chunks.phdr, index * PHDR_SIZE) for index in 0..chunks.presets()]
+}
+
+/// Generator values of one zone, `.None` where unset.
+@derive(Copy)
+struct Zone { values: [Option<i16>; 61] = [.None; 61] }
+
+/// A value as a number, `default` where unset.
+priv fn Zone.or(zone: Zone, id: u64, default: i16) -> f64 { (zone.values[id] ?? default).to_f64() }
+
+/// Low and high byte of a range generator.
+priv fn Zone.range(zone: Zone, id: u64) -> Option<(u8, u8)> {
+    let bits = zone.unsigned(id)?
+    .Some((std.num.min((bits & 0xff).to_u8(), MAX_KEY), std.num.min((bits >> 8).to_u8(), MAX_KEY)))
+}
+
+priv fn Zone.unsigned(zone: Zone, id: u64) -> Option<u16> { .Some(zone.values[id]?.to_u16()) }
+
+/// `zone` with the values of `global` where it has none.
+priv fn Zone.over(zone: Zone, global: Zone) -> Zone {
+    let merged = global
+    for id in 0..GENERATORS { if zone.values[id] is .Some(value) { merged.values[id] = .Some(value) } }
+    merged
+}
+
+/// Where the zones of presets or of instruments are.
+@derive(Copy)
+struct ZoneTable {
+    header_size: u64
+    /// Where a header holds its first bag.
+    bag_offset: u64
+    /// The generator that a zone ends in.
+    terminal: u64
+}
+
+priv const PRESET_ZONES: ZoneTable = ZoneTable { header_size: PHDR_SIZE, bag_offset: 24, terminal: INSTRUMENT }
+priv const INSTRUMENT_ZONES: ZoneTable = ZoneTable { header_size: INST_SIZE, bag_offset: 20, terminal: SAMPLE_ID }
+
+/// Zones of preset or instrument `index`, each with the values of the global zone where it has none. A first
+/// zone without the terminal generator is the global one.
+priv fn ZoneTable.zones(table: ZoneTable, headers: [u8], bags: [u8], gens: [u8], index: u64) -> Vec<Zone> {
+    let first_bag = u16_at(headers, index * table.header_size + table.bag_offset).to_u64()
+    let last_bag = u16_at(headers, (index + 1) * table.header_size + table.bag_offset).to_u64()
+    let global = Zone {}
+    let list: Vec<Zone> = []
+    for bag in first_bag..std.num.max(first_bag, last_bag) {
+        let first = u16_at(bags, bag * BAG_SIZE).to_u64()
+        let last = u16_at(bags, (bag + 1) * BAG_SIZE).to_u64()
+        let zone = Zone {}
+        for generator in first..std.num.max(first, last) {
+            let id = u16_at(gens, generator * GEN_SIZE).to_u64()
+            let value = u16_at(gens, generator * GEN_SIZE + 2).to_i16()
+            if id < GENERATORS { zone.values[id] = .Some(value) }
+        }
+        if zone.values[table.terminal] is .Some(_) {
+            list.push(zone.over(global))
+        } else if bag == first_bag {
+            global = zone
+        }
+    }
+    list
+}
+
+@derive(Copy)
+struct SampleHeader {
+    start: u64
+    end: u64
+    loop_start: u64
+    loop_end: u64
+    rate: u32
+    pitch: u8
+    /// Cents.
+    correction: i8
+}
+
+priv fn sample_header(shdr: [u8], index: u64) -> Option<SampleHeader> {
+    let at = index * SHDR_SIZE
+    if at + SHDR_SIZE > shdr.len() || u16_at(shdr, at + 44) & ROM_SAMPLE != 0 { return .None }
+    .Some(SampleHeader {
+        start: u32_at(shdr, at + 20).to_u64(),
+        end: u32_at(shdr, at + 24).to_u64(),
+        loop_start: u32_at(shdr, at + 28).to_u64(),
+        loop_end: u32_at(shdr, at + 32).to_u64(),
+        rate: u32_at(shdr, at + 36),
+        pitch: shdr[at + 40],
+        correction: shdr[at + 41].to_i8(),
+    })
+}
+
+/// Builds preset `preset` (file order, from 0) as a patch.
+pub fn load_sf2(length: u64, preset: u64, read: |Span| -> Result<Vec<u8>, str>) -> Patch fails { FontError } {
+    let chunks = find_chunks(length, read)?
+    let presets = chunks.presets()
+    if preset >= presets { fail no_preset(preset, presets) }
+    let instruments = (chunks.inst.len() / INST_SIZE).saturating_sub(1)
+    let patch = Patch { samples: [], regions: [] }
+    let sample_ids: Vec<u64> = []
+    for outer in PRESET_ZONES.zones(chunks.phdr, chunks.pbag, chunks.pgen, preset) {
+        let instrument = (outer.unsigned(INSTRUMENT) ?? continue).to_u64()
+        if instrument >= instruments { continue }
+        for zone in INSTRUMENT_ZONES.zones(chunks.inst, chunks.ibag, chunks.igen, instrument) {
+            let id = (zone.unsigned(SAMPLE_ID) ?? continue).to_u64()
+            let header = sample_header(chunks.shdr, id) ?? continue
+            let index = sample_ids.len()
+            if sample_ids.find_index({ known => known == id }) is .Some(known) {
+                index = known
+            } else {
+                let span = header.audio(chunks.smpl)
+                if span.len() == 0 || header.rate == 0 { continue }
+                patch.samples.push(decoded(bytes_of(read(span))?, header.rate) ?? continue)
+                sample_ids.push(id)
+            }
+            patch.regions.push(region_of(zone, outer, header, index))
+        }
+    }
+    if patch.regions.is_empty() {
+        let name = name_at(chunks.phdr, preset * PHDR_SIZE)
+        fail FontError { reason: "preset \"$name\" has no playable zones" }
+    }
+    patch
+}
+
+/// Why preset number `preset` cannot be played from a SoundFont that has `count`.
+pub fn no_preset(preset: u64, count: u64) -> FontError {
+    FontError { reason: "preset $preset does not exist; the SoundFont has $count" }
+}
+
+/// Where the audio of the sample is in the file.
+priv fn SampleHeader.audio(header: SampleHeader, smpl: Span) -> Span {
+    let end = std.num.min(header.end * SAMPLE_BYTES, smpl.len())
+    Span { start: smpl.start + header.start * SAMPLE_BYTES, end: smpl.start + end }
+}
+
+/// 16-bit frames as mono floats.
+priv fn decoded(bytes: [u8], rate: u32) -> Option<kit.Sample> {
+    let frames: Vec<f32> =
+        [u16_at(bytes, n * SAMPLE_BYTES).to_i16().to_f32() * I16_SCALE for n in 0..bytes.len() / SAMPLE_BYTES]
+    kit.Sample.of_planes(rate, 1, frames)
+}
+
+priv fn stage_seconds(zone: Zone, id: u64) -> f64 { (zone.or(id, DEFAULT_TIMECENTS) / TIMECENTS_PER_OCTAVE).exp2() }
+
+priv fn attenuation_of(centibels: f64) -> f64 { std.f64.pow(10.0, -centibels / CENTIBELS / 20.0) }
+
+/// `base` moved by a zone's fine and coarse offsets.
+priv fn moved(zone: Zone, base: u64, fine: u64, coarse: u64) -> u64 {
+    let shift = (zone.values[fine] ?? 0).to_i64() + (zone.values[coarse] ?? 0).to_i64() * COARSE_FRAMES
+    std.num.max(base.to_i64() + shift, 0).to_u64()
+}
+
+/// The range of `zone`, all keys where unset, cut to that of `outer`.
+priv fn overlap(zone: Zone, outer: Zone, id: u64) -> (u8, u8) {
+    let (low, high) = zone.range(id) ?? (0u8, MAX_KEY)
+    let (from, to) = outer.range(id) ?? (0u8, MAX_KEY)
+    (std.num.max(low, from), std.num.min(high, to))
+}
+
+/// The region of instrument zone `zone` inside preset zone `outer`.
+priv fn region_of(zone: Zone, outer: Zone, header: SampleHeader, sample: u64) -> Region {
+    let keys = overlap(zone, outer, KEY_RANGE)
+    let velocities = overlap(zone, outer, VEL_RANGE)
+    let cents = zone.or(FINE_TUNE, 0) + outer.or(FINE_TUNE, 0) + header.correction.to_f64()
+    let attenuation = zone.or(ATTENUATION, 0).max(0.0) + outer.or(ATTENUATION, 0).max(0.0)
+    let root = zone.values[ROOT_KEY] ?? -1
+    let length = header.end.saturating_sub(header.start)
+    let loop_start = header.loop_start.saturating_sub(header.start)
+    let loop_end = header.loop_end.saturating_sub(header.start)
+    let exclusive = (zone.unsigned(EXCLUSIVE_CLASS) ?? 0).to_u32()
+    let made = Region {
+        sample,
+        lokey: keys.0,
+        hikey: keys.1,
+        lovel: std.num.max(velocities.0, 1),
+        hivel: velocities.1,
+        keycenter: if root >= 0 && root <= MAX_KEY.to_i16() { root.to_u8() } else { std.num.min(header.pitch, MAX_KEY) },
+        tune: (zone.or(COARSE_TUNE, 0) + outer.or(COARSE_TUNE, 0)) * CENTS + cents,
+        keytrack: zone.or(SCALE_TUNING, 100),
+        gain: attenuation_of(attenuation),
+        pan: ((zone.or(PAN, 0) + outer.or(PAN, 0)) / PAN_RANGE).clamp(-1.0, 1.0),
+        loop_mode: match (zone.values[SAMPLE_MODES] ?? 0) & 3 {
+            1 => .Continuous,
+            3 => .Sustain,
+            _ => .NoLoop,
+        },
+        loop_start: moved(zone, loop_start, LOOP_START_OFFSET, LOOP_START_COARSE),
+        loop_end: moved(zone, loop_end, LOOP_END_OFFSET, LOOP_END_COARSE),
+        offset: moved(zone, 0, START_OFFSET, START_COARSE),
+        end: moved(zone, length, END_OFFSET, END_COARSE),
+        env: EnvSpec {
+            delay: stage_seconds(zone, DELAY_VOL_ENV),
+            attack: stage_seconds(zone, ATTACK_VOL_ENV),
+            hold: stage_seconds(zone, HOLD_VOL_ENV),
+            decay: stage_seconds(zone, DECAY_VOL_ENV),
+            sustain: attenuation_of(zone.or(SUSTAIN_VOL_ENV, 0).max(0.0)),
+            release: stage_seconds(zone, RELEASE_VOL_ENV),
+        },
+        group: exclusive,
+        off_by: exclusive,
+    }
+    made.fit(length)
+    made
+}

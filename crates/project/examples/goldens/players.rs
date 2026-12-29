@@ -6,11 +6,12 @@ use std::path::Path;
 
 use studio_media::decode_file;
 use studio_plugin::builtin::{
-    BELLWOOD_ID, DRAWBAR_ID, DRUMS_ID, FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID,
-    SAMPLER_ID, SLACKLINE_ID, SLICER_ID, STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID,
-    TINES_ID, TRIOSC_ID,
+    ATLAS_BUILTIN_PATCHES, ATLAS_ID, AtlasPatch, AtlasState, BELLWOOD_ID, DRAWBAR_ID, DRUMS_ID,
+    FM_ID, GRAIN_ID, GRAINHAZE_ID, HEXFM_ID, KICK_ID, PADS_ID, PRISM_ID, SAMPLER_ID, SLACKLINE_ID,
+    SLICER_ID, STACK_ID, STEPBASS_ID, STRAND_ID, SliceKey, SlicerLoop, THUMP_ID, TINES_ID,
+    TRIOSC_ID, WAVETABLE_ID, XENOLOGY_ID, set_wavetable,
 };
-use studio_plugin::{ParamDescriptor, ProcessorState};
+use studio_plugin::{ParamDescriptor, ParamKind, ProcessorState};
 
 /// The loop the slicer plays, inside the packs folder.
 const LOOP: &str = "../../assets/packs/Loops/Break - 140 BPM.wav";
@@ -24,7 +25,7 @@ const PLAYED_KEYS: [f64; 6] = [48.0, 55.0, 64.0, 60.0, 67.0, 36.0];
 const SILENCING: [&str; 6] = ["Gain", "Level", "Attack", "Start Offset", "Freeze", "'"];
 /// Synths and grain players that are given no state, most of them silent at their lowest and highest
 /// settings.
-const FAINT: [&str; 11] = [
+const FAINT: [&str; 14] = [
     BELLWOOD_ID,
     DRAWBAR_ID,
     FM_ID,
@@ -36,7 +37,36 @@ const FAINT: [&str; 11] = [
     THUMP_ID,
     TINES_ID,
     TRIOSC_ID,
+    STACK_ID,
+    WAVETABLE_ID,
+    XENOLOGY_ID,
 ];
+
+/// Synths whose usual cases leave most of their choices alone, and their cases that turn every choice.
+const CHOOSY: [&str; 2] = [STACK_ID, XENOLOGY_ID];
+const TURNS: [&str; 10] = [
+    "choices-0",
+    "choices-1",
+    "choices-2",
+    "choices-3",
+    "choices-4",
+    "choices-5",
+    "choices-6",
+    "choices-7",
+    "choices-8",
+    "choices-9",
+];
+/// The amount of a modulation or of a send in those cases.
+const TURN_AMOUNT: f64 = 0.3;
+
+/// The sampled patch of an Atlas case.
+const ATLAS_SFZ: &str = "examples/goldens/atlas.sfz";
+
+/// The wavetable file of Prism and Wavetable: frames, and channels that differ.
+const TABLE_FILE: &str = "../../target/goldens";
+const TABLE_NAME: &str = "four-channels.wav";
+const TABLE_CHANNELS: u16 = 4;
+const TABLE_SAMPLES: u32 = 3 * 2_048;
 
 /// Curves drawn into the first and eighth slot of Slackline's two envelopes, with bends, a jump and
 /// a hold. The first plays before any key, the eighth on the second key of the performance.
@@ -87,9 +117,98 @@ fn text(cut: &SlicerLoop) -> String {
     String::from_utf8_lossy(&cut.blob().0).into_owned()
 }
 
+/// Atlas with four built-in patches in each of the `TURNS`, and with an SFZ file on two layers.
+fn atlas_cases(params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Box<dyn Error>> {
+    let text = |state: AtlasState| String::from_utf8_lossy(&state.to_blob().0).into_owned();
+    let mut cases = Vec::new();
+    for (turn, name) in TURNS.iter().enumerate() {
+        let mut state = AtlasState::default();
+        for (layer, slot) in state.layers.iter_mut().enumerate() {
+            let patch = ATLAS_BUILTIN_PATCHES[(turn + layer * 3) % ATLAS_BUILTIN_PATCHES.len()];
+            *slot = Some(AtlasPatch::Builtin {
+                name: patch.to_owned(),
+            });
+        }
+        let settings = params.iter().filter_map(|param| turned(param, turn));
+        let spread = params.iter().filter_map(|param| {
+            let value = match &*param.name {
+                "Glide" => 60.0,
+                "Layer 1 Pan" => -0.4,
+                "Layer 2 Transpose" => 12.0,
+                "Layer 3 Tune" => 9.0,
+                "Layer 4 Key Low" => 55.0,
+                "Layer 4 Key High" => 65.0,
+                name if name.ends_with("Cutoff") => 1_800.0,
+                name if name.ends_with("Resonance") => 0.6,
+                name if name.ends_with("Sustain") => 0.5,
+                _ => return None,
+            };
+            Some((param.id.0, value))
+        });
+        cases.push((*name, settings.chain(spread).collect(), text(state)));
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(ATLAS_SFZ)
+        .canonicalize()?;
+    let mut state = AtlasState::default();
+    for layer in [0, 2] {
+        state.layers[layer] = Some(AtlasPatch::File {
+            path: path.clone(),
+            preset: 0,
+        });
+    }
+    let transpose = params
+        .iter()
+        .find(|param| param.name == "Layer 3 Transpose")
+        .ok_or("Atlas has no transpose")?;
+    cases.push(("sampled", vec![(transpose.id.0, 7.0)], text(state)));
+    Ok(cases)
+}
+
+/// Prism or Wavetable with a file of more than two channels on both oscillators.
+fn imported_case(id: &str) -> Result<PlayerCase, Box<dyn Error>> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(TABLE_FILE);
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.canonicalize()?.join(TABLE_NAME);
+    let mut file = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: TABLE_CHANNELS,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for n in 0..TABLE_SAMPLES {
+        // Ramps of 1 to 4 teeth a frame, each frame quieter in one channel and louder in another.
+        let frame = (n / 2_048) as i32;
+        for channel in 0..i32::from(TABLE_CHANNELS) {
+            let tooth = (n as i32 % 2_048) * 32 * (channel + 1) % 65_536 - 32_768;
+            file.write_sample((tooth / (1 + (channel + frame) % 4)) as i16)?;
+        }
+    }
+    file.finalize()?;
+    let mut state = ProcessorState::default();
+    set_wavetable(
+        id,
+        &mut state,
+        None,
+        Some(path.to_string_lossy().into_owned()),
+    )?;
+    let values = state.params.iter().map(|param| (param.id.0, param.value));
+    let blob = String::from_utf8_lossy(&state.blob.0).into_owned();
+    Ok(("imported", values.collect(), blob))
+}
+
 /// Cases besides the usual ones, whose lowest and highest settings leave most of these processors
 /// silent.
 pub fn cases(id: &str, params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Box<dyn Error>> {
+    if id == ATLAS_ID {
+        return atlas_cases(params);
+    }
+    if id == PRISM_ID {
+        return Ok(vec![imported_case(id)?]);
+    }
     if id == SLACKLINE_ID {
         let set = |fields: &[(&str, f64)]| -> Vec<(u32, f64)> {
             let named = |name: &str| fields.iter().find(|(field, _)| *field == name);
@@ -124,6 +243,15 @@ pub fn cases(id: &str, params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Bo
         ("heard-low", heard(&|param| param.min), state.clone()),
         ("heard-high", heard(&|param| param.max), state.clone()),
     ];
+    if CHOOSY.contains(&id) {
+        cases.extend(TURNS.iter().enumerate().map(|(turn, name)| {
+            let settings = params.iter().filter_map(|param| turned(param, turn));
+            (*name, settings.collect(), String::new())
+        }));
+    }
+    if id == WAVETABLE_ID {
+        cases.push(imported_case(id)?);
+    }
     if id == SLICER_ID {
         let base = params
             .iter()
@@ -155,6 +283,19 @@ pub fn cases(id: &str, params: &[ParamDescriptor]) -> Result<Vec<PlayerCase>, Bo
         ]);
     }
     Ok(cases)
+}
+
+/// The setting of `param` in case `turn` of `TURNS`: each case gives a choice its next value. None
+/// for one that keeps its default.
+fn turned(param: &ParamDescriptor, turn: usize) -> Option<(u32, f64)> {
+    let at = param.id.0 as usize + turn;
+    let value = match &param.kind {
+        ParamKind::Choice { labels } => (at % labels.len()) as f64,
+        ParamKind::Toggle => (at % 2) as f64,
+        _ if param.name.starts_with("Mod ") || param.name.ends_with("Send") => TURN_AMOUNT,
+        _ => return None,
+    };
+    Some((param.id.0, value))
 }
 
 /// The notes of a speed run and the frames from one strike to the next.

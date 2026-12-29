@@ -1,0 +1,151 @@
+/// Turns a layer's `AtlasPatch` into a playable patch: reads the SFZ or SF2 file and the audio it plays.
+/// Atlas names its files by absolute path.
+namespace plugin.files
+
+priv fn io_error(path: str, error: std.sys.IoError) -> FileError { FileError { reason: "$path: $error" } }
+
+priv fn has_extension(path: str, extension: str) -> bool {
+    if std.path.extension_view(path) is .Some(found) { found.eq_ignore_ascii_case(extension) } else { false }
+}
+
+priv fn is_sfz(path: str) -> bool { has_extension(path, plugin.atlas.ATLAS_PATCH_EXTENSIONS[0]) }
+priv fn is_sf2(path: str) -> bool { has_extension(path, plugin.atlas.ATLAS_PATCH_EXTENSIONS[1]) }
+
+/// The patches of the files that the layers saved in `blob` name, each once.
+priv fn load_patches(blob: plugin.StateBlob) -> Vec<plugin.atlas.PatchFile>
+    needs { std.sys.Fs } fails { plugin.PluginError } {
+    let files: Vec<plugin.atlas.PatchFile> = []
+    for layer in plugin.atlas.state_of(blob)?.layers {
+        let .Some(.File { path, preset }) = layer else { continue }
+        if files.any({ file => file.path == path && file.preset == preset }) { continue }
+        let patch = try load_patch(path, preset)
+        files.push(plugin.atlas.PatchFile {
+            path: path.clone(),
+            preset,
+            patch: match move patch {
+                .Ok(patch) => .Ok(patch),
+                .Err(error) => .Err(error.reason.clone()),
+            },
+        })
+    }
+    files
+}
+
+/// The patch in the SFZ or SF2 file at `path`, with all its audio. `preset` counts the presets of an SF2 file
+/// from 0. Call on the UI thread or a worker.
+pub fn load_patch(path: str, preset: u16) -> plugin.atlas.Patch needs { std.sys.Fs } fails { FileError } {
+    if is_sf2(path) {
+        let font = open_font(path)?
+        let patch = try plugin.atlas.load_sf2(font.length, preset.to_u64(), { span => font.read(path, span) })
+        font.close(path)?
+        return match move patch {
+            .Ok(patch) => patch,
+            .Err(error) => fail FileError { reason: error.reason.clone() },
+        }
+    }
+    let zones: Vec<plugin.atlas.Region> = []
+    let paths: Vec<str> = []
+    // The place in `paths` of each file.
+    let known: std.Map<str, u64> = std.Map.new()
+    for found in sfz_regions(path)? {
+        let zone = found.zone
+        zone.sample = known.get(found.path) ?? paths.len()
+        if zone.sample == paths.len() {
+            known.insert(found.path.clone(), zone.sample)
+            paths.push(found.path.clone())
+        }
+        zones.push(zone)
+    }
+    // Rust decodes them on every core. That takes `std.tasks.Tasks`, which `instantiate` does not ask for.
+    let samples: Vec<kit.Sample> = []
+    for file in paths { samples.push(load(file, .None)?) }
+    for zone in mut zones { zone.fit(samples[zone.sample].len()) }
+    plugin.atlas.Patch { samples, regions: zones }
+}
+
+/// The regions of the SFZ file at `path`. Audio is not decoded.
+priv fn sfz_regions(path: str) -> Vec<plugin.atlas.SfzRegion> needs { std.sys.Fs } fails { FileError } {
+    if !is_sfz(path) { fail FileError { reason: "$path: not an .sfz or .sf2 file" } }
+    let bytes = std.sys.Fs.read(path) catch { error => fail io_error(path, error) }
+    let regions = plugin.atlas.parse_sfz(std.text.from_utf8_lossy(bytes), std.path.parent(path) ?? "")
+    if regions.is_empty() { fail FileError { reason: "the SFZ file has no playable regions" } }
+    regions
+}
+
+/// An open SF2 file.
+struct Font {
+    file: std.os.Fd
+    length: u64
+}
+
+priv fn open_font(path: str) -> Font needs { std.sys.Fs } fails { FileError } {
+    let file = std.sys.Fs.open(path, .Read) catch { error => fail io_error(path, error) }
+    let length = std.sys.Fs.size(file) ?? 0
+    Font { file, length }
+}
+
+/// The bytes of `span`, fewer at the end of the file.
+priv fn Font.read(font: Font, path: str, span: plugin.atlas.Span) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let start = std.num.min(span.start, font.length)
+    let count = std.num.min(span.end, font.length).saturating_sub(start)
+    let bytes = std.sys.Fs.read_exact_at(font.file, start, count) catch { error => return .Err("$path: $error") }
+    .Ok(bytes)
+}
+
+priv fn Font.close(move font: Font, path: str) needs { std.sys.Fs } fails { FileError } {
+    std.sys.Fs.close(move font.file) catch { error => fail io_error(path, error) }
+}
+
+/// Preset names of the SF2 file at `path`, in file order.
+pub fn sf2_presets(path: str) -> Vec<str> needs { std.sys.Fs } fails { FileError } {
+    let font = open_font(path)?
+    let names = try plugin.atlas.sf2_preset_names(font.length, { span => font.read(path, span) })
+    font.close(path)?
+    match move names {
+        .Ok(names) => names,
+        .Err(error) => fail FileError { reason: error.reason.clone() },
+    }
+}
+
+/// The sample files an SFZ file at `path` plays, each once, in region order. Any other file has none. Audio is
+/// not decoded.
+pub fn sfz_sample_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { FileError } {
+    if !is_sfz(path) { return [] }
+    let files: Vec<str> = []
+    for found in sfz_regions(path)? { if !files.contains(found.path) { files.push(found.path.clone()) } }
+    files
+}
+
+/// Checks that `patch` names a built-in patch, or a readable SFZ file whose samples exist, or an SF2 file that
+/// has the preset. Audio is not decoded.
+pub fn check_atlas_patch(patch: plugin.atlas.AtlasPatch) needs { std.sys.Fs } fails { plugin.PluginError } {
+    match patch {
+        .Builtin { name } => {
+            let known = plugin.atlas.ATLAS_BUILTIN_PATCHES.any({ known => known.eq_ignore_ascii_case(name) })
+            if !known { fail plugin.atlas.unknown_builtin(name) }
+        }
+        .File { path, preset } => check_file(path, preset) catch {
+            FileError { reason } => fail plugin.atlas.refused(reason)
+        },
+    }
+}
+
+priv fn check_file(path: str, preset: u16) needs { std.sys.Fs } fails { FileError } {
+    if is_sf2(path) {
+        let count = sf2_presets(path)?.len()
+        if preset.to_u64() >= count {
+            fail FileError { reason: plugin.atlas.no_preset(preset.to_u64(), count).reason.clone() }
+        }
+        return
+    }
+    for found in sfz_regions(path)? {
+        if !is_file(found.path) { fail FileError { reason: "${found.path}: sample file is missing" } }
+    }
+}
+
+/// Whether there is a file at `path`, or behind the link there.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return false
+    let stat = std.sys.Fs.stat(real) ?? return false
+    stat.kind == .File
+}

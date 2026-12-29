@@ -1,0 +1,218 @@
+/// The voice filters: a four-pole ladder low-pass, the shared state-variable filter for the two-pole types,
+/// and a three-band vowel formant filter. Each runs both channels in one loop.
+namespace plugin.stack
+
+/// A cheap tanh, exact enough for saturation inside -3 to 3 and flat beyond.
+@inline(always)
+priv fn soft(x: f64) -> f64 {
+    let held = x.clamp(-3.0, 3.0)
+    held * (27.0 + held * held) / (27.0 + 9.0 * held * held)
+}
+
+/// Coefficients for one filter, refreshed at control rate.
+@derive(Copy)
+struct Response {
+    /// A position in `FILTER_TYPES`.
+    kind: u64
+    drive: f64
+    /// Level after the drive.
+    makeup: f64
+    /// The ladder's one-pole gain G = g / (1 + g) and its feedback.
+    gain: f64 = 0.0
+    feedback: f64 = 0.0
+    /// The state-variable filter in the first, or one for each formant.
+    bands: [kit.Filter; 3] = [kit.Filter.new(MIN_CUTOFF, 1.0, kit.DEFAULT_RATE); 3]
+}
+
+fn Response.new(kind: u64, hertz: f64, resonance: f64, drive: f64, rate: f64) -> Response {
+    let gain = 1.0 + drive.clamp(0.0, 1.0) * DRIVE_GAIN
+    let response = Response { kind, drive: gain, makeup: 1.0 / gain.sqrt() }
+    if kind == FILTER_OFF { return response }
+    let lift = resonance.clamp(0.0, 1.0)
+    let cutoff = hertz.clamp(MIN_CUTOFF, rate * MAX_CUTOFF_RATIO)
+    let damping = SVF_DAMPING.0 + (SVF_DAMPING.1 - SVF_DAMPING.0) * lift
+    match kind {
+        FILTER_LADDER => {
+            let g = dsp.tan(std.f64.PI * cutoff / rate)
+            response.gain = g / (1.0 + g)
+            response.feedback = lift * LADDER_MAX_FEEDBACK
+        }
+        FILTER_FORMANT => {
+            let (low, high) = FORMANT_SPAN
+            let position = ((cutoff / low).ln() / (high / low).ln()).clamp(0.0, 1.0) * (VOWELS.len() - 1).to_f64()
+            let index = std.num.min(position.to_u64(), VOWELS.len() - 2)
+            let blend = position - index.to_f64()
+            for band in 0u64..3 {
+                let formant = VOWELS[index][band] * (1.0 - blend) + VOWELS[index + 1][band] * blend
+                response.bands[band] = kit.Filter.new(formant, damping * FORMANT_DAMPING, rate)
+            }
+        }
+        _ => response.bands[0] = kit.Filter.new(cutoff, damping, rate),
+    }
+    response
+}
+
+/// Memory of one filter, for both channels.
+@derive(Copy)
+struct FilterMemory {
+    priv ladders: [[f64; 4]; 2] = [[0.0; 4]; 2]
+    priv left: [kit.FilterState; 3] = [kit.FilterState.new(); 3]
+    priv right: [kit.FilterState; 3] = [kit.FilterState.new(); 3]
+}
+
+fn FilterMemory.new() -> FilterMemory { FilterMemory {} }
+
+/// Filters `left` and `right` in place.
+fn FilterMemory.run(mut memory: FilterMemory, response: Response, mut left: [f64], mut right: [f64]) {
+    if response.drive > 1.0 {
+        for n in 0..left.len() {
+            left[n] = soft(left[n] * response.drive) * response.makeup
+            right[n] = soft(right[n] * response.drive) * response.makeup
+        }
+    }
+    match response.kind {
+        FILTER_OFF => {}
+        FILTER_LADDER => memory.climb(response, mut left, mut right),
+        FILTER_FORMANT => memory.speak(response, mut left, mut right),
+        FILTER_HIGH => memory.pass(response, .High, mut left, mut right),
+        FILTER_BAND => memory.pass(response, .Band, mut left, mut right),
+        _ => memory.pass(response, .Low, mut left, mut right),
+    }
+}
+
+/// The two-pole types.
+@inline(always)
+priv fn FilterMemory.pass(
+    mut memory: FilterMemory,
+    response: Response,
+    mode: kit.FilterMode,
+    mut left: [f64],
+    mut right: [f64],
+) {
+    let (one, two, filter) = (memory.left[0], memory.right[0], response.bands[0])
+    for n in 0..left.len() {
+        left[n] = one.next(left[n], filter, mode)
+        right[n] = two.next(right[n], filter, mode)
+    }
+    memory.left[0] = one
+    memory.right[0] = two
+}
+
+/// The vowels: three narrow bands side by side.
+priv fn FilterMemory.speak(mut memory: FilterMemory, response: Response, mut left: [f64], mut right: [f64]) {
+    for n in 0..left.len() {
+        let (from_left, from_right) = (left[n], right[n])
+        let (sum_left, sum_right) = (0.0f64, 0.0f64)
+        for band in 0u64..3 {
+            sum_left += memory.left[band].next(from_left, response.bands[band], .Band) * FORMANT_GAINS[band]
+            sum_right += memory.right[band].next(from_right, response.bands[band], .Band) * FORMANT_GAINS[band]
+        }
+        left[n] = sum_left
+        right[n] = sum_right
+    }
+}
+
+/// What the ladder needs of its coefficients, worked out once.
+@derive(Copy)
+struct Rungs {
+    g: f64
+    k: f64
+    /// How much of each stage's memory comes out with zero input.
+    rest: [f64; 4]
+    g4: f64
+    lift: f64
+}
+
+priv fn Rungs.new(response: Response) -> Rungs {
+    let (g, k) = (response.gain, response.feedback)
+    let b = 1.0 - g
+    Rungs { g, k, rest: [g * g * g * b, g * g * b, g * b, b], g4: g * g * g * g, lift: 1.0 + k * LADDER_MAKEUP }
+}
+
+/// The ladder of each channel, side by side.
+priv fn FilterMemory.stages(memory: FilterMemory) -> [simd<f64, 2>; 4] {
+    let stages: [simd<f64, 2>; 4] = [std.simd.f64x2.splat(0.0); 4]
+    for at in 0u64..4 {
+        stages[at] = std.simd.f64x2.from_array([memory.ladders[0][at], memory.ladders[1][at]])
+    }
+    stages
+}
+
+priv fn FilterMemory.keep(mut memory: FilterMemory, stages: [simd<f64, 2>; 4]) {
+    for at in 0u64..4 {
+        let kept = std.simd.f64x2.to_array(stages[at])
+        memory.ladders[0][at] = kept[0]
+        memory.ladders[1][at] = kept[1]
+    }
+}
+
+/// Four trapezoidal one-poles with the feedback solved for this frame, saturated where it enters the
+/// cascade.
+priv fn FilterMemory.climb(mut memory: FilterMemory, response: Response, mut left: [f64], mut right: [f64]) {
+    let rungs = Rungs.new(response)
+    let stages = memory.stages()
+    for n in 0..left.len() {
+        let out = std.simd.f64x2.to_array(climbed(mut stages, rungs, std.simd.f64x2.from_array([left[n], right[n]])))
+        left[n] = out[0]
+        right[n] = out[1]
+    }
+    memory.keep(stages)
+}
+
+/// Filters `left` and `right` in place with two ladders, one after the other or, when `parallel`, side by
+/// side. One loop for both: every frame of a ladder waits for the one before, and meanwhile the processor
+/// works on the other ladder.
+fn climb_two(
+    mut first: FilterMemory,
+    mut second: FilterMemory,
+    responses: [Response; 2],
+    parallel: bool,
+    mut left: [f64],
+    mut right: [f64],
+) {
+    let (lower, upper) = (Rungs.new(responses[0]), Rungs.new(responses[1]))
+    let (one, two) = (first.stages(), second.stages())
+    for n in 0..left.len() {
+        let input = std.simd.f64x2.from_array([left[n], right[n]])
+        let half = climbed(mut one, lower, driven(responses[0], input))
+        let whole = climbed(mut two, upper, driven(responses[1], if parallel { input } else { half }))
+        let out = std.simd.f64x2.to_array(if parallel { half + whole } else { whole })
+        left[n] = out[0]
+        right[n] = out[1]
+    }
+    first.keep(one)
+    second.keep(two)
+}
+
+/// `input` after the drive, which is off at 1.
+@inline(always)
+priv fn driven(response: Response, input: simd<f64, 2>) -> simd<f64, 2> {
+    if response.drive > 1.0 { soft_both(input * both(response.drive)) * both(response.makeup) } else { input }
+}
+
+/// One frame of both channels.
+@inline(always)
+priv fn climbed(mut s: [simd<f64, 2>; 4], rungs: Rungs, input: simd<f64, 2>) -> simd<f64, 2> {
+    // Output of the cascade with zero input, from the stage memories.
+    let rest = both(rungs.rest[0]) * s[0] + both(rungs.rest[1]) * s[1] + both(rungs.rest[2]) * s[2] + both(rungs.rest[3]) * s[3]
+    let lifted = input * both(rungs.lift)
+    let estimate = (both(rungs.g4) * lifted + rest) / both(1.0 + rungs.k * rungs.g4)
+    let stage = soft_both(lifted - both(rungs.k) * estimate)
+    for at in 0u64..4 {
+        let v = (stage - s[at]) * both(rungs.g)
+        stage = v + s[at]
+        s[at] = stage + v
+    }
+    stage
+}
+
+@inline(always)
+priv fn both(x: f64) -> simd<f64, 2> { std.simd.f64x2.splat(x) }
+
+/// `soft` for both channels.
+@inline(always)
+priv fn soft_both(x: simd<f64, 2>) -> simd<f64, 2> {
+    let raised = std.simd.f64x2.select(x < both(-3.0), both(-3.0), x)
+    let held = std.simd.f64x2.select(raised > both(3.0), both(3.0), raised)
+    held * (both(27.0) + held * held) / (both(27.0) + both(9.0) * held * held)
+}

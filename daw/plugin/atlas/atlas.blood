@@ -1,0 +1,340 @@
+/// The Atlas processor: up to four layers of multisampled patches sharing one voice pool, then chorus, delay
+/// and reverb.
+///
+/// A layer whose envelope is "Patch" uses each region's own envelope (SFZ `ampeg_*`, SF2 volume envelope, or
+/// the built-in patch's); a layer set to "Layer" uses that layer's envelope for every region.
+namespace plugin.atlas
+
+pub struct Atlas {
+    /// One per layer.
+    priv patches: Vec<Option<Patch>>
+    /// One value per entry of `SPECS`.
+    priv params: Vec<f64>
+    priv rate: f64 = kit.DEFAULT_RATE
+    /// `MAX_VOICES` of them.
+    priv voices: Vec<Voice>
+    priv age: u64 = 0
+    /// Notes started per key, for round robin.
+    priv round_robin: [u32; 128] = [0; 128]
+    /// Held keys in mono and legato modes.
+    priv held: Held = Held {}
+    /// Last key played, where the next note glides from.
+    priv last_key: Option<f64> = .None
+    /// Live pitch bend, -1.0 to 1.0.
+    priv bend: f64 = 0.0
+    priv fx: Fx
+}
+
+/// A new Atlas: the default patch on the first layer.
+pub fn new() -> Atlas {
+    let patches: Vec<Option<Patch>> = [builtin_patch(DEFAULT_PATCH), .None, .None, .None]
+    with_patches(move patches)
+}
+
+/// An Atlas that plays `patches`, one per layer.
+priv fn with_patches(move patches: Vec<Option<Patch>>) -> Atlas {
+    Atlas {
+        patches,
+        params: kit.defaults(SPECS),
+        voices: [Voice {} for _ in 0..MAX_VOICES],
+        fx: Fx.new(),
+    }
+}
+
+/// The Atlas a project saved in `blob`, with the patches of its files taken from `files`. Fails for a patch
+/// that is missing: the project would play without it, and nobody would know why.
+pub fn restored(blob: plugin.StateBlob, move files: Vec<PatchFile>) -> Atlas fails { plugin.PluginError } {
+    let patches: Vec<Option<Patch>> = []
+    for layer in state_of(blob)?.layers {
+        patches.push(match layer {
+            .None => .None,
+            .Some(.Builtin { name }) => .Some(builtin_patch(name) ?? fail unknown_builtin(name)),
+            .Some(.File { path, preset }) => .Some(taken(mut files, path, preset)?),
+        })
+    }
+    with_patches(move patches)
+}
+
+/// The patch of the file at `path`. Layers may name the same one, so it stays in `files`.
+priv fn taken(mut files: Vec<PatchFile>, path: str, preset: u16) -> Patch fails { plugin.PluginError } {
+    let at = files.find_index({ file => file.path == path && file.preset == preset }) ?? fail refused(
+        "$path: the patch file is not loaded",
+    )
+    match files[at].patch {
+        .Ok(patch) => patch.clone(),
+        .Err(reason) => fail refused(reason),
+    }
+}
+
+/// The saved layers in `blob`.
+pub fn state_of(blob: plugin.StateBlob) -> AtlasState fails { plugin.PluginError } {
+    AtlasState.from_blob(blob) ?? fail plugin.PluginError.InvalidState {
+        id: plugin.ProcessorId.new(plugin.ATLAS_ID),
+        reason: "expected Atlas layer JSON",
+    }
+}
+
+/// Why Atlas cannot be made.
+pub fn refused(reason: str) -> plugin.PluginError {
+    .CreateFailed { id: plugin.ProcessorId.new(plugin.ATLAS_ID), reason: reason.clone() }
+}
+
+pub fn unknown_builtin(name: str) -> plugin.PluginError {
+    let names: Vec<str> = [patch.clone() for patch in ATLAS_BUILTIN_PATCHES]
+    let known = std.text.join(names, ", ")
+    refused("no built-in patch is called \"$name\"; choose one of $known")
+}
+
+/// The notes held down, oldest first. Unlike `kit.NoteStack` a key is there once, whatever its id.
+@derive(Copy)
+struct Held {
+    notes: [plugin.NoteEvent; 16] = [plugin.NoteEvent { key: 0, velocity: 0.0 }; 16]
+    count: u64 = 0
+}
+
+priv fn Held.push(mut held: Held, note: plugin.NoteEvent) {
+    held.remove(note.key)
+    if held.count == HELD_KEYS { held.remove(held.notes[0].key) }
+    held.notes[held.count] = note
+    held.count += 1
+}
+
+priv fn Held.remove(mut held: Held, key: u8) {
+    let kept = 0
+    for at in 0..held.count {
+        if held.notes[at].key == key { continue }
+        held.notes[kept] = held.notes[at]
+        kept += 1
+    }
+    held.count = kept
+}
+
+priv fn Held.last(held: Held) -> Option<plugin.NoteEvent> {
+    if held.count == 0 { .None } else { .Some(held.notes[held.count - 1]) }
+}
+
+@inline(always)
+priv fn Atlas.layer(p: Atlas, layer: u64, offset: u64) -> f64 { p.params[layer_param(layer, offset)] }
+
+priv fn Atlas.mode(p: Atlas) -> u64 { p.params[VOICE_MODE].to_u64() }
+priv fn Atlas.voice_limit(p: Atlas) -> u64 { std.num.clamp(p.params[POLYPHONY].to_u64(), 1, MAX_VOICES) }
+
+priv fn Atlas.envelope(p: Atlas, layer: u64, zone: EnvSpec) -> EnvSpec {
+    if p.layer(layer, L_ENVELOPE).to_u64() != ENVELOPE_LAYER { return zone }
+    EnvSpec {
+        attack: p.layer(layer, L_ATTACK) * MS,
+        decay: p.layer(layer, L_DECAY) * MS,
+        sustain: p.layer(layer, L_SUSTAIN),
+        release: p.layer(layer, L_RELEASE) * MS,
+    }
+}
+
+/// A free voice inside the polyphony limit, else the oldest releasing one, else the oldest.
+priv fn Atlas.slot(p: Atlas) -> u64 {
+    let best = 0u64
+    for at in 1..p.voice_limit() { if is_freer(p.voices[at], p.voices[best]) { best = at } }
+    best
+}
+
+/// Whether a new note should rather take `one` than `other`.
+priv fn is_freer(one: Voice, other: Voice) -> bool {
+    if one.active() != other.active() { return !one.active() }
+    if one.env.released() != other.env.released() { return one.env.released() }
+    one.age < other.age
+}
+
+/// Starts every region of every layer that `note` plays.
+priv fn Atlas.start(mut p: Atlas, note: plugin.NoteEvent) {
+    let glide_from = p.last_key
+    let key = std.num.min(note.key, MAX_KEY)
+    // The played pitch: the key plus the note's fine pitch.
+    let played = key.to_f64() + (note.pitch() - note.key.to_f64())
+    let strength = note.velocity.clamp(0.0, 1.0)
+    let velocity = (strength * MAX_VELOCITY).round().clamp(1.0, MAX_VELOCITY).to_u8()
+    let count = p.round_robin[key.to_u64()]
+    p.round_robin[key.to_u64()] = count.wrapping_add(1)
+    for layer in 0..ATLAS_LAYERS {
+        let regions = if p.patches[layer] is .Some(patch) { patch.regions.len() } else { continue }
+        let (low, high) = (p.layer(layer, L_KEY_LOW).to_u8(), p.layer(layer, L_KEY_HIGH).to_u8())
+        if key < low || key > high || p.layer(layer, L_VOLUME) <= 0.0 { continue }
+        let transpose = p.layer(layer, L_TRANSPOSE)
+        let lookup = (key.to_f64() + transpose).clamp(0.0, MAX_KEY.to_f64()).to_u8()
+        let target = played + transpose
+        let pitch = if glide_from is .Some(from) && p.params[GLIDE] > 0.0 { from + transpose } else { target }
+        for index in 0..regions {
+            let (voice, group) = p.voice_for(layer, index, lookup, velocity, count) ?? continue
+            p.choke(layer, group)
+            p.age = p.age + 1
+            voice.note = .Some(note)
+            voice.pitch = pitch
+            voice.target = target
+            voice.gain *= strength.to_f64()
+            voice.age = p.age
+            p.voices[p.slot()] = voice
+        }
+    }
+    p.last_key = .Some(played)
+}
+
+/// The voice of region `index` and the group it chokes, if it plays `key` at `velocity` on note `count` of the
+/// key.
+priv fn Atlas.voice_for(p: Atlas, layer: u64, index: u64, key: u8, velocity: u8, count: u32) -> Option<(Voice, u32)> {
+    let .Some(patch) = p.patches[layer] else { return .None }
+    let zone = patch.regions[index]
+    let turn = count % std.num.max(zone.seq_length, 1) + 1
+    if !zone.matches(key, velocity) || turn != zone.seq_position { return .None }
+    let voice = Voice {
+        layer,
+        zone: index,
+        off_by: zone.off_by,
+        loop_mode: zone.loop_mode,
+        position: zone.offset.to_f64(),
+        env: Envelope.start(p.envelope(layer, zone.env), p.rate),
+        gain: zone.gain,
+    }
+    .Some((voice, zone.group))
+}
+
+/// Releases what a region of `group` ends in its layer.
+priv fn Atlas.choke(mut p: Atlas, layer: u64, group: u32) {
+    if group == 0 { return }
+    for at in 0..MAX_VOICES {
+        let chokes = p.voices[at].active() && p.voices[at].layer == layer && p.voices[at].off_by == group
+        if chokes { p.voices[at].note_off(true) }
+    }
+}
+
+/// Moves every sounding voice to `note` without retriggering.
+priv fn Atlas.retarget(mut p: Atlas, note: plugin.NoteEvent) {
+    let jumps = p.params[GLIDE] <= 0.0 || p.last_key is .None
+    for at in 0..MAX_VOICES {
+        if !p.voices[at].held() { continue }
+        p.voices[at].target = note.pitch() + p.layer(p.voices[at].layer, L_TRANSPOSE)
+        if jumps { p.voices[at].pitch = p.voices[at].target }
+        p.voices[at].note = .Some(note)
+        p.voices[at].expression = kit.VoiceExpression.new()
+    }
+    p.last_key = .Some(note.pitch())
+}
+
+priv fn Atlas.sounding(p: Atlas) -> bool { p.voices.any({ voice => voice.held() }) }
+priv fn Atlas.release_all(mut p: Atlas, force: bool) { for at in 0..MAX_VOICES { p.voices[at].note_off(force) } }
+
+priv fn Atlas.note_on(mut p: Atlas, note: plugin.NoteEvent) {
+    let mode = p.mode()
+    if mode != MODE_MONO && mode != MODE_LEGATO {
+        p.start(note)
+        return
+    }
+    let legato = mode == MODE_LEGATO && p.held.count > 0 && p.sounding()
+    p.held.push(note)
+    if legato {
+        p.retarget(note)
+    } else {
+        p.release_all(false)
+        p.start(note)
+    }
+}
+
+priv fn Atlas.note_off(mut p: Atlas, note: plugin.NoteEvent) {
+    let mode = p.mode()
+    if mode == MODE_MONO || mode == MODE_LEGATO {
+        let playing = if p.held.last() is .Some(current) { current.is_ended_by(note) } else { false }
+        p.held.remove(note.key)
+        if playing && p.held.last() is .Some(previous) {
+            if mode == MODE_LEGATO {
+                p.retarget(previous)
+            } else {
+                p.release_all(false)
+                p.start(previous)
+            }
+            return
+        }
+    }
+    for at in 0..MAX_VOICES {
+        if p.voices[at].note is .Some(start) && start.is_ended_by(note) { p.voices[at].note_off(false) }
+    }
+}
+
+/// What the voices of `layer` share now.
+priv fn Atlas.sound(p: Atlas, layer: u64) -> Sound {
+    let glide_frames = (p.params[GLIDE] * MS * p.rate).max(1.0)
+    Sound {
+        volume: p.layer(layer, L_VOLUME) * p.params[LEVEL],
+        pan: p.layer(layer, L_PAN),
+        tune: p.layer(layer, L_TUNE),
+        bend: p.bend * p.params[BEND_RANGE],
+        filter: kit.Filter.new(
+            p.layer(layer, L_CUTOFF),
+            DAMPING_MAX - p.layer(layer, L_RESONANCE) * DAMPING_RANGE,
+            p.rate,
+        ),
+        kind: p.layer(layer, L_FILTER).to_u64(),
+        glide: 1.0 - std.f64.pow(RELEASE_FLOOR, 1.0 / glide_frames),
+        rate: p.rate,
+    }
+}
+
+impl kit.Segmented for Atlas {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.note_on(note),
+            .NoteOff(note) => p.note_off(note),
+            .AllNotesOff => {
+                p.held = Held {}
+                p.release_all(true)
+            }
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .NoteExpression(event) => for at in 0..MAX_VOICES {
+                if p.voices[at].env.released() { continue }
+                if p.voices[at].note is .Some(note) && event.is_for(note) { p.voices[at].expression.apply(event) }
+            },
+            .PitchBend { value, .. } => p.bend = value.clamp(-1.0, 1.0).to_f64(),
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        let sounds = [p.sound(0), p.sound(1), p.sound(2), p.sound(3)]
+        for at in 0..MAX_VOICES {
+            if !p.voices[at].active() { continue }
+            let layer = p.voices[at].layer
+            let .Some(patch) = p.patches[layer] else { continue }
+            p.voices[at].render(patch, sounds[layer], mut left, mut right)
+        }
+    }
+}
+
+impl plugin.Processor for Atlas {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.rate = std.num.max(setup.sample_rate, 1).to_f64()
+        p.fx.prepare(setup)
+    }
+
+    fn reset(mut p: Self) {
+        for at in 0..MAX_VOICES { p.voices[at] = Voice {} }
+        p.held = Held {}
+        p.round_robin = [0; 128]
+        p.last_key = .None
+        p.bend = 0.0
+        p.fx.reset()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+        p.fx.process(block.transport, mut left, mut right)
+        for n in 0..left.len() {
+            left[n] = kit.output(left[n].to_f64())
+            right[n] = kit.output(right[n].to_f64())
+        }
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        kit.set(SPECS, mut p.params[..], id, value)
+        let index = id.raw.to_u64()
+        if index < p.params.len() { p.fx.set(index, p.params[index]) }
+        if index != POLYPHONY { return }
+        for at in p.voice_limit()..MAX_VOICES { p.voices[at].note_off(true) }
+    }
+}
