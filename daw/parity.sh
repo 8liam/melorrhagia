@@ -5,7 +5,8 @@
 #   daw/parity.sh            every comparison
 #   daw/parity.sh audio      one of them: maths, kit, audio, project, edits or media
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
-#                            pieces (kit.voices), Rust next to Blood
+#                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
+#                            another golden case than the default settings
 #   daw/parity.sh media-speed  milliseconds for decoding, stretching, pitch, edits and search
 #
 # The speed of a busy machine changes from second to second, so the programs run in turns of a
