@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, AppContext as _, Bounds, Context, DispatchPhase, HitboxBehavior,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement as _, Pixels, Point, Render, Styled as _, Window, canvas, div,
-    fill, point, px, size,
+    point, px, size,
 };
 use studio_core::config::{DEFAULT_NOTE_FINE_PITCH, DEFAULT_NOTE_MOD, DEFAULT_NOTE_RELEASE};
 use studio_core::time::ticks_per_step;
@@ -19,7 +19,10 @@ use studio_core::{
 };
 use studio_state::AppState;
 use studio_state::steps::{plain_lane, step_cell, step_shift};
+use studio_ui::blood::{Ink, Seed, pool, stroke};
 use studio_ui::{ThemeColors, theme};
+
+use crate::stain::film;
 
 use super::config::*;
 use super::step_grid::StepGrid;
@@ -479,17 +482,15 @@ fn paint_bars(
     colors: ThemeColors,
     window: &mut Window,
 ) {
-    window.paint_quad(fill(bounds, colors.panel_header));
+    let seed = Seed::of("rack-graph");
+    pool(bounds, film(&colors), seed, window);
     let height = bounds.size.height;
     let middle = bounds.origin.y + height / 2.0;
     if target.bipolar() {
-        window.paint_quad(fill(
-            Bounds::new(
-                point(bounds.origin.x, middle),
-                size(width * count as f32, px(LINE_WIDTH)),
-            ),
-            colors.border,
-        ));
+        let from = point(bounds.left(), middle);
+        let to = point(from.x + width * count as f32, middle);
+        let ink = Ink::dry(colors.muted);
+        stroke(from, to, px(GRAPH_MIDDLE), ink, seed.part(0), window);
     }
     for &(step, value) in bars.iter().filter(|(step, _)| *step < count) {
         let x = bounds.origin.x + width * step as f32;
@@ -502,13 +503,11 @@ fn paint_bars(
             let bar = height * value.clamp(0.0, 1.0);
             (bounds.origin.y + height - bar, bar)
         };
-        window.paint_quad(fill(
-            Bounds::new(
-                point(x, top),
-                size(bar_width, bar_height.max(px(LINE_WIDTH))),
-            ),
-            colors.step_on,
-        ));
+        // A pool ends exactly at the value, where a smear would run dry.
+        let bar = size(bar_width, bar_height.max(px(LINE_WIDTH)));
+        let bar = Bounds::new(point(x, top), bar);
+        let seed = seed.part(u64::from(step) + 1);
+        pool(bar, Ink::wet(colors.step_on), seed, window);
     }
 }
 

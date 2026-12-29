@@ -13,11 +13,12 @@ use studio_core::{AutomationTarget, Bpm, Edit, EngineCommand, EngineState};
 use studio_state::{AppState, ChangeScope, EngineEvent, ProjectEvent, create_automation_clip};
 
 use crate::automation_menu::{CREATE_AUTOMATION, LINK_CONTROLLER};
-use studio_ui::{Lcd, LcdStyle, ToolButton, theme};
+use studio_ui::{Lcd, LcdStyle, ToolButton};
 
+use super::buttons::glassy;
 use super::config::{
-    RECESS_CORNER, ROW_HEIGHT, SECONDS_PER_MINUTE_F64, TAP, TAP_HINT_PREFIX, TAP_HISTORY, TAP_ITEM,
-    TAP_MIN, TAP_TIMEOUT, TEMPO_FRACTION_CHARS, TEMPO_FRACTION_LABEL, TEMPO_LABEL, TEMPO_PRECISION,
+    ROW_HEIGHT, SECONDS_PER_MINUTE_F64, TAP, TAP_HINT_PREFIX, TAP_HISTORY, TAP_ITEM, TAP_MIN,
+    TAP_TIMEOUT, TEMPO_FRACTION_CHARS, TEMPO_FRACTION_LABEL, TEMPO_LABEL, TEMPO_PRECISION,
     TEMPO_PRESET_SUFFIX, TEMPO_PRESETS, TEMPO_WHOLE_CHARS, TEMPO_WIDTH,
 };
 
@@ -180,22 +181,15 @@ impl Render for TempoDisplay {
         let tempo = millibpm(tempo);
         let whole = tempo / TEMPO_PRECISION;
         let fraction = tempo % TEMPO_PRECISION;
-        let colors = theme(cx).colors;
         let view = cx.weak_entity();
         let menu_view = view.clone();
-        div()
+        glassy("tempo", cx)
             .debug_selector(|| "toolbar-tempo".into())
-            .relative()
             .flex()
-            .flex_shrink_0()
             .items_center()
             .justify_center()
             .w(px(TEMPO_WIDTH))
             .h(px(ROW_HEIGHT))
-            .rounded(px(RECESS_CORNER))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.pale_field)
             .child(Self::digit_control(
                 "tempo-whole",
                 TEMPO_LABEL,

@@ -22,6 +22,9 @@ use studio_ui::{
     format_pan, theme,
 };
 
+use crate::stain::{self, bead, bead_ring};
+use studio_ui::blood::{BloodExt as _, Flow, Ink, Seed, blood_canvas, splat};
+
 use super::channel_menu::channel_menu;
 use super::config::*;
 use super::settings::open_channel_settings;
@@ -158,8 +161,14 @@ impl ChannelRack {
             .clone();
         let row_name = channel.name.clone();
         let mut name_color = studio_ui::Theme::project_color(channel.color);
-        name_color.l = name_color.l.max(NAME_LIGHTNESS);
+        name_color.l = name_color.l.clamp(NAME_LIGHTNESS.0, NAME_LIGHTNESS.1);
         let name_ink = colors.ink_on(name_color);
+        let clot = if channel.muted {
+            Ink::wet(name_color).dried()
+        } else {
+            Ink::wet(name_color)
+        };
+        let seed = Seed::of(("rack-channel", id));
         let soloed = !channel.muted && self.solo.as_ref().is_some_and(|solo| solo.channel == id);
         let locked = channel.mute_locked;
         let mute_hint = if soloed {
@@ -174,22 +183,9 @@ impl ChannelRack {
             .debug_selector(move || format!("rack-mute-{index}"))
             .flex_none()
             .size(px(MUTE_SIZE))
+            .relative()
             .rounded_full()
-            .border(px(if soloed || locked {
-                SOLO_RING
-            } else {
-                LINE_WIDTH
-            }))
-            .border_color(match (soloed, locked) {
-                (true, _) => colors.accent,
-                (false, true) => colors.text,
-                (false, false) => colors.border,
-            })
-            .bg(if channel.muted {
-                colors.led_off
-            } else {
-                colors.led_on
-            })
+            .child(mute_bead(!channel.muted, soloed, locked, seed, colors))
             .cursor_pointer()
             .tip(mute_hint)
             .control_when(selected, Role::Switch, colors)
@@ -270,10 +266,11 @@ impl ChannelRack {
                     .gap(px(GAP))
                     .text_size(px(NAME_TEXT))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .rounded(px(NAME_CORNER))
-                    .bg(name_color)
+                    .relative()
+                    .blood_pool(clot, seed)
                     .text_color(name_ink)
                     .when(channel.muted, |name| name.opacity(MUTED_OPACITY))
+                    .hover(|name| name.opacity(NAME_HOVER_OPACITY))
                     .cursor_pointer()
                     .child(glyph)
                     .child(
@@ -325,6 +322,11 @@ impl ChannelRack {
         let graph = (self.graph.visible && self.selection.1.first() == Some(&id))
             .then(|| self.graph_lane(id, steps, cx));
         let controls = div()
+            .relative()
+            .when(selected, |controls| {
+                let ink = stain::selected(&colors);
+                controls.blood_smear(Flow::Right, ink, seed.part(1))
+            })
             .flex()
             .flex_none()
             .items_center()
@@ -358,11 +360,6 @@ impl ChannelRack {
         row.flex()
             .items_start()
             .w_full()
-            .bg(if selected {
-                colors.selected
-            } else {
-                colors.panel
-            })
             .on_drop(
                 cx.listener(move |this, sample: &DraggedSample, window, cx| {
                     window.focus(&this.focus_handle, cx);
@@ -557,8 +554,28 @@ fn type_glyph(channel: &Channel, color: gpui::Hsla) -> FlGlyph {
     FlGlyph::new(icon).size(px(TYPE_GLYPH_SIZE)).color(color)
 }
 
-/// The channel selector: green outline when selected, inner light flashes on
-/// activity.
+/// The light of a row: wet while the channel sounds, dried while it is muted.
+/// A ring marks solo, and a dried one a locked mute.
+fn mute_bead(
+    lit: bool,
+    soloed: bool,
+    locked: bool,
+    seed: Seed,
+    colors: studio_ui::ThemeColors,
+) -> impl IntoElement {
+    blood_canvas(move |bounds, window| {
+        let color = if lit { colors.led_on } else { colors.muted };
+        bead(bounds, lit, color, seed, window);
+        if soloed {
+            bead_ring(bounds, Ink::wet(colors.accent), seed, window);
+        } else if locked {
+            bead_ring(bounds, Ink::dry(colors.text), seed, window);
+        }
+    })
+}
+
+/// The channel selector: a run that is wet when selected and dried when not.
+/// The light in it flashes on activity.
 fn select_led(
     id: ChannelId,
     selected: bool,
@@ -572,13 +589,16 @@ fn select_led(
         .w(px(SELECT_WIDTH))
         .h(px(SELECT_HEIGHT))
         .p(px(SELECT_INSET))
-        .rounded(px(SELECT_CORNER))
-        .border_1()
-        .border_color(if selected {
-            colors.led_on
-        } else {
-            colors.border
-        })
+        .relative()
+        .blood_smear(
+            Flow::Up,
+            if selected {
+                Ink::wet(colors.led_on)
+            } else {
+                Ink::dry(colors.muted)
+            },
+            Seed::of(("rack-select", id)),
+        )
         .cursor_pointer()
         .tip(SELECT_HINT)
         .control_when(selected, Role::CheckBox, colors)
@@ -756,14 +776,13 @@ impl ActivityLed {
 impl Render for ActivityLed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme(cx).colors;
-        div()
-            .size_full()
-            .rounded(px(SELECT_CORNER - SELECT_INSET / 2.0))
-            .bg(if self.active {
-                colors.led_on
-            } else {
-                colors.led_off
-            })
+        let light = Ink::wet(colors.text);
+        let seed = Seed::of(("rack-activity", self.index));
+        div().relative().size_full().when(self.active, |led| {
+            led.child(blood_canvas(move |bounds, window| {
+                splat(bounds.center(), px(ACTIVITY_SPLAT), light, seed, window);
+            }))
+        })
     }
 }
 

@@ -2,15 +2,18 @@
 
 use gpui::{
     AnyElement, App, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _, div,
-    px, relative,
+    point, px, relative,
 };
 use studio_library::{EntryId, EntryKind};
 use studio_state::AppState;
+use studio_ui::blood::{BloodExt as _, Ink, Seed, blood_canvas, stroke};
 use studio_ui::{Waveform, theme};
+
+use crate::stain::glass;
 
 use super::config::{
     ERROR_LINE_HEIGHT, ERROR_LINES, PREVIEW_FOLDER_SHARE, PREVIEW_HEIGHT, PREVIEW_INSET,
-    PREVIEW_NAME_HEIGHT, ROW_GAP,
+    PREVIEW_LINE, PREVIEW_NAME_HEIGHT, ROW_GAP,
 };
 use super::types::{Browser, Preview};
 
@@ -100,34 +103,39 @@ impl Browser {
             .h(px(PREVIEW_HEIGHT))
             .px(px(PREVIEW_INSET))
             .pb(px(PREVIEW_INSET))
-            .border_t_1()
-            .border_color(colors.border)
+            .relative()
             .bg(colors.panel_header)
+            .blood_backdrop(Seed::of("browser-preview"))
             .text_size(px(11.))
             .child(heading);
+        let seed = Seed::of(&preview.path);
         let wave = div()
             .flex_1()
             .min_h_0()
-            .rounded(px(studio_ui::CONTROL_CORNER))
-            .bg(colors.background)
+            .relative()
+            .blood_pool(glass(&colors), seed)
             .overflow_hidden();
-        strip =
-            if let Some(error) = error {
-                strip.child(
-                    div()
-                        .line_clamp(ERROR_LINES)
-                        .line_height(px(ERROR_LINE_HEIGHT))
-                        .text_color(colors.meter_high)
-                        .child(error),
-                )
-            } else if let Some(peaks) = peaks {
-                strip.child(wave.child(
-                    Waveform::new("browser-waveform", peaks).color(colors.tool_active_glyph),
-                ))
-            } else {
-                // Keep the height while a hovered file decodes so the list does not jump.
-                strip.child(wave)
-            };
+        strip = if let Some(error) = error {
+            strip.child(
+                div()
+                    .line_clamp(ERROR_LINES)
+                    .line_height(px(ERROR_LINE_HEIGHT))
+                    .text_color(colors.meter_high)
+                    .child(error),
+            )
+        } else if let Some(peaks) = peaks {
+            strip.child(wave.child(Waveform::new("browser-waveform", peaks).color(colors.accent)))
+        } else {
+            // Keep the height while a hovered file decodes so the list does not jump.
+            let ink = Ink::dry(colors.muted);
+            strip.child(wave.child(blood_canvas(move |bounds, window| {
+                let inset = px(PREVIEW_INSET);
+                let middle = bounds.center().y;
+                let from = point(bounds.left() + inset, middle);
+                let to = point(bounds.right() - inset, middle);
+                stroke(from, to, px(PREVIEW_LINE), ink, seed, window);
+            })))
+        };
         Some(strip.into_any_element())
     }
 }

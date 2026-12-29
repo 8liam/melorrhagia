@@ -5,9 +5,12 @@ use gpui::{
     Render, Styled as _, Window, div, px,
 };
 use studio_state::AppState;
+use studio_ui::blood::{BloodExt as _, Seed};
 use studio_ui::theme;
 
-use super::config::{CORNER, KEY_CONTEXT, LINE_HEIGHT, MAX_LINES, PADDING, TEXT_SIZE};
+use crate::stain::film;
+
+use super::config::{KEY_CONTEXT, LINE_HEIGHT, MAX_LINES, PADDING, TEXT_SIZE};
 use super::types::HintBar;
 
 impl HintBar {
@@ -42,11 +45,11 @@ impl Render for HintBar {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
+            .relative()
+            .blood_pool(film(&theme.colors), Seed::of(KEY_CONTEXT))
             .min_h(theme.sizes.hint_bar_height)
             .flex()
             .items_center()
-            .rounded(px(CORNER))
-            .bg(theme.colors.panel)
             .text_color(theme.colors.text_muted)
             .text_size(px(TEXT_SIZE))
             .line_height(px(LINE_HEIGHT))

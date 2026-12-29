@@ -25,7 +25,6 @@ pub(crate) const WIDE_GAP: f32 = 8.0;
 pub(crate) const INNER_GAP: f32 = 1.0;
 /// A raised button. Matches the face of `studio_ui::ToolButton`.
 pub(crate) const BUTTON_WIDTH: f32 = 30.0;
-pub(crate) const BUTTON_CORNER: f32 = 3.0;
 /// The hint panel above and the menu words below share this width.
 pub(crate) const LEFT_PANEL_WIDTH: f32 = 387.0;
 /// The left column gives way to the buttons down to this width.
@@ -67,7 +66,6 @@ pub(crate) const MENU_WORD_TEXT: f32 = 12.0;
 /// Replaces the words in a narrow window. Its menus hold the same items.
 pub(crate) const MENU_BUTTON: &str = "Menu";
 pub(crate) const MENU_BUTTON_HINT: &str = "Main menu";
-pub(crate) const RECESS_CORNER: f32 = 4.0;
 pub(crate) const MENU_HEIGHT: f32 = 320.0;
 pub(crate) const UNAVAILABLE: &str = "Not available yet";
 
@@ -121,6 +119,8 @@ pub(crate) const TIME_PANEL_HINT: &str = "Song position";
 /// Fits `001:01:000` and `0:00.00`.
 pub(crate) const POSITION_CHARS: usize = 10;
 pub(crate) const TIME_PANEL_WIDTH: f32 = 130.0;
+/// Left of the song position.
+pub(crate) const TIME_PANEL_PADDING: f32 = 7.0;
 /// From the corner of the time panel to its unit label.
 pub(crate) const TIME_LABEL_INSET: f32 = 4.0;
 pub(crate) const TIME_LABEL_TEXT: f32 = 8.0;
@@ -145,6 +145,8 @@ pub(crate) const XRUN_HINT: &str =
 /// Highest underrun count the CPU panel has room for.
 pub(crate) const XRUN_SHOWN_MAX: u32 = 99;
 pub(crate) const CPU_BAR_HEIGHT: f32 = 3.0;
+/// Strength of the dried groove the load bar runs in.
+pub(crate) const CPU_GROOVE_ALPHA: f32 = 0.45;
 pub(crate) const CPU_LINE_HEIGHT: f32 = 14.0;
 /// Space left and right of the CPU panel's text and graph.
 pub(crate) const CPU_PADDING: f32 = 5.0;

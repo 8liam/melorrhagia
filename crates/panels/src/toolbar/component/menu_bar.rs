@@ -11,25 +11,25 @@ use gpui::{
     App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window, div, px,
 };
 use studio_state::menu::{MAIN_MENU, ToggleState};
-use studio_ui::{TooltipExt as _, theme};
+use studio_ui::TooltipExt as _;
 
 use super::menu::fill;
+use crate::toolbar::buttons::held;
 use crate::toolbar::config::{
-    MENU_BUTTON, MENU_BUTTON_HINT, MENU_WORD_GAP, MENU_WORD_PADDING, MENU_WORD_TEXT, RECESS_CORNER,
-    ROW_HEIGHT,
+    MENU_BUTTON, MENU_BUTTON_HINT, MENU_WORD_GAP, MENU_WORD_PADDING, MENU_WORD_TEXT, ROW_HEIGHT,
 };
+
+/// What the film under the menus is made from.
+const NAME: &str = "toolbar-menu";
 
 /// The recessed panel with the menus, `width` wide.
 pub(super) fn menu_bar(width: f32, window: &Window, cx: &App) -> impl IntoElement {
-    let panel = div()
+    let panel = held(NAME, cx)
         .debug_selector(|| "toolbar-menu".into())
         .w(px(width))
         .h(px(ROW_HEIGHT))
-        .flex_shrink_0()
         .flex()
-        .items_center()
-        .rounded(px(RECESS_CORNER))
-        .bg(theme(cx).colors.panel);
+        .items_center();
     if words_width(window) <= width {
         panel.child(words())
     } else {

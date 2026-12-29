@@ -7,11 +7,14 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, MouseDownEvent, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 use studio_library::EntryKind;
 use studio_state::{AppState, DraggedSample};
-use studio_ui::{FlGlyph, FlIcon, theme};
+use studio_ui::blood::{BloodExt as _, Flow, Ink, Seed, blood_canvas, stroke};
+use studio_ui::{FlGlyph, FlIcon, ThemeColors, theme};
+
+use crate::stain::{self, Stain, StainExt as _};
 
 use super::config::*;
 use super::types::{Browser, BrowserRow, Section};
@@ -81,9 +84,18 @@ impl Browser {
         } else {
             colors.text_muted
         };
+        let seed = Seed::of(("browser-row", name.as_ref()));
         // The arrow keys move through the rows, so a row is not a tab stop.
         let mut element = div()
             .id(("browser-row", ix))
+            .relative()
+            .when(row.depth > 0, |element| {
+                element.child(tree_lines(row.depth, seed, &colors))
+            })
+            .when(selected, |element| {
+                element.blood_smear(Flow::Right, stain::selected(&colors), seed)
+            })
+            .stained(Stain::Smear, seed, &colors)
             .role(Role::TreeItem)
             .aria_label(name.clone())
             .aria_selected(selected)
@@ -105,13 +117,6 @@ impl Browser {
             .text_color(colors.text)
             .when(folder || selected, |row| {
                 row.font_weight(FontWeight::SEMIBOLD)
-            })
-            .hover(move |style| {
-                style.bg(if selected {
-                    colors.active
-                } else {
-                    colors.hover
-                })
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.hover(id, *hovered, cx);
@@ -180,9 +185,6 @@ impl Browser {
                 self.cursor_row() == Some(ix),
                 cx,
             ));
-        }
-        if selected {
-            element = element.bg(colors.selected);
         }
         if let Some(sample) = sample {
             let browser = cx.weak_entity();
@@ -285,8 +287,10 @@ impl Browser {
             .h(theme(cx).sizes.browser_row_height)
             .px(px(PADDING))
             .text_xs()
+            .gap(px(PADDING))
             .text_color(colors.text_muted)
             .child(label)
+            .child(section_line(label, &colors))
             .into_any_element()
     }
 }
@@ -301,9 +305,12 @@ impl Browser {
     ) -> Option<AnyElement> {
         let (name, _) = self.plugins.get(plugin)?;
         let colors = theme(cx).colors;
+        let seed = Seed::of(("browser-plugin", name.as_ref()));
         Some(
             div()
                 .id(("browser-plugin", ix))
+                .relative()
+                .stained(Stain::Smear, seed, &colors)
                 .flex()
                 .items_center()
                 .h(theme(cx).sizes.browser_row_height)
@@ -313,7 +320,6 @@ impl Browser {
                 .pr(px(3.))
                 .gap(px(ROW_GAP))
                 .text_size(px(12.))
-                .hover(|style| style.bg(colors.hover))
                 .child(
                     div().flex_none().child(
                         FlGlyph::new(PLUGIN_GLYPH)
@@ -328,6 +334,35 @@ impl Browser {
     }
 }
 
+/// The dried lines from a row's folders down through it, one for each level.
+fn tree_lines(depth: u16, seed: Seed, colors: &ThemeColors) -> impl IntoElement + use<> {
+    let ink = Ink::dry(colors.muted.opacity(TREE_LINE_ALPHA));
+    blood_canvas(move |bounds, window| {
+        for level in 0..depth {
+            let left = PADDING + INDENT * f32::from(level) + CARET / 2.0;
+            let top = point(bounds.left() + px(left), bounds.top());
+            let below = bounds.bottom() + px(TREE_LINE_OVERLAP);
+            let bottom = point(top.x, below);
+            let seed = seed.part(level.into());
+            stroke(top, bottom, px(TREE_LINE), ink, seed, window);
+        }
+    })
+}
+
+/// A dried line over the rest of a section title's row.
+fn section_line(title: &'static str, colors: &ThemeColors) -> impl IntoElement + use<> {
+    let ink = Ink::dry(colors.muted.opacity(TREE_LINE_ALPHA));
+    div()
+        .relative()
+        .flex_1()
+        .h_full()
+        .child(blood_canvas(move |bounds, window| {
+            let middle = bounds.center().y;
+            let (from, to) = (point(bounds.left(), middle), point(bounds.right(), middle));
+            stroke(from, to, px(SECTION_LINE), ink, Seed::of(title), window);
+        }))
+}
+
 struct DragPreview(SharedString);
 
 impl Render for DragPreview {
@@ -336,7 +371,8 @@ impl Render for DragPreview {
         div()
             .text_size(px(12.))
             .px(px(PADDING))
-            .bg(colors.panel_header)
+            .relative()
+            .blood_pool(stain::selected(&colors), Seed::of(self.0.as_ref()))
             .text_color(colors.text)
             .child(self.0.clone())
     }

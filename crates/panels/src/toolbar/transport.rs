@@ -5,8 +5,8 @@ use studio_ui::TooltipExt as _;
 
 use gpui::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui::{
-    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, Bounds, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    Role, StatefulInteractiveElement as _, Styled as _, Window, div, point, px, size,
 };
 use studio_core::{
     LinkAction, LinkTarget, PlayMode, Tick, TimeSignature, TransportControl, tick_to_bar_beat,
@@ -18,29 +18,30 @@ use studio_state::{
     AppState, ChangeScope, EngineEvent, ProjectEvent,
     actions::{Panic, StopPlayback, TogglePlay, ToggleSongMode},
 };
+use studio_ui::blood::{BloodExt as _, Flow, Ink, Seed, blood_canvas, smear};
 use studio_ui::{FlGlyph, FlIcon, Lcd, ToolButton, theme};
 
-use super::buttons::{action_button, record_button};
+use crate::stain::{Stain, StainExt as _};
+
+use super::buttons::{action_button, glassy, held, record_button};
 use super::config::{
-    BARS_LABEL, CPU_BAR_HEIGHT, CPU_GLYPH, CPU_GRAPH_HEIGHT, CPU_HINT, CPU_HISTORY,
-    CPU_LINE_HEIGHT, CPU_PADDING, CPU_REFRESH, CPU_WIDTH, DOUBLE_CLICK, INNER_GAP,
+    BARS_LABEL, CPU_BAR_HEIGHT, CPU_GLYPH, CPU_GRAPH_HEIGHT, CPU_GROOVE_ALPHA, CPU_HINT,
+    CPU_HISTORY, CPU_LINE_HEIGHT, CPU_PADDING, CPU_REFRESH, CPU_WIDTH, DOUBLE_CLICK, INNER_GAP,
     PATTERN_MODE_VALUE, PAUSE, PERCENT, PLAY, PLAY_MODE_GLYPH, PLAY_MODE_HINT, PLAY_MODE_WIDTH,
-    POSITION_CHARS, RECESS_CORNER, ROW_HEIGHT, SECONDS_PER_MINUTE, SONG_MODE_VALUE, STOP,
-    TIME_LABEL, TIME_LABEL_INSET, TIME_LABEL_TEXT, TIME_PANEL_HINT, TIME_PANEL_WIDTH,
+    POSITION_CHARS, ROW_HEIGHT, SECONDS_PER_MINUTE, SONG_MODE_VALUE, STOP, TIME_LABEL,
+    TIME_LABEL_INSET, TIME_LABEL_TEXT, TIME_PANEL_HINT, TIME_PANEL_PADDING, TIME_PANEL_WIDTH,
     TIME_PRECISION, TRANSPORT_BUTTON_WIDTH, TRANSPORT_WIDTH, XRUN_HINT, XRUN_LABEL, XRUN_SHOWN_MAX,
 };
 use super::types::{Cpu, Position, TimeMode};
 
 /// PAT / SONG switch, play and stop on one face.
 pub(crate) fn transport(mode: PlayMode, playing: bool, cx: &App) -> impl IntoElement {
-    div()
+    held("transport", cx)
         .w(px(TRANSPORT_WIDTH))
         .h(px(ROW_HEIGHT))
         .flex()
         .items_center()
         .justify_between()
-        .rounded(px(RECESS_CORNER))
-        .bg(theme(cx).colors.tool_face)
         .child(play_mode(mode, cx))
         .child(linkable(
             "play-link",
@@ -105,17 +106,19 @@ fn stop_button() -> ToolButton {
 }
 
 /// Pill split in two with the pattern glyph on top and the song glyph below.
-/// The active half is lit.
+/// The active half is wet.
 fn play_mode(mode: PlayMode, cx: &App) -> impl IntoElement {
     let colors = theme(cx).colors;
     let half = |icon: FlIcon, lit: bool| {
-        let tint = if lit {
-            colors.accent
+        let (cell, tint) = if lit {
+            let seed = Seed::of(("play-mode", icon as u8));
+            let ink = Ink::wet(colors.accent);
+            let cell = div().relative().blood_pool(ink, seed);
+            (cell, colors.accent_ink)
         } else {
-            colors.text_muted
+            (div(), colors.text_muted)
         };
-        div()
-            .flex_1()
+        cell.flex_1()
             .flex()
             .items_center()
             .justify_center()
@@ -128,9 +131,8 @@ fn play_mode(mode: PlayMode, cx: &App) -> impl IntoElement {
         .h(px(ROW_HEIGHT))
         .flex()
         .flex_col()
-        .rounded(px(RECESS_CORNER))
-        .hover(move |s| s.bg(colors.hover))
-        .active(move |s| s.bg(colors.active))
+        .relative()
+        .stained(Stain::Pool, Seed::of("play-mode"), &colors)
         .cursor_pointer()
         .control(Role::Button, cx)
         .aria_value(match mode {
@@ -181,21 +183,23 @@ impl Render for Position {
             }
             TimeMode::Time => (format_song_time(state.position_seconds), TIME_LABEL),
         };
-        div()
+        let seed = Seed::of("time-panel");
+        glassy("time-panel", cx)
             .id("time-panel")
-            .relative()
+            .stained(Stain::Pool, seed, &colors)
             .w(px(TIME_PANEL_WIDTH))
             .h(px(ROW_HEIGHT))
-            .rounded(px(RECESS_CORNER))
-            .bg(colors.lcd_face)
-            .hover(move |s| s.bg(colors.hover))
-            .active(move |s| s.bg(colors.active))
+            .pl(px(TIME_PANEL_PADDING))
             .flex()
             .items_center()
             .cursor_pointer()
             .control(Role::Button, cx)
             .aria_value(text.clone())
-            .child(Lcd::new("song-position", text.into()).min_chars(POSITION_CHARS))
+            .child(
+                Lcd::new("song-position", text.into())
+                    .min_chars(POSITION_CHARS)
+                    .flush(),
+            )
             .child(
                 div()
                     .absolute()
@@ -305,6 +309,36 @@ fn fill(percent: u32) -> f32 {
     (percent as f32 / PERCENT).min(1.0)
 }
 
+/// The load now as a smear along the top of `bounds`, and the loads before it
+/// as runs that hang from there. Lengths are exact.
+fn paint_load(
+    bounds: Bounds<Pixels>,
+    load: f32,
+    history: &[f32],
+    ink: Ink,
+    seed: Seed,
+    window: &mut Window,
+) {
+    let top = bounds.top() + px(CPU_BAR_HEIGHT);
+    let column = bounds.size.width / CPU_HISTORY as f32;
+    let old = ink.dried();
+    for (index, &sample) in history.iter().enumerate() {
+        let run = Bounds::new(
+            point(bounds.left() + column * index as f32, top),
+            size(column - px(INNER_GAP), px(CPU_GRAPH_HEIGHT * sample)),
+        );
+        smear(run, Flow::Up, old, seed.part(index as u64), window);
+    }
+    let bar = size(bounds.size.width * load, px(CPU_BAR_HEIGHT));
+    smear(
+        Bounds::new(bounds.origin, bar),
+        Flow::Right,
+        ink,
+        seed,
+        window,
+    );
+}
+
 impl Render for Cpu {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme(cx).colors;
@@ -315,14 +349,15 @@ impl Render for Cpu {
         } else {
             format!("{CPU_HINT}. {xruns} {XRUN_HINT}")
         };
-        let bar = if percent > PERCENT as u32 {
+        let ink = if percent > PERCENT as u32 {
             colors.meter_high
         } else {
             colors.meter_low
         };
-        let inner = CPU_WIDTH - CPU_PADDING * 2.0;
-        let column = inner / CPU_HISTORY as f32;
-        div()
+        let load = fill(percent);
+        let history: Vec<f32> = self.history.iter().map(|&sample| fill(sample)).collect();
+        let groove = Ink::dry(colors.muted.opacity(CPU_GROOVE_ALPHA));
+        glassy("cpu-panel", cx)
             .id("cpu-panel")
             .w(px(CPU_WIDTH))
             .h(px(ROW_HEIGHT))
@@ -330,8 +365,6 @@ impl Render for Cpu {
             .py(px(INNER_GAP))
             .flex()
             .flex_col()
-            .rounded(px(RECESS_CORNER))
-            .bg(colors.background)
             .text_xs()
             .line_height(px(CPU_LINE_HEIGHT))
             .text_color(colors.text_muted)
@@ -353,21 +386,18 @@ impl Render for Cpu {
             )
             .child(
                 div()
+                    .relative()
                     .mt_auto()
-                    .mb(px(INNER_GAP))
                     .w_full()
-                    .h(px(CPU_BAR_HEIGHT))
-                    .bg(colors.panel)
-                    .child(div().h_full().w(px(inner * fill(percent))).bg(bar)),
+                    .h(px(CPU_BAR_HEIGHT + CPU_GRAPH_HEIGHT))
+                    .child(blood_canvas(move |bounds, window| {
+                        let bar = size(bounds.size.width, px(CPU_BAR_HEIGHT));
+                        let bar = Bounds::new(bounds.origin, bar);
+                        let seed = Seed::of("cpu-panel");
+                        smear(bar, Flow::Right, groove, seed, window);
+                        paint_load(bounds, load, &history, Ink::wet(ink), seed, window);
+                    })),
             )
-            .child(div().h(px(CPU_GRAPH_HEIGHT)).flex().items_end().children(
-                self.history.iter().map(|&sample| {
-                    div()
-                        .w(px(column))
-                        .h(px(CPU_GRAPH_HEIGHT * fill(sample)))
-                        .bg(colors.text_muted)
-                }),
-            ))
             .tip(hint)
     }
 }

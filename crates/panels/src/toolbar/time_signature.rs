@@ -3,15 +3,16 @@
 use gpui::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui::{
     Context, DispatchPhase, IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render,
-    Styled as _, Window, canvas, div, px,
+    Styled as _, Window, canvas, px,
 };
 use studio_core::{TIME_SIGNATURE_DENOMINATOR_MAX, TIME_SIGNATURE_NUMERATOR_MAX, TimeSignature};
 use studio_state::{AppState, ChangeScope, ProjectEvent};
-use studio_ui::{Lcd, theme};
+use studio_ui::Lcd;
 
+use super::buttons::held;
 use super::config::{
-    DENOMINATOR_HINT, NUMERATOR_HINT, RECESS_CORNER, ROW_HEIGHT, TIME_SIGNATURE_PRESETS,
-    TIME_SIGNATURE_SEPARATOR, TIME_SIGNATURE_WIDTH,
+    DENOMINATOR_HINT, NUMERATOR_HINT, ROW_HEIGHT, TIME_SIGNATURE_PRESETS, TIME_SIGNATURE_SEPARATOR,
+    TIME_SIGNATURE_WIDTH,
 };
 
 pub(crate) struct TimeSignatureDisplay {
@@ -140,17 +141,13 @@ impl Render for TimeSignatureDisplay {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let signature = self.shown(cx);
         let view = cx.weak_entity();
-        div()
-            .relative()
+        held("time-signature", cx)
             .flex()
-            .flex_shrink_0()
             .items_center()
             .justify_center()
             .gap_1()
             .w(px(TIME_SIGNATURE_WIDTH))
             .h(px(ROW_HEIGHT))
-            .rounded(px(RECESS_CORNER))
-            .bg(theme(cx).colors.tool_face)
             .child(Self::field(
                 "time-signature-numerator",
                 signature.numerator.to_string(),

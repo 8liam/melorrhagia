@@ -64,6 +64,8 @@ pub(super) const MENU_GLYPH: f32 = 12.0;
 /// Space around the tabs, and left and right of them.
 pub(super) const TAB_MARGIN: f32 = 2.0;
 pub(super) const TAB_INSET: f32 = 4.0;
+/// Space between two tabs.
+pub(super) const TAB_GAP: f32 = 2.0;
 pub(super) const TAB_HEIGHT: f32 = 32.0;
 pub(super) const TAB_GLYPH: f32 = 16.0;
 /// Space above the first row.
@@ -77,10 +79,21 @@ pub(super) const CARET: f32 = 11.0;
 pub(super) const STAR_OFF_OPACITY: f32 = 0.6;
 pub(super) const PADDING: f32 = 8.0;
 pub(super) const INDENT: f32 = 14.0;
+/// Width and strength of the dried lines that tie files to their folder, and
+/// how far they run into the next row.
+pub(super) const TREE_LINE: f32 = 1.5;
+pub(super) const TREE_LINE_ALPHA: f32 = 0.7;
+pub(super) const TREE_LINE_OVERLAP: f32 = 2.0;
+/// The dried line behind a section title.
+pub(super) const SECTION_LINE: f32 = 1.5;
+/// Fits the space right of the stars.
+pub(super) const SCROLL_RUN_WIDTH: f32 = 3.0;
 /// The strip with its name row and waveform.
 pub(super) const PREVIEW_HEIGHT: f32 = 54.0;
 pub(super) const PREVIEW_NAME_HEIGHT: f32 = 18.0;
 pub(super) const PREVIEW_INSET: f32 = 4.0;
+/// The dried line in the waveform's place while a file is decoded.
+pub(super) const PREVIEW_LINE: f32 = 2.0;
 /// Share of the name row a long folder name may take.
 pub(super) const PREVIEW_FOLDER_SHARE: f32 = 0.4;
 /// An audition error takes the place of the waveform.
@@ -89,7 +102,6 @@ pub(super) const ERROR_LINE_HEIGHT: f32 = 14.0;
 /// The bar at the bottom, and the space around its field.
 pub(super) const SEARCH_BAR_HEIGHT: f32 = 28.0;
 pub(super) const SEARCH_MARGIN: f32 = 4.0;
-pub(super) const SEARCH_CORNER: f32 = 4.0;
 pub(super) const STAR_WIDTH: f32 = 22.0;
 
 /// Waveforms of hovered files kept in memory.

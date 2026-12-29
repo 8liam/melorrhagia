@@ -12,9 +12,10 @@ use studio_state::actions::{
 };
 use studio_state::{AppState, ChangeScope, EngineEvent, ProjectEvent};
 
+use studio_ui::blood::{BloodExt as _, Seed};
 use studio_ui::{ToolButton, theme};
 
-use super::buttons::{action_button, raised, unavailable};
+use super::buttons::{action_button, held, unavailable};
 use super::config::*;
 use super::pattern_selector::pattern_selector;
 use super::snap_selector::snap_selector;
@@ -98,30 +99,27 @@ impl Toolbar {
                     .w(px(left))
                     .h_full()
                     .flex_shrink_0()
-                    .rounded(px(RECESS_CORNER))
                     .overflow_hidden()
                     .child(self.hint.clone()),
             )
             .child(after(PANEL_GAP, transport(controls.mode, self.playing, cx)))
             .child(after(
                 NEAR_GAP,
-                raised(record_control(controls.record_armed, cx), cx),
+                held(RECORD_ID, cx).child(record_control(controls.record_armed, cx)),
             ))
             .child(after(NEAR_GAP, self.tempo.clone()))
             .child(after(
                 WIDE_GAP,
-                buttons()
+                buttons("toolbar-recording", cx)
                     .debug_selector(|| "toolbar-recording".into())
-                    .child(raised(
-                        action_button(METRONOME, controls.metronome, ToggleMetronome),
-                        cx,
+                    .child(action_button(
+                        METRONOME,
+                        controls.metronome,
+                        ToggleMetronome,
                     ))
-                    .child(raised(unavailable(WAIT_FOR_INPUT), cx))
-                    .child(raised(
-                        action_button(COUNT_IN, controls.count_in, ToggleCountIn),
-                        cx,
-                    ))
-                    .child(raised(unavailable(BLEND), cx)),
+                    .child(unavailable(WAIT_FOR_INPUT))
+                    .child(action_button(COUNT_IN, controls.count_in, ToggleCountIn))
+                    .child(unavailable(BLEND)),
             ))
             .child(after(
                 PANEL_GAP,
@@ -134,12 +132,12 @@ impl Toolbar {
             .child(after(PANEL_GAP, cached(self.cpu.clone().into(), CPU_WIDTH)))
             .child(after(
                 PANEL_GAP,
-                buttons()
+                buttons("toolbar-file", cx)
                     .debug_selector(|| "toolbar-file".into())
-                    .child(raised(action_button(UNDO, false, Undo), cx))
-                    .child(raised(action_button(REDO, false, Redo), cx))
-                    .child(raised(action_button(SAVE, false, Save), cx))
-                    .child(raised(action_button(RENDER, false, ExportWav), cx)),
+                    .child(action_button(UNDO, false, Undo))
+                    .child(action_button(REDO, false, Redo))
+                    .child(action_button(SAVE, false, Save))
+                    .child(action_button(RENDER, false, ExportWav)),
             ))
     }
 
@@ -156,39 +154,34 @@ impl Toolbar {
                     .w(px(TRANSPORT_WIDTH))
                     .child(self.time_signature.clone()),
             ))
-            .child(after(NEAR_GAP, raised(tap_button(&self.tempo), cx)))
+            .child(after(
+                NEAR_GAP,
+                held(TAP.0, cx).child(tap_button(&self.tempo)),
+            ))
             .child(after(
                 NEAR_GAP + TEMPO_WIDTH + WIDE_GAP,
-                buttons()
+                buttons("toolbar-input", cx)
                     .debug_selector(|| "toolbar-input".into())
-                    .child(raised(
-                        action_button(TYPING_KEYBOARD, controls.typing_piano, ToggleTypingPiano),
-                        cx,
+                    .child(action_button(
+                        TYPING_KEYBOARD,
+                        controls.typing_piano,
+                        ToggleTypingPiano,
                     ))
-                    .child(raised(unavailable(STEP_EDIT), cx))
+                    .child(unavailable(STEP_EDIT))
                     .child(snap_selector(controls.snap, cx)),
             ))
             .child(after(WIDE_GAP, pattern_selector(controls.pattern, cx)))
             .child(after(
                 WIDE_GAP,
-                buttons()
+                buttons("toolbar-panels", cx)
                     .debug_selector(|| "toolbar-panels".into())
-                    .child(raised(self.window_button(PLAYLIST, TogglePlaylist), cx))
-                    .child(raised(
-                        self.window_button(CHANNEL_RACK, ToggleChannelRack),
-                        cx,
-                    ))
-                    .child(raised(self.window_button(PIANO_ROLL, TogglePianoRoll), cx))
-                    .child(raised(self.window_button(BROWSER, ToggleBrowser), cx))
-                    .child(raised(self.window_button(MIXER, ToggleMixer), cx))
-                    .child(raised(
-                        self.window_button(PERFORMANCE, TogglePerformance),
-                        cx,
-                    ))
-                    .child(raised(
-                        action_button(PLUGIN_PICKER, false, ShowPluginPicker),
-                        cx,
-                    )),
+                    .child(self.window_button(PLAYLIST, TogglePlaylist))
+                    .child(self.window_button(CHANNEL_RACK, ToggleChannelRack))
+                    .child(self.window_button(PIANO_ROLL, TogglePianoRoll))
+                    .child(self.window_button(BROWSER, ToggleBrowser))
+                    .child(self.window_button(MIXER, ToggleMixer))
+                    .child(self.window_button(PERFORMANCE, TogglePerformance))
+                    .child(action_button(PLUGIN_PICKER, false, ShowPluginPicker)),
             ))
     }
 }
@@ -207,11 +200,11 @@ fn after(gap: f32, part: impl IntoElement) -> gpui::Div {
     div().flex_shrink_0().ml(px(gap)).child(part)
 }
 
-/// Raised buttons side by side.
-fn buttons() -> gpui::Div {
-    div()
+/// Buttons side by side on one dried film.
+fn buttons(name: &str, cx: &App) -> gpui::Div {
+    held(name, cx)
+        .h_full()
         .flex()
-        .flex_shrink_0()
         .items_center()
         .gap(px(BUTTON_GAP))
 }
@@ -258,7 +251,9 @@ impl Render for Toolbar {
             .px(px(TOOLBAR_PADDING))
             .py(px(TOOLBAR_PADDING))
             .overflow_x_scroll()
+            .relative()
             .bg(colors.panel_header)
+            .blood_backdrop(Seed::of(KEY_CONTEXT))
             .text_color(colors.text)
             .child(self.top_row(left, cx))
             .child(self.bottom_row(left, window, cx))

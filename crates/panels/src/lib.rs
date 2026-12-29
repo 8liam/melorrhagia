@@ -14,6 +14,7 @@ mod plugin_menu;
 pub mod plugin_picker;
 mod plugin_sandbox;
 pub mod presets;
+mod stain;
 pub mod toolbar;
 
 use gpui::KeyBinding;

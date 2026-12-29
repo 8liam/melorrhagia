@@ -7,15 +7,18 @@ use gpui::component::menu::{DropdownMenu as _, PopupMenuItem};
 use studio_ui::TooltipExt as _;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, Context, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window, div, point, px, size, uniform_list,
 };
 use studio_library::{BrowserLists, EntryKind, load_lists};
 use studio_state::{AppState, ChangeScope, ProjectEvent, ScanProgress};
 use studio_ui::ControlExt as _;
+use studio_ui::blood::{BloodExt as _, Flow, Seed, blood_canvas};
 use studio_ui::{FlGlyph, FlIcon, ToolButton, ToolStyle, theme};
+
+use crate::stain::{Stain, StainExt as _, empty, film, glass, scroll_run, selected};
 
 use super::actions;
 use super::config::*;
@@ -276,15 +279,9 @@ impl Browser {
                     BrowserTab::Starred => NO_STARRED,
                 }
             };
-            return div()
-                .flex_1()
-                .p(px(PADDING))
-                .text_sm()
-                .text_color(theme(cx).colors.text_muted)
-                .child(message)
-                .into_any_element();
+            return empty(message, Seed::of(message), &theme(cx).colors).into_any_element();
         }
-        uniform_list(
+        let list = uniform_list(
             "browser-rows",
             self.rows.len(),
             cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
@@ -296,8 +293,33 @@ impl Browser {
         .track_scroll(&self.scroll)
         .flex_1()
         .min_h_0()
-        .w_full()
-        .into_any_element()
+        .w_full();
+        let colors = theme(cx).colors;
+        let scroll = self.scroll.0.borrow().base_handle.clone();
+        let run = blood_canvas(move |bounds, window| {
+            let width = px(SCROLL_RUN_WIDTH);
+            let track = Bounds::new(
+                point(bounds.right() - width, bounds.top()),
+                size(width, bounds.size.height),
+            );
+            scroll_run(
+                track,
+                Flow::Up,
+                &scroll,
+                &colors,
+                Seed::of(KEY_CONTEXT),
+                window,
+            );
+        });
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(run)
+            .into_any_element()
     }
 }
 
@@ -390,6 +412,7 @@ impl Browser {
             .debug_selector(|| "browser-tabs".into())
             .flex_none()
             .flex()
+            .gap(px(TAB_GAP))
             .px(px(TAB_INSET))
             .py(px(TAB_MARGIN))
             .children(TABS.into_iter().map(|(tab, icon, label)| {
@@ -399,8 +422,10 @@ impl Browser {
                 } else {
                     colors.text_muted
                 };
+                let seed = Seed::of(("browser-tab", label));
                 let element = div()
                     .id(label)
+                    .relative()
                     .h(px(TAB_HEIGHT))
                     .flex_1()
                     .min_w_0()
@@ -411,14 +436,17 @@ impl Browser {
                     .control(Role::Tab, cx)
                     .aria_label(label)
                     .aria_selected(active)
-                    .tip(label)
-                    .child(FlGlyph::new(icon).size(px(TAB_GLYPH)).color(ink))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)));
-                if active {
-                    element.bg(colors.active)
+                    .tip(label);
+                let element = if active {
+                    element.blood_pool(selected(&colors), seed)
                 } else {
-                    element.hover(|s| s.bg(colors.hover))
-                }
+                    element
+                        .blood_pool(film(&colors), seed)
+                        .stained(Stain::Pool, seed, &colors)
+                };
+                element
+                    .child(FlGlyph::new(icon).size(px(TAB_GLYPH)).color(ink))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)))
             }))
     }
 
@@ -435,8 +463,8 @@ impl Browser {
                     .size_full()
                     .flex()
                     .items_center()
-                    .rounded(px(SEARCH_CORNER))
-                    .bg(colors.background)
+                    .relative()
+                    .blood_pool(glass(&colors), Seed::of("browser-search"))
                     .child(
                         Input::new(&self.search)
                             .xsmall()
@@ -536,7 +564,9 @@ impl Render for Browser {
             .min_h_0()
             .flex()
             .flex_col()
+            .relative()
             .bg(colors.panel)
+            .blood_backdrop(Seed::of(KEY_CONTEXT))
             .text_color(colors.text)
             .child(self.title_bar(cx))
             .child(self.tabs(cx))

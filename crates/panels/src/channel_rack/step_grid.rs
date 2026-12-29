@@ -4,16 +4,19 @@ use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use gpui::{
-    BorderStyle, Bounds, Context, DispatchPhase, HitboxBehavior, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Styled as _, WeakEntity, Window, canvas,
-    fill, outline, point, px, size,
+    Bounds, Context, DispatchPhase, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, Render, Styled as _, WeakEntity, Window, canvas, point, px,
+    size,
 };
 pub(super) use studio_core::rack::pattern_steps;
 use studio_core::time::{step_to_tick, ticks_per_step};
 use studio_core::{ChannelId, Note, Tick};
 use studio_state::AppState;
 use studio_state::steps::{plain_lane, step_cell};
+use studio_ui::blood::{Flow, Ink, Seed, frame, pool, smear};
 use studio_ui::{ThemeColors, theme};
+
+use crate::stain::film;
 
 use super::config::*;
 use super::types::ChannelRack;
@@ -98,6 +101,7 @@ impl Render for StepGrid {
         let step_width = palette.sizes.step_width + px(STEP_GAP);
         let rack = self.rack.clone();
         let channel = self.channel;
+        let seed = Seed::of(("rack-steps", channel));
         let count = self.steps;
         let active = self.active;
         let preview = self.preview.clone();
@@ -116,7 +120,7 @@ impl Render for StepGrid {
                 // Scrolled steps lie under the row's controls.
                 let visible = bounds.intersect(&window.content_mask().bounds);
                 if let Some(notes) = &melody {
-                    paint_melody(notes, bounds, count, palette.colors, window);
+                    paint_melody(notes, bounds, count, seed, palette.colors, window);
                     // FL: click shows or hides the piano roll, right-click opens it
                     // centered on the clicked notes.
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -147,6 +151,7 @@ impl Render for StepGrid {
                     step_width,
                     pads,
                     &preview,
+                    seed,
                     palette.colors,
                     window,
                 );
@@ -215,6 +220,7 @@ fn paint_steps(
     width: Pixels,
     pads: &[u32],
     preview: &StepPreview,
+    seed: Seed,
     colors: ThemeColors,
     window: &mut Window,
 ) {
@@ -222,23 +228,26 @@ fn paint_steps(
     let cell_width = f32::from(width);
     let start = (f32::from(clipped.origin.x - bounds.origin.x) / cell_width).floor() as u32;
     let end = (f32::from(clipped.right() - bounds.origin.x) / cell_width).ceil() as u32;
+    let alpha = |step| {
+        // Steps past the channel's loop do not play.
+        if step < active {
+            1.0
+        } else {
+            STEP_OUTSIDE_LOOP_OPACITY
+        }
+    };
     for step in start..end.min(count) {
         let on = preview
             .as_ref()
             .filter(|(range, _)| range.contains(&step))
             .map_or_else(|| pads.binary_search(&step).is_ok(), |(_, paint)| *paint);
-        let color = studio_ui::step_color(colors, on, false, step);
-        // Steps past the channel's loop do not play.
-        let color = if step < active {
-            color
-        } else {
-            color.opacity(STEP_OUTSIDE_LOOP_OPACITY)
-        };
+        let color = studio_ui::step_color(colors, on, false, step).opacity(alpha(step));
+        let ink = if on { Ink::wet(color) } else { Ink::dry(color) };
         let origin = point(bounds.origin.x + width * step as f32, bounds.origin.y);
         let pad = size(width - px(STEP_GAP), bounds.size.height);
-        window.paint_quad(
-            fill(Bounds::new(origin, pad), color).corner_radii(px(studio_ui::STEP_CORNER)),
-        );
+        // One touch of a finger, which costs as much as a rectangle.
+        let pad = Bounds::new(origin, pad);
+        smear(pad, Flow::Up, ink, seed.part(step.into()), window);
     }
 }
 
@@ -250,18 +259,12 @@ fn paint_cursor(
     colors: ThemeColors,
     window: &mut Window,
 ) {
-    window.paint_quad(
-        outline(
-            Bounds::new(
-                point(bounds.origin.x + width * step as f32, bounds.origin.y),
-                size(width - px(STEP_GAP), bounds.size.height),
-            ),
-            colors.focus,
-            BorderStyle::Solid,
-        )
-        .border_widths(px(STEP_CURSOR_WIDTH))
-        .corner_radii(px(studio_ui::STEP_CORNER)),
+    let pad = Bounds::new(
+        point(bounds.origin.x + width * step as f32, bounds.origin.y),
+        size(width - px(STEP_GAP), bounds.size.height),
     );
+    let seed = Seed::of("rack-step-cursor");
+    frame(pad, px(STEP_CURSOR_WIDTH), colors.focus, seed, window);
 }
 
 /// The pattern tick under `position` in a mini piano roll of `count` steps.
@@ -279,10 +282,11 @@ fn paint_melody(
     notes: &[Note],
     bounds: Bounds<Pixels>,
     count: u32,
+    seed: Seed,
     colors: ThemeColors,
     window: &mut Window,
 ) {
-    window.paint_quad(fill(bounds, colors.panel_header));
+    pool(bounds, film(&colors), seed, window);
     let duration = u64::from(count) * ticks_per_step().0;
     let scale = f32::from(bounds.size.width) / duration as f32;
     let clipped = bounds.intersect(&window.content_mask().bounds);
@@ -306,14 +310,13 @@ fn paint_melody(
         let y = bounds.origin.y
             + (bounds.size.height - note_height) * (f32::from(high - note.key) / range);
         let width = px(((end - note.start.0) as f32 * scale).max(MINI_NOTE_HEIGHT));
-        window.paint_quad(fill(
-            Bounds::new(point(x, y), size(width, note_height)),
-            if note.muted {
-                colors.muted
-            } else {
-                colors.note
-            },
-        ));
+        let ink = if note.muted {
+            Ink::dry(colors.muted)
+        } else {
+            Ink::wet(colors.note)
+        };
+        let place = Bounds::new(point(x, y), size(width, note_height));
+        smear(place, Flow::Right, ink, seed.part(note.id.0), window);
     }
 }
 

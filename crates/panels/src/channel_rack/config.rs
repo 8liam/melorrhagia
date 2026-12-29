@@ -149,7 +149,6 @@ pub(super) const TRACK_HEIGHT: f32 = 26.0;
 pub(super) const NAME_GAP: f32 = 8.0;
 pub(super) const NAME_WIDTH: f32 = 98.0;
 pub(super) const NAME_HEIGHT: f32 = 27.0;
-pub(super) const NAME_CORNER: f32 = 4.0;
 pub(super) const SELECT_GAP: f32 = 10.0;
 /// Left edge of the name column.
 pub(super) const NAME_LEFT: f32 = ROW_PADDING
@@ -181,12 +180,13 @@ pub(super) const MUTE_SIZE: f32 = 10.0;
 /// Channel selector: a thin upright pill right of the name.
 pub(super) const SELECT_WIDTH: f32 = 10.0;
 pub(super) const SELECT_HEIGHT: f32 = 28.0;
-pub(super) const SELECT_CORNER: f32 = 2.0;
+/// Splat in the selector while the channel sounds.
+pub(super) const ACTIVITY_SPLAT: f32 = 14.0;
 pub(super) const SELECT_INSET: f32 = 2.0;
-pub(super) const SOLO_RING: f32 = 2.0;
-pub(super) const MUTED_OPACITY: f32 = 0.5;
+pub(super) const MUTED_OPACITY: f32 = 0.7;
+pub(super) const NAME_HOVER_OPACITY: f32 = 0.85;
 pub(super) const LED_THRESHOLD: f32 = 0.001;
-/// Mute light outline and graph editor lines.
+/// Lowest bar of the graph editor.
 pub(super) const LINE_WIDTH: f32 = 1.0;
 /// Line around the step the keyboard edits.
 pub(super) const STEP_CURSOR_WIDTH: f32 = 2.0;
@@ -195,11 +195,19 @@ pub(super) const STEP_CURSOR_HINT: &str = "Step";
 pub(super) const STEP_IS_ON: &str = "on";
 pub(super) const STEP_IS_OFF: &str = "off";
 pub(super) const STEP_GAP: f32 = 3.0;
+/// The run down the column of the playing step, and the drop on top of it,
+/// from the top edge of the list.
+pub(super) const PLAYING_ALPHA: f32 = 0.35;
+pub(super) const PLAYING_DROP: f32 = 16.0;
+pub(super) const PLAYING_DROP_TOP: f32 = 9.0;
+/// Line in the middle of a graph lane that goes both ways.
+pub(super) const GRAPH_MIDDLE: f32 = 2.0;
 /// Steps past a channel's loop are drawn faded.
 pub(super) const STEP_OUTSIDE_LOOP_OPACITY: f32 = 0.35;
 pub(super) const NAME_TEXT: f32 = 13.0;
-/// Darkest name button, so every channel color reads as a tint.
-pub(super) const NAME_LIGHTNESS: f32 = 0.73;
+/// Lightness of name buttons, dark enough for pale text and light enough to
+/// stand out from the panel.
+pub(super) const NAME_LIGHTNESS: (f32, f32) = (0.28, 0.42);
 pub(super) const MINI_NOTE_HEIGHT: f32 = 4.0;
 pub(super) const MIDI_MAX: u8 = 127;
 pub(super) const STEP_VELOCITY: f32 = 1.0;

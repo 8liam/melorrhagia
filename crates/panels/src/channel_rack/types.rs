@@ -18,6 +18,7 @@ use super::config::{
     GRAPH_SHIFT, GRAPH_SLIDE, GRAPH_VELOCITY, MIDI_MAX,
 };
 use super::graph::GraphLane;
+use super::playing_step::PlayingStep;
 
 pub(super) type WorkspaceSelection = (PatternId, ChannelSelection);
 
@@ -39,6 +40,8 @@ pub struct ChannelRack {
     pub(super) solo: Option<Solo>,
     /// Graph editor visibility and target.
     pub(super) graph: GraphView,
+    /// Marks the step that plays, over the rows.
+    pub(super) playing_step: Entity<PlayingStep>,
     /// The graph editor lane, made when first shown.
     pub(super) graph_lane: Option<Entity<GraphLane>>,
     /// Channel index and key of a Ctrl+click preview that is sounding.

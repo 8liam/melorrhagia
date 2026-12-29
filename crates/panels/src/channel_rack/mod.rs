@@ -7,6 +7,7 @@ mod component;
 mod config;
 mod graph;
 mod header;
+mod playing_step;
 mod settings;
 pub(crate) mod step_grid;
 mod types;

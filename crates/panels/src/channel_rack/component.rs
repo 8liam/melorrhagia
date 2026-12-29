@@ -10,23 +10,26 @@ use gpui::component::button::ButtonVariants as _;
 use gpui::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui::{
-    App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Point, Render, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
-    canvas, div, px,
+    App, AppContext as _, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, canvas, div, px,
 };
 use studio_core::config::DEFAULT_PATTERN_STEPS;
 use studio_core::rack::StepTransform;
 use studio_core::{Edit, EngineCommand, PatternField, PatternLength};
 use studio_plugin::ProcessorKind;
 use studio_state::{AppState, ChangeScope, DraggedSample, EngineEvent, ProjectEvent};
-use studio_ui::{FlGlyph, FlIcon, theme};
+use studio_ui::blood::{BloodExt as _, Flow, Seed, blood_canvas};
+use studio_ui::{FlGlyph, FlIcon, ThemeColors, theme};
 
 use super::actions::RackCommand;
 use super::channel_row::{SampleTarget, assign_sample, row_channel};
 use super::config::*;
+use super::playing_step::PlayingStep;
 use super::step_grid::pattern_steps;
 use super::types::{ChannelRack, apply};
 use crate::plugin_menu::{OnPick, add_processors};
+use crate::stain::{clear_scrollbar, scroll_run};
 
 #[path = "channel_edits.rs"]
 mod channel_edits;
@@ -97,8 +100,10 @@ impl ChannelRack {
                 }
             }),
         ];
+        let steps_scroll = ScrollHandle::default();
         Self {
             focus_handle: cx.focus_handle(),
+            playing_step: cx.new(|cx| PlayingStep::new(steps_scroll.clone(), cx)),
             selection,
             gesture: None,
             rename: None,
@@ -106,7 +111,7 @@ impl ChannelRack {
             grid_revision: 0,
             step_cursor: None,
             reveal: Default::default(),
-            steps_scroll: Default::default(),
+            steps_scroll,
             clipboard: Vec::new(),
             solo: None,
             graph: Default::default(),
@@ -277,7 +282,11 @@ impl Render for ChannelRack {
                     .right(px(STEPS_RIGHT))
                     .bottom_0()
                     .h(px(SCROLLBAR_WIDTH))
-                    .child(styled_bar(Scrollbar::horizontal(&self.steps_scroll))),
+                    .child(run_under(Flow::Right, &self.steps_scroll, colors))
+                    .child(styled_bar(
+                        Scrollbar::horizontal(&self.steps_scroll),
+                        &colors,
+                    )),
             );
         let mouse_rack = cx.weak_entity();
 
@@ -321,7 +330,9 @@ impl Render for ChannelRack {
             .min_h_0()
             .flex()
             .flex_col()
+            .relative()
             .bg(colors.panel)
+            .blood_backdrop(Seed::of(KEY_CONTEXT))
             .text_color(colors.text)
             .child(
                 div()
@@ -351,8 +362,13 @@ impl Render for ChannelRack {
                             .bottom_0()
                             .right(px(SCROLLBAR_EDGE))
                             .w(px(SCROLLBAR_WIDTH))
-                            .child(styled_bar(Scrollbar::vertical(self.reveal.scroll()))),
-                    ),
+                            .child(run_under(Flow::Up, self.reveal.scroll(), colors))
+                            .child(styled_bar(
+                                Scrollbar::vertical(self.reveal.scroll()),
+                                &colors,
+                            )),
+                    )
+                    .child(self.playing_step.clone()),
             )
             .child(footer)
             .child(
@@ -370,14 +386,15 @@ impl Render for ChannelRack {
 
 /// A bar that shows as long as there is something to scroll to, as long as
 /// the element around it.
-fn styled_bar(bar: Scrollbar) -> Scrollbar {
+fn styled_bar(bar: Scrollbar, colors: &ThemeColors) -> Scrollbar {
     let thumb = |style: gpui::component::scroll::ScrollbarThumbStyle| {
         style
             .width(px(SCROLLBAR_THUMB))
             .inset(px(SCROLLBAR_INSET))
             .radius(px(SCROLLBAR_THUMB / 2.0))
     };
-    bar.viewport_from_layout()
+    clear_scrollbar(bar, colors)
+        .viewport_from_layout()
         .mode(ScrollbarMode::Always)
         .styles(|styles| {
             styles
@@ -386,6 +403,16 @@ fn styled_bar(bar: Scrollbar) -> Scrollbar {
                 .thumb_hover(thumb)
                 .thumb_active(thumb)
         })
+}
+
+/// The dried run and the clot under a bar of [`styled_bar`].
+fn run_under(flow: Flow, scroll: &ScrollHandle, colors: ThemeColors) -> impl IntoElement + use<> {
+    let scroll = scroll.clone();
+    blood_canvas(move |bounds, window| {
+        let track = bounds.dilate(-px(SCROLLBAR_INSET));
+        let seed = Seed::of(("rack-scroll", flow));
+        scroll_run(track, flow, &scroll, &colors, seed, window);
+    })
 }
 
 /// The "+" button: a sampler or any registered instrument.

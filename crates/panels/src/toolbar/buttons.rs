@@ -1,11 +1,14 @@
 //! Toolbar buttons: action buttons, faded placeholders and the record button.
 
-use gpui::{Action, App, IntoElement, ParentElement as _, SharedString, Styled as _, div, px};
+use gpui::{Action, App, Div, IntoElement, ParentElement as _, SharedString, Styled as _, div};
 use studio_state::actions::ToggleRecord;
 
+use studio_ui::blood::{BloodExt as _, Seed};
 use studio_ui::{FlIcon, ToolButton, theme};
 
-use super::config::{BUTTON_CORNER, ButtonSpec, RECORD_HINT, RECORD_ID, UNAVAILABLE};
+use crate::stain::{clot, film, glass};
+
+use super::config::{ButtonSpec, RECORD_HINT, RECORD_ID, UNAVAILABLE};
 
 /// A face button that dispatches `action`.
 pub(crate) fn action_button(
@@ -20,13 +23,28 @@ pub(crate) fn action_button(
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
-/// Gives a button its own raised face.
-pub(crate) fn raised(button: impl IntoElement, cx: &App) -> impl IntoElement {
+/// The dried film that holds the controls called `name`.
+pub(crate) fn held(name: &str, cx: &App) -> Div {
     div()
+        .relative()
         .flex_shrink_0()
-        .rounded(px(BUTTON_CORNER))
-        .bg(theme(cx).colors.tool_face)
-        .child(button)
+        .blood_pool(film(&theme(cx).colors), Seed::of(name))
+}
+
+/// The dark glass behind the digits or the meter called `name`.
+pub(crate) fn glassy(name: &str, cx: &App) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .blood_pool(glass(&theme(cx).colors), Seed::of(name))
+}
+
+/// The wet clot under a control called `name` that opens a list.
+pub(crate) fn clotted(name: &str, cx: &App) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .blood_pool(clot(&theme(cx).colors), Seed::of(name))
 }
 
 /// A faded, inert button for a feature Melorrhagia lacks.
