@@ -1,0 +1,276 @@
+/// Additive synthesis by inverse FFT. A frame of partials is written into a spectrum, each as the
+/// main lobe of a Blackman-Harris window, transformed once, and reshaped into a triangle that
+/// overlap-adds with its neighbours. A partial costs eight bins per frame instead of a sine every
+/// sample, and noise comes almost free: whole pre-transformed frames of it are scaled into the same
+/// spectrum. The oscillator bank it is checked against is in `bank_tests.blood`.
+///
+/// Rust shares the tables between instances through a static list. Blood has no statics, so every
+/// Filament has its own, 1.1 MB at 48 kHz.
+namespace plugin.filament
+
+/// Bins a window's main lobe covers, the values one vector operation handles.
+priv const TAPS: u64 = 8
+/// Fractions of a bin the lobe is tabulated at.
+priv const LOBE_STEPS: u64 = 1_024
+/// Bins kept either side of the spectrum, for lobes that run past its ends.
+priv const PAD: u64 = 8
+/// The four-term Blackman-Harris window.
+const WINDOW: [f64; 4] = [0.358_75, 0.488_29, 0.141_28, 0.011_68]
+/// Turns the generator's uniform -1 to 1 into noise of unit RMS: it has a third of that power.
+priv const UNIFORM_POWER: f64 = 3.0
+
+/// The window at `x`, -1/2 to 1/2 across it.
+fn window(x: f64) -> f64 {
+    let sum = 0.0f64
+    for term in 0..WINDOW.len() { sum += WINDOW[term] * (std.f64.TAU * term.to_f64() * x).cos() }
+    sum
+}
+
+priv fn sinc(x: f64) -> f64 { if x.abs() < 1.0e-9 { 1.0 } else { (std.f64.PI * x).sin() / (std.f64.PI * x) } }
+
+/// The window's transform `x` bins from its centre, `WINDOW[0]` at 0.
+fn lobe(x: f64) -> f64 {
+    let sum = 0.0f64
+    for term in 0..WINDOW.len() {
+        let at = term.to_f64()
+        sum += WINDOW[term] * 0.5 * (sinc(x - at) + sinc(x + at))
+    }
+    sum
+}
+
+/// The transform size for a sample rate: about 21 ms.
+priv fn size_for(rate: f64) -> u64 {
+    std.num.clamp(next_power((rate * FRAME_SECONDS).round().to_u64()), MIN_FRAME, MAX_FRAME)
+}
+
+/// The first power of two from `least` up.
+fn next_power(least: u64) -> u64 {
+    let size = 1u64
+    while size < least { size *= 2 }
+    size
+}
+
+/// Real and imaginary parts of some bins.
+struct Bins {
+    re: Vec<f32>
+    im: Vec<f32>
+}
+
+priv fn Bins.new(count: u64) -> Bins { Bins { re: Vec.filled(count, 0.0), im: Vec.filled(count, 0.0) } }
+
+/// Dense lists of the partials sounding in one frame.
+struct Partials {
+    /// Frequency in cycles per sample.
+    step: Vec<f32>
+    amp: Vec<f32>
+    /// Phase at the frame's centre, in cycles.
+    phase: Vec<f32>
+    /// How many of each list sound.
+    count: u64 = 0
+}
+
+/// The spectrum being filled, and the transform out of it.
+struct Synth {
+    priv size: u64
+    priv fft: dsp.Fft
+    /// `TAPS` bins of the lobe for each fraction of a bin.
+    priv lobes: Vec<f32>
+    /// Turns the window into a triangle, from the frame's centre outwards.
+    priv reshape: Vec<f32>
+    /// Transformed frames of one stretch of white noise, a hop apart. Played in order they
+    /// overlap-add back to exactly that stretch, so the noise has no flutter at the frame rate.
+    priv noise: Bins
+    /// Frames of noise before it repeats.
+    noise_count: u64
+    /// Each bin's place on the band grid: the point below it and the share of the way to the next.
+    priv bands: Vec<u32>
+    priv mixes: Vec<f32>
+    priv left: Bins
+    priv right: Bins
+    priv packed_re: Vec<f64>
+    priv packed_im: Vec<f64>
+    priv time: Vec<f64>
+}
+
+/// A synth for `rate`. Allocates.
+fn Synth.new(rate: f64) -> Synth {
+    let size = size_for(rate)
+    let hop = size / OVERLAP
+    let bins = size / 2 + 1
+    let fft = dsp.Fft.new(size)
+    let noise = noise_frames(mut fft, NOISE_FRAMES / hop, hop)
+    let synth = Synth {
+        size,
+        fft,
+        lobes: Vec.with_capacity(LOBE_STEPS * TAPS),
+        reshape: Vec.with_capacity(hop + 1),
+        noise,
+        noise_count: NOISE_FRAMES / hop,
+        bands: Vec.with_capacity(bins),
+        mixes: Vec.with_capacity(bins),
+        left: .new(bins + 2 * PAD),
+        right: .new(bins + 2 * PAD),
+        packed_re: Vec.filled(bins, 0.0),
+        packed_im: Vec.filled(bins, 0.0),
+        time: Vec.filled(size, 0.0),
+    }
+    for step in 0..LOBE_STEPS {
+        let fraction = step.to_f64() / LOBE_STEPS.to_f64()
+        for tap in 0..TAPS {
+            synth.lobes.push(lobe(tap.to_f64() - (TAPS / 2 - 1).to_f64() - fraction).to_f32())
+        }
+    }
+    for n in 0..hop + 1 {
+        let triangle = 1.0 - n.to_f64() / hop.to_f64()
+        synth.reshape.push((triangle / window(n.to_f64() / size.to_f64())).to_f32())
+    }
+    for bin in 0..bins {
+        let place = grid_position((bin.to_f64() * rate / size.to_f64()).max(1.0).log2().to_f32())
+        let band = std.num.min(place.to_u64(), GRID - 2)
+        synth.bands.push(band.to_u32())
+        synth.mixes.push(place - band.to_f32())
+    }
+    synth
+}
+
+/// `count` transformed frames of white noise, each a hop after the last.
+priv fn noise_frames(mut fft: dsp.Fft, count: u64, hop: u64) -> Bins {
+    let size = fft.size()
+    let source = kit.Noise.seeded(NOISE_SEED)
+    let samples = [(source.next() * UNIFORM_POWER.sqrt()).to_f32() for _ in 0..count * hop]
+    let shape = [window(n.to_f64() / size.to_f64() - 0.5).to_f32() for n in 0..size]
+    let out = Bins { re: Vec.with_capacity(count * fft.bins()), im: Vec.with_capacity(count * fft.bins()) }
+    let input: Vec<f64> = Vec.filled(size, 0.0)
+    let re: Vec<f64> = Vec.filled(fft.bins(), 0.0)
+    let im: Vec<f64> = Vec.filled(fft.bins(), 0.0)
+    let scale = 1.0 / size.to_f32()
+    for frame in 0..count {
+        for n in 0..size {
+            // The frame's centre sits at sample 0 of the transform.
+            let offset = (n + size / 2) % size
+            let at = (frame * hop + offset + samples.len() - size / 2) % samples.len()
+            input[n] = (samples[at] * shape[offset]).to_f64()
+        }
+        fft.forward(input, mut re, mut im)
+        for bin in 0..re.len() {
+            out.re.push(re[bin].to_f32() * scale)
+            out.im.push(im[bin].to_f32() * scale)
+        }
+    }
+    out
+}
+
+/// Frames between spectra.
+fn Synth.hop(synth: Synth) -> u64 { synth.size / OVERLAP }
+
+fn Synth.clear(mut synth: Synth) {
+    std.slice.fill(mut synth.left.re, 0.0)
+    std.slice.fill(mut synth.left.im, 0.0)
+    std.slice.fill(mut synth.right.re, 0.0)
+    std.slice.fill(mut synth.right.im, 0.0)
+}
+
+/// Adds `value` times the eight `taps` to the bins from `at`.
+@inline(always)
+priv fn lay(mut bins: [f32], at: u64, taps: simd<f32, 8>, value: f32) {
+    let sum = std.simd.f32x8.load_slice(bins, at) + taps * std.simd.f32x8.splat(value)
+    std.simd.f32x8.store_slice(sum, mut bins, at)
+}
+
+/// Adds partials at the gains of the two channels. Steps must lie from 0 to 1/2.
+fn Synth.add(mut synth: Synth, partials: Partials, left: f32, right: f32) {
+    let size = synth.size.to_f32()
+    let start = 0
+    while start < partials.count {
+        let count = std.num.min(partials.count - start, BLOCK)
+        // Half the amplitude: the mirrored half is implied.
+        let half: [f32; 32] = [0.0; 32]
+        let phase: [f32; 32] = [0.0; 32]
+        let re: [f32; 32] = [0.0; 32]
+        let im: [f32; 32] = [0.0; 32]
+        for i in 0..count { half[i] = 0.5 * partials.amp[start + i] }
+        for i in 0..count { phase[i] = partials.phase[start + i] }
+        for i in 0..BLOCK { re[i] = half[i] * cosine(phase[i]) }
+        for i in 0..BLOCK { im[i] = half[i] * sine(phase[i]) }
+        for i in 0..count {
+            let bin = partials.step[start + i] * size
+            let whole = bin.to_u32()
+            let row = std.num.min(((bin - whole.to_f32()) * LOBE_STEPS.to_f32()).to_u32().to_u64(), LOBE_STEPS - 1)
+            let taps = std.simd.f32x8.load_slice(synth.lobes, row * TAPS)
+            let first = whole.to_u64() + PAD + 1 - TAPS / 2
+            lay(mut synth.left.re, first, taps, re[i] * left)
+            lay(mut synth.left.im, first, taps, im[i] * left)
+            lay(mut synth.right.re, first, taps, re[i] * right)
+            lay(mut synth.right.im, first, taps, im[i] * right)
+        }
+        start += count
+    }
+}
+
+/// Adds noise frame `frame` to one channel, shaped by `levels` times `gain`: the RMS level at each
+/// point of the band grid.
+fn Synth.add_noise(mut synth: Synth, channel: u64, frame: u64, levels: [f32; 73], gain: f32) {
+    let shaped = levels
+    for i in 0..GRID { shaped[i] = levels[i] * gain }
+    let bins = synth.mixes.len()
+    let from = (frame % synth.noise_count) * bins
+    let re = synth.noise.re[from..from + bins]
+    let im = synth.noise.im[from..from + bins]
+    if channel == 0 {
+        lay_noise(mut synth.left.re, mut synth.left.im, re, im, synth.bands, synth.mixes, shaped)
+    } else {
+        lay_noise(mut synth.right.re, mut synth.right.im, re, im, synth.bands, synth.mixes, shaped)
+    }
+}
+
+priv fn lay_noise(
+    mut to_re: [f32],
+    mut to_im: [f32],
+    re: [f32],
+    im: [f32],
+    bands: [u32],
+    mixes: [f32],
+    levels: [f32; 73],
+) {
+    for bin in 0..mixes.len() {
+        let band = std.num.min(bands[bin].to_u64(), GRID - 2)
+        let gain = levels[band] + (levels[band + 1] - levels[band]) * mixes[bin]
+        to_re[bin + PAD] += gain * re[bin]
+        to_im[bin + PAD] += gain * im[bin]
+    }
+}
+
+/// Transforms one channel: adds the frame's first half to `overlap`, giving a finished hop in
+/// `ready`, and leaves its second half in `overlap`.
+fn Synth.finish(mut synth: Synth, channel: u64, mut ready: [f32], mut overlap: [f32]) {
+    let half = synth.size / 2
+    if channel == 0 {
+        pack(synth.left, half, mut synth.packed_re, mut synth.packed_im)
+    } else {
+        pack(synth.right, half, mut synth.packed_re, mut synth.packed_im)
+    }
+    synth.fft.inverse(synth.packed_re, synth.packed_im, mut synth.time)
+    let hop = synth.hop()
+    let early = synth.time[synth.size - hop..synth.size]
+    let late = synth.time[0..hop]
+    let shape = synth.reshape[0..hop + 1]
+    for n in 0..hop { ready[n] = overlap[n] + early[n].to_f32() * shape[hop - n] }
+    for n in 0..hop { overlap[n] = late[n].to_f32() * shape[n] }
+}
+
+/// The bins without their padding: what fell past either end comes back mirrored.
+priv fn pack(from: Bins, half: u64, mut re: [f64], mut im: [f64]) {
+    for bin in 0..half + 1 {
+        re[bin] = from.re[bin + PAD].to_f64()
+        im[bin] = from.im[bin + PAD].to_f64()
+    }
+    for bin in 0..PAD {
+        let (low, high) = (PAD - bin, half + PAD + bin)
+        re[bin] += from.re[low].to_f64()
+        im[bin] -= from.im[low].to_f64()
+        re[half - bin] += from.re[high].to_f64()
+        im[half - bin] -= from.im[high].to_f64()
+    }
+    im[0] = 0.0
+    im[half] = 0.0
+}

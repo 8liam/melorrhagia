@@ -1,0 +1,166 @@
+/// Tests of the rotary speaker.
+namespace plugin.rotary
+
+const FRAMES: u64 = 48_000
+const TAIL: u64 = 12_000
+
+priv fn rig(saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Rotary>> {
+    testkit.Rig.with_state(new(), params(), saved)
+}
+
+/// The left output of a fresh rig with `saved`.
+priv fn played(saved: [(u32, f64)], input: [f32]) -> Vec<f32> {
+    let fresh = rig(saved)
+    fresh.mono(input)
+}
+
+test "silence in gives silence out" {
+    let driven = rig([(DRIVE, DRIVE_RANGE.1), (FAST, 1.0)])
+    let out = driven.play(FRAMES, [])
+    assert testkit.peak(out.left) == 0.0
+    assert testkit.peak(out.right) == 0.0
+}
+
+test "the tail after noise is finite and never subnormal" {
+    let driven = rig([(DRIVE, DRIVE_RANGE.1), (FAST, 1.0), (DOPPLER, 1.0)])
+    let burst = testkit.noise(1.0, FRAMES, 7)
+    let input = [if i < FRAMES { burst[i] } else { 0.0 } for i in 0..FRAMES * 3]
+    let out = driven.run(plugin.Stereo { left: input, right: input }, [])
+    for side in [out.left.clone(), out.right.clone()] {
+        assert testkit.is_finite(side)
+        assert testkit.has_no_subnormals(side)
+        assert testkit.peak(side) < 4.0
+    }
+    assert testkit.peak(out.left[FRAMES * 2..]) == 0.0
+}
+
+test "the dry path is delayed by the reported latency" {
+    let dry = rig([(MIX, 0.0)])
+    assert dry.latency() == 72
+    let output = dry.mono(testkit.impulse(10, 1024))
+    assert (output[82] - 1.0).abs() < 1.0e-6
+    output[82] = 0.0
+    assert testkit.total([sample.abs() for sample in output]) < 1.0e-5
+}
+
+test "with no motion the cabinet passes a tone at unity" {
+    for freq in [100.0f32, 2000.0] {
+        let input = testkit.sine(freq, 0.1, FRAMES / 2)
+        let output = played([(DOPPLER, 0.0), (AMPLITUDE, 0.0), (DISTANCE, 0.0)], input)
+        assert testkit.gain_db(input[TAIL..], output[TAIL..]).abs() < 0.3
+    }
+}
+
+/// Frames in each window the level is measured over.
+const WINDOW: u64 = 480
+
+/// The spread of the window levels of a tone in dB, loudest less quietest.
+priv fn swing(amplitude: f64, distance: f64) -> f32 {
+    let saved = [(DOPPLER, 0.0f64), (AMPLITUDE, amplitude), (DISTANCE, distance), (FAST, 1.0)]
+    let output = played(saved, testkit.sine(3000.0, 0.1, FRAMES))
+    let (loud, quiet) = (std.f32.MIN, std.f32.MAX)
+    for i in TAIL / WINDOW..FRAMES / WINDOW {
+        let level = testkit.db(testkit.rms(output[i * WINDOW..(i + 1) * WINDOW]))
+        loud = loud.max(level)
+        quiet = quiet.min(level)
+    }
+    loud - quiet
+}
+
+test "amplitude moves the level and distance softens it" {
+    let close = swing(1.0, 0.0)
+    assert swing(0.0, 0.0) < 0.5
+    assert close > 6.0
+    assert swing(1.0, 1.0) < close - 2.0
+}
+
+/// The share of a tone's power that stays at its pitch.
+priv fn purity(doppler: f64) -> f64 {
+    let output = played([(DOPPLER, doppler), (AMPLITUDE, 0.0), (FAST, 1.0)], testkit.sine(3000.0, 0.1, FRAMES))
+    let power: f64 = 0.0
+    for sample in output[TAIL..] { power += sample.to_f64() * sample.to_f64() }
+    testkit.tone_power(output[TAIL..], 3000.0) / power
+}
+
+test "doppler moves the pitch" { assert purity(1.0) < 0.8 * purity(0.0) }
+
+test "spread zero is mono and spread widens" {
+    let input = testkit.sine(2000.0, 0.1, FRAMES)
+    let stereo = plugin.Stereo { left: input, right: input }
+    let together = rig([(SPREAD, 0.0), (FAST, 1.0)])
+    let mono = together.run(stereo, [])
+    assert mono.left == mono.right
+    let apart = rig([(SPREAD, 1.0), (FAST, 1.0)])
+    let wide = apart.run(stereo, [])
+    let gap = testkit.total([(wide.left[i] - wide.right[i]).abs() for i in 0..FRAMES])
+    assert gap / FRAMES.to_f32() > 1.0e-3
+}
+
+/// Runs a bare rotary on silence for `seconds`.
+priv fn spin(mut rotary: Rotary, seconds: f64) {
+    let silent = testkit.silence(testkit.BLOCK)
+    let (left, right) = (testkit.silence(testkit.BLOCK), testkit.silence(testkit.BLOCK))
+    let block = plugin.Block {
+        frames: testkit.BLOCK,
+        input: plugin.Stereo { left: silent, right: silent },
+        sidechain: .None,
+        events: [],
+        transport: plugin.TransportInfo {},
+    }
+    let blocks = (seconds * testkit.SAMPLE_RATE.to_f64() / testkit.BLOCK.to_f64()).to_u64()
+    for _ in 0..blocks { kit.Effect.render(mut rotary, block, mut left, mut right) }
+}
+
+/// How far `speed` is from `slow` to `fast`.
+priv fn share(speed: f64, slow: f64, fast: f64) -> f64 { (speed - slow) / (fast - slow) }
+
+test "rotors ramp with inertia and brake more gently" {
+    let rotary = Rotary.new()
+    kit.Effect.prepare(mut rotary, testkit.SAMPLE_RATE.to_f64(), testkit.BLOCK)
+    assert rotary.horn.speed == HORN_SLOW_DEFAULT && rotary.drum.speed == DRUM_SLOW_DEFAULT
+    kit.Effect.set_param(mut rotary, FAST, 1.0)
+    // One horn ramp time: the horn is about 63% of the way, the heavier
+    // drum well short of that.
+    spin(mut rotary, HORN_RAMP_DEFAULT / 1000.0)
+    let risen = share(rotary.horn.speed, HORN_SLOW_DEFAULT, HORN_FAST_DEFAULT)
+    assert (risen - 0.632).abs() < 0.02
+    assert share(rotary.drum.speed, DRUM_SLOW_DEFAULT, DRUM_FAST_DEFAULT) < 0.3
+    spin(mut rotary, 20.0)
+    assert (rotary.horn.speed - HORN_FAST_DEFAULT).abs() < 1.0e-3
+    assert (rotary.drum.speed - DRUM_FAST_DEFAULT).abs() < 1.0e-2
+    // Braking for the same time gets less far.
+    kit.Effect.set_param(mut rotary, FAST, 0.0)
+    spin(mut rotary, HORN_RAMP_DEFAULT / 1000.0)
+    assert 1.0 - share(rotary.horn.speed, HORN_SLOW_DEFAULT, HORN_FAST_DEFAULT) < risen - 0.1
+}
+
+test "a saved fast switch starts at full speed" {
+    let rotary = Rotary.new()
+    kit.Effect.set_param(mut rotary, FAST, 1.0)
+    kit.Effect.prepare(mut rotary, testkit.SAMPLE_RATE.to_f64(), testkit.BLOCK)
+    assert rotary.horn.speed == HORN_FAST_DEFAULT && rotary.drum.speed == DRUM_FAST_DEFAULT
+}
+
+test "drive saturates loud input under full scale" {
+    let output = played([(DRIVE, 18.0), (DOPPLER, 0.0), (AMPLITUDE, 0.0)], testkit.sine(200.0, 1.0, FRAMES / 2))
+    assert testkit.is_finite(output)
+    assert testkit.tone_power(output[TAIL..], 600.0) / testkit.tone_power(output[TAIL..], 200.0) > 1.0e-3
+    assert testkit.peak(output[TAIL..]) < 1.5
+}
+
+test "the pictures stay in frame" {
+    let all = params()
+    let chosen: Vec<f64> = [if param.id.raw == BALANCE { 0.8 } else { param.default } for param in all]
+    let values = layout.Values { params: all, values: chosen }
+    let ramp = horn_picture(values)
+    assert ramp.len() == CURVE_POINTS + 1
+    let top = FAST_RANGE.1.to_f32()
+    assert (ramp[0][1] - HORN_SLOW_DEFAULT.to_f32() / top).abs() < 1.0e-3
+    assert (testkit.peak([point[1] for point in ramp]) - HORN_FAST_DEFAULT.to_f32() / top).abs() < 0.01
+    let split = split_picture(values)
+    for points in [ramp, drum_picture(values), split.clone()] {
+        for point in points { assert point[0] >= 0.0 && point[0] <= 1.0 && point[1] >= 0.0 && point[1] <= 1.0 }
+    }
+    // Balance toward the horn: the drum side sits lower.
+    assert split[0][1] < split[split.len() - 1][1]
+}

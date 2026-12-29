@@ -1,0 +1,224 @@
+/// Turning a recording into partials. Every 1/8 of a window a spectrum is taken; its peaks, placed to a
+/// small fraction of a bin by the phase of a second transform through the window's slope, are joined
+/// from one spectrum to the next into partials. Short or shaking partials are noise: they and
+/// everything between the partials are kept as a noise level per band. A pitch detector gives the
+/// melody, which sets the root.
+namespace plugin.filament
+
+/// A partial at one moment, at a fractional bin.
+@derive(Copy)
+struct Peak {
+    bin: f64
+    amp: f64
+}
+
+/// The window sizes and scales of one analysis.
+@derive(Copy)
+struct Setup {
+    rate: f64
+    size: u64
+    hop: u64
+    frames: u64
+}
+
+fn Setup.hz(setup: Setup, bin: f64) -> f64 { bin * setup.rate / setup.size.to_f64() }
+
+/// Analyzes mono `samples` at `rate`, telling `progress` how far it is, 0 to 1. This takes seconds for a
+/// long file, so keep it off the UI thread. Allocates.
+pub fn analyze(rate: f64, samples: [f64], progress: f32 -> ()) -> PartialMap {
+    let size = next_power(std.num.max((rate * ANALYSIS_SECONDS).to_u64(), MIN_ANALYSIS))
+    let hop = size / ANALYSIS_OVERLAP
+    let setup = Setup { rate, size, hop, frames: samples.len() / hop + 1 }
+    let spectra = Spectra.new(setup, samples, { share => progress(share * SPECTRA_DONE) })
+    let melody = melody_of(setup, samples, spectra.peaks, { share =>
+        progress(SPECTRA_DONE + share * (MELODY_DONE - SPECTRA_DONE))
+    })
+    let tracks = follow(setup, spectra.peaks)
+    tracks.retain { track => track.is_tonal(setup.frames) }
+    for i in 0..tracks.len() { tracks[i].settle() }
+    let bands = residual(setup, tracks, spectra.powers)
+    let seconds = ((setup.frames - 1) * hop).to_f64() / rate
+    PartialMap.new(melody.root, seconds.max(1.0 / rate), lay_out(setup, tracks, melody, bands))
+}
+
+/// What the transforms of a recording hold.
+struct Spectra {
+    /// The peaks of every spectrum, lowest first.
+    peaks: Vec<Vec<Peak>>
+    /// The power of the bins of every spectrum.
+    powers: Vec<Vec<f32>>
+}
+
+/// The slope of the window `n` frames from its centre, per frame.
+priv fn window_slope(n: f64, size: f64) -> f64 {
+    let sum = 0.0f64
+    for term in 0..WINDOW.len() {
+        let turn = std.f64.TAU * term.to_f64()
+        sum += -WINDOW[term] * turn / size * (turn * (n / size)).sin()
+    }
+    sum
+}
+
+priv fn Spectra.new(setup: Setup, samples: [f64], progress: f32 -> ()) -> Spectra {
+    let size = setup.size
+    let half = size / 2
+    let shape = [window((n.to_f64() - half.to_f64()) / size.to_f64()) for n in 0..size]
+    let slope = [window_slope(n.to_f64() - half.to_f64(), size.to_f64()) for n in 0..size]
+    let fft = dsp.Fft.new(size)
+    let bins = fft.bins()
+    let input: Vec<f64> = Vec.filled(size, 0.0)
+    let (re, im) = (Vec.filled(bins, 0.0f64), Vec.filled(bins, 0.0f64))
+    let (slope_re, slope_im) = (Vec.filled(bins, 0.0f64), Vec.filled(bins, 0.0f64))
+    let power: Vec<f64> = Vec.filled(bins, 0.0)
+    let found = Spectra { peaks: Vec.with_capacity(setup.frames), powers: Vec.with_capacity(setup.frames) }
+    for frame in 0..setup.frames {
+        progress(frame.to_f32() / setup.frames.to_f32())
+        cut(samples, frame * setup.hop, half, shape, mut input)
+        fft.forward(input, mut re, mut im)
+        cut(samples, frame * setup.hop, half, slope, mut input)
+        fft.forward(input, mut slope_re, mut slope_im)
+        for k in 0..bins { power[k] = re[k] * re[k] + im[k] * im[k] }
+        let peaks: Vec<Peak> = []
+        for k in 1..bins - 1 {
+            if !(power[k] > power[k - 1] && power[k] >= power[k + 1]) { continue }
+            let turn = (slope_im[k] * re[k] - slope_re[k] * im[k]) / power[k].max(std.f64.MIN_POSITIVE)
+            let offset = -turn * size.to_f64() / std.f64.TAU
+            if !(offset.abs() <= 1.0) { continue }
+            let level = lobe(offset)
+            peaks.push(Peak { bin: k.to_f64() + offset, amp: 2.0 * power[k].sqrt() / (size.to_f64() * level) })
+        }
+        found.peaks.push(peaks)
+        found.powers.push([one.to_f32() for one in power])
+    }
+    found.thin()
+    found
+}
+
+/// The samples around `centre` through `shape`, silence past either end.
+priv fn cut(samples: [f64], centre: u64, half: u64, shape: [f64], mut out: [f64]) {
+    for n in 0..out.len() {
+        let at = centre + n
+        out[n] = if at >= half && at - half < samples.len() { samples[at - half] * shape[n] } else { 0.0 }
+    }
+}
+
+/// Drops the peaks far below the loudest, and all but the loudest `MAX_PARTIALS` of each spectrum.
+priv fn Spectra.thin(mut spectra: Spectra) {
+    let loudest = 0.0f64
+    for peaks in spectra.peaks {
+        for peak in peaks { loudest = loudest.max(peak.amp) }
+    }
+    let floor = loudest * PEAK_FLOOR
+    for at in 0..spectra.peaks.len() {
+        spectra.peaks[at].retain { peak => peak.amp > floor }
+        if spectra.peaks[at].len() > MAX_PARTIALS {
+            spectra.peaks[at].sort_by({ a, b => order(b.amp, a.amp) })
+            spectra.peaks[at].truncate(MAX_PARTIALS)
+            spectra.peaks[at].sort_by({ a, b => order(a.bin, b.bin) })
+        }
+    }
+}
+
+/// The noise of each frame: what the partials do not cover, as an amplitude per root hertz on the band
+/// grid.
+priv fn residual(setup: Setup, tracks: [Track], powers: [Vec<f32>]) -> Vec<[f32; 73]> {
+    let bins = setup.size / 2 + 1
+    let energy = 0.0f64
+    for n in 0..setup.size {
+        let level = window(n.to_f64() / setup.size.to_f64() - 0.5)
+        energy += level * level
+    }
+    let scale = 2.0 / (setup.rate * energy)
+    let places = [grid_position(setup.hz(bin.to_f64()).max(1.0).log2().to_f32()).round().to_u64() for bin in 0..bins]
+    let covered: Vec<Vec<u64>> = [[] for _ in 0..powers.len()]
+    for track in tracks {
+        for offset in 0..track.peaks.len() {
+            covered[track.start + offset].push(track.peaks[offset].bin.round().to_u64())
+        }
+    }
+    let out: Vec<[f32; 73]> = Vec.with_capacity(powers.len())
+    let free = Vec.filled(bins, true)
+    for frame in 0..powers.len() {
+        std.slice.fill(mut free, true)
+        for peak in covered[frame] {
+            for bin in peak.saturating_sub(PEAK_REACH)..std.num.min(peak + PEAK_REACH + 1, bins) { free[bin] = false }
+        }
+        let sums: [f64; 73] = [0.0; 73]
+        let counts: [u32; 73] = [0; 73]
+        for bin in 0..bins {
+            if !free[bin] { continue }
+            sums[places[bin]] += powers[frame][bin].to_f64()
+            counts[places[bin]] += 1
+        }
+        let density: [f32; 73] = [0.0; 73]
+        for i in 0..GRID {
+            if counts[i] > 0 { density[i] = (sums[i] / counts[i].to_f64() * scale).sqrt().to_f32() }
+        }
+        out.push(bridged(density, counts))
+    }
+    out
+}
+
+/// Fills the bands no bin fell into from their neighbours; low bands are narrower than a bin.
+priv fn bridged(density: [f32; 73], counts: [u32; 73]) -> [f32; 73] {
+    let out = density
+    for i in 0..GRID {
+        if counts[i] > 0 { continue }
+        for away in 1..GRID {
+            let below = i >= away && counts[i - away] > 0
+            if !below && !(i + away < GRID && counts[i + away] > 0) { continue }
+            // A wide gap is all partials, so there is no noise to hear in it.
+            out[i] = density[if below { i - away } else { i + away }] / away.to_f32()
+            break
+        }
+    }
+    out
+}
+
+/// Lays the partials out in slots. A slot is free again two frames after its partial ends, so a silent
+/// frame always lies between two partials.
+priv fn lay_out(setup: Setup, tracks: [Track], melody: Melody, bands: [[f32; 73]]) -> Vec<Moment> {
+    let sorted = [index for index in 0..tracks.len()]
+    sorted.sort_by({ a, b => tracks[a].start.cmp(tracks[b].start) })
+    let ends: Vec<u64> = []
+    let placed: Vec<(u64, u64)> = []
+    for index in sorted {
+        let start = tracks[index].start
+        let end = start + tracks[index].peaks.len() + 2
+        let slot = ends.view_of().find_index({ free => free <= start }) ?? ends.len()
+        if slot == MAX_PARTIALS { continue }
+        if slot == ends.len() { ends.push(end) } else { ends[slot] = end }
+        placed.push((slot, index))
+    }
+    let slots = std.num.max(ends.len(), 1)
+    let moments: Vec<Moment> = Vec.with_capacity(bands.len())
+    for frame in 0..bands.len() {
+        moments.push(Moment {
+            pitch: Vec.filled(slots, 0.0),
+            amp: Vec.filled(slots, 0.0),
+            drift: melody.drift[frame].to_f32(),
+            noise: bands[frame],
+        })
+    }
+    let root = melody.root.log2()
+    for (slot, index) in placed {
+        let start = tracks[index].start
+        let count = tracks[index].peaks.len()
+        for offset in 0..count {
+            let peak = tracks[index].peaks[offset]
+            moments[start + offset].pitch[slot] = peak.pitch(setup, root)
+            moments[start + offset].amp[slot] = peak.amp.to_f32()
+        }
+        // The silent frames either side share the pitch, so it fades in and out in place.
+        if start > 0 { moments[start - 1].pitch[slot] = tracks[index].peaks[0].pitch(setup, root) }
+        if start + count < moments.len() {
+            moments[start + count].pitch[slot] = tracks[index].peaks[count - 1].pitch(setup, root)
+        }
+    }
+    moments
+}
+
+/// Octaves from `root`, in log2 hertz.
+priv fn Peak.pitch(peak: Peak, setup: Setup, root: f64) -> f32 {
+    (setup.hz(peak.bin).max(1.0).log2() - root).to_f32()
+}
