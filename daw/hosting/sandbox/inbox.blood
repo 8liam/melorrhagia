@@ -1,0 +1,97 @@
+/// The helper's end of the control channel. A thread of its own reads it, so the plugin's main thread
+/// can wait for messages and window events, and so a plugin that hangs does not keep a process alive
+/// that the app has left.
+namespace hosting
+
+/// What the reading thread works with, in memory that lives as long as the process.
+@derive(Copy)
+priv struct InboxPlace {
+    channel: native.Channel
+    /// A queue of addresses. At each is a frame: its lengths, then its bytes.
+    frames: u64
+    arrived: native.Signal
+    /// Address of a flag: the app closed the channel.
+    closed: u64
+}
+
+/// Incoming messages, read by a thread that never ends.
+@derive(Copy)
+struct Inbox { priv place: InboxPlace }
+
+/// A message from the app and the chunk behind it.
+struct Order { message: ToHelper, chunk: Vec<u8> }
+
+/// Starts reading.
+fn Inbox.start(channel: native.Channel) -> Inbox needs { Native, std.Unsafe } fails { native.HostError } {
+    let pool = native.Pool.new()
+    let signal = native.Signal.open(pool.zeroed(native.SIGNAL_BYTES), "/fdaw-${native.process_id()}-inbox") catch {
+        native.HostError { reason } => {
+            let _ = pool.free()
+            fail native.HostError { reason }
+        }
+    }
+    let place = InboxPlace {
+        channel, frames: native.Ring.new<u64>(pool, INBOX_MESSAGES).address(), arrived: signal, closed: pool.zeroed(4)
+    }
+    let context = pool.place(place)
+    // The reading thread uses the memory until the process ends, so nobody frees it.
+    pool.leak()
+    let thread = native.Thread.start(Entries.read_orders(), context)?
+    thread.detach()
+    Inbox { place }
+}
+
+@c_fn("hosting_read_orders")
+priv fn on_read_orders(context: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { native.System } {
+            let place = native.read<InboxPlace>(context)
+            let frames = native.Ring.at<u64>(place.frames)
+            while read_frame(place.channel) is .Some(frame) {
+                while !frames.push(frame) { native.sleep_ns(EXIT_POLL_NS) }
+                place.arrived.raise()
+            }
+            native.store(place.closed, 1)
+            place.arrived.raise()
+            // The app is gone or done with the plugin. A plugin that hangs while it is torn down must not
+            // keep the process.
+            native.sleep_ns(EXIT_NS)
+            native.exit_now(0)
+        }
+    }
+    0
+}
+
+/// The address of the next frame, or `.None` at the end of the channel.
+priv fn read_frame(channel: native.Channel) -> Option<u64> needs { native.System, std.Unsafe } {
+    let lengths: Vec<u8> = Vec.filled(LENGTHS_BYTES, 0)
+    if !channel.read_all(mut lengths) { return .None }
+    let (text, chunk) = frame_lengths(lengths)?
+    let body: Vec<u8> = Vec.filled(text + chunk, 0)
+    if !channel.read_all(mut body) { return .None }
+    let at = native.allocate(LENGTHS_BYTES + body.len())
+    native.copy_in_bytes(at, lengths)
+    native.copy_in_bytes(at + LENGTHS_BYTES, body)
+    .Some(at)
+}
+
+fn Inbox.closed(inbox: Inbox) -> bool needs { native.System, std.Unsafe } { native.load(inbox.place.closed) != 0 }
+
+/// The next message, or `.None` after `wait_ns` or at the end of the channel.
+fn Inbox.next(inbox: Inbox, wait_ns: u64) -> Option<Order> needs { native.System, std.Unsafe } {
+    let seen = inbox.place.arrived.count()
+    if inbox.take() is .Some(order) { return .Some(order.clone()) }
+    if inbox.closed() || !inbox.place.arrived.wait(seen, 0, wait_ns) { return .None }
+    inbox.take()
+}
+
+priv fn Inbox.take(inbox: Inbox) -> Option<Order> needs { native.System, std.Unsafe } {
+    let at = native.Ring.at<u64>(inbox.place.frames).pop()?
+    defer native.release(at)
+    let (text, chunk) = frame_lengths(native.bytes_at(at, LENGTHS_BYTES))?
+    match (try serde.decode<ToHelper>(native.bytes_at(at + LENGTHS_BYTES, text))) {
+        .Ok(message) => .Some(Order { message, chunk: native.bytes_at(at + LENGTHS_BYTES + text, chunk) })
+        // Both sides are the same program and send finite numbers, so this does not happen.
+        .Err(_) => .None
+    }
+}

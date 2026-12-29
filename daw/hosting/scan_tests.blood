@@ -1,0 +1,142 @@
+/// The cache and the choice between a file and its cached entry. `run.sh` scans real files in child
+/// processes.
+namespace hosting
+
+/// The start of a cache written by the Rust app, in its layout.
+const RUST_CACHE: str = """
+    {
+      "version": 2,
+      "catalog": {
+        "entries": [
+          {
+            "format": "Clap",
+            "path": "/p/a.clap",
+            "modified": 12,
+            "result": {
+              "Ok": [
+                {
+                  "format": "Clap",
+                  "format_id": "com.a",
+                  "name": "A",
+                  "vendor": "V",
+                  "version": "1",
+                  "kind": "Effect",
+                  "category": "Delay",
+                  "path": "/p/a.clap"
+                }
+              ]
+            }
+          },
+          {
+            "format": "Vst3",
+            "path": "/p/b.vst3",
+            "modified": 13,
+            "result": {
+              "Err": "the plugin crashed the scanner (signal: 6 (SIGABRT))"
+            }
+          }
+        ]
+      }
+    }
+    """
+
+priv fn entry(path: str, modified: u64) -> CatalogEntry {
+    CatalogEntry { format: .Clap, path: path.clone(), modified, result: .Ok([]) }
+}
+
+priv fn clap_paths(catalog: PluginCatalog) -> Vec<str> {
+    [entry.path.clone() for entry in catalog.entries if entry.format == .Clap]
+}
+
+test "cache only keeps unchanged entries and drops unscanned ones" {
+    provide { std.Unsafe } {
+        provide { Native, std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.Log.Null } {
+            std.sys.write_text("/kept.clap", "x")?
+            std.sys.write_text("/fresh.clap", "x")?
+            let cached = PluginCatalog { entries: [entry("/kept.clap", host.modified_secs("/kept.clap"))] }
+            let files = [
+                PluginFile { format: .Clap, path: "/kept.clap" }, PluginFile { format: .Clap, path: "/fresh.clap" }
+            ]
+            assert clap_paths(scan_with(.CacheOnly, files, cached)) == ["/kept.clap"]
+        }
+    }
+}
+
+test "a changed file is scanned again" {
+    provide { std.Unsafe } {
+        provide { Native, std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.Log.Null } {
+            std.sys.write_text("/broken.clap", "not a plugin")?
+            let cached = PluginCatalog { entries: [entry("/broken.clap", std.u64.MAX)] }
+            let files = [PluginFile { format: .Clap, path: "/broken.clap" }]
+            let catalog = scan_with(.InProcess { force: false }, files, cached)
+            assert catalog.failures().len() == 1
+            assert clap_paths(catalog) == ["/broken.clap"]
+        }
+    }
+}
+
+test "a cache of the Rust app is read and written byte for byte" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.write_text("/cache.json", RUST_CACHE.trim())?
+        let catalog = load_cache("/cache.json")
+        assert catalog.plugins().len() == 1 && catalog.plugins()[0].processor_id().text == "clap:com.a"
+        assert catalog.failures() == [("/p/b.vst3", "the plugin crashed the scanner (signal: 6 (SIGABRT))")]
+        save_cache("/again.json", catalog)
+        assert std.sys.Fs.read_text("/again.json")? == RUST_CACHE.trim()
+    }
+}
+
+test "a cache of another version or a broken one is empty" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        for text in ["{\"version\":1,\"catalog\":{\"entries\":[]}}", "{", ""] {
+            std.sys.write_text("/cache.json", text)?
+            assert load_cache("/cache.json") == PluginCatalog.default()
+        }
+        assert load_cache("/missing.json") == PluginCatalog.default()
+    }
+}
+
+test "a scanner that cannot start is a failure of that file" {
+    provide { std.Unsafe } {
+        provide { Native, std.Log.Null, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+            let missing = scan_child("/nonexistent/scanner", .Clap, "/a.clap")
+            assert missing is .Err(reason) && reason.starts_with("could not start the scanner")
+        }
+    }
+}
+
+test "bad scanner arguments are refused" {
+    provide { std.Unsafe } {
+        provide { Native, std.sys.MemFs, std.sys.Stdio.Null } {
+            assert run_scan_child([]) == .None
+            assert run_scan_child(["--other"]) == .None
+            assert run_scan_child([SCAN_FLAG, "clap"]) == .Some(SCAN_FAILED)
+            assert run_scan_child([SCAN_FLAG, "lv2", "/a", "/out.json"]) == .Some(SCAN_FAILED)
+            assert run_scan_child([SCAN_FLAG, "clap", "/none.clap", "/out.json"]) == .Some(0)
+            assert std.sys.Fs.read_text("/out.json")?.starts_with("{\"Err\":")
+        }
+    }
+}
+
+test "the default applies to plugins without a setting" {
+    let about = host.PluginDescriptor {
+        format: .Clap, format_id: "a", name: "A", vendor: "", version: "", kind: .Effect, path: ""
+    }
+    let catalog = PluginCatalog {
+        entries: [CatalogEntry { format: .Clap, path: "", modified: 0, result: .Ok([about.clone(), about.clone()]) }]
+    }
+    let config = plugin.ProcessorConfig { processor: about.processor_id() }
+    let on = plugin.ProcessorConfig { sandbox: .Some(true), ..config.clone() }
+    let off = plugin.ProcessorConfig { sandbox: .Some(false), ..config.clone() }
+    let sandbox = Sandbox { helper: Helper { program: "x" }, by_default: true }
+    let boxed = plugins_of(catalog, .Some(sandbox.clone()))
+    let free = plugins_of(catalog, .Some(Sandbox { by_default: false, ..sandbox }))
+    let supported = sandbox_supported()
+    assert boxed.infos().len() == 1
+    assert boxed.sandboxes(config) == supported && !boxed.sandboxes(off)
+    assert !free.sandboxes(config) && free.sandboxes(on) == supported
+    // Built-in processors stay in.
+    let builtin = plugin.ProcessorConfig { processor: plugin.ProcessorId.new(plugin.DELAY_ID), sandbox: .Some(true) }
+    assert !boxed.sandboxes(builtin)
+    assert !plugins_of(catalog, .None).sandboxes(on)
+}

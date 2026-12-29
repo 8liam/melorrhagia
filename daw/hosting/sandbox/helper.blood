@@ -1,0 +1,186 @@
+/// The helper process: this program started with `--sandbox-plugin` hosts one plugin.
+///
+/// The main thread owns the plugin's controller and editor and answers the control channel. A thread of
+/// its own renders blocks from the shared ring, and another reads the channel.
+namespace hosting
+
+/// When the arguments, without the program name, are `--sandbox-plugin`, hosts one plugin until the app
+/// closes the channel and answers the exit code. `.None` is a normal start. Call it on the main thread.
+pub fn run_sandbox_helper(args: [str]) -> Option<u32>
+needs { Native, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Unsafe } {
+    if args.is_empty() || args[0] != SANDBOX_FLAG { return .None }
+    let modules = host.Modules.new()
+    let ended = try host_one(mut modules)
+    modules.close()
+    match ended {
+        .Ok(_) => .Some(0)
+        .Err(error) => {
+            std.sys.Stdio.eprintln("plugin sandbox: ${error.reason}")
+            .Some(HELPER_FAILED)
+        }
+    }
+}
+
+/// `modules` is the list of loaded files. A test puts a plugin in it that has no file.
+priv fn host_one(mut modules: host.Modules)
+needs { Native, std.sys.Fs, std.sys.Process, std.Unsafe } fails { native.HostError } {
+    let channel = native.Channel.take()?
+    let inbox = Inbox.start(channel)?
+    let (create, chunk) = first_message(inbox)?
+    let setup = plugin.ProcessSetup { sample_rate: create.sample_rate, max_block_frames: create.max_block_frames }
+    let memory = BlockMemory.open(create.memory, setup.max_block_frames)?
+    let blocks = memory.blocks
+    // Closed last: the thread of `player` renders into it.
+    defer memory.close()
+    let state = plugin.ProcessorState { params: create.params.clone(), blob: plugin.StateBlob { bytes: chunk } }
+    match (try create_in_process(mut modules, create.about, state, setup)) {
+        .Ok(pair) => {
+            let (processor, controller) = move pair
+            serve(channel, inbox, blocks, setup, move processor, move controller)?
+        }
+        .Err(error) => {
+            let _ = channel.write_all(frame_of(refusal(error), []))
+        }
+    }
+}
+
+priv fn first_message(inbox: Inbox) -> (Create, Vec<u8>)
+needs { native.System, std.Unsafe } fails { native.HostError } {
+    match inbox.next(CREATE_NS) {
+        .Some(Order { message: .Create(create), chunk }) => (create.clone(), chunk.clone())
+        _ => fail native.HostError { reason: "the first message creates nothing" }
+    }
+}
+
+priv fn refusal(error: plugin.PluginError) -> FromHelper {
+    match error {
+        .InvalidState { reason, .. } => .BadState { reason: reason.clone() }
+        .CreateFailed { reason, .. } => .Failed { reason: reason.clone() }
+        _ => .Failed { reason: "$error" }
+    }
+}
+
+/// Plays the plugin and serves the app until it closes the channel.
+priv fn serve(
+    channel: native.Channel, inbox: Inbox, blocks: Blocks, setup: plugin.ProcessSetup, move processor: Processor
+    move controller: Controller
+)
+needs { Native, std.sys.Process, std.Unsafe } fails { native.HostError } {
+    blocks.set_latency(processor.latency())
+    // The first look for events starts the window system, which takes longer than the app waits for the
+    // text of a value.
+    window.pump_events(0)
+    let created = frame_of<FromHelper>(.Created {
+        params: controller.params().to_vec(), sidechain_input: processor.sidechain_input()
+        has_editor: controller.has_editor(), tail: processor.tail()
+    }, [])
+    match (try Player.start(move processor, blocks, setup)) {
+        .Ok(player) => {
+            let _ = channel.write_all(created)
+            let main = MainThread { controller: move controller, channel, state_sent: std.perf.now_ns() }
+            main.run(inbox)
+            let MainThread { controller: left, .. } = move main
+            left.close_editor()
+            player.finish()
+            left.close()
+        }
+        .Err(error) => {
+            controller.close()
+            fail error
+        }
+    }
+}
+
+/// What the main thread knows.
+linear struct MainThread {
+    priv controller: Controller
+    priv channel: native.Channel
+    priv editor_open: bool = false
+    /// The plugin may have changed since `state` was sent.
+    priv changed: bool = false
+    priv state_sent: u64
+    priv state: Vec<u8> = []
+}
+
+/// Serves the app until it closes the channel.
+priv fn MainThread.run(mut m: MainThread, inbox: Inbox) needs { Native, std.sys.Process, std.Unsafe } {
+    while !inbox.closed() {
+        // Window events must not wait behind the channel.
+        window.pump_events(if m.editor_open { EDITOR_NS } else { 0 })
+        let wait = if m.editor_open { 0 } else { IDLE_NS }
+        while inbox.next(wait) is .Some(order) {
+            m.handle(order.message)
+            wait = 0
+        }
+        m.idle()
+    }
+}
+
+/// A failed write means the app is gone. The reading thread notices that too.
+priv fn MainThread.send(m: MainThread, message: FromHelper, chunk: [u8]) needs { native.System } {
+    let _ = m.channel.write_all(frame_of(message, chunk))
+}
+
+priv fn MainThread.handle(mut m: MainThread, message: ToHelper) needs { Native, std.sys.Process, std.Unsafe } {
+    match message {
+        .FormatValue { call, id, value } => m.send(.Text { call, text: m.controller.format_value(id, value) }, [])
+        .SaveState { call } => m.save(call)
+        .OpenEditor { call, title } => {
+            window.become_accessory_app()
+            let error: Option<str> = match (try m.controller.open_editor(title)) {
+                .Ok(_) => .None
+                .Err(.Editor(reason)) => .Some(reason)
+                .Err(other) => .Some("$other")
+            }
+            m.editor_open = m.controller.editor_open()
+            m.send(.Editor { call, error }, [])
+        }
+        .CloseEditor => m.controller.close_editor()
+        .ParamChanged { id, value } => {
+            m.controller.host_param_changed(id, value)
+            m.changed = true
+        }
+        .Create(_) => {}
+    }
+}
+
+priv fn MainThread.save(mut m: MainThread, call: u64) needs { Native, std.sys.Process, std.Unsafe } {
+    match m.controller.save_blob() {
+        .Some(blob) => {
+            m.send(.State { call, saved: true }, blob.bytes)
+            m.state = blob.bytes.clone()
+            m.changed = false
+        }
+        .None => m.send(.State { call, saved: false }, [])
+    }
+}
+
+priv fn MainThread.idle(mut m: MainThread) needs { Native, std.sys.Process, std.Unsafe } {
+    m.controller.idle()
+    let changes: Vec<host.ParamChange> = []
+    m.controller.drain_param_changes(mut changes)
+    // A value that is no number has no place in the text of a message, nor in a project.
+    let sound = changes.filter({ change => if change is .Value { value, .. } { value.is_finite() } else { true } })
+    if !sound.is_empty() {
+        m.changed = true
+        m.send(.Params { changes: sound }, [])
+    }
+    let open = m.controller.editor_open()
+    // An editor can change state no parameter shows.
+    if open || m.editor_open { m.changed = true }
+    if open != m.editor_open {
+        m.editor_open = open
+        m.send(.EditorOpen { open }, [])
+    }
+    if m.changed && std.perf.now_ns() - m.state_sent >= STATE_NS { m.send_state() }
+}
+
+/// Sends the state when it is not what the app has.
+priv fn MainThread.send_state(mut m: MainThread) needs { Native, std.sys.Process, std.Unsafe } {
+    m.changed = false
+    m.state_sent = std.perf.now_ns()
+    if m.controller.save_blob() is .Some(blob) && blob.bytes != m.state {
+        m.send(.Changed, blob.bytes)
+        m.state = blob.bytes.clone()
+    }
+}

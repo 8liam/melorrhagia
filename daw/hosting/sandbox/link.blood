@@ -1,0 +1,218 @@
+/// The app's end of the control channel, and what is known about the helper behind it.
+namespace hosting
+
+linear struct Link {
+    /// `.None` once the process was ended by force.
+    priv child: Option<std.sys.IoChild>
+    /// Bytes that came and make no whole message yet.
+    priv inbox: std.bytes.Bytes
+    priv calls: u64
+    priv changes: Vec<host.ParamChange>
+    priv editor_open: bool
+    /// The last state the helper sent, for a reload after a crash.
+    priv state: Option<Vec<u8>>
+    /// When the channel ended, and why the helper did. The first reason stands.
+    priv ended_at: Option<u64>
+    priv reason: Option<str>
+}
+
+/// A message and the chunk behind it.
+struct Incoming { message: FromHelper, chunk: Vec<u8> }
+
+/// What to run as a helper: a program that calls `run_sandbox_helper` with `args`.
+@derive(Eq, Show)
+pub struct Helper {
+    pub program: str
+    pub args: Vec<str> = [SANDBOX_FLAG]
+}
+
+fn Link.start(helper: Helper) -> Link needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(helper.program)
+    command.args = helper.args.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    })?
+    Link {
+        child: .Some(move child), inbox: std.bytes.Bytes.new(), calls: 0, changes: [], editor_open: false
+        state: .None, ended_at: .None, reason: .None
+    }
+}
+
+fn Link.pid(link: Link) -> u32 { if link.child is .Some(child) { child.pid() } else { 0 } }
+
+/// Whether the channel is closed. No message comes any more.
+fn Link.ended(link: Link) -> bool { link.ended_at is .Some(_) }
+
+fn Link.reason(link: Link) -> str { if link.reason is .Some(why) { why.clone() } else { ENDED } }
+
+/// Notes that the channel is of no use any more.
+priv fn Link.end(mut link: Link) { if link.ended_at is .None { link.ended_at = .Some(std.perf.now_ns()) } }
+
+/// Ends a helper that hangs.
+fn Link.stop(mut link: Link, reason: str) needs { std.sys.Process } {
+    link.end()
+    if link.reason is .None { link.reason = .Some(reason.clone()) }
+    let child = std.mem.replace(mut link.child, .None)
+    if move child is .Some(it) { it.abort() }
+}
+
+/// Looks how a helper ended whose channel is closed, and ends one that goes on for too long.
+fn Link.look(mut link: Link) needs { std.sys.Process } {
+    let .Some(since) = link.ended_at else { return }
+    if link.reason is .Some(_) { return }
+    // Taken out, since a call that changes it needs a place of its own.
+    let taken = std.mem.replace(mut link.child, .None)
+    let .Some(child) = move taken else { return }
+    let status: Option<std.sys.Exit> = child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
+    if status is .Some(exit) { link.reason = .Some("$ENDED (${exit_text(exit)})") }
+    link.put_back(move child)
+    if status is .None && std.perf.now_ns() - since > EXIT_NS {
+        link.stop("$ENDED (${exit_text(.Signal { number: 9 })})")
+    }
+}
+
+priv fn Link.put_back(mut link: Link, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut link.child, .Some(move child))
+    if move old is .Some(left) { left.abort() }
+}
+
+/// Waits until it is known how the helper ended.
+fn Link.wait_for_end(mut link: Link) needs { native.System, std.sys.Process } {
+    link.end()
+    while link.child is .Some(_) && link.reason is .None {
+        link.look()
+        native.sleep_ns(EXIT_POLL_NS)
+    }
+}
+
+/// Sends a message. False when the helper is gone or does not read, and then the channel is closed.
+fn Link.send(mut link: Link, message: ToHelper, chunk: [u8]) -> bool needs { native.System, std.sys.Process } {
+    if link.ended() { return false }
+    let frame = frame_of(message, chunk)
+    let taken = std.mem.replace(mut link.child, .None)
+    let .Some(child) = move taken else { return false }
+    let sent = write_frame(mut child, frame)
+    link.put_back(move child)
+    if !sent { link.end() }
+    sent
+}
+
+/// Writes within `WRITE_NS`, or not at all as far as the caller cares: half a message breaks the
+/// channel.
+priv fn write_frame(mut child: std.sys.IoChild, frame: [u8]) -> bool needs { native.System } {
+    let deadline = std.perf.now_ns() + WRITE_NS
+    let at: u64 = 0
+    while at < frame.len() {
+        match (try child.write_some(frame[at..])) {
+            .Ok(put) => { at += put }
+            .Err(error) => {
+                if error.kind != .WouldBlock || std.perf.now_ns() >= deadline { return false }
+                native.sleep_ns(WRITE_POLL_NS)
+            }
+        }
+    }
+    true
+}
+
+/// The next message, or `.None` after `timeout_ns` or when the helper ended.
+fn Link.next(mut link: Link, timeout_ns: u64) -> Option<Incoming> needs { std.sys.Process } {
+    let deadline = std.perf.now_ns() + timeout_ns
+    loop {
+        if link.take_whole() is .Some(incoming) { return .Some(incoming) }
+        if link.ended() { return .None }
+        let now = std.perf.now_ns()
+        if now > deadline { return .None }
+        if !link.read_some(deadline - now) { return .None }
+    }
+}
+
+/// Reads what came into the inbox. False when nothing did.
+priv fn Link.read_some(mut link: Link, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let taken = std.mem.replace(mut link.child, .None)
+    let .Some(child) = move taken else { return false }
+    let got = try child.read_stdout_within(mut link.inbox, timeout_ns)
+    link.put_back(move child)
+    match got {
+        .Ok(count) => {
+            if count == 0 { link.end() }
+            count > 0
+        }
+        .Err(error) => {
+            if error.kind != .TimedOut { link.end() }
+            false
+        }
+    }
+}
+
+/// Takes a whole message out of the inbox.
+priv fn Link.take_whole(mut link: Link) -> Option<Incoming> {
+    let bytes = link.inbox.view_of()
+    if bytes.len() < LENGTHS_BYTES { return .None }
+    let .Some((text, chunk)) = frame_lengths(bytes) else {
+        link.end()
+        link.inbox.clear()
+        return .None
+    }
+    let end = LENGTHS_BYTES + text + chunk
+    if bytes.len() < end { return .None }
+    let message = try serde.decode<FromHelper>(bytes[LENGTHS_BYTES..LENGTHS_BYTES + text])
+    let saved = bytes[LENGTHS_BYTES + text..end].to_vec()
+    let rest = bytes[end..].to_vec()
+    link.inbox.clear()
+    link.inbox.push_bytes(rest)
+    match move message {
+        .Ok(it) => .Some(Incoming { message: it, chunk: saved })
+        .Err(_) => {
+            // Both sides are the same program, so this is a broken helper.
+            link.end()
+            .None
+        }
+    }
+}
+
+/// Keeps what a message that answers nothing says. A late answer to a call given up on is dropped.
+priv fn Link.note(mut link: Link, move incoming: Incoming) {
+    match incoming.message {
+        .Params { changes } => link.changes.append_copy(changes)
+        .Changed => { link.state = .Some(incoming.chunk.clone()) }
+        .EditorOpen { open } => { link.editor_open = open }
+        _ => {}
+    }
+}
+
+/// Notes every message that came.
+fn Link.pump(mut link: Link) needs { std.sys.Process } {
+    while link.next(0) is .Some(incoming) { link.note(incoming.clone()) }
+    link.look()
+}
+
+/// A number for a new call.
+fn Link.next_call(mut link: Link) -> u64 {
+    link.calls += 1
+    link.calls
+}
+
+/// Waits for the answer to `call`.
+fn Link.answer(mut link: Link, call: u64, timeout_ns: u64) -> Option<Incoming> needs { std.sys.Process } {
+    let deadline = std.perf.now_ns() + timeout_ns
+    while link.next(deadline.saturating_sub(std.perf.now_ns())) is .Some(incoming) {
+        let found: Option<u64> = match incoming.message {
+            .Text { call: of, .. } => .Some(of)
+            .State { call: of, .. } => .Some(of)
+            .Editor { call: of, .. } => .Some(of)
+            _ => .None
+        }
+        if found == .Some(call) { return .Some(incoming.clone()) }
+        link.note(incoming.clone())
+    }
+    .None
+}
+
+/// Lets the helper end by itself for a while.
+fn Link.close(move link: Link) needs { std.sys.Process } {
+    let Link { child, .. } = move link
+    let .Some(it) = move child else { return }
+    it.close_stdin()
+    let _ = it.wait_within(EXIT_NS) ?? .None
+    it.abort()
+}
