@@ -3,11 +3,12 @@
 # the Blood program reproduce it. Exits with an error when a ported part differs too much.
 #
 #   daw/parity.sh            every comparison
-#   daw/parity.sh audio      one of them: maths, kit, audio, project, edits, media
-#                            or compose
+#   daw/parity.sh audio      one of them: maths, kit, audio, project, edits, media,
+#                            compose or analysis
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood
 #   daw/parity.sh media-speed  milliseconds for decoding, stretching, pitch, edits and search
+#   daw/parity.sh analysis-speed  milliseconds for songs, notes, pictures and folders
 #
 # GOLDENS  Folder for the golden data. Defaults to target/goldens, which git ignores.
 set -euo pipefail
@@ -34,12 +35,12 @@ if [[ ${1:-} == speed ]]; then
     "$blood" speed "$goldens" "$@"
     exit
 fi
-if [[ ${1:-} == media-speed ]]; then
-    folder=$goldens/media-speed
+if [[ ${1:-} == media-speed || ${1:-} == analysis-speed ]]; then
+    folder=$goldens/$1
     # One after the other, so that they do not take each other's processor time.
-    "$rust" --media-speed "$folder" > "$goldens/media-speed.rust"
-    "$blood" media-speed "$folder" > "$goldens/media-speed.blood"
-    paste -d ' ' "$goldens/media-speed.rust" "$goldens/media-speed.blood" |
+    "$rust" "--$1" "$folder" > "$goldens/$1.rust"
+    "$blood" "$1" "$folder" > "$goldens/$1.blood"
+    paste -d ' ' "$goldens/$1.rust" "$goldens/$1.blood" |
         awk -F ', | ms ?' 'BEGIN { print "part, Rust ms, Blood ms, change" }
             { if ($1 != $3) { print "the reports differ at " $1; exit 1 }
               printf "%s, %s, %s, %+.0f %%\n", $1, $2, $4, ($4 / $2 - 1) * 100 }'
@@ -50,7 +51,7 @@ fi
 export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/config
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
-    set -- maths kit audio project edits media compose
+    set -- maths kit audio project edits media compose analysis
 fi
 "$rust" "$goldens" "$@"
 failed=0
