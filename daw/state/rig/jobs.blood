@@ -1,0 +1,112 @@
+/// What the workers of the rig do.
+namespace state.rig
+
+/// Work that takes too long for the thread of the window.
+pub enum Job {
+    Locate(state.SampleJob),
+    Decode { job: state.SampleJob, rate: u32 },
+    Preview { path: str, full: bool, request: u64, rate: u32 },
+    /// The buffer waits in a hot box, because a queue of ours takes no linear value.
+    Stretch { box: u64 },
+    Analyze { path: str, packs: Option<str> },
+    Scan { folders: Vec<library.LibraryFolder>, builtin: bool, generation: u64 },
+    Save { job: state.SaveJob, packs: Option<str> },
+    Open { ticket: state.Ticket, path: str, roots: Vec<str>, packs: Option<str> },
+}
+
+/// What came of it.
+pub enum Done {
+    Located(state.SampleJob),
+    Decoded { job: state.SampleJob, buffer: core.SampleBuffer, facts: core.SampleFacts, peaks: core.WaveformPeaks },
+    NotDecoded { job: state.SampleJob, reason: str },
+    Previewed { path: str, full: bool, request: u64, buffer: core.SampleBuffer, peaks: core.WaveformPeaks },
+    NotPreviewed { path: str, request: u64, reason: str },
+    Stretched(project.compile.Stretched),
+    AnalysisMoved { path: str, share: f32 },
+    Analyzed { path: str, analysis: project.processors.Analysis },
+    Scanned { batch: library.ScanBatch, builtin: bool, generation: u64 },
+    FolderDone { error: Option<str>, builtin: bool, generation: u64 },
+    Saved { job: state.SaveJob, path: str },
+    Opened(state.Opened),
+    Failed { ticket: state.Ticket, reason: str },
+}
+
+/// The workers' queues. Make them before the rig and let them go after it: the threads look at them while
+/// the rig changes.
+pub linear struct Lanes {
+    /// Project files, one after the other, so that an older save never lands on a newer one.
+    pub files: Crew<Job, Done>
+    /// Everything else, side by side.
+    pub pool: Crew<Job, Done>
+    /// The scan that counts. A worker with an older one gives up.
+    priv scan: std.sync.Atomic<u64>
+}
+
+pub fn Lanes.new() -> Lanes {
+    Lanes { files: Crew.new<Job, Done>(), pool: Crew.new<Job, Done>(), scan: std.sync.Atomic.new(0) }
+}
+
+/// What a worker looks at to see whether its scan still counts.
+pub fn Lanes.scan(lanes: Lanes) -> view std.sync.Atomic<u64> from { lanes } { lanes.scan }
+
+/// Ends the workers once they are through with the files that wait. Scans stop where they are, and jobs of
+/// the pool that nobody began are dropped.
+pub fn Lanes.stop(lanes: Lanes) {
+    let _ = lanes.scan.fetch_add(1, .Relaxed)
+    while lanes.pool.waiting() is .Some(job) { drop_job(job) }
+    lanes.pool.stop()
+    lanes.files.stop()
+}
+
+pub fn Lanes.release(move lanes: Lanes) {
+    let Lanes { files, pool, scan } = move lanes
+    let _ = std.sync.Atomic.into_inner(move scan)
+    files.release()
+    pool.release()
+}
+
+/// How many workers the pool should have on this machine.
+pub fn pool_workers() -> u64 needs { std.tasks.Tasks } {
+    std.num.max(std.num.min(std.tasks.Tasks.width().saturating_sub(SPARE_CORES + 1), MOST_WORKERS), 1)
+}
+
+/// The loop of a worker, for a `fork` in the `scope` around the window.
+pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, scan: std.sync.Atomic<u64>)
+    needs { std.Log, std.sys.Env, std.sys.Fs } {
+    while next(jobs) is .Some(job) { run(job, done, scan) }
+}
+
+/// Does every job that waits, on this thread. For tests, and for a machine where nothing runs side by
+/// side. Returns how many there were.
+pub fn Lanes.pump(lanes: Lanes) -> u64 needs { std.Log, std.sys.Env, std.sys.Fs } {
+    let count: u64 = 0
+    while true {
+        if lanes.files.waiting() is .Some(job) {
+            run(job, lanes.files.done(), lanes.scan)
+        } else if lanes.pool.waiting() is .Some(job) {
+            run(job, lanes.pool.done(), lanes.scan)
+        } else {
+            return count
+        }
+        count += 1
+    }
+    count
+}
+
+/// Puts a buffer to be made into a box. `.None` when the process has none left, and the buffer is let go.
+fn pack(move pending: project.compile.PendingStretch) -> Option<Job> {
+    match std.hot.try_box_new_shared<project.compile.PendingStretch>(move pending) {
+        .Ok(box) => .Some(.Stretch { box }),
+        .Err(back) => {
+            back.release()
+            .None
+        }
+    }
+}
+
+/// Frees what a job holds that nobody will do.
+fn drop_job(move job: Job) {
+    if job is .Stretch { box } {
+        if std.hot.try_box_into_inner<project.compile.PendingStretch>(box) is .Some(pending) { pending.release() }
+    }
+}

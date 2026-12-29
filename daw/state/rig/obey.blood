@@ -1,0 +1,78 @@
+/// Carrying out the orders of the state.
+namespace state.rig
+
+/// Everything that was ordered since the last call, in that order.
+fn Rig.obey(mut rig: Rig, mut s: state.Studio, lanes: Lanes, now: u64)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    while s.has_orders() { for order in move s.take_orders() { rig.obey_one(mut s, lanes, order, now) } }
+}
+
+priv fn Rig.obey_one(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: state.Order, now: u64)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let rate = s.engine.sample_rate
+    let packs = rig.places.packs.clone()
+    match move order {
+        .Engine(command) => rig.command(mut s, command, now),
+        .Play => rig.after_song(mut s, .Play, now),
+        .Record { count_in_bars, loop_song } => {
+            rig.after_song(mut s, .StartRecording { count_in_bars, loop_song }, now)
+        }
+        .Launch { target, quantize } => rig.after_song(mut s, .Launch { target, quantize }, now),
+        .SetParam { key, param, value } => {
+            if rig.processors.slots().get(key) is .Some(slot) {
+                rig.command(mut s, .SetProcessorParam { slot, param, value }, now)
+            }
+        }
+        .Save { ticket, path } => {
+            s.capture_state({ mut model => rig.processors.capture_blobs(mut model) })
+            lanes.files.give(.Save { job: s.save_job(ticket, path), packs })
+        }
+        .Open { ticket, path, roots } => lanes.files.give(.Open { ticket, path, roots, packs }),
+        .Locate(job) => lanes.pool.give(.Locate(job)),
+        .Decode(job) => lanes.pool.give(.Decode { job, rate }),
+        .Preview { path, full, request } => match rig.previews.find(path) {
+            .Some(buffer) => rig.audition(mut s, buffer, full, now),
+            .None => lanes.pool.give(.Preview { path, full, request, rate }),
+        }
+        .PreviewRange { id, start, frames } => {
+            let .Some(held) = rig.pool.share(id) else { return }
+            let part = held.with { buffer => state.slice(buffer, start, frames) }
+            held.release()
+            if move part is .Some(buffer) { rig.audition(mut s, std.sync.Shared.new(buffer), true, now) }
+        }
+        .PreviewBuffer(buffer) => rig.audition(mut s, std.sync.Shared.new(buffer), true, now),
+        .Analyze(path) => lanes.pool.give(.Analyze { path, packs }),
+        .AddFolders { ticket, paths } => rig.add_folders(mut s, lanes, ticket, paths),
+        .RemoveFolder(id) => rig.remove_folder(mut s, lanes, id),
+        .Rescan => rig.rescan(mut s, lanes),
+        .SaveLinks(_) => std.Log.warn("global controller links are kept until the app closes"),
+        .Reload(key) => if rig.processors.reload(key) { s.song_changed() }
+        .Warn(line) => std.Log.warn(line),
+    }
+}
+
+/// A command for the engine as it is.
+priv fn Rig.command(mut rig: Rig, mut s: state.Studio, command: engine.EngineCommand, now: u64)
+    needs { std.Log } {
+    if !rig.handle.is_empty() { let _ = rig.send(mut s, command, now) }
+}
+
+/// A command that means the song of now, so that one goes first.
+priv fn Rig.after_song(mut rig: Rig, mut s: state.Studio, command: engine.EngineCommand, now: u64)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    if rig.handle.is_empty() { return }
+    if rig.send_all(mut s, .None, now) { let _ = rig.send(mut s, command, now) }
+}
+
+/// Plays a buffer outside the song, cut short unless `full`.
+fn Rig.audition(
+    mut rig: Rig, mut s: state.Studio, move buffer: std.sync.Shared<core.SampleBuffer>, full: bool, now: u64,
+) needs { engine.Guests, std.Log } {
+    if rig.handle.is_empty() {
+        buffer.release()
+        return
+    }
+    let rate = buffer.with { it => it.sample_rate.to_u64() }
+    let max_frames: Option<u64> = if full { .None } else { .Some(rate * state.PREVIEW_SECONDS.to_u64()) }
+    if !rig.previews.play(mut rig.handle[0], buffer, max_frames) { rig.lost(mut s, now) }
+}

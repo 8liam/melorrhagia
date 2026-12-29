@@ -1,0 +1,237 @@
+/// Projects, samples and folders on a made-up disk.
+namespace state.rig
+
+test "a project is saved and opened, and missing samples are counted" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        std.sys.Fs.make_dir_all("/songs")?
+        b.s.apply(tempo(90.0))?
+        let _ = b.s.undo_toggle()
+        assert b.s.workspace.hint == "Undo: Change tempo"
+        let saved = b.s.save(.Some("/songs/test.osp"))
+        // The job is on its way, with the project of that moment.
+        let _ = b.turn()
+        let _ = b.s.undo_toggle()
+        assert b.s.workspace.hint == "Redo: Change tempo" && b.s.project().tempo.raw == 90.0
+        b.settle()
+        assert b.s.is_dirty() && b.s.path() == .Some("/songs/test.osp")
+        assert b.s.take_news() == [.Saved, .Finished { ticket: saved, failure: .None }]
+        assert project.load_project("/songs/test.osp", .None)?.project.tempo.raw != 90.0
+
+        let sample = core.SampleRef {
+            id: b.s.allocate({ mut model => model.allocate_sample_id() }),
+            path: "/songs/missing.wav",
+            relative_path: .None,
+        }
+        b.s.apply(.AddSample { sample })?
+        let _ = b.s.save()
+        b.settle()
+        assert !b.s.is_dirty()
+        let _ = b.s.open("/songs/test.osp")
+        b.settle()
+        assert b.s.history_len() == 0 && !b.s.is_dirty() && b.s.project().tempo.raw == 90.0
+        assert b.s.workspace.hint == "Missing samples: 1"
+    }
+    host.free()
+}
+
+test "a file that cannot be read or written is an answer" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.silent()
+        defer b.close()
+        let opened = b.s.open("/nothing/here.osp")
+        b.settle()
+        let saved = b.s.save(.Some("/nothing/here.osp"))
+        b.settle()
+        let failed = [ticket for each in b.s.take_news() if each is .Finished { ticket, failure: .Some(.Failed(_)) }]
+        assert failed == [opened, saved] && b.s.path() is .None
+    }
+    host.free()
+}
+
+test "loading a file twice gives one sample with its audio" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        write_tone("/kit/kick.wav", 1_000)?
+        let _ = b.s.load_sample("/kit/kick.wav")
+        let _ = b.s.load_sample("/kit/./kick.wav")
+        let gone = b.s.load_sample("/kit/gone.wav")
+        b.settle()
+        let ready: Vec<core.SampleId> = []
+        for each in b.s.take_news() {
+            match each {
+                .SampleReady { id, .. } => ready.push(id),
+                .Finished { ticket, failure } => assert ticket == gone && failure is .Some(_),
+                _ => {}
+            }
+        }
+        assert ready.len() == 2 && ready[0] == ready[1] && b.rig.pool.len() == 1
+        let .Some(audio) = b.rig.audio(ready[0]) else { assert false; return }
+        assert audio.with({ it => it.frames }) == 1_000
+        audio.release()
+        assert b.s.samples.peaks(ready[0]) is .Some(core.WaveformPeaks { frames: 1_000, .. })
+    }
+    host.free()
+}
+
+test "opening a project loads its samples under their ids and lets go of the old ones" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        write_tone("/songs/saved.wav", 300)?
+        write_tone("/songs/other.wav", 200)?
+        // Not the id that the pool would give the first file.
+        let _ = b.s.allocate({ mut model => model.allocate_sample_id() })
+        let id = b.s.allocate({ mut model => model.allocate_sample_id() })
+        b.s.apply(.AddSample { sample: core.SampleRef { id, path: "/songs/saved.wav", relative_path: .None } })?
+        let _ = b.s.save(.Some("/songs/a.osp"))
+        let extra = core.SampleRef {
+            id: b.s.allocate({ mut model => model.allocate_sample_id() }),
+            path: "/songs/other.wav",
+            relative_path: .None,
+        }
+        b.settle()
+        b.s.apply(.AddSample { sample: extra })?
+        b.settle()
+        assert b.rig.pool.len() == 2
+        let _ = b.s.open("/songs/a.osp")
+        b.settle()
+        assert b.rig.pool.len() == 1 && b.rig.pool.facts(id) is .Some(core.SampleFacts { frames: 300, .. })
+    }
+    host.free()
+}
+
+test "previews play at once when they were heard before" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let count = state.PREVIEW_CACHE_SIZE + 1
+        for i in 0..count { write_tone("/kit/$i.wav", 4_800)? }
+        for i in 0..count {
+            b.s.preview("/kit/$i.wav", false)
+            b.settle()
+        }
+        assert b.rig.previews.kept.len() == state.PREVIEW_CACHE_SIZE
+        assert !b.s.samples.keeps_preview("/kit/0.wav") && b.s.samples.keeps_preview("/kit/1.wav")
+        while b.hear() > 0.0 {}
+        // A file that was heard plays without a worker, even when it is gone from the disk.
+        std.sys.Fs.remove("/kit/1.wav")?
+        b.s.preview("/kit/1.wav", true)
+        let _ = b.turn()
+        assert b.lanes.pump() == 0 && b.hear() > 0.0
+        // Every buffer but the one of the last preview goes back.
+        while b.hear() > 0.0 {}
+        b.settle()
+        assert b.rig.previews.spent.is_empty()
+    }
+    host.free()
+}
+
+test "only the latest preview plays" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        write_tone("/kit/a.wav", 4_800)?
+        b.settle()
+        b.s.preview("/kit/a.wav", false)
+        b.s.preview("/kit/gone.wav", false)
+        b.settle()
+        assert b.rig.previews.slot is .None && b.hear(4) == 0.0
+        assert b.s.samples.preview_error is .Some(_)
+    }
+    host.free()
+}
+
+test "folders are scanned, and a scan that starts over drops the one before" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.silent()
+        defer b.close()
+        for i in 0..30u64 { write_tone("/kit/${i}.wav", 10)? }
+        write_tone("/packs/kick.wav", 10)?
+        b.rig.places.builtin = [state.BuiltinRoot { name: state.PACKS_ROOT, path: "/packs" }]
+        let folder = library.LibraryFolder { id: library.LibraryFolderId {}, path: "/kit", display_name: "kit" }
+        b.s.set_library_config(library.LibraryConfig { folders: [folder] })
+        b.rig.rescan(mut b.s, b.lanes)
+        let first = b.lanes.pump()
+        b.rig.rescan(mut b.s, b.lanes)
+        assert first == 2 && b.s.library.progress is .Scanning { files_found: 0, .. }
+        b.settle()
+        assert b.s.library.progress is .Idle
+        assert b.s.library.index.find_path("/kit/7.wav") is .Some(_)
+        assert b.s.library.index.find_path("/packs/kick.wav") is .Some(_)
+        assert b.s.library.index.search(library.SearchQuery { text: "7" }, 10).len() == 3
+
+        // A folder that is gone is said once, and the others are still there.
+        b.s.set_library_config(library.LibraryConfig {
+            folders: [library.LibraryFolder { id: library.LibraryFolderId {}, path: "/gone", display_name: "gone" }]
+        })
+        b.s.rescan()
+        b.settle()
+        assert b.s.library.progress is .Idle && b.s.library.error() is .Some(_)
+        assert b.s.library.index.find_path("/packs/kick.wav") is .Some(_)
+    }
+    host.free()
+}
+
+test "workers on threads of their own do the same" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        for i in 0..8u64 { write_tone("/kit/$i.wav", 480)? }
+        let s = state.Studio.new()
+        let rig = Rig.new(Places {}, engine.driver.Callbacks.render())
+        let lanes = Lanes.new()
+        let waiting: Set<state.Ticket> = Set.new()
+        for i in 0..8u64 { let _ = waiting.insert(s.load_sample("/kit/$i.wav")) }
+        let (files, files_done) = (lanes.files.jobs(), lanes.files.done())
+        let (pool, pool_done) = (lanes.pool.jobs(), lanes.pool.done())
+        let scan = lanes.scan()
+        scope {
+            let one = fork { work(files, files_done, scan) }
+            let two = fork { work(pool, pool_done, scan) }
+            while !waiting.is_empty() {
+                let _ = rig.serve(mut s, lanes, std.perf.now_ns())
+                for each in s.take_news() { if each is .SampleReady { ticket, .. } { let _ = waiting.remove(ticket) } }
+            }
+            lanes.stop()
+            one.join_ok()
+            two.join_ok()
+        }
+        assert rig.pool.len() == 8
+        rig.close()
+        lanes.release()
+    }
+    host.free()
+}
