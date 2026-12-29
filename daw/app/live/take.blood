@@ -1,0 +1,186 @@
+/// The notes of a recording, from the first key to the last.
+namespace app.live
+
+/// What is being recorded. The audio is in [[Capture]].
+struct Take {
+    pattern: core.PatternId
+    mode: core.PlayMode
+    pattern_length: core.Tick
+    snap: core.Snap
+    signature: core.TimeSignature
+    pace: Pace
+    /// The last whole tick a message fell on, and its seconds after the start.
+    clock: Option<(core.Tick, f64)> = .None
+    position: Option<core.RecordingPosition> = .None
+    notes_enabled: bool
+    held: Vec<PendingNote> = []
+    /// What was recorded by pass and channel, in that order. The pass is always 0 unless the passes are kept
+    /// as takes.
+    notes: Vec<PassNotes> = []
+    /// Each pass becomes a take of its own.
+    loop_takes: bool = false
+    /// The selection that song playback goes round while it records. `.None` in pattern mode, where the
+    /// pattern is the loop.
+    song_loop: Option<core.LoopRegion> = .None
+    /// Nothing outside of this song time is kept.
+    punch: Option<core.LoopRegion> = .None
+    /// The armed mixer track whose input is recorded. Its channel feeds it.
+    input_track: Option<core.MixerTrackIndex> = .None
+    /// Where a printed take plays: past the track whose effects it holds already, at that track's output.
+    /// `.None` for a dry one.
+    printed_to: Option<core.MixerTrackIndex> = .None
+    /// Moves of controls become automation.
+    automation: bool = false
+}
+
+/// The notes of one channel in one pass.
+struct PassNotes {
+    pass: u64
+    channel: core.ChannelId
+    notes: Vec<core.Note>
+}
+
+/// A note whose key is still down.
+struct PendingNote {
+    source: engine.driver.NoteSource
+    channel: core.ChannelId
+    pass: u64
+    start: core.Tick
+    elapsed: core.Tick
+    key: u8
+    velocity: f32
+    /// What was played on it so far, in order, timed from `elapsed`.
+    expression: Vec<(plugin.ExpressionKind, core.CurvePoint)> = []
+}
+
+/// What was played on the note, as curves of a note `length` ticks long.
+priv fn PendingNote.curves(pending: PendingNote, length: core.Tick) -> Option<Box<core.NoteCurves>> {
+    let curves = core.NoteCurves.default()
+    for kind in EXPRESSIONS {
+        let samples: Vec<core.CurvePoint> = []
+        for (played, point) in pending.expression {
+            if played != kind { continue }
+            // The note was neutral until the first value came.
+            if samples.is_empty() && point.at > core.Tick.ZERO {
+                samples.push(core.CurvePoint { at: core.Tick.ZERO, value: kind.neutral() })
+            }
+            if point.at <= length { samples.push(point) }
+        }
+        curves.set_points(kind, core.curve_from_samples(kind, samples))
+    }
+    core.NoteCurves.some(move curves)
+}
+
+/// Takes over where the engine is.
+fn Take.sync(mut take: Take, position: core.RecordingPosition) { take.position = .Some(position) }
+
+/// Where the transport was at `at`, or is now without a time. `.None` before the first recorded frame.
+priv fn Take.position_at(mut take: Take, at: Option<u64>) -> Option<core.RecordingPosition> {
+    let position = take.position?
+    let started_at = position.started_at?
+    let .Some(heard) = at else { return .Some(position) }
+    if heard < started_at { return .None }
+    let seconds = (heard - started_at).to_f64() / NS_PER_SECOND
+    // A long take does not count from its start for each message.
+    let (from, from_seconds) = match take.clock {
+        .Some((tick, known)) if known <= seconds => (tick, known),
+        _ => (position.origin, 0.0f64),
+    }
+    let (ticks, rest) = take.pace.advance(from, seconds - from_seconds)
+    let now = from.saturating_add(tick_of(ticks))
+    take.clock = .Some((now, seconds - rest))
+    position.elapsed = now.saturating_sub(position.origin)
+    .Some(position)
+}
+
+/// A key went down.
+fn Take.down(
+    mut take: Take, source: engine.driver.NoteSource, channel: core.ChannelId, velocity: f32, at: Option<u64>,
+) {
+    if !take.notes_enabled { return }
+    let position = take.position_at(at) ?? return
+    let since = position.origin.saturating_add(position.elapsed)
+    let (raw, pass) = match take.mode {
+        .Pattern => (tick_of(since.raw % take.pattern_length.raw), since.raw / take.pattern_length.raw),
+        .Song => match take.song_loop {
+            .Some(around) => {
+                let (round, there) = fold_song(since, around)
+                (there.saturating_sub(take.anchor(position)), round)
+            }
+            .None => (position.elapsed, 0u64),
+        }
+    }
+    let start = core.snap_tick(raw, take.snap, take.signature, .Nearest)
+    if take.mode == .Pattern { start.raw %= take.pattern_length.raw }
+    let pending = PendingNote {
+        source, channel, start, velocity,
+        pass: if take.loop_takes { pass } else { 0 },
+        elapsed: position.elapsed,
+        key: source.key(),
+    }
+    take.held.retain { held => held.source != source }
+    take.held.push(pending)
+}
+
+/// A held note bent, or was pressed harder.
+fn Take.express(
+    mut take: Take, source: engine.driver.NoteSource, kind: plugin.ExpressionKind, value: f32, at: Option<u64>,
+) {
+    let position = take.position_at(at) ?? return
+    let .Some(i) = take.held.find_index({ held => held.source == source }) else { return }
+    let since = position.elapsed.saturating_sub(take.held[i].elapsed)
+    take.held[i].expression.push((kind, core.CurvePoint { at: since, value }))
+}
+
+/// A key went up, and its note is done.
+fn Take.up(mut take: Take, source: engine.driver.NoteSource, at: Option<u64>) {
+    let .Some(i) = take.held.find_index({ held => held.source == source }) else { return }
+    let pending = take.held.remove(i) ?? return
+    let now = if take.position_at(at) is .Some(position) { position.elapsed } else { pending.elapsed }
+    let length = std.num.max(now.saturating_sub(pending.elapsed).raw, 1)
+    if take.mode == .Pattern { length = std.num.min(length, take.pattern_length.raw - pending.start.raw) }
+    let anchor = if take.position is .Some(position) { take.anchor(position) } else { core.Tick.ZERO }
+    let there = anchor.saturating_add(pending.start)
+    if take.mode == .Song && take.song_loop is .Some(around) {
+        length = std.num.max(std.num.min(length, around.end.saturating_sub(there).raw), 1)
+    }
+    if take.punch is .Some(punch) {
+        if there < punch.start || there >= punch.end { return }
+        length = std.num.min(length, punch.end.raw - there.raw)
+    }
+    take.keep(pending.pass, pending.channel, core.Note {
+        id: core.NoteId { raw: 0 },
+        start: pending.start,
+        length: tick_of(length),
+        key: pending.key,
+        velocity: pending.velocity,
+        pan: 0.0,
+        muted: false,
+        expr: core.NoteExpression { curves: pending.curves(tick_of(length)) },
+    })
+}
+
+priv fn Take.keep(mut take: Take, pass: u64, channel: core.ChannelId, move note: core.Note) {
+    let i: u64 = 0
+    while i < take.notes.len() {
+        let there = take.notes[i].pass
+        let whose = take.notes[i].channel
+        if there == pass && whose == channel {
+            take.notes[i].notes.push(note)
+            return
+        }
+        if there > pass || (there == pass && whose > channel) { break }
+        i += 1
+    }
+    take.notes.insert(i, PassNotes { pass, channel, notes: [note] }) ?? ()
+}
+
+/// Ends every note that is still held.
+fn Take.lift_all(mut take: Take) { for source in [held.source for held in take.held] { take.up(source, .None) } }
+
+/// The song tick that the starts of recorded notes count from: where recording started, or the start of the
+/// loop when that comes before.
+fn Take.anchor(take: Take, position: core.RecordingPosition) -> core.Tick {
+    if take.mode == .Song && take.song_loop is .Some(around) { return std.num.min(position.origin, around.start) }
+    position.origin
+}
