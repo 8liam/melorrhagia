@@ -1,0 +1,196 @@
+namespace vorbis
+
+/// How a block sits among sudden changes. The order is that of `Profile.masks`.
+@derive(Copy, Eq)
+priv enum BlockKind { Impulse, Padding, Transition, Long }
+
+priv fn kind_index(k: BlockKind) -> u64 {
+    match k { .Impulse => 0, .Padding => 1, .Transition => 2, .Long => 3 }
+}
+
+/// A stretch of sound that becomes one packet.
+@derive(Copy)
+priv struct Block {
+    /// Frame at the middle of the window.
+    center: i64
+    after_long: bool
+    long: bool
+    before_long: bool
+    kind: BlockKind
+    granule: i64
+    last: bool
+}
+
+/// Tables and buffers that turn blocks into packets.
+priv struct Analyzer {
+    profile: Profile
+    plan: Plan
+    pens: Vec<Pen>
+    /// Channels of each submap, by mapping.
+    members: Vec<Vec<Vec<u64>>>
+    /// For short blocks, then for long ones.
+    mdcts: Vec<Mdct>
+    ffts: Vec<Fft>
+    slopes: Vec<Vec<f32>>
+    maskings: Vec<Masking>
+    channels: u64
+    rate: u32
+    /// Fading peak of the spectrum in decibels, over all channels.
+    loudest: f32
+    /// One windowed channel, and room for a transform of it.
+    sound: Vec<f32>
+    work: Vec<f32>
+    /// Half a block per channel.
+    lines: Vec<f32>
+    spectra: Vec<f32>
+    steps: Vec<i32>
+    peaks: Vec<f32>
+    heard: Vec<bool>
+    heights: Vec<[u64; 65]>
+    /// Half a block each.
+    levels: Vec<f32>
+    noise: Vec<f32>
+    tone: Vec<f32>
+    mask: Vec<f32>
+    points: Vec<FitPoint>
+    scratch: MaskScratch
+    patches: Vec<Patch>
+    residues: ResidueScratch
+    packet: BitWriter
+}
+
+priv fn build_analyzer(move profile: Profile, rate: u32, channels: u64) -> Analyzer fails { Error } {
+    let plan = build_plan(profile, rate, channels)
+    let pens: Vec<Pen> = [read_pen(id)? for id in plan.ids]
+    let maskings: Vec<Masking> = []
+    for i in 0..profile.masks.len() {
+        let bits = profile.blocks[(if profile.masks[i].long { 1u64 } else { 0u64 })]
+        let masking = build_masking(profile.masks[i], 1u64 << (bits - 1), rate, maskings)
+        maskings.push(move masking)
+    }
+    let most = 1u64 << profile.blocks[1]
+    let half = most / 2
+    Analyzer {
+        members: [submap_members(mapping) for mapping in plan.mappings]
+        pens: move pens
+        mdcts: [build_mdct(bits) for bits in profile.blocks]
+        ffts: [build_fft(bits) for bits in profile.blocks]
+        slopes: [window_slope(1u64 << bits) for bits in profile.blocks]
+        channels
+        rate
+        loudest: NOTHING_DB
+        sound: Vec.filled(most, 0.0)
+        work: Vec.filled(most, 0.0)
+        lines: Vec.filled(half * channels, 0.0)
+        spectra: Vec.filled(half * channels, 0.0)
+        steps: Vec.filled(half * channels, 0)
+        peaks: Vec.filled(channels, 0.0)
+        heard: Vec.filled(channels, false)
+        heights: Vec.filled(channels, [0; 65])
+        levels: Vec.filled(half, 0.0)
+        noise: Vec.filled(half, 0.0)
+        tone: Vec.filled(half, 0.0)
+        mask: Vec.filled(half, 0.0)
+        points: Vec.filled(half, FitPoint { height: 0, heard: 0 })
+        scratch: mask_scratch(maskings)
+        patches: Vec.filled(channels, EMPTY_PATCH)
+        residues: ResidueScratch { lanes: [], classes: [] }
+        packet: bit_writer()
+        maskings: move maskings
+        plan: move plan
+        profile: move profile
+    }
+}
+
+priv fn submap_members(m: Mapping) -> Vec<Vec<u64>> {
+    [[c for c in 0..m.submap_of.len() if m.submap_of[c] == i] for i in 0..m.submaps.len()]
+}
+
+/// Codes one block. `sound` holds each channel from frame `base` on.
+priv fn code_block(mut a: Analyzer, b: Block, sound: Vec<Vec<f32>>, base: i64) -> Vec<u8> {
+    let size: u64 = if b.long { 1 } else { 0 }
+    let n = 1u64 << (a.profile.blocks[size] - 1)
+    let from = (b.center - n.to_i64() - base).to_u64()
+    for c in 0..a.channels {
+        window_sound(a.slopes, b, sound[c], from, mut a.sound[..2 * n])
+        transform_channel(mut a, size, n, c)
+    }
+    a.loudest = (a.loudest + n.to_f32() / a.rate.to_f32() * LEVEL_FADE).max(NOTHING_DB)
+    for peak in a.peaks { a.loudest = a.loudest.max(peak) }
+    write_flag(mut a.packet, false)
+    write_bits(mut a.packet, size, ilog(a.plan.mappings.len() - 1))
+    if b.long {
+        write_flag(mut a.packet, b.after_long)
+        write_flag(mut a.packet, b.before_long)
+    }
+    for c in 0..a.channels { code_floor(mut a, size, b.kind, n, c) }
+    let mapping = a.plan.mappings[size]
+    let masking = a.maskings[kind_index(b.kind)]
+    let all = n * a.channels
+    quantize(masking, a.profile, mapping.couplings, a.lines[..all], mut a.patches, mut a.steps[..all], mut a.heard)
+    for i in 0..mapping.submaps.len() {
+        let residue = a.plan.residues[mapping.submaps[i].residue]
+        write_submap(residue, a.pens, a.members[size][i], a.heard, n, a.steps[..all], mut a.residues, mut a.packet)
+    }
+    take_packet(mut a.packet)
+}
+
+/// Copies one block of sound and fades it in and out. What lies past the end
+/// of `sound` is in the silent tail of the window.
+priv fn window_sound(slopes: Vec<Vec<f32>>, b: Block, sound: [f32], from: u64, mut out: [f32]) {
+    let n = out.len()
+    let have = std.num.min(sound.len().saturating_sub(from), n)
+    std.slice.copy_from(mut out[..have], sound[from..from + have])
+    std.slice.fill(mut out[have..], 0.0)
+    let rise = slopes[(if b.long && b.after_long { 1u64 } else { 0u64 })]
+    let fall = slopes[(if b.long && b.before_long { 1u64 } else { 0u64 })]
+    let start = n / 4 - rise.len() / 2
+    std.slice.fill(mut out[..start], 0.0)
+    for i in 0..rise.len() { out[start + i] *= rise[i] }
+    let end = 3 * n / 4 + fall.len() / 2
+    for i in 0..fall.len() { out[end - 1 - i] *= fall[i] }
+    std.slice.fill(mut out[end..], 0.0)
+}
+
+/// Fills the lines, the spectrum in decibels and the peak of a channel.
+priv fn transform_channel(mut a: Analyzer, size: u64, n: u64, c: u64) {
+    let whole = 2 * n
+    forward_mdct(a.mdcts[size], a.sound[..whole], mut a.work[..whole], mut a.lines[c * n..(c + 1) * n])
+    transform(a.ffts[size], mut a.sound[..whole], mut a.work[..whole])
+    let scale = center_db(to_db(4.0 / whole.to_f32()))
+    a.peaks[c] = spectrum_levels(a.sound[..whole], scale, mut a.spectra[c * n..(c + 1) * n])
+}
+
+/// Levels of a transform in decibels. Returns the greatest, at most 0.
+priv fn spectrum_levels(bins: [f32], scale: f32, mut out: [f32]) -> f32 {
+    assert bins.len() == 2 * out.len()
+    let peak = center_db(scale + to_db(bins[0]))
+    out[0] = peak
+    for i in 1..out.len() {
+        let energy = bins[2 * i - 1] * bins[2 * i - 1] + bins[2 * i] * bins[2 * i]
+        let level = center_db(scale + 0.5 * to_db(energy))
+        out[i] = level
+        if level > peak { peak = level }
+    }
+    if peak > 0.0 { 0.0 } else { peak }
+}
+
+/// Finds what channel `c` masks, then fits and writes its floor.
+priv fn code_floor(mut a: Analyzer, size: u64, kind: BlockKind, n: u64, c: u64) {
+    let from = c * n
+    let to = from + n
+    let masking = a.maskings[kind_index(kind)]
+    for i in 0..n { a.levels[i] = center_db(to_db(a.lines[from + i])) }
+    mask_noise(masking, a.levels[..n], mut a.scratch, mut a.noise[..n])
+    mask_tones(masking, a.spectra[from..to], a.loudest, a.peaks[c], mut a.scratch, mut a.tone[..n])
+    join_masks(masking, a.noise[..n], a.tone[..n], a.levels[..n], mut a.mask[..n], mut a.lines[from..to])
+    let mapping = a.plan.mappings[size]
+    let floor = a.plan.floors[mapping.submaps[mapping.submap_of[c]].floor]
+    a.heard[c] = fit_floor(floor, a.levels[..n], a.mask[..n], mut a.points[..n], mut a.heights[c])
+    if a.heard[c] {
+        write_floor_curve(floor.shape, a.pens, mut a.heights[c], mut a.packet, mut a.steps[from..to])
+    } else {
+        write_flag(mut a.packet, false)
+        std.slice.fill(mut a.steps[from..to], 0)
+    }
+}

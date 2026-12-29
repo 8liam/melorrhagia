@@ -1,0 +1,213 @@
+namespace vorbis
+
+/// Noise from a fixed seed with loud bursts, so that both block sizes occur.
+/// `codec_reference` in `crates/media/examples` makes the same samples.
+priv fn burst_sound(frames: u64, channels: u64) -> Vec<f32> {
+    let state: u32 = 0x2545_f491
+    let out = Vec.with_capacity<f32>(frames * channels)
+    for frame in 0..frames {
+        let loud = if frame / 3000 % 3 == 1 { 0.5f32 } else { 0.0078125f32 }
+        for _ in 0..channels {
+            state = next_random(state)
+            out.push(((state >> 16).to_i32() - 32768).to_f32() / 32768.0 * loud)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn next_random(state: u32) -> u32 {
+    let x = state ^ state << 13
+    x ^= x >> 17
+    x ^ x << 5
+}
+
+priv fn tone(frames: u64, channels: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(frames * channels)
+    for frame in 0..frames {
+        for c in 0..channels { out.push(((c + 2).to_f64() * frame.to_f64() * 0.031).sin().to_f32() * 0.4) }
+    }
+    out
+}
+
+priv fn settings(quality: f32) -> Settings {
+    let s = Settings.new(quality)
+    s.vendor = "oxivorbis 0.1.0"
+    s
+}
+
+priv fn stereo(rate: u32) -> Format { Format { sample_rate: rate, channels: 2 } }
+
+/// Signal to error ratio in decibels.
+priv fn fidelity(sound: [f32], heard: [f32]) -> f64 {
+    let signal: f64 = 0.0
+    let error: f64 = 0.0
+    for i in 0..sound.len() {
+        signal += sound[i].to_f64() * sound[i].to_f64()
+        error += (sound[i].to_f64() - heard[i].to_f64()) * (sound[i].to_f64() - heard[i].to_f64())
+    }
+    10.0 * (signal / error).log10()
+}
+
+priv fn outcome(data: [u8], limit: u64) -> Result<Audio, Error> {
+    try { .Ok(decode(data, limit)?) } catch { e => .Err(e) }
+}
+
+test "a stream has as many frames as went in" {
+    for frames in [0u64, 1, 31, 33, 63, 64, 65, 700, 2048, 2049, 5000, 9999] {
+        let sound = tone(frames, 1)
+        let file = encode(sound, Format { sample_rate: 44100, channels: 1 }, settings(3.0))?
+        let audio = decode(file, 100000)?
+        assert audio.complete
+        assert audio.frames() == frames
+    }
+}
+
+test "high quality keeps a tone within 35 dB in every channel layout" {
+    for channels in 1..9u64 {
+        let sound = tone(20000, channels)
+        // The bass channel of 5.1 carries nothing above 250 Hz.
+        if channels == 6 { for frame in 0..20000u64 { sound[frame * 6 + 3] = 0.0 } }
+        let format = Format { sample_rate: 48000, channels: channels.to_u8() }
+        let audio = decode(encode(sound, format, settings(9.0))?, 100000)?
+        assert audio.format == format
+        assert audio.samples.len() == sound.len()
+        assert fidelity(sound, audio.samples) > 35.0
+    }
+}
+
+test "pushing in uneven pieces gives the same file and samples" {
+    let sound = burst_sound(12000, 2)
+    let whole = encode(sound, stereo(44100), settings(6.0))?
+    let pieces: Vec<u8> = []
+    let e = Encoder.new(stereo(44100), settings(6.0), mut pieces)?
+    let at: u64 = 0
+    let size: u64 = 2
+    while at < sound.len() {
+        let end = std.num.min(at + size, sound.len())
+        e.push(sound[at..end], mut pieces)?
+        at = end
+        size = size * 3 % 1022 + 2
+    }
+    e.finish(mut pieces)?
+    assert std.bytes.eq(whole, pieces)
+    let d = Decoder.new(100000)
+    let heard: Vec<f32> = []
+    for i in 0..whole.len() { d.push(whole[i..i + 1], mut heard)? }
+    assert d.finish()? == stereo(44100)
+    assert d.is_complete()
+    assert heard == decode(whole, 100000)?.samples
+}
+
+priv fn refused(rate: u32, channels: u8, quality: f32) -> Option<Error> {
+    try {
+        let _ = encode(tone(6, 2), Format { sample_rate: rate, channels }, settings(quality))?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "settings and samples that make no sense are refused" {
+    assert refused(44100, 0, 6.0) == .Some(.InvalidInput)
+    assert refused(0, 2, 6.0) == .Some(.InvalidInput)
+    assert refused(44100, 2, -1.5) == .Some(.InvalidInput)
+    assert refused(44100, 2, 10.5) == .Some(.InvalidInput)
+    assert refused(44100, 2, std.f32.NAN) == .Some(.InvalidInput)
+    assert refused(44100, 5, 6.0) == .Some(.InvalidInput)
+    assert refused(200001, 2, 6.0) == .Some(.Unsupported)
+    assert refused(44100, 2, 6.0) == .None
+}
+
+test "samples that are not numbers, and very loud ones, are encoded" {
+    let sound = tone(6000, 2)
+    sound[100] = std.f32.NAN
+    sound[2001] = 1.0 / 0.0
+    sound[7000] = 1e30
+    sound[7001] = -std.f32.MAX
+    let audio = decode(encode(sound, stereo(44100), settings(5.0))?, 100000)?
+    assert audio.frames() == 6000
+}
+
+test "chained streams are joined and a change of format is refused" {
+    let a = encode(tone(3000, 2), stereo(44100), settings(4.0))?
+    let b = encode(tone(500, 2), stereo(44100), settings(8.0))?
+    let chain: Vec<u8> = []
+    chain.push_bytes(a)
+    chain.push_bytes(b)
+    let audio = decode(chain, 100000)?
+    assert audio.frames() == 3500 && audio.complete
+    chain.push_bytes(encode(tone(500, 2), stereo(48000), settings(8.0))?)
+    assert outcome(chain, 100000) is .Err(.FormatChanged)
+    assert outcome(a, 2999) is .Err(.OutputTooLarge)
+}
+
+test "every cut of a file gives audio or a typed error" {
+    let file = encode(burst_sound(30000, 2), stereo(44100), settings(6.0))?
+    let most: u64 = 0
+    let step: u64 = 97
+    let end: u64 = 0
+    while end < file.len() {
+        if outcome(file[..end], 100000) is .Ok(audio) {
+            assert !audio.complete
+            assert audio.frames() >= most && audio.frames() < 30000
+            most = audio.frames()
+        }
+        end += step
+    }
+    assert most > 0
+    assert outcome([], 100) is .Err(.NotOgg)
+}
+
+test "a lost page costs only its own sound" {
+    let file = encode(burst_sound(40000, 2), stereo(44100), settings(6.0))?
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    while ogg.next_page(file, mut at) is .Some(page) { ends.push(page.end) }
+    assert ends.len() > 6
+    let broken: Vec<u8> = []
+    broken.push_bytes(file[..ends[3]])
+    broken.push_bytes(file[ends[4]..])
+    let audio = decode(broken, 100000)?
+    assert audio.complete
+    assert audio.frames() > 20000 && audio.frames() <= 40000
+}
+
+/// Flips bytes and repairs the page checksums, so that the damage gets
+/// through to the headers and the packets.
+test "damaged files never trap" {
+    let file = encode(burst_sound(5000, 2), stereo(44100), settings(2.0))?
+    let state: u32 = 0x1234_5678
+    let decoded: u64 = 0
+    for round in 0..600 {
+        let bad = file.clone()
+        for _ in 0..1 + round % 4 {
+            state = next_random(state)
+            // Half of the damage goes to the headers.
+            let reach = if round % 2 == 0 { 5000u64 } else { file.len() }
+            let at = (state >> 3).to_u64() % reach
+            state = next_random(state)
+            bad[at] = (state >> 8 & 255).to_u8()
+        }
+        ogg.repair(mut bad)
+        if outcome(bad, 1000000) is .Ok(_) { decoded += 1 }
+    }
+    assert decoded > 0
+}
+
+test "random bytes never trap" {
+    let state: u32 = 99
+    for size in 0..200u64 {
+        let noise: Vec<u8> = []
+        for _ in 0..size * 3 {
+            state = next_random(state)
+            noise.push((state & 255).to_u8())
+        }
+        assert outcome(noise, 1000) is .Err(_)
+    }
+}
+
+/// The checksum is that of the file libvorbis 1.3.7 makes, by way of its Rust
+/// port oxivorbis 0.1.0.
+test "the encoder writes the same bytes as libvorbis" {
+    let file = encode(burst_sound(20000, 2), stereo(44100), settings(6.0))?
+    assert std.enc.hex_32(std.crypto.sha256(file)) == "d76b77dc9700d319cf8f5245084cd11ec822522a4f1c5f402c823938a023fb9e"
+}

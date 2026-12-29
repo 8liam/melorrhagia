@@ -1,0 +1,247 @@
+namespace vorbis
+
+/// Everything needed to turn the audio packets of one stream into samples.
+priv struct Synthesis {
+    ident: Ident
+    setup: Setup
+    channels: u64
+    /// Transforms and window slopes, short then long.
+    mdcts: Vec<Mdct>
+    slopes: Vec<Vec<f32>>
+    /// The size of the last block, once there was one.
+    before: Option<bool>
+    /// Per channel: envelope, fine spectrum, block and saved half block. Each
+    /// channel owns a stretch as long as the long block, or half of it.
+    curves: Vec<f32>
+    spectra: Vec<f32>
+    block: Vec<f32>
+    saved: Vec<f32>
+    /// Fine spectrum of the channels of one submap.
+    lanes: Vec<f32>
+    classes: Vec<u8>
+}
+
+priv fn build_synthesis(ident: Ident, move setup: Setup) -> Synthesis {
+    let channels = ident.format.channels.to_u64()
+    let long = 1u64 << ident.long_bits
+    let half = channels * long / 2
+    Synthesis {
+        ident
+        setup: move setup
+        channels
+        mdcts: [build_mdct(ident.short_bits), build_mdct(ident.long_bits)]
+        slopes: [window_slope(1u64 << ident.short_bits), window_slope(long)]
+        before: .None
+        curves: Vec.filled(half, 0.0)
+        spectra: Vec.filled(half, 0.0)
+        block: Vec.filled(long, 0.0)
+        saved: Vec.filled(half, 0.0)
+        lanes: Vec.filled(half, 0.0)
+        classes: []
+    }
+}
+
+/// Decodes one audio packet and appends its finished sample frames to `out`,
+/// interleaved. The first packet only primes the overlap.
+/// Returns the number of frames.
+priv fn decode_packet(mut s: Synthesis, packet: [u8], mut out: Vec<f32>) -> u64 fails { Error } {
+    let r = bit_reader(packet)
+    if read_flag(mut r)? { fail .Malformed }
+    let number = read_bits(mut r, ilog(s.setup.modes.len() - 1))?
+    if number >= s.setup.modes.len() { fail .Malformed }
+    let mode = s.setup.modes[number]
+    // The neighbor flags repeat what the packets around this one say.
+    if mode.long { skip_bits(mut r, 2)? }
+    let half = half_block(s, mode.long)
+    let heard: [bool; 256] = [false; 256]
+    decode_curves(mut s, mode, half, mut r, mut heard)?
+    decode_spectra(mut s, mode, half, mut r, heard)?
+    uncouple(mut s, mode, half)
+    let frames = overlap(mut s, mode.long, half, heard, mut out)
+    s.before = .Some(mode.long)
+    frames
+}
+
+@inline
+priv fn half_block(s: Synthesis, long: bool) -> u64 {
+    1u64 << ((if long { s.ident.long_bits } else { s.ident.short_bits }) - 1)
+}
+
+priv fn decode_curves(mut s: Synthesis, mode: Mode, half: u64, mut r: BitReader, mut heard: [bool]) fails { Error } {
+    let mapping = s.setup.mappings[mode.mapping]
+    for c in 0..s.channels {
+        let submap = mapping.submaps[mapping.submap_of[c]]
+        let from = c * half
+        // A packet that ends inside an envelope leaves the channel silent.
+        heard[c] = try {
+            match s.setup.floors[submap.floor] {
+                .Lsp(f) => decode_floor0(f, s.setup.books, mut r, mode.long, mut s.curves[from..from + half])?,
+                .Lines(f) => decode_floor1(f, s.setup.books, mut r, mut s.curves[from..from + half])?,
+            }
+        } catch {
+            Error.Truncated => false,
+            _ => ?,
+        }
+    }
+}
+
+priv fn decode_spectra(mut s: Synthesis, mode: Mode, half: u64, mut r: BitReader, heard: [bool]) fails { Error } {
+    let mapping = s.setup.mappings[mode.mapping]
+    std.slice.fill(mut s.spectra[..s.channels * half], 0.0)
+    // A coupled pair is coded when either channel is heard.
+    let coded: [bool; 256] = [false; 256]
+    for c in 0..s.channels { coded[c] = heard[c] }
+    for pair in mapping.couplings {
+        let either = coded[pair.magnitude] || coded[pair.angle]
+        coded[pair.magnitude] = either
+        coded[pair.angle] = either
+    }
+    for number in 0..mapping.submaps.len() {
+        let residue = s.setup.residues[mapping.submaps[number].residue]
+        let active: [bool; 256] = [false; 256]
+        let members: [u64; 256] = [0; 256]
+        let count: u64 = 0
+        let any = false
+        for c in 0..s.channels {
+            if mapping.submap_of[c] != number { continue }
+            active[count] = coded[c]
+            members[count] = c
+            any = any || coded[c]
+            count += 1
+        }
+        if !any { continue }
+        let total = count * half
+        std.slice.fill(mut s.lanes[..total], 0.0)
+        let mixed = residue.kind == .Mixed
+        try {
+            if mixed {
+                decode_residue(residue, s.setup.books, mut r, [true], total, mut s.lanes[..total], mut s.classes)?
+            } else {
+                decode_residue(residue, s.setup.books, mut r, active[..count], half, mut s.lanes[..total], mut s.classes)?
+            }
+        } catch {
+            Error.Truncated => (),
+            _ => ?,
+        }
+        for i in 0..count {
+            let to = members[i] * half
+            if mixed {
+                take_lane(s.lanes[..total], i, count, mut s.spectra[to..to + half])
+            } else {
+                std.slice.copy_from(mut s.spectra[to..to + half], s.lanes[i * half..(i + 1) * half])
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn take_lane(mixed: [f32], first: u64, stride: u64, mut lane: [f32]) {
+    assert mixed.len() == lane.len() * stride && first < stride
+    if stride == 2 {
+        for i in 0..lane.len() { lane[i] = mixed[i * 2 + first] }
+        return
+    }
+    for i in 0..lane.len() { lane[i] = mixed[i * stride + first] }
+}
+
+/// Turns magnitude and angle back into two channels (Vorbis I section 4.3.5).
+@overflow(wrap)
+priv fn uncouple(mut s: Synthesis, mode: Mode, half: u64) {
+    let couplings = s.setup.mappings[mode.mapping].couplings
+    for step in 0..couplings.len() {
+        let pair = couplings[couplings.len() - 1 - step]
+        let a_at = pair.angle * half
+        let m_at = pair.magnitude * half
+        for i in 0..half {
+            let m = s.spectra[m_at + i]
+            let a = s.spectra[a_at + i]
+            let turned = if (m > 0.0) == (a > 0.0) { m - a } else { m + a }
+            s.spectra[m_at + i] = if a > 0.0 { m } else { turned }
+            s.spectra[a_at + i] = if a > 0.0 { turned } else { m }
+        }
+    }
+}
+
+/// Transforms each channel, adds the saved half of the block before and saves
+/// the other half for the next.
+priv fn overlap(mut s: Synthesis, long: bool, half: u64, heard: [bool], mut out: Vec<f32>) -> u64 {
+    let size = if long { 1u64 } else { 0u64 }
+    let before = s.before
+    let before_half = half_block(s, before ?? long)
+    let frames = if before is .None { 0u64 } else { (before_half + half) / 2 }
+    let base = out.len()
+    grow(mut out, frames * s.channels)
+    for c in 0..s.channels {
+        let at = c * half
+        if heard[c] {
+            multiply(mut s.curves[at..at + half], s.spectra[at..at + half])
+            inverse_mdct(s.mdcts[size], s.curves[at..at + half], mut s.block[..half * 2])
+        } else {
+            std.slice.fill(mut s.block[..half * 2], 0.0)
+        }
+        let kept = c * half_block(s, true)
+        if frames > 0 {
+            let slope = s.slopes[(if long && (before ?? long) { 1u64 } else { 0u64 })]
+            let place = base + channel_place(s.channels, c)
+            let saved = s.saved[kept..kept + before_half]
+            blend(saved, s.block[..half], slope, place, s.channels, mut out)
+        }
+        std.slice.copy_from(mut s.saved[kept..kept + half], s.block[half..half * 2])
+    }
+    frames
+}
+
+priv fn grow(mut out: Vec<f32>, count: u64) {
+    out.reserve(count)
+    for _ in 0..count { out.push(0.0) }
+}
+
+@overflow(wrap)
+priv fn multiply(mut a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { a[i] = a[i] * b[i] }
+}
+
+/// Crossfades from `old` to `new` over the length of `slope`, centered, and
+/// writes every `stride`th sample of `out` from `at`.
+@overflow(wrap)
+priv fn blend(old: [f32], new: [f32], slope: [f32], at: u64, stride: u64, mut out: [f32]) {
+    let lap = slope.len()
+    // A long block meets a short one over the short slope only.
+    let lead = (old.len() - lap) / 2
+    let tail = (new.len() - lap) / 2
+    let to = at
+    for i in 0..lead {
+        out[to] = old[i]
+        to += stride
+    }
+    let falling = old[lead..lead + lap]
+    let rising = new[tail..tail + lap]
+    for i in 0..lap {
+        out[to] = falling[i] * slope[lap - 1 - i] + rising[i] * slope[i]
+        to += stride
+    }
+    for i in tail + lap..new.len() {
+        out[to] = new[i]
+        to += stride
+    }
+}
+
+/// For each channel count up to 8, where Vorbis's channels go in WAVE order
+/// (Vorbis I section 4.3.9).
+priv const PLACES: [[u64; 8]; 9] = [
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    [0, 2, 1, 3, 4, 5, 6, 7],
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    [0, 2, 1, 3, 4, 5, 6, 7],
+    [0, 2, 1, 4, 5, 3, 6, 7],
+    [0, 2, 1, 5, 6, 4, 3, 7],
+    [0, 2, 1, 6, 7, 4, 5, 3],
+]
+
+@inline
+priv fn channel_place(channels: u64, c: u64) -> u64 {
+    if channels > 8 { c } else { PLACES[channels][c] }
+}

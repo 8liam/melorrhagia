@@ -1,0 +1,276 @@
+/// The modified discrete cosine transform. Follows libvorbis 1.3.7 `lib/mdct.c`
+/// (BSD, Xiph.Org Foundation) step by step, so that the encoder's rounding, and
+/// with it every encoded byte, matches.
+namespace vorbis
+
+priv const COS_1_8: f32 = 0.92387953
+priv const COS_2_8: f32 = 0.70710677
+priv const COS_3_8: f32 = 0.38268343
+
+/// Tables for one block size `n`, a power of two from 64 to 8192.
+priv struct Mdct {
+    n: u64
+    /// Base 2 logarithm of `n`.
+    bits: u64
+    trig: Vec<f32>
+    bitrev: Vec<u32>
+    scale: f32
+}
+
+priv fn build_mdct(bits: u64) -> Mdct {
+    let n = 1u64 << bits
+    let trig = Vec.filled(n + n / 4, 0.0f32)
+    let step = std.f64.PI / n.to_f64()
+    for i in 0..n / 4 {
+        let coarse = step * (4 * i).to_f64()
+        let fine = step / 2.0 * (2 * i + 1).to_f64()
+        trig[i * 2] = coarse.cos().to_f32()
+        trig[i * 2 + 1] = -coarse.sin().to_f32()
+        trig[n / 2 + i * 2] = fine.cos().to_f32()
+        trig[n / 2 + i * 2 + 1] = fine.sin().to_f32()
+    }
+    for i in 0..n / 8 {
+        let angle = step * (4 * i + 2).to_f64()
+        trig[n + i * 2] = (angle.cos() * 0.5).to_f32()
+        trig[n + i * 2 + 1] = (-angle.sin() * 0.5).to_f32()
+    }
+    let bitrev = Vec.filled(n / 4, 0u32)
+    let mask = (1u32 << (bits - 1).to_u32()) - 1
+    for i in 0..n / 8 {
+        let place = i.to_u32().reverse_bits() >> (32 - (bits - 1).to_u32()) & mask
+        bitrev[i * 2] = (~place & mask) - 1
+        bitrev[i * 2 + 1] = place
+    }
+    Mdct { n, bits, trig: move trig, bitrev: move bitrev, scale: 4.0 / n.to_f32() }
+}
+
+/// Inverse transform of `n / 2` spectral lines into `n` samples.
+@overflow(wrap)
+priv fn inverse_mdct(m: Mdct, lines: [f32], mut out: [f32]) {
+    let n2 = m.n / 2
+    let n4 = m.n / 4
+    let trig: [f32] = m.trig
+    assert lines.len() == n2 && out.len() == m.n && trig.len() == m.n + n4
+    let middle = n2 + n4
+    for i in 0..n4 / 2 {
+        let a = lines[n2 - 1 - 4 * i]
+        let b = lines[n2 - 3 - 4 * i]
+        let c = trig[n4 + 2 * i]
+        let s = trig[n4 + 1 + 2 * i]
+        out[middle - 1 - 2 * i] = b * s - a * c
+        out[middle - 2 - 2 * i] = -a * s - b * c
+    }
+    for i in 0..n4 / 2 {
+        let a = lines[n2 - 4 - 4 * i]
+        let b = lines[n2 - 2 - 4 * i]
+        let c = trig[n4 - 2 - 2 * i]
+        let s = trig[n4 - 1 - 2 * i]
+        out[middle + 2 * i] = a * s + b * c
+        out[middle + 1 + 2 * i] = a * c - b * s
+    }
+    butterflies(trig, m.bits, mut out[n2..])
+    reorder(m, mut out)
+    for i in 0..n4 {
+        let x = out[2 * i]
+        let y = out[2 * i + 1]
+        let c = trig[n2 + 2 * i]
+        let s = trig[n2 + 2 * i + 1]
+        out[middle - 1 - i] = x * s - y * c
+        out[middle + i] = -(x * c + y * s)
+    }
+    for i in 0..n4 {
+        let x = out[middle - 1 - i]
+        out[n4 - 1 - i] = x
+        out[n4 + i] = -x
+    }
+    for i in 0..n4 { out[middle - 1 - i] = out[middle + i] }
+}
+
+/// Forward transform of `n` samples into `n / 2` spectral lines. `work` holds
+/// `n` values.
+@overflow(wrap)
+priv fn forward_mdct(m: Mdct, input: [f32], mut work: [f32], mut lines: [f32]) {
+    let n2 = m.n / 2
+    let n4 = m.n / 4
+    let n8 = m.n / 8
+    let trig: [f32] = m.trig
+    assert input.len() == m.n && work.len() == m.n && lines.len() == n2 && trig.len() == m.n + n4
+    for i in 0..n4 {
+        // The transform folds the four quarters of the input in pairs.
+        let r0: f32 = 0.0
+        let r1: f32 = 0.0
+        let up = 4 * i
+        if i < n8 / 2 {
+            r0 = input[n2 + n4 - 2 - up] + input[n2 + n4 + 1 + up]
+            r1 = input[n2 + n4 - 4 - up] + input[n2 + n4 + 3 + up]
+        } else if i < n4 - n8 / 2 {
+            let k = up - n4
+            r0 = input[n2 - 2 - k] - input[1 + k]
+            r1 = input[n2 - 4 - k] - input[3 + k]
+        } else {
+            let k = up - (m.n - n4)
+            r0 = -input[m.n - 2 - k] - input[n2 + 1 + k]
+            r1 = -input[m.n - 4 - k] - input[n2 + 3 + k]
+        }
+        let c = trig[n2 - 2 - 2 * i]
+        let s = trig[n2 - 1 - 2 * i]
+        work[n2 + 2 * i] = r1 * s + r0 * c
+        work[n2 + 1 + 2 * i] = r1 * c - r0 * s
+    }
+    butterflies(trig, m.bits, mut work[n2..])
+    reorder(m, mut work)
+    for i in 0..n4 {
+        let x = work[2 * i]
+        let y = work[2 * i + 1]
+        let c = trig[n2 + 2 * i]
+        let s = trig[n2 + 1 + 2 * i]
+        lines[i] = (x * c + y * s) * m.scale
+        lines[n2 - 1 - i] = (x * s - y * c) * m.scale
+    }
+}
+
+@overflow(wrap)
+priv fn butterflies(trig: [f32], bits: u64, mut x: [f32]) {
+    let points = x.len()
+    let step: u64 = 4
+    while points > 32 {
+        let base: u64 = 0
+        while base < x.len() {
+            butterfly(trig, step, mut x[base..base + points])
+            base += points
+        }
+        points /= 2
+        step *= 2
+    }
+    let base: u64 = 0
+    while base + 32 <= x.len() {
+        butterfly_32(mut x[base..base + 32])
+        base += 32
+    }
+}
+
+/// One radix 2 pass: the upper half of `x` against the lower, from the top.
+@inline(always)
+@overflow(wrap)
+priv fn butterfly(trig: [f32], step: u64, mut x: [f32]) {
+    let half = x.len() / 2
+    let pairs = half / 2
+    assert half % 8 == 0 && x.len() == half * 2 && trig.len() > pairs * step
+    for i in 0..pairs {
+        let lo = half - 2 - 2 * i
+        let hi = lo + half
+        let c = trig[i * step]
+        let s = trig[i * step + 1]
+        let r0 = x[hi] - x[lo]
+        let r1 = x[hi + 1] - x[lo + 1]
+        x[hi] += x[lo]
+        x[hi + 1] += x[lo + 1]
+        x[lo] = r1 * s + r0 * c
+        x[lo + 1] = r1 * c - r0 * s
+    }
+}
+
+@inline(always)
+priv fn butterfly_8(mut x: [f32], at: u64) {
+    let r0 = x[at + 6] + x[at + 2]
+    let r1 = x[at + 6] - x[at + 2]
+    let r2 = x[at + 4] + x[at]
+    let r3 = x[at + 4] - x[at]
+    let s0 = x[at + 5] - x[at + 1]
+    let s2 = x[at + 7] - x[at + 3]
+    let t0 = x[at + 5] + x[at + 1]
+    let t1 = x[at + 7] + x[at + 3]
+    x[at] = r1 + s0
+    x[at + 1] = s2 - r3
+    x[at + 2] = r1 - s0
+    x[at + 3] = s2 + r3
+    x[at + 4] = r0 - r2
+    x[at + 5] = t1 - t0
+    x[at + 6] = r0 + r2
+    x[at + 7] = t1 + t0
+}
+
+/// Differences the pair at `lo` from the pair at `hi` and leaves the sum there.
+@inline(always)
+priv fn fold_pair(mut x: [f32], lo: u64, hi: u64) -> (f32, f32) {
+    let r0 = x[hi] - x[lo]
+    let r1 = x[hi + 1] - x[lo + 1]
+    x[hi] += x[lo]
+    x[hi + 1] += x[lo + 1]
+    (r0, r1)
+}
+
+@inline(always)
+priv fn butterfly_16(mut x: [f32], at: u64) {
+    let a = fold_pair(mut x, at, at + 8)
+    x[at] = (-a.1 - a.0) * COS_2_8
+    x[at + 1] = (a.0 - a.1) * COS_2_8
+    let b = fold_pair(mut x, at + 2, at + 10)
+    x[at + 2] = -b.1
+    x[at + 3] = b.0
+    let c = fold_pair(mut x, at + 4, at + 12)
+    x[at + 4] = (c.0 - c.1) * COS_2_8
+    x[at + 5] = (c.0 + c.1) * COS_2_8
+    let d = fold_pair(mut x, at + 6, at + 14)
+    x[at + 6] = d.0
+    x[at + 7] = d.1
+    butterfly_8(mut x, at)
+    butterfly_8(mut x, at + 8)
+}
+
+@inline(always)
+priv fn butterfly_32(mut x: [f32]) {
+    assert x.len() == 32
+    let a = fold_pair(mut x, 14, 30)
+    x[14] = a.0
+    x[15] = a.1
+    let b = fold_pair(mut x, 12, 28)
+    x[12] = b.0 * COS_1_8 - b.1 * COS_3_8
+    x[13] = b.0 * COS_3_8 + b.1 * COS_1_8
+    let c = fold_pair(mut x, 10, 26)
+    x[10] = (c.0 - c.1) * COS_2_8
+    x[11] = (c.0 + c.1) * COS_2_8
+    let d = fold_pair(mut x, 8, 24)
+    x[8] = d.0 * COS_3_8 - d.1 * COS_1_8
+    x[9] = d.1 * COS_3_8 + d.0 * COS_1_8
+    let e = fold_pair(mut x, 6, 22)
+    x[6] = -e.1
+    x[7] = e.0
+    let f = fold_pair(mut x, 4, 20)
+    x[4] = -f.1 * COS_1_8 - f.0 * COS_3_8
+    x[5] = f.0 * COS_1_8 - f.1 * COS_3_8
+    let g = fold_pair(mut x, 2, 18)
+    x[2] = (-g.1 - g.0) * COS_2_8
+    x[3] = (g.0 - g.1) * COS_2_8
+    let h = fold_pair(mut x, 0, 16)
+    x[0] = -h.1 * COS_3_8 - h.0 * COS_1_8
+    x[1] = h.0 * COS_3_8 - h.1 * COS_1_8
+    butterfly_16(mut x, 0)
+    butterfly_16(mut x, 16)
+}
+
+/// Undoes the bit-reversed order of the upper half of `w` into the lower half.
+@overflow(wrap)
+priv fn reorder(m: Mdct, mut w: [f32]) {
+    let n2 = m.n / 2
+    let n4 = m.n / 4
+    let trig: [f32] = m.trig
+    let bitrev: [u32] = m.bitrev
+    assert w.len() == m.n && trig.len() == m.n + n4 && bitrev.len() == n4
+    for i in 0..n4 / 2 {
+        let x0 = n2 + bitrev[2 * i].to_u64()
+        let x1 = n2 + bitrev[2 * i + 1].to_u64()
+        let c = trig[m.n + 2 * i]
+        let s = trig[m.n + 1 + 2 * i]
+        let d = w[x0 + 1] - w[x1 + 1]
+        let e = w[x0] + w[x1]
+        let r2 = e * c + d * s
+        let r3 = e * s - d * c
+        let r0 = (w[x0 + 1] + w[x1 + 1]) * 0.5
+        let r1 = (w[x0] - w[x1]) * 0.5
+        w[2 * i] = r0 + r2
+        w[2 * i + 1] = r1 + r3
+        w[n2 - 2 - 2 * i] = r0 - r2
+        w[n2 - 1 - 2 * i] = r3 - r1
+    }
+}

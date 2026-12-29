@@ -1,0 +1,174 @@
+namespace vorbis
+
+priv const HALF_OCTAVES: u64 = 17
+priv const COMPAND_LEVELS: u64 = 40
+/// Decibels the noise bias of the upper bands may not fall below, over the first.
+priv const BIAS_MARGIN: f32 = 6.0
+/// Decibels per second by which the loudest level seen fades.
+priv const LEVEL_FADE: f32 = -6.0
+
+/// What `_vp_psy` settings one kind of block masks with.
+@derive(Eq)
+priv struct MaskProfile {
+    long: bool
+    hearing_shift: f32
+    hearing_floor: f32
+    tone_floor: f32
+    tone_boost: f32
+    tone_decay: f32
+    tone_adjust: [f32; 17]
+    tone_ceiling: f32
+    tone_full_scale: f32
+    noise_bias: [f32; 17]
+    noise_ceiling: f32
+    compand: [f32; 40]
+    /// Least lines below and above, and the fixed window or -1.
+    guard: [i64; 3]
+    normal_start: u64
+    normal_partition: u64
+    normal_threshold: f64
+}
+
+/// Joint stereo and lowpass limits for one block size, as line numbers.
+@derive(Copy)
+priv struct StereoLimits {
+    /// First line where only loudness, not phase, is shared.
+    point: i64
+    lowpass: i64
+}
+
+/// All settings of the encoder for one quality, rate and channel count.
+priv struct Profile {
+    choice: Choice
+    /// Base 2 logarithms of the short and long block sizes.
+    blocks: [u64; 2]
+    bitrate: i64
+    lowpass_khz: f64
+    pulses: PulseSet
+    limits: [StereoLimits; 2]
+    /// Impulse, padding, transition and long blocks.
+    masks: Vec<MaskProfile>
+}
+
+priv fn build_profile(choice: Choice, rate: u32, channels: u64) -> Profile {
+    let preset = choice.preset
+    let tuning = TUNINGS[band_index(preset.band)]
+    let blocks: [u64; 2] = [tuning.blocks[0][choice.step], tuning.blocks[1][choice.step]]
+    let kinds: [u64; 4] = if blocks[0] == blocks[1] { [0, 1, 1, 1] } else { [0, 1, 2, 3] }
+    let pulses = mix_pulses(tuning, choice)
+    let limits = stereo_limits(mut pulses, choice, blocks, rate)
+    Profile {
+        choice
+        blocks
+        bitrate: (mix_steps(preset.bitrates, choice) * channels.to_f64()).to_i64()
+        lowpass_khz: mix_steps(preset.lowpass_khz, choice)
+        pulses
+        limits
+        masks: [mask_profile(tuning, preset.band, choice, kind) for kind in kinds]
+    }
+}
+
+priv fn mix_pulses(tuning: Tuning, c: Choice) -> PulseSet {
+    let pulses = PULSE_SETS[tuning.pulse_steps[c.step].to_u64()]
+    let (step, rest) = remap(tuning.pulse_steps, c)
+    for i in 0..4 {
+        pulses.rise[i] = mix(PULSE_SETS[step].rise[i].to_f64(), PULSE_SETS[step + 1].rise[i].to_f64(), rest).to_f32()
+        pulses.fall[i] = mix(PULSE_SETS[step].fall[i].to_f64(), PULSE_SETS[step + 1].fall[i].to_f64(), rest).to_f32()
+    }
+    pulses
+}
+
+priv fn stereo_limits(mut pulses: PulseSet, c: Choice, blocks: [u64; 2], rate: u32) -> [StereoLimits; 2] {
+    let .Some(table) = c.preset.stereo else {
+        return [
+            StereoLimits { point: pulses.point_limits[0], lowpass: 1i64 << blocks[0].to_i64() },
+            StereoLimits { point: pulses.point_limits[1], lowpass: 1i64 << blocks[1].to_i64() },
+        ]
+    }
+    // The part between steps is taken from the place rounded to single precision.
+    let place = (c.step.to_f64() + c.rest).to_f32().to_f64()
+    let step = place.to_u64()
+    let rest = place - step.to_f64()
+    let low = stereo_step(table, step)
+    let high = stereo_step(table, step + 1)
+    pulses.pre_point = low.pre_point
+    pulses.post_point = low.post_point
+    let point = mix(low.point_khz.to_f64(), high.point_khz.to_f64(), rest).to_f32()
+    let lowpass = mix(low.lowpass_khz.to_f64(), high.lowpass_khz.to_f64(), rest).to_f32()
+    [
+        StereoLimits { point: khz_to_line(point, rate, blocks[0]), lowpass: khz_to_line(lowpass, rate, blocks[0]) },
+        StereoLimits { point: khz_to_line(point, rate, blocks[1]), lowpass: khz_to_line(lowpass, rate, blocks[1]) },
+    ]
+}
+
+priv fn stereo_step(table: StereoTable, step: u64) -> StereoStep {
+    match table { .Wide => STEREO_44[step], .Middle => STEREO_16[step], .Low => STEREO_8[step] }
+}
+
+priv fn khz_to_line(khz: f32, rate: u32, bits: u64) -> i64 {
+    (khz.to_f64() * 1000.0 / rate.to_f64() * (1u64 << bits).to_f64()).to_i64()
+}
+
+priv fn mask_profile(tuning: Tuning, band: Band, c: Choice, kind: u64) -> MaskProfile {
+    let long = kind >= 2
+    let size = if long { 1u64 } else { 0u64 }
+    let shift = std.f64.clamp(mix_steps(tuning.hearing_shift, c), -200.0, -80.0)
+    let adjust: [f32; 17] = [0.0; 17]
+    let bias: [f32; 17] = [0.0; 17]
+    for i in 0..HALF_OCTAVES {
+        adjust[i] = mix(tone_adjust(band, kind, c.step, i), tone_adjust(band, kind, c.step + 1, i), c.rest).to_f32()
+        bias[i] = mix(noise_bias(band, kind, c.step, i), noise_bias(band, kind, c.step + 1, i), c.rest).to_f32()
+    }
+    // This lifts the first band too, as in libvorbis.
+    let least = bias[0] + BIAS_MARGIN
+    for i in 0..HALF_OCTAVES { bias[i] = bias[i].max(least) }
+    MaskProfile {
+        long
+        hearing_shift: shift.to_f32()
+        hearing_floor: mix_steps(tuning.hearing_floor, c).to_f32()
+        tone_floor: mix_steps(tuning.tone_floor, c).to_f32()
+        tone_boost: mix_steps(tuning.tone_boost, c).to_f32()
+        tone_decay: mix_steps(tuning.tone_decay, c).to_f32()
+        tone_adjust: adjust
+        tone_ceiling: mix_steps(TONE_CEILING, c).to_f32()
+        tone_full_scale: mix_steps(TONE_FULL_SCALE, c).to_f32()
+        noise_bias: bias
+        noise_ceiling: mix_steps(NOISE_CEILING, c).to_f32()
+        compand: mix_compand(tuning.compand_steps[size], band, c)
+        guard: tuning.guards[kind]
+        normal_start: tuning.normal_start[size][c.step].to_u64()
+        normal_partition: tuning.normal_partition[size]
+        normal_threshold: tuning.normal_threshold[c.step]
+    }
+}
+
+priv fn mix_compand(steps: [f64], band: Band, c: Choice) -> [f32; 40] {
+    let (step, rest) = remap(steps, c)
+    let out: [f32; 40] = [0.0; 40]
+    for i in 0..COMPAND_LEVELS {
+        let low = if band == .Rate44 { COMPAND_44[step][i] } else { COMPAND_LOW[step][i] }
+        let high = if band == .Rate44 { COMPAND_44[step + 1][i] } else { COMPAND_LOW[step + 1][i] }
+        out[i] = mix(low.to_f64(), high.to_f64(), rest).to_f32()
+    }
+    out
+}
+
+priv fn tone_adjust(band: Band, kind: u64, step: u64, i: u64) -> f64 {
+    let value = match band {
+        .Rate44 => if kind == 3 { TONE_ADJUST_LONG[step][i] } else { TONE_ADJUST_SHORT[step][i] },
+        .Rate16 => TONE_ADJUST_16[step][i],
+        .Rate11 => TONE_ADJUST_11[step][i],
+        .Rate8 => TONE_ADJUST_8[step][i],
+    }
+    value.to_f64()
+}
+
+priv fn noise_bias(band: Band, kind: u64, step: u64, i: u64) -> f64 {
+    let value = match band {
+        .Rate44 => NOISE_BIAS_44[kind][step][i],
+        .Rate16 => NOISE_BIAS_16[(kind + 1) / 2][step][i],
+        .Rate11 => NOISE_BIAS_11[step][i],
+        .Rate8 => NOISE_BIAS_8[step][i],
+    }
+    value.to_f64()
+}
