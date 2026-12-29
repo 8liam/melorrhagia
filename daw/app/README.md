@@ -79,7 +79,7 @@ The two longest frames on the clock were 12.6 and 65 ms. The window counts as at
 
 | | p50 | p95 | p99 |
 | --- | ---: | ---: | ---: |
-| Rust, one tick with layout and paint, the quietest of five runs | 5.9 ms | 10.9 ms | 13.6 ms |
+| Rust, one tick with layout and paint, the quietest of six runs | 5.9 ms | 10.9 ms | 13.6 ms |
 | Blood, turn, layout and paint, median of three runs | 0.10 ms | 0.11 ms | 0.13 ms |
 | Blood with the graphics card, on the clock, the same three runs | 3.9 ms | 8.4 ms | 14.6 ms |
 
