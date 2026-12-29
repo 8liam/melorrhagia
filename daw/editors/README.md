@@ -1,6 +1,6 @@
 # Editors
 
-The playlist and the piano roll in Blood, and the timeline they share. They port `crates/editors/src/shared`, `playlist` and `piano_roll`. The pitch, audio and automation editors are to follow on the same timeline.
+The playlist and the piano roll in Blood, and the timeline they share. They port `crates/editors/src/shared`, `playlist` and `piano_roll`. The pitch editor is the package `editors.pitch` in `pitch/`, and the audio editor `editors.audio` in `audio/`. The automation editor, a dialog, is `editors.automation` in `automation/`.
 
 An `Editor` keeps what is its own: scroll, zoom, tool, selection, a drag in progress. The project and the transport it reads from `state.Studio`, and it changes them only through `state`.
 
@@ -61,7 +61,7 @@ The time of the graphics card is in neither table.
 
 ## Limits
 
-- `Editor.asks` holds requests that `state` has no function for yet: open the pitch editor or the automation editor, turn audio into notes, consolidate, find the tempo. The app answers "Not available yet". The search for a tempo gives its result to `tempo_found`.
+- `Editor.asks` holds what the app has to do: open the pitch editor or the automation editor, turn audio into notes, consolidate, find the tempo. `App.answer_asks` orders it from the rig. The search for a tempo gives its result to `tempo_found`.
 - A press on another panel does not close an open property popover.
 - The entry "Glue" in a menu has no glyph, because `ui.MenuNode` has none.
 - An edit that is refused says why in the hint of the app.

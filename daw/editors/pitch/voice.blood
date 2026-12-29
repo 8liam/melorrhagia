@@ -1,0 +1,211 @@
+/// The open notes: edits with undo, and the moves that the gestures make.
+namespace editors.pitch
+
+/// An open file with its notes and their edit history. The steps are sheets, because the pitch track of a
+/// long file is large and never changes.
+struct Voice {
+    /// Tells the worker which audio is meant.
+    number: u64
+    path: str
+    /// The clip a render goes into.
+    clip: Option<core.ClipId>
+    doc: media.pitch.PitchDoc
+    /// `PitchDoc.shifts` of `doc`.
+    shifts: Vec<f32>
+    /// Level of the loudest hop.
+    loudest: f32
+    /// The notes as they were before the running drag.
+    held: Option<core.PitchSheet> = .None
+    undo: Vec<core.PitchSheet> = []
+    redo: Vec<core.PitchSheet> = []
+    /// The notes as detected, before any saved edits.
+    heard: core.PitchSheet
+    /// The notes last saved to or read from the project.
+    kept: core.PitchSheet
+}
+
+fn Voice.new(number: u64, path: str, clip: Option<core.ClipId>, move doc: media.pitch.PitchDoc) -> Voice {
+    let loudest = std.f32.MIN_POSITIVE
+    for level in doc.track.level { loudest = std.f32.max(loudest, level) }
+    let sheet = doc.sheet()
+    Voice {
+        number, path: path.clone(), clip, shifts: doc.shifts(), loudest, heard: sheet.clone(), kept: move sheet
+        doc: move doc
+    }
+}
+
+/// Puts notes on the page that were on it before.
+priv fn Voice.show(mut v: Voice, sheet: core.PitchSheet) {
+    v.doc.notes = sheet.notes.clone()
+    v.doc.settings = sheet.settings
+    v.shifts = v.doc.shifts()
+}
+
+/// Shows notes saved in the project. The ones they replace can be brought back with undo, except right
+/// after opening.
+fn Voice.adopt(mut v: Voice, sheet: Option<core.PitchSheet>) fails { media.pitch.PitchError } {
+    let before = v.doc.sheet()
+    let next = v.heard.clone()
+    if sheet is .Some(saved) {
+        v.doc.restore(saved)?
+        next = v.doc.sheet()
+        v.doc.notes = before.notes.clone()
+        v.doc.settings = before.settings
+    }
+    if next == v.kept { return }
+    v.redo = []
+    v.undo.push(before)
+    v.show(next)
+    v.kept = next
+}
+
+/// Shows the notes from before the drag with `change` made to them. On error the notes stay as the drag
+/// last left them.
+fn Voice.drag(mut v: Voice, change: |mut media.pitch.PitchDoc| -> Result<(), media.pitch.PitchError>)
+    fails { media.pitch.PitchError } {
+    let last = v.doc.sheet()
+    let before = if v.held is .Some(held) { held.clone() } else { last.clone() }
+    v.doc.notes = before.notes.clone()
+    v.doc.settings = before.settings
+    if move change(mut v.doc) is .Err(refused) {
+        v.doc.notes = last.notes
+        v.doc.settings = last.settings
+        fail refused
+    }
+    v.held = .Some(before)
+    v.shifts = v.doc.shifts()
+}
+
+/// Ends a drag: what it changed becomes one undo step.
+fn Voice.commit(mut v: Voice) {
+    let .Some(before) = std.mem.replace(mut v.held, .None) else { return }
+    if before == v.doc.sheet() { return }
+    v.redo = []
+    v.undo.push(before)
+    if v.undo.len() > UNDO_MAX { let _ = v.undo.try_remove(0) }
+}
+
+/// Makes `change` as one undo step.
+fn Voice.edit(mut v: Voice, change: |mut media.pitch.PitchDoc| -> Result<(), media.pitch.PitchError>)
+    fails { media.pitch.PitchError } {
+    v.commit()
+    v.drag(change)?
+    v.commit()
+}
+
+fn Voice.undo_step(mut v: Voice) -> bool {
+    v.commit()
+    let sheet = v.undo.pop() ?? return false
+    v.redo.push(v.doc.sheet())
+    v.show(sheet)
+    true
+}
+
+fn Voice.redo_step(mut v: Voice) -> bool {
+    v.commit()
+    let sheet = v.redo.pop() ?? return false
+    v.undo.push(v.doc.sheet())
+    v.show(sheet)
+    true
+}
+
+/// How far a drag moves the notes, in semitones.
+@derive(Copy)
+struct Shift {
+    /// The note under the pointer. It lands on the scale and the others keep their distance to it.
+    grabbed: u64
+    keys: f32
+    /// Leaves every note where the pointer puts it, with no correction.
+    free: bool = false
+}
+
+fn move_notes(mut doc: media.pitch.PitchDoc, notes: [u64], shift: Shift) fails { media.pitch.PitchError } {
+    if shift.grabbed >= doc.notes.len() { fail .NoNote { index: shift.grabbed, notes: doc.notes.len() } }
+    let from = doc.target(doc.notes[shift.grabbed])
+    let by = if shift.free { shift.keys } else { doc.snap(from + shift.keys) - from }
+    let correction: Option<f32> = if shift.free { .Some(0.0) } else { .None }
+    for index in notes {
+        if index >= doc.notes.len() { continue }
+        let to = doc.target(doc.notes[index]) + by - doc.notes[index].center
+        doc.change(index, media.pitch.NoteChange { shift: .Some(to), correction })?
+    }
+}
+
+/// Moves each of `notes` to the next scale key above, or below.
+fn step_notes(mut doc: media.pitch.PitchDoc, notes: [u64], up: bool) fails { media.pitch.PitchError } {
+    let scale = doc.settings.scale
+    for index in notes {
+        if index >= doc.notes.len() { continue }
+        let at = doc.target(doc.notes[index])
+        let next: Option<f32> = .None
+        for key in 0u8..media.pitch.KEY_MAX.to_u8() + 1 {
+            if !scale.contains(key) { continue }
+            let pitch = key.to_f32()
+            if up {
+                if pitch > at + ON_KEY {
+                    next = .Some(pitch)
+                    break
+                }
+            } else if pitch < at - ON_KEY { next = .Some(pitch) }
+        }
+        if next is .Some(key) {
+            doc.change(index, media.pitch.NoteChange { shift: .Some(key - doc.notes[index].center) })?
+        }
+    }
+}
+
+/// Moves `notes` an octave up or down.
+fn octave_notes(mut doc: media.pitch.PitchDoc, notes: [u64], up: bool) fails { media.pitch.PitchError } {
+    let by = if up { OCTAVE } else { -OCTAVE }
+    for index in notes {
+        if index >= doc.notes.len() { fail .NoNote { index, notes: doc.notes.len() } }
+        doc.change(index, media.pitch.NoteChange { shift: .Some(doc.notes[index].shift + by) })?
+    }
+}
+
+/// An end of a note.
+@derive(Copy, Eq, Show)
+enum Edge { Start, End }
+
+/// Moves one end of a note to `frame` of the result, or as near as its neighbours allow.
+fn stretch_note(mut doc: media.pitch.PitchDoc, index: u64, edge: Edge, frame: u64)
+    fails { media.pitch.PitchError } {
+    if index >= doc.notes.len() { fail .NoNote { index, notes: doc.notes.len() } }
+    let least = doc.min_frames()
+    let (start, end) = (doc.notes[index].out_start, doc.notes[index].out_end)
+    match edge {
+        .Start => {
+            let low: u64 = 0
+            if index > 0 {
+                let (before_start, before_end) = (doc.notes[index - 1].out_start, doc.notes[index - 1].out_end)
+                low = if before_end == start { before_start + least } else { before_end }
+            }
+            let high = std.num.max(end.saturating_sub(least), low)
+            doc.stretch(index, std.num.clamp(frame, low, high), end)?
+        }
+        .End => {
+            let high = std.num.max(doc.track.frames, end) * 2
+            if index + 1 < doc.notes.len() {
+                let (after_start, after_end) = (doc.notes[index + 1].out_start, doc.notes[index + 1].out_end)
+                high = if after_start == end { after_end.saturating_sub(least) } else { after_start }
+            }
+            let low = std.num.min(start + least, high)
+            doc.stretch(index, start, std.num.clamp(frame, low, high))?
+        }
+    }
+}
+
+/// Makes the same change to each of `notes`.
+fn change_notes(mut doc: media.pitch.PitchDoc, notes: [u64], change: media.pitch.NoteChange)
+    fails { media.pitch.PitchError } {
+    for index in notes { doc.change(index, change)? }
+}
+
+/// Joins note `first` with the one after it, `joins` times.
+fn join_notes(mut doc: media.pitch.PitchDoc, first: u64, joins: u64) fails { media.pitch.PitchError } {
+    for _ in 0..joins { doc.join(first)? }
+}
+
+fn reset_notes(mut doc: media.pitch.PitchDoc, notes: [u64]) fails { media.pitch.PitchError } {
+    for index in notes { doc.reset(index)? }
+}
