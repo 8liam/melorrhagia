@@ -149,6 +149,23 @@ WINDOW_SHOT=/tmp/window.png cargo test -p melorrhagia window_shot -- --ignored -
 
 [design.md](design.md) has the measurements to hold a capture against. `plugin_gallery` does the same for the plugin editors: `cargo run -p studio-panels --example plugin_gallery -- <folder> [id words]`.
 
+### Every surface at once
+
+`scripts/blood/capture.sh` draws every part of the app that can be drawn, in all four themes, and puts the pictures on labelled contact sheets. Run it before and after a change to anything visible. Two runs of the same code give the same pixels, so a comparison of the two folders shows what moved.
+
+```sh
+scripts/blood/capture.sh                        # everything
+scripts/blood/capture.sh --theme clot,gauze menu prism   # scenes and plugins whose name holds a word
+scripts/blood/capture.sh --no-build tooltip     # with the programs built last
+scripts/blood/capture.sh --list                 # all names, and what has no picture and why
+```
+
+Pictures go to `/Volumes/predator/melorrhagia-shots` when that folder exists and to `target/blood-shots` otherwise. `--out` picks another folder. In it are `<theme>/<scene>.png`, `plugins/<theme>/<plugin>-<tab>.png` and `sheets/`. Themes go by their names now and before, so `dark` is `clot`.
+
+The script fails when a scene cannot be drawn, for example because a menu did not open, and when `scripts/blood/check-hue.py` rejects a picture. Without that file it says that the check was skipped. It needs a Python with Pillow, which `BLOOD_PYTHON` can point to. `BLOOD_JOBS` sets how many processes draw, 4 by default.
+
+A new dialog, menu or panel needs a scene in `crates/app/src/components/workspace/tests/window_shot/scenes.rs`. A plugin editor is found on its own.
+
 ## Single views
 
 Single views can be run on their own:

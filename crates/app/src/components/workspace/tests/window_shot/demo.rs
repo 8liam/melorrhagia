@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use studio_core::{
     Automation, AutomationPoint, AutomationTarget, Bpm, Channel, ChannelAutomation, ChannelId,
-    ChannelKind, Clip, ClipSource, CurveShape, MixerTrackIndex, Note, PanelKind, Pattern,
-    PatternLane, PatternLength, PlaylistTrackId, Project, Rgb, SampleRef, Tick, TimeMarker,
+    ChannelKind, Clip, ClipSource, Controller, CurveShape, EffectSlot, LaunchContent, LaunchMode,
+    LaunchSlot, MixerSend, MixerTrackIndex, Note, PanelKind, Pattern, PatternLane, PatternLength,
+    PlaylistTrackId, Project, Rgb, SampleRef, Tick, TimeMarker,
 };
-use studio_plugin::builtin::PRISM_ID;
+use studio_plugin::builtin::{COMPRESSOR_ID, EQ_ID, PRISM_ID, REVERB_ID};
 use studio_plugin::{ProcessorConfig, ProcessorId};
 
 const NAME: &str = "Window shot";
@@ -440,4 +441,72 @@ pub(super) fn project(panels: &[(PanelKind, [f32; 4])], shown: &[PanelKind]) -> 
         }
     }
     song.project
+}
+
+/// Effects of the mixer track [`EFFECTS_TRACK`], first to last.
+const EFFECTS: [&str; 3] = [EQ_ID, COMPRESSOR_ID, REVERB_ID];
+/// The bass: effects, an audio send and a sidechain send.
+pub(super) const EFFECTS_TRACK: MixerTrackIndex = MixerTrackIndex(7);
+const SENDS: [(u16, f32, bool); 2] = [(15, 0.6, false), (16, 0.8, true)];
+/// Rows of the launch grid that are filled.
+const LAUNCH_SCENES: u8 = 4;
+/// Tracks of the launch grid that are filled.
+const LAUNCH_TRACKS: usize = 6;
+const FIRST_LAUNCH_KEY: u8 = 36;
+const CONTROLLER: &str = "Kick ducks the pad";
+
+/// Adds what the plain song leaves out: effects, sends, a launch grid and a
+/// peak controller.
+pub(super) fn dress(project: &mut Project) {
+    let effects: Vec<EffectSlot> = EFFECTS
+        .into_iter()
+        .map(|id| {
+            let config = ProcessorConfig::new(ProcessorId::new(id));
+            EffectSlot::new(project.allocate_effect_slot_id(), config)
+        })
+        .collect();
+    let track = &mut project.mixer.tracks[usize::from(EFFECTS_TRACK.0)];
+    track.effects = effects;
+    track.effects[1].enabled = false;
+    track.sends = SENDS
+        .into_iter()
+        .map(|(to, level, sidechain)| MixerSend {
+            sidechain,
+            ..MixerSend::audio(MixerTrackIndex(to), level)
+        })
+        .collect();
+    let modes = [LaunchMode::Trigger, LaunchMode::Toggle, LaunchMode::Gate];
+    for (row, track) in project
+        .playlist
+        .tracks
+        .iter()
+        .take(LAUNCH_TRACKS)
+        .enumerate()
+    {
+        for scene in 0..LAUNCH_SCENES {
+            // A gap in every row shows an empty slot.
+            if (row + usize::from(scene)) % 5 == 4 {
+                continue;
+            }
+            let pattern = project.patterns[(row + usize::from(scene)) % project.patterns.len()].id;
+            project.performance.slots.push(LaunchSlot {
+                track: track.id,
+                scene,
+                content: LaunchContent::Clip {
+                    source: ClipSource::Pattern {
+                        pattern,
+                        offset: Tick::ZERO,
+                    },
+                    length: None,
+                },
+                mode: modes[row % modes.len()],
+                key: (scene == 0).then_some(FIRST_LAUNCH_KEY + row as u8),
+            });
+        }
+    }
+    project.performance.enabled = true;
+    let id = project.allocate_controller_id();
+    project
+        .controllers
+        .push(Controller::peak(id, CONTROLLER, MixerTrackIndex(1)));
 }
