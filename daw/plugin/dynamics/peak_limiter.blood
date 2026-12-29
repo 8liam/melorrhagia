@@ -1,0 +1,152 @@
+/// A stereo lookahead brickwall limiter for the end of a mastering chain.
+///
+/// The gain each frame needs to stay under the ceiling goes through a sliding
+/// minimum over one lookahead, a release ramp and a moving average over one
+/// lookahead, while the audio is delayed by the same lookahead. A final clamp
+/// makes the ceiling exact.
+namespace dynamics
+
+/// A sliding minimum over a span of frames, in a fixed ring.
+struct SlidingMin {
+    times: Vec<u64> = []
+    values: Vec<f32> = []
+    head: u64 = 0
+    len: u64 = 0
+}
+
+priv fn SlidingMin.allocate(mut minimum: SlidingMin, capacity: u64) {
+    minimum.times = Vec.filled(std.num.max(capacity, 2), 0)
+    minimum.values = Vec.filled(std.num.max(capacity, 2), 1.0)
+    minimum.clear()
+}
+
+priv fn SlidingMin.clear(mut minimum: SlidingMin) {
+    minimum.head = 0
+    minimum.len = 0
+}
+
+/// Pushes `value` at `time` and returns the minimum since `time - span`.
+priv fn SlidingMin.push(mut minimum: SlidingMin, time: u64, value: f32, span: u64) -> f32 {
+    let capacity = minimum.values.len()
+    while minimum.len > 0 && minimum.values[wrapped(minimum.head + minimum.len - 1, capacity)] >= value {
+        minimum.len -= 1
+    }
+    while minimum.len > 0 && time - minimum.times[minimum.head] > span { minimum.drop_first(capacity) }
+    if minimum.len == capacity { minimum.drop_first(capacity) }
+    let slot = wrapped(minimum.head + minimum.len, capacity)
+    minimum.times[slot] = time
+    minimum.values[slot] = value
+    minimum.len += 1
+    minimum.values[minimum.head]
+}
+
+priv fn SlidingMin.drop_first(mut minimum: SlidingMin, capacity: u64) {
+    minimum.head = wrapped(minimum.head + 1, capacity)
+    minimum.len -= 1
+}
+
+/// `index` inside a ring, for an index less than two rings long. A compare costs less than `%`.
+@inline
+priv fn wrapped(index: u64, length: u64) -> u64 { if index >= length { index - length } else { index } }
+
+/// Allocate with `allocate` in `prepare`; everything else is allocation free.
+pub struct PeakLimiter {
+    priv ceiling: f32 = 0.0
+    priv release: f32 = 0.0
+    /// Lookahead in frames, at least 1 once allocated.
+    priv lookahead: u64 = 0
+    priv time: u64 = 0
+    priv left: dsp.DelayLine = dsp.DelayLine.new()
+    priv right: dsp.DelayLine = dsp.DelayLine.new()
+    priv minimum: SlidingMin = SlidingMin {}
+    priv released: f32 = 0.0
+    priv average: Vec<f32> = []
+    priv average_at: u64 = 0
+    priv average_sum: f64 = 0.0
+    /// Most gain taken off since the meter last read it, as `1 - gain`.
+    priv deepest: f32 = 0.0
+}
+
+/// A limiter that passes audio until `allocate` ran.
+pub fn PeakLimiter.new() -> PeakLimiter { PeakLimiter {} }
+
+/// Room for lookaheads up to `max_frames`. Allocates and clears.
+pub fn PeakLimiter.allocate(mut limiter: PeakLimiter, max_frames: u64) {
+    let frames = std.num.max(max_frames, 1) + 2
+    limiter.left.allocate(frames)
+    limiter.right.allocate(frames)
+    limiter.minimum.allocate(frames)
+    limiter.average = Vec.filled(frames, 1.0)
+    limiter.average_at = 0
+    limiter.lookahead = std.num.clamp(limiter.lookahead, 1, frames - 2)
+    limiter.reset()
+}
+
+/// Linear ceiling.
+pub fn PeakLimiter.set_ceiling(mut limiter: PeakLimiter, ceiling: f32) { limiter.ceiling = ceiling }
+
+/// Release coefficient per frame, from `dsp.time_coef`.
+pub fn PeakLimiter.set_release(mut limiter: PeakLimiter, coef: f32) { limiter.release = coef }
+
+/// Lookahead in frames, limited to the allocated room.
+pub fn PeakLimiter.set_lookahead(mut limiter: PeakLimiter, frames: u64) {
+    let room = std.num.max(limiter.average.len().saturating_sub(2), 1)
+    let held = std.num.clamp(frames, 1, room)
+    if held != limiter.lookahead {
+        limiter.lookahead = held
+        limiter.clear_gain()
+    }
+}
+
+/// Frames of delay.
+pub fn PeakLimiter.latency(limiter: PeakLimiter) -> u64 { limiter.lookahead }
+
+pub fn PeakLimiter.reset(mut limiter: PeakLimiter) {
+    limiter.left.clear()
+    limiter.right.clear()
+    limiter.clear_gain()
+}
+
+priv fn PeakLimiter.clear_gain(mut limiter: PeakLimiter) {
+    limiter.minimum.clear()
+    limiter.released = 1.0
+    for i in 0..limiter.average.len() { limiter.average[i] = 1.0 }
+    limiter.average_sum = limiter.lookahead.to_f64()
+}
+
+/// The most gain reduction since the last call, in dB, for a meter.
+pub fn PeakLimiter.take_reduction_db(mut limiter: PeakLimiter) -> f32 {
+    let gain = 1.0 - limiter.deepest
+    limiter.deepest = 0.0
+    -dsp.lin_to_db(gain).min(0.0)
+}
+
+/// Limits one stereo frame. Before `allocate` it passes audio through.
+@inline
+pub fn PeakLimiter.process(mut limiter: PeakLimiter, left: f32, right: f32) -> (f32, f32) {
+    let ring = limiter.average.len()
+    if ring == 0 { return (left, right) }
+    let loudest = left.abs().max(right.abs())
+    let needed: f32 = if loudest > limiter.ceiling { limiter.ceiling / loudest } else { 1.0 }
+    let lookahead = limiter.lookahead
+    let lowest = limiter.minimum.push(limiter.time, needed, lookahead)
+    limiter.time += 1
+    limiter.released = if lowest < limiter.released {
+        lowest
+    } else {
+        lowest + (limiter.released - lowest) * limiter.release
+    }
+    let oldest = limiter.average[wrapped(limiter.average_at + ring - lookahead, ring)]
+    limiter.average_sum += limiter.released.to_f64() - oldest.to_f64()
+    limiter.average[limiter.average_at] = limiter.released
+    limiter.average_at = wrapped(limiter.average_at + 1, ring)
+    let gain = (limiter.average_sum / lookahead.to_f64()).to_f32().min(1.0)
+    limiter.deepest = limiter.deepest.max(1.0 - gain)
+    limiter.left.push(left)
+    limiter.right.push(right)
+    let ceiling = limiter.ceiling
+    (
+        (limiter.left.read(lookahead + 1) * gain).clamp(-ceiling, ceiling),
+        (limiter.right.read(lookahead + 1) * gain).clamp(-ceiling, ceiling),
+    )
+}
