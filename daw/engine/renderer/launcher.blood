@@ -1,0 +1,356 @@
+/// Performance mode on the audio thread: one looping clip per playlist track, started and stopped on
+/// a grid. Lanes and the log are fixed arrays, so launching never allocates.
+namespace engine
+
+/// The clip a lane loops.
+@derive(Copy)
+struct LoopedClip {
+    scene: u8
+    /// Tick of the launch.
+    start: u64
+    /// Tick where the current pass began.
+    pass: u64
+    /// Loop length, at least one tick.
+    length: u64
+    kind: core.RenderClipKind
+    muted: bool
+    /// Next note of a pattern; `.None` for audio.
+    cursor: Option<ActiveClip>
+}
+
+/// The current pass as a clip on the timeline.
+priv fn LoopedClip.clip(looped: LoopedClip) -> core.RenderClip {
+    core.RenderClip {
+        start: core.Tick { raw: looped.pass },
+        end: core.Tick { raw: looped.pass.saturating_add(looped.length) },
+        kind: looped.kind,
+    }
+}
+
+/// One playlist track. Free when it neither plays nor waits.
+@derive(Copy)
+struct LaunchTrack {
+    track: core.PlaylistTrackId = core.PlaylistTrackId { raw: 0 }
+    playing: Option<LoopedClip> = .None
+    queued: Option<core.LaunchQueued> = .None
+}
+
+priv fn LaunchTrack.is_free(lane: LaunchTrack) -> bool { lane.playing is .None && lane.queued is .None }
+
+struct Launcher {
+    /// `core.MAX_LAUNCH_LANES` lanes.
+    lanes: Vec<LaunchTrack>
+    /// The last `core.LAUNCH_LOG_SLOTS` finished launches.
+    ended: Vec<core.LaunchSpan>
+    ended_count: u64 = 0
+}
+
+fn Launcher.new() -> Launcher {
+    Launcher {
+        lanes: Vec.filled(core.MAX_LAUNCH_LANES, LaunchTrack {}),
+        ended: Vec.filled(core.LAUNCH_LOG_SLOTS, core.LaunchSpan {}),
+    }
+}
+
+/// First tick on the grid that has not been rendered yet.
+priv fn launch_boundary(quantize: core.LaunchQuantize, transport: Transport, song: core.RenderSong) -> u64 {
+    let unit: u64 = 1
+    if quantize.ticks(song.time_signature) is .Some(ticks) { unit = std.num.max(ticks.raw, 1) }
+    let below = transport.position().max(0.0).to_u64() / unit * unit
+    if transport.passed(below) { below.saturating_add(unit) } else { below }
+}
+
+priv fn same_sound(a: core.RenderClipKind, b: core.RenderClipKind) -> bool {
+    match a {
+        .Audio { channel, offset_frames, audio } => match b {
+            .Audio { channel: other, offset_frames: other_offset, audio: other_audio } => {
+                channel == other && offset_frames == other_offset && audio.identity() == other_audio.identity()
+            }
+            .Pattern { .. } => false,
+        },
+        // Notes of a replaced pattern ring out, as they do in the arrangement.
+        .Pattern { .. } => b is .Pattern { .. },
+    }
+}
+
+/// Ends every sound a track started.
+priv fn Stage.release_track(mut stage: Stage, track: core.PlaylistTrackId) {
+    stage.voices.release_where { voice => voice.owner == .Some(track) }
+    stage.processors.release_owner(track, stage.offset)
+    stage.rules.arps.release_owner(track)
+}
+
+/// The busy lane of `track`.
+priv fn Launcher.busy_lane(launcher: Launcher, track: core.PlaylistTrackId) -> Option<u64> {
+    for i in 0..launcher.lanes.len() {
+        if launcher.lanes[i].track == track && !launcher.lanes[i].is_free() { return .Some(i) }
+    }
+    .None
+}
+
+/// The lane of `track`, or a free one. `.None` when all are taken.
+priv fn Launcher.claim_lane(mut launcher: Launcher, track: core.PlaylistTrackId) -> Option<u64> {
+    if launcher.busy_lane(track) is .Some(index) { return .Some(index) }
+    for i in 0..launcher.lanes.len() {
+        if launcher.lanes[i].is_free() {
+            launcher.lanes[i].track = track
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether anything plays or waits.
+fn Launcher.is_busy(launcher: Launcher) -> bool { launcher.lanes.any { lane => !lane.is_free() } }
+
+/// Presses a slot or scene. Returns whether anything plays or waits.
+fn Launcher.launch(
+    mut launcher: Launcher,
+    target: core.LaunchTarget,
+    quantize: Option<core.LaunchQuantize>,
+    transport: Transport,
+    song: core.RenderSong,
+) -> bool {
+    let at = launch_boundary(quantize ?? song.performance.quantize, transport, song)
+    match target {
+        .Slot { track, scene } => {
+            if song.performance.slot(track, scene) is .Some(slot) { launcher.press(slot, at, slot.mode == .Toggle) }
+        }
+        .Scene(scene) => for slot in song.performance.slots { if slot.scene == scene { launcher.press(slot, at, false) } },
+    }
+    launcher.is_busy()
+}
+
+priv fn Launcher.press(mut launcher: Launcher, slot: core.RenderLaunchSlot, at: u64, toggles: bool) {
+    let .Some(index) = launcher.claim_lane(slot.track) else { return }
+    let lane = launcher.lanes[index]
+    let grid = core.Tick { raw: at }
+    let stop: Option<core.LaunchQueued> = if lane.playing is .Some(_) {
+        .Some(core.LaunchQueued { scene: .None, at: grid })
+    } else {
+        .None
+    }
+    if slot.content is .Stop {
+        launcher.lanes[index].queued = stop
+        return
+    }
+    let playing = lane.playing is .Some(looped) && looped.scene == slot.scene
+    let starts = lane.queued is .Some(queued) && queued.scene == .Some(slot.scene)
+    let stops = lane.queued is .Some(waiting) && waiting.scene is .None
+    launcher.lanes[index].queued = if toggles && (starts || (playing && stops)) {
+        // The second press takes the first one back.
+        .None
+    } else if toggles && playing {
+        stop
+    } else {
+        .Some(core.LaunchQueued { scene: .Some(slot.scene), at: grid })
+    }
+}
+
+/// Lets go of a slot or scene: gate slots stop now.
+fn Launcher.release(
+    mut launcher: Launcher,
+    target: core.LaunchTarget,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) {
+    match target {
+        .Slot { track, scene } => {
+            if song.performance.slot(track, scene) is .Some(slot) { launcher.let_go(slot, transport, song, mut stage) }
+        }
+        .Scene(scene) => for slot in song.performance.slots {
+            if slot.scene == scene { launcher.let_go(slot, transport, song, mut stage) }
+        },
+    }
+}
+
+priv fn Launcher.let_go(
+    mut launcher: Launcher,
+    slot: core.RenderLaunchSlot,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) {
+    if slot.mode != .Gate { return }
+    let .Some(index) = launcher.busy_lane(slot.track) else { return }
+    if launcher.lanes[index].queued is .Some(queued) {
+        if queued.scene == .Some(slot.scene) { launcher.lanes[index].queued = .None }
+    }
+    if launcher.lanes[index].playing is .Some(looped) {
+        if looped.scene != slot.scene { return }
+        launcher.end(index, launch_boundary(.Off, transport, song))
+        stage.release_track(slot.track)
+    }
+}
+
+/// Queues a stop on one track, or on all.
+fn Launcher.stop(
+    mut launcher: Launcher,
+    track: Option<core.PlaylistTrackId>,
+    quantize: Option<core.LaunchQuantize>,
+    transport: Transport,
+    song: core.RenderSong,
+) {
+    let at = core.Tick { raw: launch_boundary(quantize ?? song.performance.quantize, transport, song) }
+    for lane in mut launcher.lanes {
+        if track is .Some(only) { if only != lane.track { continue } }
+        lane.queued = if lane.playing is .Some(_) { .Some(core.LaunchQueued { scene: .None, at }) } else { .None }
+    }
+}
+
+/// Ends the playing clip of a lane and logs it.
+priv fn Launcher.end(mut launcher: Launcher, index: u64, at: u64) {
+    let .Some(looped) = launcher.lanes[index].playing else { return }
+    launcher.lanes[index].playing = .None
+    if at <= looped.start { return }
+    launcher.ended[launcher.ended_count % core.LAUNCH_LOG_SLOTS] = core.LaunchSpan {
+        track: launcher.lanes[index].track,
+        scene: looped.scene,
+        start: core.Tick { raw: looped.start },
+        end: core.Tick { raw: at },
+        length: core.Tick { raw: looped.length },
+    }
+    launcher.ended_count += 1
+}
+
+/// Ends everything at the playhead. The caller releases the sounds.
+fn Launcher.end_all(mut launcher: Launcher, transport: Transport, song: core.RenderSong) {
+    let now = launch_boundary(.Off, transport, song)
+    for index in 0..launcher.lanes.len() {
+        launcher.end(index, now)
+        launcher.lanes[index].queued = .None
+    }
+}
+
+/// Follows a new song and points every cursor at its next note. Audio that should sound and does not
+/// starts partway through.
+fn Launcher.seek(mut launcher: Launcher, transport: Transport, song: core.RenderSong, mut stage: Stage) {
+    for index in 0..launcher.lanes.len() {
+        if launcher.lanes[index].playing is .Some(looped) {
+            let next = launcher.follow_slot(index, looped, transport, song, mut stage)
+            launcher.lanes[index].playing = next
+        }
+    }
+}
+
+/// A looping clip with the settings its slot has now, or `.None` when the slot is gone.
+priv fn Launcher.follow_slot(
+    mut launcher: Launcher,
+    index: u64,
+    old: LoopedClip,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) -> Option<LoopedClip> {
+    let track = launcher.lanes[index].track
+    let slot = song.performance.slot(track, old.scene)
+    let found: Option<(core.RenderClipKind, u64, bool)> = .None
+    if slot is .Some(slot) {
+        if slot.content is .Clip { kind, length } { found = .Some((kind, std.num.max(length.raw, 1), slot.muted)) }
+    }
+    let .Some((kind, length, muted)) = found else {
+        launcher.end(index, launch_boundary(.Off, transport, song))
+        stage.release_track(track)
+        return .None
+    }
+    let looped = old
+    let resized = length != old.length
+    // Audio voices know their old length and settings.
+    if resized || (muted && !old.muted) || !same_sound(kind, old.kind) { stage.voices.release_clips_of(track) }
+    if resized {
+        let elapsed = transport.position().max(0.0).to_u64().saturating_sub(old.pass)
+        looped.pass += elapsed / length * length
+    }
+    looped.kind = kind
+    looped.length = length
+    looped.muted = muted
+    looped.cursor = .None
+    if !muted { looped.cursor = resume_clip(looped.clip(), 0, .Some(track), transport, song, mut stage) }
+    .Some(looped)
+}
+
+/// Starts, stops and loops what is due, then plays the notes due now.
+fn Launcher.dispatch(mut launcher: Launcher, transport: Transport, song: core.RenderSong, mut stage: Stage) {
+    for index in 0..launcher.lanes.len() {
+        if launcher.lanes[index].queued is .Some(queued) {
+            if transport.due(queued.at.raw) { launcher.change(index, queued, transport, song, mut stage) }
+        }
+        let .Some(playing) = launcher.lanes[index].playing else { continue }
+        let looped = playing
+        let track = launcher.lanes[index].track
+        while transport.due(looped.pass.saturating_add(looped.length)) {
+            looped.pass += looped.length
+            looped.begin_pass(track, transport, song, mut stage)
+        }
+        if looped.cursor is .Some(at) {
+            looped.cursor = play_clip(looped.clip(), at, .Some(track), transport, song, mut stage)
+        }
+        launcher.lanes[index].playing = .Some(looped)
+    }
+}
+
+/// Carries out a launch or stop that is due.
+priv fn Launcher.change(
+    mut launcher: Launcher,
+    index: u64,
+    queued: core.LaunchQueued,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) {
+    let track = launcher.lanes[index].track
+    launcher.lanes[index].queued = .None
+    if launcher.lanes[index].playing is .Some(_) {
+        launcher.end(index, queued.at.raw)
+        stage.release_track(track)
+    }
+    let .Some(scene) = queued.scene else { return }
+    let .Some(slot) = song.performance.slot(track, scene) else { return }
+    let .Clip { kind, length } = slot.content else { return }
+    let looped = LoopedClip {
+        scene: slot.scene,
+        start: queued.at.raw,
+        pass: queued.at.raw,
+        length: std.num.max(length.raw, 1),
+        kind,
+        muted: slot.muted,
+        cursor: .None,
+    }
+    looped.begin_pass(track, transport, song, mut stage)
+    launcher.lanes[index].playing = .Some(looped)
+}
+
+/// Points at the first note of the pass, or starts its audio.
+priv fn LoopedClip.begin_pass(
+    mut looped: LoopedClip,
+    track: core.PlaylistTrackId,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) {
+    looped.cursor = .None
+    if looped.muted { return }
+    let clip = looped.clip()
+    looped.cursor = if clip.kind is .Pattern { .. } {
+        clip_start(clip, 0, song)
+    } else {
+        resume_clip(clip, 0, .Some(track), transport, song, mut stage)
+    }
+}
+
+/// Frames until something happens next in a lane.
+fn Launcher.next_event_in(launcher: Launcher, transport: Transport, song: core.RenderSong) -> i64 {
+    let next = std.i64.MAX
+    for lane in launcher.lanes {
+        if lane.queued is .Some(queued) { next = std.num.min(next, transport.frames_until(queued.at.raw)) }
+        if lane.playing is .Some(looped) {
+            let clip = looped.clip()
+            next = std.num.min(next, transport.frames_until(clip.end.raw))
+            if looped.cursor is .Some(at) {
+                if next_in_clip(clip, at, song) is .Some(tick) { next = std.num.min(next, transport.frames_until(tick)) }
+            }
+        }
+    }
+    next
+}

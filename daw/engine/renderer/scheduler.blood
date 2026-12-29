@@ -1,0 +1,206 @@
+/// Finds the notes and clips that fall due and starts their voices.
+namespace engine
+
+/// Cursors into the song. Rebuilt by `seek` after any jump or song change.
+struct Scheduler {
+    /// Next note in pattern mode.
+    priv note: u64 = 0
+    /// Next clip to activate in song mode.
+    priv clip: u64 = 0
+    priv active: Vec<ActiveClip>
+    priv beat: u64 = 0
+    /// Launched clips. They play instead of the above in performance mode.
+    launcher: Launcher
+    /// Next time marker with an action in song mode.
+    priv marker: u64 = 0
+}
+
+fn Scheduler.new() -> Scheduler {
+    Scheduler { active: Vec.with_capacity(MAX_ACTIVE_CLIPS), launcher: Launcher.new() }
+}
+
+/// Length of a metronome beat: the time signature's beat unit.
+fn beat_ticks(song: core.RenderSong) -> u64 { core.ticks_per_signature_beat(song.time_signature).raw }
+
+/// The tick to report. A block that ends exactly on the loop point has not wrapped yet, but the
+/// playhead is already back at the start.
+fn playhead(transport: Transport, song: core.RenderSong) -> core.Tick {
+    let tick = transport.tick()
+    if song.performance.enabled || transport.mode == .Song { return tick }
+    core.Tick { raw: tick.raw % loop_length(song, transport.pattern) }
+}
+
+/// The position processors follow, in ticks. It keeps the fraction of a tick the playhead drops: an
+/// effect that reads its place in the song from a rounded position jumps by up to a tick at every
+/// block.
+fn exact_playhead(transport: Transport, song: core.RenderSong) -> f64 {
+    // The whole tick wins when the position sits a rounding error below it.
+    let fraction = (transport.position() - transport.tick().raw.to_f64()).max(0.0)
+    playhead(transport, song).raw.to_f64() + fraction
+}
+
+/// The action of the marker song playback has reached, once each pass.
+fn Scheduler.take_marker(mut scheduler: Scheduler, transport: Transport, song: core.RenderSong)
+    -> Option<core.RenderMarkerAction> {
+    if transport.mode != .Song || transport.recording || scheduler.marker >= song.markers.len() { return .None }
+    let marker = song.markers[scheduler.marker]
+    if !transport.due(marker.at.raw) { return .None }
+    scheduler.marker += 1
+    .Some(marker.action)
+}
+
+/// Points every cursor at the first event that has not played yet. When playing, audio clips under
+/// the playhead start partway through.
+fn Scheduler.seek(mut scheduler: Scheduler, mut transport: Transport, song: core.RenderSong, mut stage: Stage) {
+    scheduler.active.clear()
+    if song.performance.enabled {
+        scheduler.launcher.seek(transport, song, mut stage)
+    } else if transport.mode == .Song {
+        scheduler.seek_song(transport, song, mut stage)
+    } else {
+        scheduler.seek_pattern(mut transport, song)
+    }
+    let beat = beat_ticks(song)
+    scheduler.beat = transport.position().max(0.0).to_u64() / beat
+    while transport.passed(scheduler.beat.saturating_mul(beat)) { scheduler.beat += 1 }
+}
+
+priv fn Scheduler.seek_pattern(mut scheduler: Scheduler, mut transport: Transport, song: core.RenderSong) {
+    let length = loop_length(song, transport.pattern).to_f64()
+    // A shorter pattern can leave the playhead past its end.
+    while transport.position() >= length + FRAME_EPSILON { transport.seek(transport.position() % length) }
+    scheduler.note = 0
+    let at = transport.pattern.to_u64()
+    if at < song.patterns.len() {
+        let notes = song.patterns[at].notes.view_of()
+        scheduler.note = notes.partition_point { note => transport.passed(note.start.raw) }
+    }
+}
+
+priv fn Scheduler.seek_song(mut scheduler: Scheduler, transport: Transport, song: core.RenderSong, mut stage: Stage) {
+    // A marker under the playhead stays quiet: starting or landing on it must not pause or skip at
+    // once.
+    scheduler.marker = song.markers.view_of().partition_point { marker => transport.due(marker.at.raw) }
+    scheduler.clip = song.clips.view_of().partition_point { clip => transport.passed(clip.start.raw) }
+    for index in 0..scheduler.clip {
+        if transport.due(song.clips[index].end.raw) { continue }
+        if resume_clip(song.clips[index], index, .None, transport, song, mut stage) is .Some(at) {
+            scheduler.activate(at)
+        }
+    }
+}
+
+priv fn Scheduler.activate(mut scheduler: Scheduler, clip: ActiveClip) {
+    // Beyond the limit a clip is skipped: growing would allocate.
+    if scheduler.active.len() < MAX_ACTIVE_CLIPS { scheduler.active.push(clip) }
+}
+
+/// Plays everything due at the current frame. Returns false once the song has ended.
+fn Scheduler.dispatch(mut scheduler: Scheduler, mut transport: Transport, song: core.RenderSong, mut stage: Stage)
+    -> bool {
+    if song.performance.enabled {
+        scheduler.launcher.dispatch(transport, song, mut stage)
+    } else if transport.mode == .Song {
+        if !transport.recording && song.loop_region is .None && transport.due(song.song_length.raw) { return false }
+        scheduler.dispatch_song(transport, song, mut stage)
+    } else {
+        scheduler.dispatch_pattern(mut transport, song, mut stage)
+    }
+    let beat = beat_ticks(song)
+    let beats = std.num.max(song.time_signature.numerator, 1).to_u64()
+    while transport.due(scheduler.beat.saturating_mul(beat)) {
+        stage.metronome.trigger(scheduler.beat % beats == 0)
+        scheduler.beat += 1
+    }
+    true
+}
+
+priv fn Scheduler.dispatch_pattern(
+    mut scheduler: Scheduler,
+    mut transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) {
+    let length = loop_length(song, transport.pattern)
+    if transport.due(length) {
+        transport.wrap(length)
+        scheduler.note = 0
+        scheduler.beat = 0
+    }
+    let at = transport.pattern.to_u64()
+    if at >= song.patterns.len() { return }
+    while scheduler.note < song.patterns[at].notes.len() {
+        let note = song.patterns[at].notes[scheduler.note]
+        if note.start.raw >= length || !transport.due(note.start.raw) { break }
+        let end = note.start.raw.saturating_add(note.length.raw)
+        stage.start_note(note, transport.frames_between(note.start.raw, end), .None, song)
+        scheduler.note += 1
+    }
+}
+
+priv fn Scheduler.dispatch_song(
+    mut scheduler: Scheduler,
+    transport: Transport,
+    song: core.RenderSong,
+    mut stage: Stage,
+) {
+    while scheduler.clip < song.clips.len() && transport.due(song.clips[scheduler.clip].start.raw) {
+        if song.clips[scheduler.clip].kind is .Audio { .. } {
+            stage.start_audio_clip(song.clips[scheduler.clip], .None, transport, song)
+        } else if clip_start(song.clips[scheduler.clip], scheduler.clip, song) is .Some(at) {
+            scheduler.activate(at)
+        }
+        scheduler.clip += 1
+    }
+    let kept: u64 = 0
+    for i in 0..scheduler.active.len() {
+        let at = scheduler.active[i]
+        if at.clip >= song.clips.len() { continue }
+        if play_clip(song.clips[at.clip], at, .None, transport, song, mut stage) is .Some(next) {
+            scheduler.active[kept] = next
+            kept += 1
+        }
+    }
+    scheduler.active.truncate(kept)
+}
+
+/// Frames until the next event after a `dispatch`, at least one.
+fn Scheduler.next_event_in(scheduler: Scheduler, transport: Transport, song: core.RenderSong) -> u64 {
+    let next = transport.frames_until(scheduler.beat.saturating_mul(beat_ticks(song)))
+    if song.performance.enabled {
+        next = std.num.min(next, scheduler.launcher.next_event_in(transport, song))
+    } else if transport.mode == .Song {
+        next = std.num.min(next, scheduler.next_song_event(transport, song))
+    } else {
+        let length = loop_length(song, transport.pattern)
+        next = std.num.min(next, transport.frames_until(length))
+        let at = transport.pattern.to_u64()
+        if at < song.patterns.len() && scheduler.note < song.patterns[at].notes.len() {
+            let start = song.patterns[at].notes[scheduler.note].start.raw
+            if start < length { next = std.num.min(next, transport.frames_until(start)) }
+        }
+    }
+    std.num.max(next, 1).to_u64()
+}
+
+priv fn Scheduler.next_song_event(scheduler: Scheduler, transport: Transport, song: core.RenderSong) -> i64 {
+    // A frame past every event.
+    let next = std.i64.MAX
+    if !transport.recording {
+        let end = if song.loop_region is .Some(looped) { looped.end.raw } else { song.song_length.raw }
+        next = transport.frames_until(end)
+        if scheduler.marker < song.markers.len() {
+            next = std.num.min(next, transport.frames_until(song.markers[scheduler.marker].at.raw))
+        }
+    }
+    if scheduler.clip < song.clips.len() {
+        next = std.num.min(next, transport.frames_until(song.clips[scheduler.clip].start.raw))
+    }
+    for at in scheduler.active {
+        if at.clip >= song.clips.len() { continue }
+        if next_in_clip(song.clips[at.clip], at, song) is .Some(tick) {
+            next = std.num.min(next, transport.frames_until(tick))
+        }
+    }
+    next
+}
