@@ -1,6 +1,6 @@
 # Porting Melorrhagia to Blood
 
-Melorrhagia is moving from Rust to [Blood](https://github.com/anomalyco/blood). This page tells you how to port one part. What to port and in which order is in [port-plan.md](port-plan.md).
+Melorrhagia is moving from Rust to [Blood](https://github.com/anomalyco/blood). This page tells you how to port one part. What to port and in which order is in [port-plan.md](port-plan.md). Panels and editors have a page of their own: [porting-ui.md](porting-ui.md).
 
 The Rust code in `crates/` stays untouched and buildable until the last part is ported. It is the reference: ported code is right when it gives the same results.
 
@@ -59,9 +59,11 @@ daw/library/packs     installed sample packs and `pack:/` references
 daw/project           reading, checking and writing `.osp` files
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
+daw/blood-kit         marks, themes and widgets of the interface
+daw/ui-fork           our copy of Blood's `ui`
 ```
 
-- A package has the name of its crate without `studio-`. Two crates would clash with packages that come with Blood and keep the prefix: `studio_ui` and `studio_mcp`.
+- A package has the name of its crate without `studio-`. Two crates would clash with packages that come with Blood and need another name: `crates/mcp` is `studio_mcp`, and `crates/ui` is `bloodkit`.
 - Every file of a package shares one namespace, whatever its folder. There are no imports. A name from another package is always written in full: `plugin.ParamId`, `dsp.Biquad`. That is why shared packages have short names. `dsp.X` cannot stand for `plugin.dsp.X`.
 - A file starts with a `///` comment and `namespace <package>`.
 - Names are unique in a package. When two Rust modules both have a `Curve`, rename one or give the part a package of its own.
