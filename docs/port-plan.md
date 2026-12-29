@@ -33,7 +33,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 
 ### What changed in core
 
-`crates/core` holds some types only because the engine and the app share them. They own channels or sound buffers, which a package without capabilities should not, and go to the engine: `EngineCommand`, `Garbage`, `ProcessorBox`, `PreviewRequest`, `ChannelParam`, `MixerParam`, `EngineControl`, `EngineSendError`, `MonitorSource`, `MonitorInput`, `PrintSink` and `PrintCapture`. In `daw/engine` some look different: `Garbage`, `ProcessorBox`, `PreviewRequest` and `PrintSink` became boxes and words in a queue, `EngineControl` is the methods of `EngineHandle`, and `EngineSendError` is a `false`.
+`crates/core` holds some types only because the engine and the app share them. They own channels or sound buffers, which a package without capabilities should not, and go to the engine: `EngineCommand`, `Garbage`, `ProcessorBox`, `PreviewRequest`, `ChannelParam`, `MixerParam`, `EngineControl`, `EngineSendError`, `MonitorSource`, `MonitorInput`, `PrintSink` and `PrintCapture`. In `daw/engine` some look different: `Garbage`, `ProcessorBox`, `PreviewRequest` and `PrintSink` became boxes and words in a queue, `EngineControl` is the methods of `EngineHandle`, `EngineSendError` is a `false`, and the trait `MonitorSource` is the ring in `MonitorInput`.
 
 | Rust | Blood |
 |---|---|
