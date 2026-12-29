@@ -1,0 +1,251 @@
+/// A generated song that uses every part of the engine at once, for the tests that prove the
+/// renderer leaves the heap alone.
+///
+/// The Rust test also puts a limiter and a pitch corrector in it, which are not ported yet. A mock
+/// with latency stands where the limiter goes, so that delay compensation runs on every path.
+namespace engine
+
+const WHOLE_CHANNELS: u32 = 32
+const WHOLE_INSERTS: u16 = 16
+/// Channels played by the built-in synth, in slots 0 and up.
+const SYNTHS: u32 = 4
+/// Inserts with the built-in delay, in slots after `EFFECT_SLOT`.
+const DELAY_INSERTS: u16 = 3
+const EFFECT_SLOT: u32 = 100
+const LATENT_SLOT: u32 = EFFECT_SLOT + 4
+/// A compressor keyed by a sidechain send, on insert `KEYED_INSERT`.
+const KEYED_SLOT: u32 = LATENT_SLOT + 1
+const KEYED_INSERT: u16 = 7
+/// The song's own tone, its stretched copy and the sample previews play.
+const TONE: core.SampleSlot = core.SampleSlot { raw: 1 }
+const STRETCHED: core.SampleSlot = core.SampleSlot { raw: 2 }
+
+/// A short stereo tone at another rate than the engine's.
+fn tone(frames: u64) -> core.SampleBuffer {
+    core.SampleBuffer {
+        sample_rate: 44_100,
+        channels: 2,
+        frames,
+        data: [((i % frames % 100).to_f32() / 100.0 - 0.5) * 0.1 for i in 0..frames * 2],
+    }
+}
+
+/// Four notes for every channel, each a few ticks after its beat.
+fn dense_pattern(channels: u32, shift: u64) -> core.RenderPattern {
+    let notes: Vec<core.RenderNote> = []
+    for channel in 0..channels {
+        for beat in 0..4u64 {
+            let start = beat * core.PPQ.to_u64() + (channel.to_u64() * 3 + shift) % core.PPQ.to_u64()
+            let base = note(start, 24 + channel.to_u64(), channel)
+            notes.push(core.RenderNote { key: 48 + (channel % 24).to_u8(), velocity: 0.8, ..base })
+        }
+    }
+    notes.sort_by({ a, b => a.start.cmp(b.start) })
+    core.RenderPattern { length: ticks(BAR), notes }
+}
+
+/// Two patterns, a four bar playlist of overlapping pattern clips and one stretched audio clip.
+/// `seed` varies the notes.
+fn dense_song(channels: u32, seed: u64) -> core.RenderSong {
+    let stretched = core.RenderClipAudio {
+        buffer: .Some(0),
+        fades: core.ClipFades {
+            fade_in: ticks(BAR / 4),
+            fade_out: ticks(BAR / 2),
+            fade_in_curve: .EqualPower,
+            fade_out_curve: .SCurve,
+        },
+        buffer_ppm: 1_500_000,
+        speed_ppm: 1_189_207,
+        gain_millibels: -300,
+        reverse: false,
+    }
+    let clips: Vec<core.RenderClip> = [pattern_clip(0, BAR + 48, 0)]
+    clips.push(core.RenderClip {
+        start: ticks(BAR / 2),
+        end: ticks(BAR * 3),
+        kind: .Audio { channel: 0, offset_frames: 100, audio: stretched },
+    })
+    for bar in 1..4u64 {
+        clips.push(core.RenderClip {
+            start: ticks(bar * BAR),
+            end: ticks((bar + 1) * BAR + 48),
+            kind: .Pattern { pattern: (bar % 2).to_u32(), offset: ticks(0) },
+        })
+    }
+    core.RenderSong {
+        tempo: core.Bpm { raw: 128.0 },
+        channels: [core.RenderChannel {
+            sample: .Some(TONE),
+            volume: 0.8,
+            ..channel((index % WHOLE_INSERTS.to_u32()).to_u16() + 1)
+        } for index in 0..channels],
+        patterns: [dense_pattern(channels, seed % 24), dense_pattern(channels, 12)],
+        clips,
+        mixer: [core.RenderMixerTrack { volume: 0.9, ..track(0) } for _ in 0..WHOLE_INSERTS + 1],
+        song_length: ticks(BAR * 4 + 48),
+        clip_buffers: [STRETCHED],
+        ..core.RenderSong.default()
+    }
+}
+
+fn scaled(target: core.RenderAutomationTarget, min: f64, max: f64) -> core.RenderAutomation {
+    let points: Vec<core.AutomationPoint> = [
+        core.AutomationPoint { tension: 0.4, ..point(0, 0.2, .Single) },
+        point(384, 0.9, .Smooth),
+        point(768, 0.1, .Stairs),
+        point(1_152, 0.6, .Hold),
+    ]
+    let first = core.RenderAutomationSpan { start: ticks(0), end: ticks(1_000), offset: ticks(0), points: points.clone() }
+    let second = core.RenderAutomationSpan {
+        start: ticks(1_200),
+        end: ticks(1_500),
+        offset: ticks(200),
+        points,
+    }
+    core.RenderAutomation { target, scale: .Linear { min, max }, spans: [first, second] }
+}
+
+/// One lane for each kind of target.
+fn every_lane() -> Vec<core.RenderAutomation> {
+    [
+        scaled(.ChannelVolume(5), 0.0, 1.25),
+        scaled(.ChannelPan(6), -1.0, 1.0),
+        scaled(.ChannelPitch(7), -12.0, 12.0),
+        scaled(.MixerVolume(2), 0.0, 2.0),
+        scaled(.MixerPan(3), -1.0, 1.0),
+        scaled(.MixerSend { track: 1, to: 5 }, 0.0, 2.0),
+        scaled(.EffectMix { track: 1, index: 0 }, 0.0, 1.0),
+        scaled(.EffectEnabled { track: 2, index: 0 }, 0.0, 1.0),
+        scaled(.Processor { slot: 0, param: plugin.ParamId { raw: 5 } }, 20.0, 20_000.0),
+        scaled(.Tempo, 60.0, 180.0),
+    ]
+}
+
+/// A link of a controller output that uses part of the knob and bends.
+fn bent_link(output: u8, target: core.RenderAutomationTarget) -> core.RenderControllerTarget {
+    core.RenderControllerTarget { min: 0.1, max: 0.9, curve: 0.2, ..link(output, target) }
+}
+
+fn plain_controller(
+    move kind: core.RenderControllerKind,
+    move targets: Vec<core.RenderControllerTarget>,
+) -> core.RenderController {
+    core.RenderController { kind, lfo: core.Lfo.default(), targets }
+}
+
+/// One controller of each kind.
+fn every_controller() -> Vec<core.RenderController> {
+    let wobble = core.Lfo { shape: .Triangle, speed_hz: 3.0, sync_beats: .Some(0.5), amount: 0.3 }
+    let threshold = core.RenderControllerTarget {
+        scale: .Linear { min: -60.0, max: 0.0 },
+        ..bent_link(0, .Processor { slot: KEYED_SLOT, param: plugin.ParamId { raw: 0 } })
+    }
+    let ops: Vec<core.FormulaOp> = []
+    let parsed = try core.parse_formula("clamp(a + 0.5 * sin(beat * pi) * b + frac(time), 0, 1)")
+    if parsed is .Ok(formula) {
+        for op in formula.ops() { ops.push(op) }
+    }
+    assert !ops.is_empty()
+    [
+        core.RenderController {
+            kind: .Peak { source: 1, base: 0.2, volume: 0.8, tension: 0.3, attack_ms: 2.0, release_ms: 100.0 },
+            lfo: wobble,
+            targets: [bent_link(0, .MixerVolume(4)), threshold],
+        },
+        core.RenderController {
+            kind: .Envelope {
+                channel: .Some(0),
+                points: [point(0, 0.0, .Single), point(48, 1.0, .Smooth), point(192, 0.2, .Single)],
+                sustain: .Some(1),
+            },
+            lfo: core.Lfo { sync_beats: .None, ..wobble },
+            targets: [bent_link(0, .MixerPan(5))],
+        },
+        plain_controller(
+            .Keyboard { channel: .Some(1), key_low: 36, key_high: 96 },
+            [bent_link(0, .MixerPan(6)), bent_link(1, .MixerVolume(6))],
+        ),
+        plain_controller(.Formula { ops, inputs: [0.2, 0.5, 0.0] }, [bent_link(0, .MixerPan(8))]),
+        plain_controller(.Xy { x: 0.3, y: 0.7 }, [bent_link(0, .MixerPan(9)), bent_link(1, .MixerVolume(9))]),
+    ]
+}
+
+/// Cut groups across samplers and an instrument, mono with portamento, and arpeggios.
+fn rule_voices(mut whole: core.RenderSong) {
+    for index in [0u64, 4, 5, 6] {
+        whole.channels[index].voice.cut = 1
+        whole.channels[index].voice.cut_by = 1
+    }
+    whole.channels[1].voice.mono = true
+    whole.channels[8].voice.mono = true
+    whole.channels[8].voice.porta = true
+    let arp = core.ArpSettings { range: 2, time_ticks: 6, chord: .Major7 }
+    whole.channels[2].voice.arp = core.ArpSettings { direction: .Random, ..arp }
+    whole.channels[9].voice.arp = core.ArpSettings { direction: .Sticky, ..arp }
+}
+
+fn send_to(to: u16, level: f32, sidechain: bool) -> Option<core.RenderSend> {
+    .Some(core.RenderSend { to, level, sidechain })
+}
+
+/// Sends, one into a track that routes elsewhere and one that keys the compressor, and the effects.
+fn wire_mixer(mut whole: core.RenderSong) {
+    for insert in 1..DELAY_INSERTS + 1 {
+        whole.mixer[insert].effects[0] = .Some(core.RenderEffect.on(EFFECT_SLOT + insert.to_u32(), 0.5))
+    }
+    whole.mixer[1].sends[0] = send_to(5, 0.5, false)
+    whole.mixer[2].sends[0] = send_to(5, 0.3, false)
+    whole.mixer[2].sends[1] = send_to(6, 0.3, false)
+    whole.mixer[5].route_to = 6
+    whole.mixer[5].effects[0] = effect(LATENT_SLOT)
+    whole.mixer[3].sends[0] = send_to(KEYED_INSERT, 1.0, true)
+    whole.mixer[KEYED_INSERT].effects[0] = effect(KEYED_SLOT)
+}
+
+/// The dense song with synths, effects, curves, voice rules, controllers and automation.
+fn whole_song(seed: u64) -> core.RenderSong {
+    let whole = dense_song(WHOLE_CHANNELS, seed)
+    for index in 0..SYNTHS {
+        whole.channels[index].sample = .None
+        whole.channels[index].instrument = .Some(index)
+    }
+    // Every note of the synths bends as it sounds.
+    let bend = bend_curve(1, 12.0)
+    bend.curves.pressure = [core.CurvePoint { at: ticks(48), value: 1.0 }]
+    bend.curves.timbre = [core.CurvePoint { at: ticks(48), value: 1.0 }]
+    whole.curves = [bend]
+    for p in 0..whole.patterns.len() {
+        for n in 0..whole.patterns[p].notes.len() {
+            if whole.patterns[p].notes[n].channel < SYNTHS { whole.patterns[p].notes[n].curve = .Some(0) }
+        }
+    }
+    rule_voices(mut whole)
+    wire_mixer(mut whole)
+    whole.controllers = every_controller()
+    whole.automation = every_lane()
+    whole
+}
+
+/// Installs a built-in processor.
+fn Rig.build(mut rig: Rig, slot: u32, id: str) {
+    let setup = plugin.ProcessSetup { sample_rate: RATE, max_block_frames: MAX_BLOCK_FRAMES }
+    let made = try plugin.builtins.instantiate(plugin.ProcessorConfig.new(id), setup)
+    assert made is .Ok(_)
+    if made is .Ok(instance) {
+        provide { Mocks } { assert rig.handle.install_processor(slot, .Builtin(instance.processor)) }
+    }
+}
+
+/// A stopped rig with the samples and every processor the whole song uses.
+fn whole_rig(move whole: core.RenderSong) -> Rig {
+    let rig = Rig.new(song([]))
+    assert rig.load(tone(20_000)) == TONE
+    assert rig.load(tone(30_000)) == STRETCHED
+    for slot in 0..SYNTHS { rig.build(slot, plugin.SYNTH_ID) }
+    for insert in 1..DELAY_INSERTS + 1 { rig.build(EFFECT_SLOT + insert.to_u32(), plugin.DELAY_ID) }
+    rig.build(KEYED_SLOT, plugin.COMPRESSOR_ID)
+    let _ = rig.install(LATENT_SLOT, Mock.latent(200))
+    rig.swap(whole)
+    rig
+}
