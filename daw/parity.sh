@@ -12,6 +12,9 @@
 #   daw/parity.sh analysis-speed  milliseconds for songs, notes, pictures and folders
 #   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
 #                            median, 99th percentile and longest callback in microseconds
+#   daw/parity.sh device SONG SECONDS FRAMES  plays a demo (black-ice) through the default output
+#                            for 60 seconds in buffers of 64 frames, with the output muted, and
+#                            prints load, dropouts and the slowest callbacks
 #
 # The speed of a busy machine changes from second to second, so the programs run in turns of a
 # fraction of a second and the fastest run of each counts.
@@ -71,6 +74,13 @@ if [[ ${1:-} == media-speed || ${1:-} == analysis-speed ]]; then
         awk -F ', | ms ?' 'BEGIN { print "part, Rust ms, Blood ms, change" }
             { if ($1 != $3) { print "the reports differ at " $1; exit 1 }
               printf "%s, %s, %s, %+.0f %%\n", $1, $2, $4, ($4 / $2 - 1) * 100 }'
+    exit
+fi
+
+if [[ ${1:-} == device ]]; then
+    if [[ ! -d $goldens/engine ]]; then "$rust" "$goldens" engine; fi
+    blood build parity.device.main --release --lto thin -o "$blood-device"
+    "$blood-device" "$goldens" "${2:-black-ice}" "${3:-60}" "${4:-64}"
     exit
 fi
 
