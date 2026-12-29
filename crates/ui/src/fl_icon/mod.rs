@@ -1,5 +1,6 @@
 //! Melorrhagia's own glyph set for FL-style toolbars and panel chrome.
 
+mod brush;
 mod component;
 mod config;
 mod glyphs;

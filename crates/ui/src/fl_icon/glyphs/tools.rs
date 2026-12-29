@@ -66,6 +66,7 @@ pub(super) const PENCIL: &[Shape] = &[
         Ink::Stroke,
     ),
     Shape::Line(&[[9.0, 4.0], [12.0, 7.0]]),
+    Shape::Circle([8.5, 14.0], 0.6, Ink::Fill),
 ];
 
 pub(super) const PAINT_BRUSH: &[Shape] = &[
@@ -81,27 +82,19 @@ pub(super) const PAINT_BRUSH: &[Shape] = &[
         [7.0, 14.0],
     ]),
     Shape::Line(&[[6.0, 12.0], [6.0, 14.0], [8.0, 14.0], [8.0, 12.0]]),
+    Shape::Drip([3.75, 7.25], 3.75),
 ];
 
 pub(super) const DELETE: &[Shape] = &[
     Shape::Circle([8.0, 8.0], 6.0, Ink::Stroke),
     Shape::Line(&[[4.0, 12.0], [12.0, 4.0]]),
+    Shape::Drip([10.5, 13.0], 2.5),
 ];
 
 pub(super) const MUTE: &[Shape] = &[
-    Shape::Polygon(
-        &[
-            [2.0, 6.0],
-            [5.0, 6.0],
-            [9.0, 2.0],
-            [9.0, 14.0],
-            [5.0, 10.0],
-            [2.0, 10.0],
-        ],
-        Ink::Stroke,
-    ),
-    Shape::Line(&[[11.0, 6.0], [15.0, 10.0]]),
-    Shape::Line(&[[15.0, 6.0], [11.0, 10.0]]),
+    SPEAKER,
+    Shape::Line(&[[10.25, 5.5], [14.75, 10.5]]),
+    Shape::Line(&[[14.75, 5.5], [10.25, 10.5]]),
 ];
 
 pub(super) const SPEAKER_PLAY: &[Shape] = &[
@@ -122,17 +115,9 @@ pub(super) const SLIP: &[Shape] = &[
 ];
 
 pub(super) const SLICE: &[Shape] = &[
-    Shape::Polygon(
-        &[
-            [2.0, 14.0],
-            [5.0, 9.0],
-            [11.0, 2.0],
-            [14.0, 4.0],
-            [8.0, 12.0],
-        ],
-        Ink::Stroke,
-    ),
-    Shape::Line(&[[5.0, 9.0], [8.0, 12.0]]),
+    Shape::Rect([0.75, 6.25], [5.5, 9.75], Ink::Fill),
+    Shape::Rect([10.5, 6.25], [15.25, 9.75], Ink::Fill),
+    Shape::Line(&[[10.25, 1.5], [5.75, 14.25]]),
 ];
 
 pub(super) const SELECT: &[Shape] = &[Shape::Dashed(&[
@@ -143,10 +128,8 @@ pub(super) const SELECT: &[Shape] = &[Shape::Dashed(&[
 ])];
 
 pub(super) const ZOOM: &[Shape] = &[
-    Shape::Circle([7.0, 7.0], 5.0, Ink::Stroke),
-    Shape::Line(&[[11.0, 11.0], [14.0, 14.0]]),
-    Shape::Line(&[[5.0, 7.0], [9.0, 7.0]]),
-    Shape::Line(&[[7.0, 5.0], [7.0, 9.0]]),
+    Shape::Circle([6.75, 6.75], 4.75, Ink::Stroke),
+    Shape::Line(&[[10.5, 10.5], [14.25, 14.25]]),
 ];
 
 pub(super) const GRAPH_EDITOR: &[Shape] = &[
@@ -157,9 +140,11 @@ pub(super) const GRAPH_EDITOR: &[Shape] = &[
 ];
 
 pub(super) const CHORD_STAMP: &[Shape] = &[
-    Shape::Rect([2.5, 2.5], [10.0, 4.75], Ink::Fill),
-    Shape::Rect([6.0, 6.75], [13.5, 9.0], Ink::Fill),
-    Shape::Rect([2.5, 11.0], [10.0, 13.25], Ink::Fill),
+    Shape::Circle([5.5, 4.0], 1.75, Ink::Fill),
+    Shape::Circle([5.5, 8.25], 1.75, Ink::Fill),
+    Shape::Circle([5.5, 12.5], 1.75, Ink::Fill),
+    Shape::Line(&[[8.75, 1.5], [8.75, 13.0]]),
+    Shape::Line(&[[8.75, 1.5], [12.75, 4.5]]),
 ];
 
 pub(super) const SCALE_NOTE: &[Shape] = &[
@@ -174,39 +159,43 @@ pub(super) const WRENCH: &[Shape] = &[
 ];
 
 pub(super) const STEP_GRID: &[Shape] = &[
-    Shape::Rect([1.5, 4.0], [4.0, 7.0], Ink::Fill),
-    Shape::Rect([5.0, 4.0], [7.5, 7.0], Ink::Stroke),
-    Shape::Rect([8.5, 4.0], [11.0, 7.0], Ink::Fill),
-    Shape::Rect([12.0, 4.0], [14.5, 7.0], Ink::Stroke),
-    Shape::Rect([1.5, 9.0], [4.0, 12.0], Ink::Stroke),
-    Shape::Rect([5.0, 9.0], [7.5, 12.0], Ink::Fill),
-    Shape::Rect([8.5, 9.0], [11.0, 12.0], Ink::Stroke),
-    Shape::Rect([12.0, 9.0], [14.5, 12.0], Ink::Fill),
+    Shape::Rect([1.25, 3.0], [3.75, 7.25], Ink::Fill),
+    Shape::Circle([6.25, 5.25], 0.8, Ink::Fill),
+    Shape::Rect([8.5, 3.0], [11.0, 7.25], Ink::Fill),
+    Shape::Circle([13.5, 5.25], 0.8, Ink::Fill),
+    Shape::Circle([2.5, 11.0], 0.8, Ink::Fill),
+    Shape::Rect([5.0, 8.75], [7.5, 13.0], Ink::Fill),
+    Shape::Circle([9.75, 11.0], 0.8, Ink::Fill),
+    Shape::Rect([12.25, 8.75], [14.75, 13.0], Ink::Fill),
 ];
 
 pub(super) const CHANNEL_OPTIONS: &[Shape] = &[
-    Shape::Line(&[[2.0, 4.0], [10.0, 4.0]]),
-    Shape::Line(&[[2.0, 8.0], [10.0, 8.0]]),
-    Shape::Line(&[[2.0, 12.0], [10.0, 12.0]]),
-    Shape::Polygon(&[[11.0, 7.0], [15.0, 7.0], [13.0, 10.0]], Ink::Fill),
+    Shape::Line(&[[1.5, 3.5], [9.0, 3.5]]),
+    Shape::Line(&[[1.5, 8.0], [9.0, 8.0]]),
+    Shape::Line(&[[1.5, 12.5], [9.0, 12.5]]),
+    Shape::Polygon(&[[10.0, 6.25], [15.5, 6.25], [12.75, 10.5]], Ink::Fill),
 ];
 
 pub(super) const DETUNE: &[Shape] = &[
-    Shape::Rect([1.5, 6.5], [7.5, 9.5], Ink::Fill),
+    Shape::Rect([1.0, 6.5], [6.75, 9.5], Ink::Fill),
     Shape::Line(&[
-        [9.0, 8.0],
-        [10.5, 5.0],
-        [12.0, 11.0],
-        [13.5, 5.0],
-        [14.5, 8.0],
+        [8.25, 8.25],
+        [8.9, 5.9],
+        [9.75, 4.6],
+        [10.6, 5.6],
+        [11.25, 8.0],
+        [11.9, 10.4],
+        [12.75, 11.4],
+        [13.6, 10.2],
+        [14.5, 7.75],
     ]),
 ];
 
 pub(super) const GLUE: &[Shape] = &[
-    Shape::Rect([1.5, 6.5], [7.0, 9.5], Ink::Fill),
-    Shape::Rect([9.0, 6.5], [14.5, 9.5], Ink::Fill),
-    Shape::Line(&[[5.5, 2.5], [8.0, 5.0], [10.5, 2.5]]),
-    Shape::Line(&[[5.5, 13.5], [8.0, 11.0], [10.5, 13.5]]),
+    Shape::Line(&[[0.9, 4.5], [3.4, 8.0], [0.9, 11.5]]),
+    Shape::Line(&[[15.1, 4.5], [12.6, 8.0], [15.1, 11.5]]),
+    Shape::Rect([5.25, 3.0], [7.6, 13.0], Ink::Fill),
+    Shape::Rect([8.4, 3.0], [10.75, 13.0], Ink::Fill),
 ];
 
 pub(super) const GHOST_NOTES: &[Shape] = &[
@@ -216,10 +205,9 @@ pub(super) const GHOST_NOTES: &[Shape] = &[
 
 pub(super) const PATTERN_CLIP: &[Shape] = &[
     Shape::Rect([1.5, 3.0], [14.5, 13.0], Ink::Stroke),
-    Shape::Rect([1.5, 3.0], [14.5, 5.5], Ink::Fill),
-    Shape::Rect([3.5, 7.5], [6.5, 8.75], Ink::Fill),
-    Shape::Rect([9.5, 7.5], [12.5, 8.75], Ink::Fill),
-    Shape::Rect([6.5, 10.0], [9.5, 11.25], Ink::Fill),
+    Shape::Rect([1.5, 2.75], [14.5, 5.5], Ink::Fill),
+    Shape::Rect([3.75, 7.25], [8.0, 8.75], Ink::Fill),
+    Shape::Rect([8.0, 9.75], [12.25, 11.25], Ink::Fill),
 ];
 
 pub(super) const CLONE: &[Shape] = &[

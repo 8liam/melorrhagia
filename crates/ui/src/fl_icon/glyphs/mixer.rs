@@ -29,6 +29,7 @@ pub(super) const SOLO: &[Shape] = &[
     Shape::Arc([8.0, 9.0], 5.5, 180.0, 360.0),
     Shape::Rect([2.0, 9.0], [4.5, 14.0], Ink::Fill),
     Shape::Rect([11.5, 9.0], [14.0, 14.0], Ink::Fill),
+    Shape::Drip([3.25, 13.0], 2.5),
 ];
 
 pub(super) const ARM_RECORD: &[Shape] = &[

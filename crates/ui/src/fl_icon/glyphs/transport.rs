@@ -7,14 +7,20 @@ pub(super) const PLAY: &[Shape] = &[Shape::Polygon(
     Ink::Fill,
 )];
 
-pub(super) const STOP: &[Shape] = &[Shape::Rect([3.5, 3.5], [12.5, 12.5], Ink::Fill)];
+pub(super) const STOP: &[Shape] = &[
+    Shape::Rect([3.25, 3.0], [12.75, 12.25], Ink::Fill),
+    Shape::Drip([10.5, 12.0], 3.25),
+];
 
 pub(super) const PAUSE: &[Shape] = &[
     Shape::Rect([3.5, 3.0], [6.75, 13.0], Ink::Fill),
     Shape::Rect([9.25, 3.0], [12.5, 13.0], Ink::Fill),
 ];
 
-pub(super) const RECORD: &[Shape] = &[Shape::Circle([8.0, 8.0], 5.0, Ink::Fill)];
+pub(super) const RECORD: &[Shape] = &[
+    Shape::Circle([8.0, 7.5], 5.25, Ink::Fill),
+    Shape::Drip([6.25, 12.0], 3.25),
+];
 
 pub(super) const LOOP: &[Shape] = &[
     Shape::Line(&[[2.5, 9.0], [2.5, 5.0], [11.0, 5.0]]),
@@ -91,33 +97,27 @@ pub(super) const OPEN: &[Shape] = &[
         &[[1.5, 13.0], [4.0, 7.5], [14.5, 7.5], [12.0, 13.0]],
         Ink::Fill,
     ),
+    Shape::Drip([5.0, 12.75], 2.75),
 ];
 
 pub(super) const EXPORT: &[Shape] = &[
-    Shape::Line(&[
-        [5.0, 6.0],
-        [2.5, 6.0],
-        [2.5, 13.5],
-        [13.5, 13.5],
-        [13.5, 6.0],
-        [11.0, 6.0],
-    ]),
-    Shape::Line(&[[8.0, 10.5], [8.0, 3.5]]),
-    Shape::Polygon(&[[5.0, 4.5], [8.0, 1.5], [11.0, 4.5]], Ink::Fill),
+    Shape::Line(&[[8.0, 2.75], [2.25, 2.75], [2.25, 13.25], [8.0, 13.25]]),
+    Shape::Line(&[[5.75, 8.0], [11.5, 8.0]]),
+    Shape::Polygon(&[[10.5, 4.25], [15.25, 8.0], [10.5, 11.75]], Ink::Fill),
 ];
 
 pub(super) const PATTERN_MODE: &[Shape] = &[
-    Shape::Rect([1.5, 4.0], [14.5, 12.0], Ink::Stroke),
-    Shape::Rect([3.5, 6.5], [5.5, 9.5], Ink::Fill),
-    Shape::Rect([6.5, 6.5], [8.5, 9.5], Ink::Stroke),
-    Shape::Rect([9.5, 6.5], [11.5, 9.5], Ink::Fill),
+    Shape::Rect([0.9, 3.0], [15.1, 13.0], Ink::Stroke),
+    Shape::Rect([2.9, 5.5], [4.9, 10.5], Ink::Fill),
+    Shape::Circle([6.75, 8.0], 0.75, Ink::Fill),
+    Shape::Rect([8.4, 5.5], [10.4, 10.5], Ink::Fill),
+    Shape::Circle([12.4, 8.0], 0.75, Ink::Fill),
 ];
 
 pub(super) const SONG_MODE: &[Shape] = &[
-    Shape::Rect([1.5, 2.5], [7.0, 5.0], Ink::Fill),
-    Shape::Rect([6.0, 6.75], [11.5, 9.25], Ink::Fill),
-    Shape::Rect([10.0, 11.0], [14.5, 13.5], Ink::Fill),
-    Shape::Line(&[[1.5, 14.5], [14.5, 14.5]]),
+    Shape::Rect([1.25, 2.25], [7.5, 5.0], Ink::Fill),
+    Shape::Rect([5.0, 6.75], [11.25, 9.5], Ink::Fill),
+    Shape::Rect([8.75, 11.25], [15.0, 14.0], Ink::Fill),
 ];
 
 pub(super) const TEMPO_TAP: &[Shape] = &[

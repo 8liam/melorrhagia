@@ -1,16 +1,78 @@
-//! Extra icons embedded on top of the component set.
+//! Icons embedded in place of the ones the component library brings.
 
-// Only these SVGs are compiled in, not the whole Lucide catalog.
-gpui::assets::icon_assets!(
-    pub(super) ExtraIcons,
-    [
-        Pencil,
-        Paintbrush,
-        Eraser,
-        SquareDashedMousePointer,
-        Scissors,
-        VolumeX,
-        ZoomIn,
-        StarFill,
-    ]
-);
+/// The path the app asks for and the file for it, by icon name.
+macro_rules! blood_icons {
+    ($($name:literal),* $(,)?) => {
+        &[$((
+            concat!("icons/", $name, ".svg"),
+            include_bytes!(concat!("../../../../assets/icons/blood/", $name, ".svg")),
+        )),*]
+    };
+}
+
+/// Every icon the app and the component library draw. The files are written by
+/// `scripts/blood/build-icons.py`: add an icon there, then here.
+pub(super) const BLOOD_ICONS: &[(&str, &[u8])] = blood_icons![
+    "arrow-down",
+    "arrow-up",
+    "asterisk",
+    "ban",
+    "book-open",
+    "calendar",
+    "case-sensitive",
+    "check",
+    "chevron-down",
+    "chevron-left",
+    "chevron-right",
+    "chevron-up",
+    "chevrons-up-down",
+    "circle-check",
+    "circle-x",
+    "close",
+    "copy",
+    "delete",
+    "ellipsis",
+    "eraser",
+    "external-link",
+    "eye",
+    "eye-off",
+    "file",
+    "inbox",
+    "info",
+    "inspector",
+    "loader",
+    "maximize",
+    "mic",
+    "minimize",
+    "minus",
+    "paintbrush",
+    "panel-bottom",
+    "panel-bottom-open",
+    "panel-left",
+    "panel-left-close",
+    "panel-left-open",
+    "panel-right",
+    "panel-right-close",
+    "panel-right-open",
+    "pencil",
+    "plus",
+    "refresh-cw",
+    "replace",
+    "scissors",
+    "search",
+    "sort-ascending",
+    "sort-descending",
+    "square",
+    "square-dashed-mouse-pointer",
+    "star",
+    "star-fill",
+    "triangle-alert",
+    "undo-2",
+    "user",
+    "volume-x",
+    "window-close",
+    "window-maximize",
+    "window-minimize",
+    "window-restore",
+    "zoom-in",
+];
