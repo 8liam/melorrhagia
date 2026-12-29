@@ -1,0 +1,133 @@
+/// Tests of the distortion.
+namespace plugin.distortion
+
+const SECOND: u64 = 48_000
+
+/// The shaper `kind` without oversampling, then `saved` on top.
+priv fn rig_with(kind: u32, saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Distortion>> {
+    let rig = testkit.Rig.new(new(), params())
+    rig.set(SHAPE, kind.to_f64())
+    rig.set(OVERSAMPLE, 0.0)
+    for (id, value) in saved { rig.set(id, value) }
+    rig
+}
+
+priv fn played(kind: u32, saved: [(u32, f64)], input: [f32]) -> Vec<f32> {
+    let rig = rig_with(kind, saved)
+    let output = rig.mono(input)
+    assert testkit.is_finite(output)
+    output
+}
+
+priv fn late_power(samples: [f32], freq: f64) -> f64 { testkit.tone_power(samples[SECOND / 2..], freq) }
+
+test "the off shaper and zero mix pass the input" {
+    let input = testkit.noise(0.5, 4096, 1)
+    assert (played(OFF, [], input) == input)
+    assert (played(SOFT, [(MIX, 0.0)], input) == input)
+}
+
+test "soft clip stays under full scale and adds harmonics" {
+    let input = testkit.sine(1000.0, 0.9, SECOND)
+    let output = played(SOFT, [(DRIVE, 30.0)], input)
+    assert testkit.peak(output) <= 1.0
+    // A squashed sine carries energy at the third harmonic.
+    assert late_power(output, 3000.0) > 1.0e-3
+    assert late_power(input, 3000.0) < 1.0e-6
+}
+
+test "hard clip flattens the peaks at full scale" {
+    let output = played(HARD, [(DRIVE, 12.0)], testkit.sine(997.0, 0.9, SECOND))
+    assert testkit.peak(output) <= 1.0
+    let flat: u64 = 0
+    for sample in output { if sample.abs() == 1.0 { flat += 1 } }
+    assert flat > SECOND / 5
+}
+
+test "tube adds even harmonics and soft clip does not" {
+    let input = testkit.sine(500.0, 0.9, SECOND)
+    let tube = late_power(played(TUBE, [(DRIVE, 10.0)], input), 1000.0)
+    let soft = late_power(played(SOFT, [(DRIVE, 10.0)], input), 1000.0)
+    assert tube > 1.0e-3
+    assert soft < tube * 0.01
+}
+
+test "bit crush limits the number of levels" {
+    let output = played(OFF, [(BITS, 3.0)], testkit.sine(97.0, 0.9, SECOND / 4))
+    // Three bits are four steps to each side of 0.
+    let seen = [false; 9]
+    for sample in output {
+        let step = (sample * 4.0).round()
+        assert (sample * 4.0 - step).abs() < 1.0e-4
+        assert step.abs() <= 4.0
+        seen[(step + 4.0).to_u64()] = true
+    }
+    assert seen[4] && seen[0] && seen[8]
+}
+
+test "downsampling holds each sample" {
+    let input = testkit.noise(0.5, 4096, 9)
+    let output = played(OFF, [(DOWNSAMPLE, 4.0)], input)
+    for n in 0..output.len() { assert output[n] == output[n - n % 4] }
+    assert output[0] == input[0]
+    assert output[4] == input[4]
+}
+
+test "oversampling cuts aliasing" {
+    // The fifth harmonic of 9 kHz is 45 kHz and folds down to 3 kHz.
+    let input = testkit.sine(9000.0, 0.9, SECOND)
+    let aliased = late_power(played(HARD, [(DRIVE, 20.0)], input), 3000.0)
+    let clean = late_power(played(HARD, [(DRIVE, 20.0), (OVERSAMPLE, 1.0)], input), 3000.0)
+    assert clean < aliased * 0.25
+}
+
+test "the tone filter darkens the output" {
+    let input = testkit.noise(0.5, SECOND, 3)
+    let bright = played(HARD, [(DRIVE, 20.0)], input)
+    let dark = played(HARD, [(DRIVE, 20.0), (TONE, 800.0)], input)
+    assert testkit.rms(dark) < testkit.rms(bright) * 0.5
+}
+
+test "every shaper stays finite with oversampling at full drive" {
+    let input = testkit.sweep(30.0, 20_000.0, 1.0, SECOND)
+    for kind in [SOFT, HARD, TUBE, THICKEN] {
+        assert testkit.peak(played(kind, [(OVERSAMPLE, 1.0), (DRIVE, 40.0)], input)) < 2.0
+    }
+}
+
+/// A decaying 55 Hz tone with a click on top, like a short bass hit.
+priv fn bass_hit() -> Vec<f32> {
+    let tone = testkit.sine(55.0, 0.6, SECOND)
+    [tone[n] * (-n.to_f32() / (SECOND.to_f32() * 0.25)).exp() for n in 0..SECOND]
+}
+
+test "thicken raises loudness under a bounded peak" {
+    let input = bass_hit()
+    for drive in [0.0f64, 12.0, 24.0, 40.0] {
+        let output = played(THICKEN, [(DRIVE, drive)], input)
+        assert testkit.peak(output) < 1.0
+        assert testkit.gain_db(input, output) > 1.0
+        if drive >= 12.0 { assert testkit.crest_db(output) < testkit.crest_db(input) - 1.0 }
+    }
+}
+
+test "thicken makeup is capped" {
+    // A quiet tone sits under the threshold, so only the soft clip's
+    // small-signal gain and the makeup reach it.
+    let input = testkit.sine(110.0, 0.001, SECOND)
+    for drive in [0.0f64, 24.0, 40.0] {
+        let output = played(THICKEN, [(DRIVE, drive)], input)
+        let gain = testkit.gain_db(input[SECOND / 2..], output[SECOND / 2..])
+        let small_signal = dsp.db_to_lin(drive.to_f32())
+        let clip_gain = testkit.db(small_signal / small_signal.tanh())
+        assert gain <= clip_gain + THICKEN_MAX_MAKEUP_DB + 0.1
+    }
+}
+
+test "thicken leaves silence clean" {
+    let input = bass_hit()
+    input.append_move(testkit.silence(SECOND * 3))
+    let output = played(THICKEN, [(DRIVE, 30.0)], input)
+    assert testkit.has_no_subnormals(output)
+    assert testkit.peak(output[output.len() - SECOND..]) < 1.0e-6
+}

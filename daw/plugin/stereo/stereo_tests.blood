@@ -1,0 +1,160 @@
+/// Tests of the stereo tool.
+namespace plugin.stereo
+
+const SECOND: u64 = 48_000
+/// Index of 1/4 in the synced note choices.
+const SYNC_QUARTER: f64 = 8.0
+
+priv fn rig_with(saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Stereo>> {
+    let rig = testkit.Rig.new(new(), params())
+    for (id, value) in saved { rig.set(id, value) }
+    rig
+}
+
+priv fn played(saved: [(u32, f64)], left: [f32], right: [f32]) -> testkit.Audio {
+    let rig = rig_with(saved)
+    let output = rig.run(plugin.Stereo { left, right }, [])
+    assert testkit.is_finite(output.left)
+    assert testkit.is_finite(output.right)
+    output
+}
+
+priv fn inverted(samples: [f32]) -> Vec<f32> { [-sample for sample in samples] }
+
+priv fn side_rms(left: [f32], right: [f32]) -> f32 {
+    testkit.rms([(left[n] - right[n]) * 0.5 for n in 0..left.len()])
+}
+
+priv fn mid_rms(left: [f32], right: [f32]) -> f32 {
+    testkit.rms([(left[n] + right[n]) * 0.5 for n in 0..left.len()])
+}
+
+test "defaults pass the signal unchanged" {
+    let (left, right) = (testkit.noise(0.5, 4096, 1), testkit.noise(0.5, 4096, 2))
+    let output = played([], left, right)
+    assert (output.left == left)
+    assert (output.right == right)
+}
+
+test "zero width sums to mono and double width widens" {
+    let (left, right) = (testkit.noise(0.5, 4096, 1), testkit.noise(0.5, 4096, 2))
+    let mono = played([(WIDTH, 0.0)], left, right)
+    assert (mono.left == mono.right)
+    let wide = played([(WIDTH, 2.0)], left, right)
+    assert (side_rms(wide.left, wide.right) / side_rms(left, right) - 2.0).abs() < 1.0e-3
+}
+
+test "pan moves the image" {
+    let input = testkit.noise(0.5, 4096, 3)
+    let right = played([(PAN, 1.0)], input, input)
+    assert testkit.peak(right.left) == 0.0
+    assert (right.right == input)
+    let left = played([(PAN, -0.5)], input, input)
+    assert (left.left == input)
+    assert (testkit.rms(left.right) / testkit.rms(input) - 0.5).abs() < 1.0e-3
+}
+
+test "polarity flips the chosen side" {
+    let input = testkit.noise(0.5, 1024, 4)
+    let output = played([(INVERT_LEFT, 1.0)], input, input)
+    assert (output.left == inverted(input))
+    assert (output.right == input)
+}
+
+test "bass below the frequency goes mono" {
+    let low = testkit.sine(20.0, 0.5, SECOND)
+    let bass = played([(MONO_BELOW, 500.0)], low, inverted(low))
+    assert testkit.gain_db(low[SECOND / 2..], bass.left[SECOND / 2..]) < -18.0
+    // Highs keep their width.
+    let high = testkit.sine(8000.0, 0.5, SECOND)
+    let treble = played([(MONO_BELOW, 500.0)], high, inverted(high))
+    assert testkit.gain_db(high[SECOND / 2..], treble.left[SECOND / 2..]).abs() < 0.5
+}
+
+test "output gain applies" {
+    let input = testkit.noise(0.5, 4096, 5)
+    let output = played([(OUTPUT, -6.0)], input, input)
+    assert (testkit.gain_db(input, output.left) + 6.0).abs() < 0.01
+}
+
+test "an output step ramps without a jump" {
+    let rig = rig_with([])
+    let input: Vec<f32> = Vec.filled(1024, 0.5)
+    let output = rig.mono(input)
+    rig.change(OUTPUT, OUTPUT_RANGE.0)
+    output.append_move(rig.mono(input))
+    // Unsmoothed, a 0 to -24 dB step on a 0.5 DC input jumps by about 0.47.
+    for n in 1..output.len() { assert (output[n] - output[n - 1]).abs() < 0.005 }
+    assert (output[2047] - 0.5 * dsp.db_to_lin(OUTPUT_RANGE.0.to_f32())).abs() < 1.0e-4
+}
+
+test "zero band widths give mono" {
+    let output = played(
+        [(LOW_WIDTH, 0.0), (HIGH_WIDTH, 0.0)],
+        testkit.noise(0.5, SECOND, 1),
+        testkit.noise(0.5, SECOND, 2),
+    )
+    assert side_rms(output.left, output.right) < 1.0e-6
+}
+
+test "side gain scales only the side" {
+    let (left, right) = (testkit.noise(0.5, SECOND, 1), testkit.noise(0.5, SECOND, 2))
+    let output = played([(SIDE_GAIN, -24.0)], left, right)
+    let side_drop = testkit.db(side_rms(output.left, output.right)) - testkit.db(side_rms(left, right))
+    assert (side_drop + 24.0).abs() < 0.5
+    assert (mid_rms(output.left, output.right) - mid_rms(left, right)).abs() < 1.0e-3
+}
+
+test "band widths act on their own side of the split" {
+    // A wide low tone collapses; a wide high tone stays wide.
+    let settle = SECOND / 4
+    let saved: [(u32, f64); 2] = [(LOW_WIDTH, 0.0), (WIDTH_SPLIT, 500.0)]
+    let low = testkit.sine(80.0, 0.5, SECOND)
+    let narrow = played(saved, low, inverted(low))
+    assert side_rms(narrow.left[settle..], narrow.right[settle..]) < 0.05
+    let high = testkit.sine(6000.0, 0.5, SECOND)
+    let wide = played(saved, high, inverted(high))
+    assert side_rms(wide.left[settle..], wide.right[settle..]) > 0.3
+}
+
+test "haas delay moves one side later" {
+    let input = testkit.impulse(0, 2048)
+    // 10 ms at 48 kHz.
+    let later_right = played([(HAAS, 10.0)], input, input)
+    assert later_right.left[0] == 1.0
+    assert later_right.right[480] == 1.0
+    assert later_right.right[0] == 0.0
+    let later_left = played([(HAAS, -10.0)], input, input)
+    assert later_left.right[0] == 1.0
+    assert later_left.left[480] == 1.0
+}
+
+test "the pan lfo swings the image" {
+    let input: Vec<f32> = Vec.filled(SECOND, 0.5)
+    let output = played([(PAN_LFO_DEPTH, 1.0), (PAN_LFO_RATE, 2.0)], input, input)
+    // Over one second at 2 Hz the image reaches both sides.
+    assert output.left.any({ sample => sample < 0.05 })
+    assert output.right.any({ sample => sample < 0.05 })
+    for n in 0..SECOND { assert output.left[n].max(output.right[n]) >= 0.499 }
+}
+
+/// The frame of the quietest sample in `start..end`.
+priv fn quietest(samples: [f32], start: u64, end: u64) -> u64 {
+    let best = start
+    for n in start..end { if samples[n] < samples[best] { best = n } }
+    best
+}
+
+test "a synced pan lfo follows the tempo" {
+    assert dsp.NOTE_LABELS[SYNC_QUARTER.to_u64()] == "1/4"
+    // "1/4" at 120 bpm: one swing every 0.5 s.
+    let rig = rig_with([(PAN_LFO_DEPTH, 1.0), (PAN_LFO_SYNC, SYNC_QUARTER)])
+    rig.transport = plugin.TransportInfo { playing: true, tempo: 120.0, position_beats: 0.0 }
+    let input: Vec<f32> = Vec.filled(SECOND, 0.5)
+    let left = rig.mono(input)
+    // Left is quietest when the pan peaks right: a quarter of each cycle.
+    let first = quietest(left, 0, SECOND / 2)
+    let second = quietest(left, SECOND / 2, SECOND)
+    assert second - first >= SECOND / 2 - 2
+    assert second - first <= SECOND / 2 + 2
+}

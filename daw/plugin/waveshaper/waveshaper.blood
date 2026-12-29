@@ -1,0 +1,245 @@
+/// The waveshaper processor.
+///
+/// Signal path per channel: drive, transfer curve (optionally at 2x or 4x
+/// the sample rate), DC filter, output gain, mix. The curve is a preset or
+/// drawn through `POINTS` points, and is baked into a table whenever it
+/// changes, in place, so `set_param` never allocates.
+namespace plugin.waveshaper
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.WAVESHAPER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let all: Vec<plugin.ParamDescriptor> = [
+        .choice(CURVE, CURVE_NAME, CURVE_LABELS, CURVE_DEFAULT),
+        kit.db_param(DRIVE, DRIVE_NAME, DRIVE_RANGE, DRIVE_DEFAULT),
+        .choice(OVERSAMPLE, OVERSAMPLE_NAME, OVERSAMPLE_LABELS, OVERSAMPLE_DEFAULT),
+        .toggle(DC_FILTER, DC_FILTER_NAME, true),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+    ]
+    for index in 0..POINTS {
+        all.push(kit.number_param(point_id(index), POINT_NAMES[index], POINT_RANGE, point_x(index)))
+    }
+    all
+}
+
+/// The waveshaper as a processor.
+pub fn new() -> kit.EffectProcessor<Waveshaper> { kit.EffectProcessor.metered(Waveshaper.new()) }
+
+priv fn point_id(index: u64) -> u32 { FIRST_POINT + index.to_u32() }
+
+/// Input level of point `index`, which is also its default output.
+priv fn point_x(index: u64) -> f64 { -1.0 + 2.0 * index.to_f64() / (POINTS - 1).to_f64() }
+
+/// The preset curve `kind` at `x` in -1..1.
+priv fn preset(kind: u32, x: f64) -> f64 {
+    match kind {
+        VELVET => (VELVET_KNEE * x).tanh() / VELVET_KNEE.tanh(),
+        BITE => {
+            let rest = 1.0 - x.abs()
+            x.signum() * (1.0 - rest * rest * rest)
+        }
+        FOLD => (FOLD_TURNS * std.f64.PI * x).sin(),
+        STAIRS => {
+            let omega = 2.0 * std.f64.PI * STAIRS_STEPS
+            x - (omega * x).sin() / omega
+        }
+        // Different halves add even harmonics.
+        LEAN => if x >= 0.0 { x } else { LEAN_FLOOR * (LEAN_KNEE * x).tanh() / LEAN_KNEE.tanh() },
+        MIRROR => 2.0 * x.abs() - 1.0,
+        _ => x,
+    }
+}
+
+/// A Catmull-Rom curve through `points` at `x` in -1..1.
+priv fn drawn(points: [f64; 9], x: f64) -> f64 {
+    let segments = (POINTS - 1).to_f64()
+    let position = ((x + 1.0) / 2.0 * segments).clamp(0.0, segments)
+    let index = std.num.min(position.to_u64(), POINTS - 2)
+    let t = position - index.to_f64()
+    let (p1, p2) = (points[index], points[index + 1])
+    // Past either end, the curve continues in a straight line, so evenly
+    // spaced points on a line draw that line exactly.
+    let p0 = if index == 0 { 2.0 * p1 - p2 } else { points[index - 1] }
+    let p3 = if index + 2 == POINTS { 2.0 * p2 - p1 } else { points[index + 2] }
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * (2.0 * p1
+        + (p2 - p0) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+}
+
+/// The curve `kind`, a preset or the drawn one, at `x` in -1..1.
+priv fn curve_at(kind: u32, points: [f64; 9], x: f64) -> f64 {
+    (if kind == DRAWN { drawn(points, x) } else { preset(kind, x) }).clamp(-1.0, 1.0)
+}
+
+struct Channel {
+    up: dsp.SteepLowPass = dsp.SteepLowPass.new()
+    down: dsp.SteepLowPass = dsp.SteepLowPass.new()
+    dc: dsp.DcBlocker
+}
+
+pub struct Waveshaper {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv curve: u32
+    /// The `POINTS` points of the drawn curve.
+    priv points: [f64; 9]
+    /// `TABLE_SIZE` entries.
+    priv table: [f32; 1025] = [0.0; 1025]
+    priv factor: u64
+    priv dc_filter: bool = true
+    priv drive: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    priv left: Channel
+    priv right: Channel
+}
+
+priv fn Waveshaper.new() -> Waveshaper {
+    let points = [0.0f64; 9]
+    for index in 0..POINTS { points[index] = point_x(index) }
+    let e = Waveshaper {
+        curve: CURVE_DEFAULT.to_u32(),
+        points,
+        factor: OVERSAMPLE_FACTORS[OVERSAMPLE_DEFAULT],
+        drive: .new(dsp.db_to_lin(DRIVE_DEFAULT.to_f32())),
+        output: .new(1.0),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        left: Channel { dc: dsp.DcBlocker.default() },
+        right: Channel { dc: dsp.DcBlocker.default() },
+    }
+    e.bake()
+    e
+}
+
+/// Writes the current curve into the table.
+priv fn Waveshaper.bake(mut e: Waveshaper) {
+    let last = (TABLE_SIZE - 1).to_f64()
+    for index in 0..TABLE_SIZE {
+        e.table[index] = curve_at(e.curve, e.points, -1.0 + 2.0 * index.to_f64() / last).to_f32()
+    }
+}
+
+priv fn Channel.set(mut c: Channel, rate: f64, factor: u64) {
+    let cutoff = rate * OVERSAMPLE_CUTOFF_RATIO
+    c.up.set(cutoff, rate * factor.to_f64())
+    c.down.set(cutoff, rate * factor.to_f64())
+    c.dc.set_rate(rate)
+}
+
+priv fn Channel.reset(mut c: Channel) {
+    c.up.reset()
+    c.down.reset()
+    c.dc.reset()
+}
+
+priv fn Waveshaper.update_filters(mut e: Waveshaper) {
+    e.left.set(e.rate, e.factor)
+    e.right.set(e.rate, e.factor)
+}
+
+/// The table's curve at `x`, in a straight line between two entries.
+@inline(always)
+priv fn look_up(table: [f32], x: f32) -> f32 {
+    let last = (TABLE_SIZE - 1).to_f32()
+    let position = ((x.clamp(-1.0, 1.0) + 1.0) * 0.5 * last).clamp(0.0, last)
+    let whole = position.to_u64()
+    let index = if whole > TABLE_SIZE - 2 { TABLE_SIZE - 2 } else { whole }
+    let near = table[index]
+    near + (table[index + 1] - near) * (position - index.to_f32())
+}
+
+/// What both channels read during a block.
+struct Settings {
+    drive: dsp.SmoothedParam
+    output: dsp.SmoothedParam
+    mix: dsp.SmoothedParam
+    factor: u64
+    dc_filter: bool
+}
+
+priv fn Channel.run(mut c: Channel, s: Settings, table: [f32], input: [f32], mut out: [f32]) {
+    let gain = s.factor.to_f32()
+    for frame in 0..input.len() {
+        let dry = input[frame]
+        let driven = dry * s.drive.peek(frame)
+        let wet = 0.0f32
+        if s.factor == 1 {
+            wet = look_up(table, driven)
+        } else {
+            wet = c.down.process(look_up(table, c.up.process(driven * gain)))
+            for _ in 1..s.factor { wet = c.down.process(look_up(table, c.up.process(0.0))) }
+        }
+        if s.dc_filter { wet = c.dc.process(wet) }
+        let mix = s.mix.peek(frame)
+        out[frame] = dry * (1.0 - mix) + wet * s.output.peek(frame) * mix
+    }
+}
+
+impl kit.Effect for Waveshaper {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.drive.set_rate(sample_rate)
+        e.drive.snap()
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.rate = sample_rate
+        e.update_filters()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.left.reset()
+        e.right.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            CURVE => {
+                let curve = value.clamp(0.0, DRAWN.to_f64()).round().to_u32()
+                // Automation moves a choice through values that round to the
+                // same curve; baking the table again would change nothing.
+                if curve != e.curve {
+                    e.curve = curve
+                    e.bake()
+                }
+            }
+            DRIVE => e.drive.set(dsp.db_to_lin(kit.within(value, DRIVE_RANGE).to_f32())),
+            OVERSAMPLE => {
+                e.factor = OVERSAMPLE_FACTORS[kit.choice_of(value, OVERSAMPLE_FACTORS.len())]
+                e.update_filters()
+            }
+            DC_FILTER => e.dc_filter = kit.is_on(value),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => {
+                if id < FIRST_POINT || id >= point_id(POINTS) { return }
+                let index = (id - FIRST_POINT).to_u64()
+                let point = kit.within(value, POINT_RANGE)
+                if point != e.points[index] {
+                    e.points[index] = point
+                    if e.curve == DRAWN { e.bake() }
+                }
+            }
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let settings = Settings {
+            drive: e.drive,
+            output: e.output,
+            mix: e.mix,
+            factor: e.factor,
+            dc_filter: e.dc_filter,
+        }
+        e.left.run(settings, e.table, block.input.left[0..block.frames], mut left)
+        e.right.run(settings, e.table, block.input.right[0..block.frames], mut right)
+        e.drive.advance(block.frames)
+        e.output.advance(block.frames)
+        e.mix.advance(block.frames)
+    }
+}

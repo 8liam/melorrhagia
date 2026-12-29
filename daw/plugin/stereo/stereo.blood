@@ -1,0 +1,272 @@
+/// The stereo tool: polarity, width, balance, then mono bass.
+namespace plugin.stereo
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.STEREO_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.percent_param(WIDTH, WIDTH_NAME, WIDTH_RANGE, WIDTH_DEFAULT),
+        kit.percent_param(PAN, PAN_NAME, PAN_RANGE, PAN_DEFAULT),
+        .toggle(INVERT_LEFT, INVERT_LEFT_NAME, false),
+        .toggle(INVERT_RIGHT, INVERT_RIGHT_NAME, false),
+        .continuous(MONO_BELOW, MONO_BELOW_NAME, MONO_BELOW_RANGE, MONO_BELOW_DEFAULT, .Hertz, .Linear),
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, OUTPUT_DEFAULT),
+        kit.db_param(MID_GAIN, MID_GAIN_NAME, MS_GAIN_RANGE, MS_GAIN_DEFAULT),
+        kit.db_param(SIDE_GAIN, SIDE_GAIN_NAME, MS_GAIN_RANGE, MS_GAIN_DEFAULT),
+        kit.percent_param(LOW_WIDTH, LOW_WIDTH_NAME, BAND_WIDTH_RANGE, BAND_WIDTH_DEFAULT),
+        kit.percent_param(HIGH_WIDTH, HIGH_WIDTH_NAME, BAND_WIDTH_RANGE, BAND_WIDTH_DEFAULT),
+        kit.hz_param(WIDTH_SPLIT, WIDTH_SPLIT_NAME, WIDTH_SPLIT_RANGE, WIDTH_SPLIT_DEFAULT),
+        kit.ms_linear_param(HAAS, HAAS_NAME, HAAS_RANGE, HAAS_DEFAULT),
+        kit.percent_param(PAN_LFO_DEPTH, PAN_LFO_DEPTH_NAME, PAN_LFO_DEPTH_RANGE, PAN_LFO_DEPTH_DEFAULT),
+        kit.hz_param(PAN_LFO_RATE, PAN_LFO_RATE_NAME, PAN_LFO_RATE_RANGE, PAN_LFO_RATE_DEFAULT),
+        .choice(PAN_LFO_SYNC, PAN_LFO_SYNC_NAME, dsp.NOTE_LABELS, PAN_LFO_SYNC_DEFAULT),
+    ]
+}
+
+/// The stereo tool as a processor.
+pub fn new() -> kit.EffectProcessor<Stereo> { kit.EffectProcessor.metered(Stereo.new()) }
+
+/// A Linkwitz-Riley crossover of one signal.
+struct Crossover {
+    low: dsp.BiquadPair = dsp.BiquadPair.new()
+    high: dsp.BiquadPair = dsp.BiquadPair.new()
+}
+
+priv fn Crossover.set(mut c: Crossover, freq: f64, rate: f64) {
+    c.low.set(dsp.Coeffs.butterworth_low_pass(freq, rate))
+    c.high.set(dsp.Coeffs.high_pass(freq, dsp.BUTTERWORTH_Q, rate))
+}
+
+priv fn Crossover.reset(mut c: Crossover) {
+    c.low.reset()
+    c.high.reset()
+}
+
+/// Low and high bands of `input`.
+@inline(always)
+priv fn Crossover.split(mut c: Crossover, input: f32) -> (f32, f32) { (c.low.process(input), c.high.process(input)) }
+
+pub struct Stereo {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv width: f32
+    priv pan: f32
+    priv sign_left: f32 = 1.0
+    priv sign_right: f32 = 1.0
+    priv mono_below: f64 = MONO_BELOW_DEFAULT
+    priv output: dsp.SmoothedParam
+    priv low_left: dsp.Biquad
+    priv low_right: dsp.Biquad
+    priv mid_gain: f32 = 1.0
+    priv side_gain: f32 = 1.0
+    priv low_width: f32
+    priv high_width: f32
+    priv split_hz: f64 = WIDTH_SPLIT_DEFAULT
+    /// The mid goes through both bands and is summed, so it stays in phase
+    /// with the split side.
+    priv mid: Crossover = Crossover {}
+    priv side: Crossover = Crossover {}
+    priv haas_ms: f64 = HAAS_DEFAULT
+    /// Frames of delay, and whether the right side gets it.
+    priv haas: u64 = 0
+    priv haas_right: bool = false
+    priv line_left: dsp.DelayLine
+    priv line_right: dsp.DelayLine
+    priv lfo_depth: f32
+    priv lfo_rate: f64 = PAN_LFO_RATE_DEFAULT
+    priv lfo_sync: u64 = PAN_LFO_SYNC_DEFAULT
+    priv lfo: dsp.Lfo
+}
+
+priv fn Stereo.new() -> Stereo {
+    Stereo {
+        width: WIDTH_DEFAULT.to_f32(),
+        pan: PAN_DEFAULT.to_f32(),
+        output: .new(1.0),
+        low_left: .new(),
+        low_right: .new(),
+        low_width: BAND_WIDTH_DEFAULT.to_f32(),
+        high_width: BAND_WIDTH_DEFAULT.to_f32(),
+        line_left: .new(),
+        line_right: .new(),
+        lfo_depth: PAN_LFO_DEPTH_DEFAULT.to_f32(),
+        lfo: dsp.Lfo.default(),
+    }
+}
+
+priv fn Stereo.update_mono(mut e: Stereo) {
+    let coeffs = dsp.Coeffs.butterworth_low_pass(e.mono_below.max(MONO_BELOW_MIN), e.rate)
+    e.low_left.set(coeffs)
+    e.low_right.set(coeffs)
+}
+
+priv fn Stereo.update_split(mut e: Stereo) {
+    e.mid.set(e.split_hz, e.rate)
+    e.side.set(e.split_hz, e.rate)
+}
+
+priv fn Stereo.update_haas(mut e: Stereo) {
+    let room = e.line_left.capacity().saturating_sub(1)
+    e.haas = std.num.min(dsp.ms_to_frames(e.haas_ms.abs(), e.rate), room)
+    e.haas_right = e.haas_ms > 0.0
+}
+
+/// Whether the mid/side stage has anything to do.
+priv fn Stereo.shapes_mid_side(e: Stereo) -> bool {
+    e.mid_gain != 1.0 || e.side_gain != 1.0 || e.low_width != 1.0 || e.high_width != 1.0
+}
+
+/// Delays one side by `frames`.
+priv fn delay(mut line: dsp.DelayLine, frames: u64, mut side: [f32]) {
+    for n in 0..side.len() { side[n] = line.delayed(side[n], frames) }
+}
+
+/// Turns one side up or down.
+priv fn scale(gain: f32, mut side: [f32]) {
+    for n in 0..side.len() { side[n] = side[n] * gain }
+}
+
+/// Turns one side up or down by a gain that may be on its way to a new value.
+priv fn fade(gain: dsp.SmoothedParam, mut side: [f32]) {
+    if !gain.is_ramping() {
+        scale(gain.current(), mut side)
+        return
+    }
+    for n in 0..side.len() { side[n] = side[n] * gain.peek(n) }
+}
+
+/// Scales the difference between the sides by `width`.
+priv fn widen(width: f32, mut left: [f32], mut right: [f32]) {
+    for n in 0..left.len() {
+        let mid = (left[n] + right[n]) * 0.5
+        let side = (left[n] - right[n]) * 0.5 * width
+        left[n] = mid + side
+        right[n] = mid - side
+    }
+}
+
+/// Mid and side gains, then separate side widths below and above the
+/// split.
+priv fn Stereo.shape_mid_side(mut e: Stereo, mut left: [f32], mut right: [f32]) {
+    for n in 0..left.len() {
+        let (mid_low, mid_high) = e.mid.split((left[n] + right[n]) * 0.5 * e.mid_gain)
+        let (side_low, side_high) = e.side.split((left[n] - right[n]) * 0.5 * e.side_gain)
+        let mid = mid_low + mid_high
+        let side = side_low * e.low_width + side_high * e.high_width
+        left[n] = mid + side
+        right[n] = mid - side
+    }
+}
+
+/// Pan with the oscillator on top, which moves on by `step` cycles a frame.
+priv fn Stereo.swing(mut e: Stereo, step: f32, mut left: [f32], mut right: [f32]) {
+    let (pan, depth, lfo) = (e.pan, e.lfo_depth, e.lfo)
+    for n in 0..left.len() {
+        let (gain_left, gain_right) = balance((pan + depth * lfo.sine(0.0)).clamp(-1.0, 1.0))
+        lfo.advance(step)
+        left[n] = left[n] * gain_left
+        right[n] = right[n] * gain_right
+    }
+    e.lfo = lfo
+}
+
+/// Plays what lies under Mono below on both sides alike.
+priv fn Stereo.centre_bass(mut e: Stereo, mut left: [f32], mut right: [f32]) {
+    for n in 0..left.len() {
+        let (l, r) = (left[n], right[n])
+        let (low_left, low_right) = (e.low_left.process(l), e.low_right.process(r))
+        let mono = (low_left + low_right) * 0.5
+        left[n] = l - low_left + mono
+        right[n] = r - low_right + mono
+    }
+}
+
+/// Left and right gains for `pan`: the side it moves away from gets quieter.
+@inline(always)
+priv fn balance(pan: f32) -> (f32, f32) {
+    (if pan > 0.0 { 1.0 - pan } else { 1.0 }, if pan < 0.0 { 1.0 + pan } else { 1.0 })
+}
+
+impl kit.Effect for Stereo {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.rate = sample_rate
+        let haas = dsp.ms_to_frames(HAAS_RANGE.1, sample_rate) + 2
+        e.line_left.allocate(haas)
+        e.line_right.allocate(haas)
+        e.update_mono()
+        e.update_split()
+        e.update_haas()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.low_left.reset()
+        e.low_right.reset()
+        e.mid.reset()
+        e.side.reset()
+        e.line_left.clear()
+        e.line_right.clear()
+        e.lfo.reset()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            WIDTH => e.width = kit.within(value, WIDTH_RANGE).to_f32(),
+            PAN => e.pan = kit.within(value, PAN_RANGE).to_f32(),
+            INVERT_LEFT => e.sign_left = if kit.is_on(value) { -1.0 } else { 1.0 },
+            INVERT_RIGHT => e.sign_right = if kit.is_on(value) { -1.0 } else { 1.0 },
+            MONO_BELOW => {
+                e.mono_below = kit.within(value, MONO_BELOW_RANGE)
+                e.update_mono()
+            }
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MID_GAIN => e.mid_gain = dsp.db_to_lin(kit.within(value, MS_GAIN_RANGE).to_f32()),
+            SIDE_GAIN => e.side_gain = dsp.db_to_lin(kit.within(value, MS_GAIN_RANGE).to_f32()),
+            LOW_WIDTH => e.low_width = kit.within(value, BAND_WIDTH_RANGE).to_f32(),
+            HIGH_WIDTH => e.high_width = kit.within(value, BAND_WIDTH_RANGE).to_f32(),
+            WIDTH_SPLIT => {
+                e.split_hz = kit.within(value, WIDTH_SPLIT_RANGE)
+                e.update_split()
+            }
+            HAAS => {
+                e.haas_ms = kit.within(value, HAAS_RANGE)
+                e.update_haas()
+            }
+            PAN_LFO_DEPTH => e.lfo_depth = kit.within(value, PAN_LFO_DEPTH_RANGE).to_f32(),
+            PAN_LFO_RATE => e.lfo_rate = kit.within(value, PAN_LFO_RATE_RANGE),
+            PAN_LFO_SYNC => e.lfo_sync = dsp.note_index(value),
+            _ => {}
+        }
+    }
+
+    /// Each stage goes over the whole block, and one that is off costs nothing.
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let (source_left, source_right) = (block.input.left[0..left.len()], block.input.right[0..right.len()])
+        let (sign_left, sign_right) = (e.sign_left, e.sign_right)
+        for n in 0..left.len() { left[n] = source_left[n] * sign_left }
+        for n in 0..right.len() { right[n] = source_right[n] * sign_right }
+        if e.haas > 0 {
+            if e.haas_right {
+                delay(mut e.line_right, e.haas, mut right)
+            } else {
+                delay(mut e.line_left, e.haas, mut left)
+            }
+        }
+        if e.width != 1.0 { widen(e.width, mut left, mut right) }
+        if e.shapes_mid_side() { e.shape_mid_side(mut left, mut right) }
+        if e.lfo_depth > 0.0 {
+            let hz = dsp.synced_rate(e.lfo_sync, block.transport.tempo, e.lfo_rate)
+            e.swing((hz / e.rate).to_f32(), mut left, mut right)
+        } else {
+            let (gain_left, gain_right) = balance(e.pan)
+            scale(gain_left, mut left)
+            scale(gain_right, mut right)
+        }
+        if e.mono_below >= MONO_BELOW_MIN { e.centre_bass(mut left, mut right) }
+        fade(e.output, mut left)
+        fade(e.output, mut right)
+        e.output.advance(block.frames)
+    }
+}
