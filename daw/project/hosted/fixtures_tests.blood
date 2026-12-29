@@ -1,0 +1,163 @@
+/// Projects that play the test plugin of `hosting`, and what the tests here share.
+///
+/// The test program is its own helper, as in the tests of `hosting`: it starts itself with the
+/// arguments it got, and the copy finds `HELPER_VARIABLE` and serves instead of testing. So every test
+/// that makes a helper begins with [[helper_or_serve]].
+namespace project.hosted
+
+const RATE: u32 = 48_000
+const BLOCK: u64 = 512
+const HELPER_VARIABLE: std.ffi.CStr = c"PROJECT_HOSTED_TEST_HELPER"
+const BUILT_IN: str = "/built/in.clap"
+const FORMAT_ID: str = "net.melorrhagia.clap-tone"
+/// One bar, and the insert everything plays on.
+const BAR: u64 = 384
+const INSERT: u32 = 1
+/// The notes of the bar, the ticks from one to the next, and how long each lasts.
+const KEYS: [u8; 4] = [60, 64, 67, 72]
+const BEAT: u64 = 96
+const HELD: u64 = 48
+
+layer Testing = { hosting.Native, clap_tone.Lib }
+
+fn about() -> host.PluginDescriptor {
+    host.PluginDescriptor {
+        format: .Clap,
+        format_id: FORMAT_ID,
+        name: "Blood Tone",
+        vendor: "Melorrhagia",
+        version: "0.1.0",
+        kind: .Instrument,
+        category: "Synthesizer",
+        path: BUILT_IN,
+    }
+}
+
+fn loaded() -> host.Modules needs { Testing, std.Unsafe } {
+    let modules = host.Modules.new()
+    let _ = modules.keep(BUILT_IN, native.Library.from_raw(0), host.ModuleEntry { factory: clap_tone.factory() })
+    modules
+}
+
+/// The helper for a test. In the copy that is the helper this serves the app and ends the process.
+fn helper_or_serve() -> hosting.Helper
+    needs { Testing, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
+    if clap_tone.has_variable(HELPER_VARIABLE) {
+        let modules = loaded()
+        let code = hosting.serve_sandbox(mut modules)
+        modules.close()
+        native.exit_now(code.to_i32())
+    }
+    clap_tone.set_variable(HELPER_VARIABLE)
+    hosting.Helper { program: native.executable_path(), args: std.os.args() }
+}
+
+/// What a scan that found the test plugin gives. A plugin runs in `helper` when its config asks for it.
+fn scanned(helper: hosting.Helper) -> hosting.Plugins {
+    let entry = hosting.CatalogEntry { format: .Clap, path: BUILT_IN, modified: 0, result: .Ok([about()]) }
+    hosting.plugins_of(
+        hosting.PluginCatalog { entries: [entry] },
+        .Some(hosting.Sandbox { helper: helper.clone(), by_default: false }),
+    )
+}
+
+/// What a scan that found nothing gives.
+fn nothing() -> hosting.Plugins { hosting.plugins_of(hosting.PluginCatalog { entries: [] }, .None) }
+
+fn param(id: u32) -> plugin.ParamId { plugin.ParamId { raw: id } }
+
+/// The test plugin with this gain, in a helper or in this process.
+fn tone_config(gain: f64, sandbox: bool) -> plugin.ProcessorConfig {
+    let config = plugin.ProcessorConfig { sandbox: .Some(sandbox), ..plugin.ProcessorConfig.new("clap:$FORMAT_ID") }
+    let _ = config.state.set_param(param(tone.PARAM_GAIN), .Some(gain))
+    config
+}
+
+/// One bar of notes from `instrument`, placed once. As in the test of the same name in Rust.
+fn bar_of(instrument: plugin.ProcessorConfig) -> (core.Project, core.ProcessorKey) {
+    let model = core.Project.new_default()
+    let id = model.allocate_channel_id()
+    let channel = core.Channel.instrument(id, "Instrument", instrument.clone())
+    channel.mixer_track = core.MixerTrackIndex { raw: INSERT.to_u16() }
+    model.channels.push(channel)
+    let notes: Vec<core.Note> = []
+    for beat in 0..KEYS.len() {
+        notes.push(core.Note {
+            id: model.allocate_note_id(),
+            start: core.Tick { raw: beat * BEAT },
+            length: core.Tick { raw: HELD },
+            key: KEYS[beat],
+            velocity: 0.8,
+            pan: 0.0,
+            muted: false,
+        })
+    }
+    model.patterns[0].lanes.push(core.PatternLane { channel: id, notes })
+    model.playlist.clips.push(core.Clip {
+        id: model.allocate_clip_id(),
+        track: model.playlist.tracks[0].id,
+        start: core.Tick.ZERO,
+        length: core.Tick { raw: BAR },
+        source: .Pattern { pattern: model.patterns[0].id, offset: core.Tick.ZERO },
+        muted: false,
+    })
+    (model, .Channel(id))
+}
+
+/// Adds an effect behind the instrument.
+fn add_effect(mut model: core.Project, config: plugin.ProcessorConfig) -> core.ProcessorKey {
+    let slot = model.allocate_effect_slot_id()
+    model.mixer.tracks[INSERT.to_u64()].effects.push(core.EffectSlot.new(slot, config.clone()))
+    .Effect(slot)
+}
+
+/// Adds a chain behind the instrument with `config` between its input and its output.
+fn add_chain(mut model: core.Project, config: plugin.ProcessorConfig) -> core.ProcessorKey
+    fails { plugin.ChainError } {
+    let chain = plugin.Chain.empty()
+    let node = chain.add_plugin(config, [0.0, 0.0])?
+    chain.connect(plugin.CableEnds.audio(plugin.INPUT_NODE, node), 0.0)?
+    chain.connect(plugin.CableEnds.audio(node, plugin.OUTPUT_NODE), 0.0)?
+    let weave = plugin.ProcessorConfig.new(plugin.WEAVE_ID)
+    weave.state.chain = .Some(Box.new(chain))
+    let key = add_effect(mut model, weave)
+    key.with_node(node)
+}
+
+fn set_param(mut model: core.Project, key: core.ProcessorKey, id: u32, value: f64) {
+    if model.processor(key) is .Some(config) {
+        let _ = config.state.set_param(param(id), .Some(value))
+        assert model.set_processor(key, config)
+    }
+}
+
+/// The left channel of an export of `model`.
+fn exported(session: Session, model: core.Project, options: engine.export.ExportOptions) -> Vec<f32>
+    needs {
+        Testing, project.processors.Plugins, engine.Guests, std.Log, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+        std.Unsafe,
+    } fails { engine.export.ExportError } {
+    let pool = core.SamplePool.new()
+    let (song, setup, host) = project.processors.prepare_export(model, pool, .None, options.sample_rate)
+    let rendered = try engine.export.render_song(song, setup, options, { _ => true })
+    host.close()
+    pool.release()
+    let _ = session.collect()
+    match move rendered {
+        .Ok(.Some(audio)) => [audio.samples[i * 2] for i in 0..audio.samples.len() / 2],
+        .Ok(.None) => [],
+        .Err(error) => fail error,
+    }
+}
+
+fn peak(samples: [f32]) -> f32 {
+    let highest: f32 = 0.0
+    for sample in samples { highest = highest.max(sample.abs()) }
+    highest
+}
+
+fn rms(samples: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for sample in samples { sum += sample.to_f64() * sample.to_f64() }
+    (sum / std.num.max(samples.len(), 1).to_f64()).sqrt().to_f32()
+}
