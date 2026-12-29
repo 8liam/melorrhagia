@@ -1,0 +1,189 @@
+/// Tests of controller links.
+namespace project.controller
+
+priv const SONG: str = "/work/links.osp"
+
+priv fn link_on(cc: u8, target: core.AutomationTarget) -> core.ControllerLink {
+    core.ControllerLink.on_cc(cc, .Value(target))
+}
+
+priv fn strip(index: u16) -> core.MixerTrackIndex { core.MixerTrackIndex { raw: index } }
+
+priv fn send_of(track: u16, to: u16) -> core.LinkTarget { .Action(.MixerSend { track: strip(track), to: strip(to) }) }
+
+priv fn set_links(mut model: core.Project, links: [core.ControllerLink]) fails { core.EditError } {
+    let _ = core.apply(mut model, .SetControllerLinks { links: links.to_vec() })?
+}
+
+/// Applies what `target` gets from the controller value.
+priv fn turn(mut model: core.Project, target: core.AutomationTarget, value: u8) fails { core.EditError, std.NotFound } {
+    let edit = controller_edit(model, target, value, .None).get()?
+    let _ = core.apply(mut model, edit)?
+}
+
+/// Applies what `target` gets from the knob position, and returns the plain value.
+priv fn turn_to(mut model: core.Project, target: core.LinkTarget, position: f64) -> f64
+    fails { core.EditError, std.NotFound } {
+    let (edit, plain) = link_edit(model, target, position, .None).get()?
+    let _ = core.apply(mut model, edit)?
+    plain
+}
+
+/// The project after a save and a load.
+priv fn saved_again(model: core.Project) -> core.Project
+    needs { std.Log, std.sys.Fs } fails { project.ProjectError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work")?
+    project.save_project(model, SONG, .None)?
+    project.load_project(SONG, .None)?.project
+}
+
+test "a control change sets the linked value and the link survives save and load" {
+    let model = core.Project.new_default()
+    let volume = core.AutomationTarget.Channel { channel: model.channels[0].id, param: .Volume }
+    let pan = core.AutomationTarget.MixerTrack { track: strip(1), param: .Pan }
+    let on_channel = link_on(10, pan)
+    on_channel.midi_channel = .Some(2)
+    set_links(mut model, [link_on(7, volume), on_channel])?
+
+    let matched = links_for(model, 5, 7)
+    assert matched.len() == 1 && matched[0].target == .Value(volume)
+    assert links_for(model, 1, 10).is_empty()
+    assert links_for(model, 2, 10).len() == 1
+    let heard = links_hearing(model, core.ControlInput { channel: 2, source: .Cc, number: 10, value: 64 })
+    assert heard.len() == 1 && heard[0] == on_channel
+
+    turn(mut model, volume, 127)?
+    assert model.channels[0].volume == core.CHANNEL_VOLUME_MAX
+    turn(mut model, pan, 0)?
+    assert model.mixer.tracks[1].pan == -1.0
+    let middle = controller_plain(pan, 64, .None).get()?
+    assert (middle - (64.0 / 127.0 * 2.0 - 1.0)).abs() < 1e-9
+
+    provide { std.sys.MemFs, std.Log.Null } { assert saved_again(model)? == model }
+}
+
+test "projects without links keep their file layout" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let _ = saved_again(core.Project.new_default())?
+        assert !std.sys.Fs.read_text(SONG)?.contains("controller_links")
+    }
+}
+
+test "invalid or duplicate links are refused" {
+    let model = core.Project.new_default()
+    let wrong_channel = link_on(1, .Tempo)
+    wrong_channel.midi_channel = .Some(16)
+    let refused: Vec<Vec<core.ControllerLink>> =
+        [[link_on(128, .Tempo)], [wrong_channel], [link_on(1, .Tempo), link_on(1, .Tempo)]]
+    for links in refused {
+        let set = try set_links(mut model, links)
+        assert set is .Err(_)
+    }
+    assert model.controller_links.is_empty()
+}
+
+test "gone targets and unsaved pitch give no edit" {
+    let model = core.Project.new_default()
+    let first = model.channels[0].id
+    let gone = core.AutomationTarget.Channel { channel: core.ChannelId { raw: 9999 }, param: .Volume }
+    assert controller_edit(model, gone, 64, .None).is_none()
+    assert controller_edit(model, .Channel { channel: first, param: .Pitch }, 64, .None).is_none()
+    let cutoff = core.AutomationTarget.Processor { owner: .Channel(first), param: plugin.ParamId { raw: 0 } }
+    assert controller_edit(model, cutoff, 64, .None).is_none()
+    assert controller_edit(model, .Tempo, 127, .None) is .Some(.SetTempo { .. })
+}
+
+test "full links with every setting survive save and load" {
+    let model = core.Project.new_default()
+    let send = core.ControllerLink {
+        midi_channel: .Some(3),
+        cc: 36,
+        target: send_of(1, 2),
+        source: .Note,
+        min: 0.2,
+        max: 0.6,
+        curve: .Log,
+        pickup: true,
+    }
+    let tempo = link_on(20, .Tempo)
+    tempo.encoder = .SignMagnitude
+    let links = [send, tempo, core.ControllerLink.on_cc(21, .Action(.Transport(.Record)))]
+    set_links(mut model, links)?
+    provide { std.sys.MemFs, std.Log.Null } { assert saved_again(model)?.controller_links == links }
+}
+
+test "old project files with plain links still load" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let _ = saved_again(core.Project.new_default())?
+        // The link layout of files saved before link settings existed.
+        let plain = "{\"cc\": 7, \"target\": \"Tempo\"}"
+        let target = "{\"MixerTrack\": {\"track\": 1, \"param\": \"Pan\"}}"
+        let old = "\"controller_links\": [$plain, {\"midi_channel\": 1, \"cc\": 10, \"target\": $target}],"
+        let text = std.sys.Fs.read_text(SONG)?
+        std.sys.write_text(SONG, "{$old${text[1..]}")?
+        let links = project.load_project(SONG, .None)?.project.controller_links
+        assert links[0] == link_on(7, .Tempo)
+        assert links[1].midi_channel == .Some(1)
+        assert (links[1].min, links[1].max) == (0.0, 1.0)
+    }
+}
+
+test "sends and values read back their knob position" {
+    let model = core.Project.new_default()
+    let send = send_of(1, 2)
+    assert link_current(model, send, .None) == .Some(0.0)
+    let plain = turn_to(mut model, send, 0.5)?
+    assert (plain - core.MIXER_SEND_LEVEL_MAX.to_f64() / 2.0).abs() < 1e-9
+    assert (link_current(model, send, .None).get()? - 0.5).abs() < 1e-6
+
+    let _ = turn_to(mut model, .Value(.Tempo), 1.0)?
+    assert (link_current(model, .Value(.Tempo), .None).get()? - 1.0).abs() < 1e-6
+    let play = core.LinkTarget.Action(.Transport(.Play))
+    assert link_edit(model, play, 1.0, .None).is_none()
+    assert link_current(model, play, .None).is_none()
+}
+
+test "automation position reads the latest clip and holds its last value" {
+    let model = core.Project.new_default()
+    let rise = model.allocate_automation_id()
+    let flat = model.allocate_automation_id()
+    let end = core.Tick { raw: 100 }
+    let rising = core.Automation.flat(rise, "", .Tempo, 0.0, end)
+    rising.points[1] = core.AutomationPoint.single(end, 1.0)
+    model.automation.push(rising)
+    model.automation.push(core.Automation.flat(flat, "", .Tempo, 0.25, end))
+    for (start, automation) in [(100u64, rise), (400u64, flat)] {
+        let id = model.allocate_clip_id()
+        let source = core.ClipSource.Automation { automation, offset: core.Tick.ZERO }
+        let track = model.playlist.tracks[0].id
+        model.playlist.clips.push(core.Clip { id, track, start: core.Tick { raw: start }, length: end, source, muted: false })
+    }
+    assert project.compile.automation_position(model, .Tempo, 50.0) == .None
+    assert (project.compile.automation_position(model, .Tempo, 150.0).get()? - 0.5).abs() < 1e-6
+    assert project.compile.automation_position(model, .Tempo, 300.0) == .Some(1.0)
+    assert project.compile.automation_position(model, .Tempo, 450.0) == .Some(0.25)
+    let volume = core.AutomationTarget.MixerTrack { track: strip(0), param: .Volume }
+    assert project.compile.automation_position(model, volume, 150.0) == .None
+}
+
+test "links set send levels and effect slots and survive save and load" {
+    let model = core.Project.new_default()
+    let slot = model.allocate_effect_slot_id()
+    model.mixer.tracks[1].effects = [core.EffectSlot.new(slot, plugin.ProcessorConfig.new(plugin.DELAY_ID))]
+    model.mixer.tracks[1].sends = [core.MixerSend.audio(strip(2), 1.0)]
+    let send = core.AutomationTarget.SendLevel { track: strip(1), to: strip(2) }
+    let mix = core.AutomationTarget.EffectSlot { slot, param: .Mix }
+    let enabled = core.AutomationTarget.EffectSlot { slot, param: .Enabled }
+    assert link_current(model, .Value(send), .None) == .Some(0.5)
+    assert link_current(model, .Value(enabled), .None) == .Some(1.0)
+
+    turn(mut model, send, 127)?
+    turn(mut model, mix, 0)?
+    turn(mut model, enabled, 0)?
+    assert model.mixer.tracks[1].sends[0].level == core.MIXER_SEND_LEVEL_MAX
+    assert model.mixer.tracks[1].effects[0].mix == 0.0
+    assert !model.mixer.tracks[1].effects[0].enabled
+
+    set_links(mut model, [link_on(1, send), link_on(2, mix), link_on(3, enabled)])?
+    provide { std.sys.MemFs, std.Log.Null } { assert saved_again(model)? == model }
+}
