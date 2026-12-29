@@ -1,0 +1,241 @@
+/// Delay lines for plugin delay compensation. Each user (a bus input, a track output, the
+/// metronome) gets a line only while it needs a delay.
+namespace engine
+
+/// Frames a delay change crossfades over at `sample_rate`.
+fn crossfade_frames(sample_rate: u32) -> u32 {
+    std.num.max((sample_rate.to_f64() * DELAY_CROSSFADE_SECONDS).round().to_u32(), 1)
+}
+
+/// Where a path reads a delay line. A new delay fades in over the old one, so a change does not
+/// click.
+@derive(Copy, Default, Show)
+struct Tap {
+    priv delay: u64 = 0
+    /// The delay being faded out.
+    priv from: u64 = 0
+    /// Frames of the fade still to play.
+    priv left: u32 = 0
+}
+
+/// The longest delay read, the old one included while it fades out.
+fn Tap.reach(tap: Tap) -> u64 { if tap.left > 0 { std.num.max(tap.delay, tap.from) } else { tap.delay } }
+
+/// Forgets the delay, for a path that played undelayed for want of a line.
+fn Tap.clear(mut tap: Tap) { tap = Tap {} }
+
+/// Moves to `delay`, over `fade` frames unless `snap`. A change during a fade starts again from the
+/// newest delay.
+fn Tap.set(mut tap: Tap, delay: u64, fade: u32, snap: bool) {
+    if snap {
+        tap = Tap { delay, from: delay, left: 0 }
+    } else if delay != tap.delay {
+        tap = Tap { delay, from: tap.delay, left: fade }
+    }
+}
+
+/// Interleaved stereo delay lines that advance together, one block at a time. A block written at
+/// the current position can be read back up to the pool's delay frames late.
+struct DelayLines {
+    memory: DelayMemory
+    /// The pool the delays in use need.
+    wanted: PoolSize
+    priv max_block: u64
+    /// Frame of every line where the current block starts.
+    priv position: u64 = 0
+    /// Frames advanced so far.
+    priv clock: u64 = 0
+    /// `clock` when each user got its line.
+    priv born: Vec<u64>
+    /// The line each user writes to.
+    priv line_of: Vec<Option<u32>>
+    /// The user each line belongs to.
+    priv owner: Vec<Option<u32>>
+    /// One block, for users without a line. They read back what they wrote.
+    priv scratch: Vec<f32>
+}
+
+/// Lines for `users`.
+fn DelayLines.new(users: u64, max_block: u64) -> DelayLines {
+    let size = PoolSize.fitting(0, 0, users)
+    DelayLines {
+        memory: DelayMemory.new(size, max_block),
+        wanted: size,
+        max_block,
+        born: Vec.filled(users, 0u64),
+        line_of: Vec.filled(users, Option.None),
+        owner: Vec.filled(users, Option.None),
+        scratch: Vec.filled(max_block * OUTPUT_CHANNELS, 0.0f32),
+    }
+}
+
+/// Bytes of delay memory in use.
+fn DelayLines.bytes(lines: DelayLines) -> u64 { lines.memory.data.len() * 4 }
+
+/// Longest delay a line can hold now.
+fn DelayLines.capacity(lines: DelayLines) -> u64 { lines.memory.size.delay }
+
+fn DelayLines.has_line(lines: DelayLines, user: u64) -> bool { lines.line_of[user] is .Some(_) }
+
+/// Stores an interleaved block for a user, starting at the current position.
+fn DelayLines.write(mut lines: DelayLines, user: u64, block: [f32]) {
+    let .Some(line) = lines.line_of[user] else {
+        let _ = std.slice.copy_from(mut lines.scratch[0..block.len()], block)
+        return
+    }
+    let len = lines.memory.line_len()
+    let base = line.to_u64() * len
+    let at = lines.position * OUTPUT_CHANNELS
+    let first = std.num.min(block.len(), len - at)
+    let _ = std.slice.copy_from(mut lines.memory.data[base + at..base + at + first], block[0..first])
+    let rest = block.len() - first
+    if rest > 0 { let _ = std.slice.copy_from(mut lines.memory.data[base..base + rest], block[first..]) }
+}
+
+/// Stores a mono block on both channels.
+fn DelayLines.write_mono(mut lines: DelayLines, user: u64, block: [f32]) {
+    let .Some(line) = lines.line_of[user] else {
+        for i in 0..block.len() {
+            lines.scratch[i * 2] = block[i]
+            lines.scratch[i * 2 + 1] = block[i]
+        }
+        return
+    }
+    let base = line.to_u64() * lines.memory.line_len()
+    let at = lines.position
+    for sample in block {
+        lines.memory.data[base + at * 2] = sample
+        lines.memory.data[base + at * 2 + 1] = sample
+        at += 1
+        if at == lines.memory.frames { at = 0 }
+    }
+}
+
+/// Copies the block that starts `delay` frames behind the current one into `out`. Delays longer
+/// than the line are shortened, and a user without a line reads back its last block.
+fn DelayLines.read(lines: DelayLines, user: u64, delay: u64, mut out: [f32]) {
+    let .Some(line) = lines.line_of[user] else {
+        let _ = std.slice.copy_from(mut out, lines.scratch[0..out.len()])
+        return
+    }
+    let total = lines.memory.frames
+    let held = std.num.min(delay, total.saturating_sub(out.len() / OUTPUT_CHANNELS))
+    let len = lines.memory.line_len()
+    let base = line.to_u64() * len
+    let at = (lines.position + total - held) % total * OUTPUT_CHANNELS
+    let first = std.num.min(out.len(), len - at)
+    let _ = std.slice.copy_from(mut out[0..first], lines.memory.data[base + at..base + at + first])
+    let rest = out.len() - first
+    if rest > 0 { let _ = std.slice.copy_from(mut out[first..first + rest], lines.memory.data[base..base + rest]) }
+}
+
+/// Whether a user without a line reads back the block it just wrote unchanged through `tap`: no
+/// line and no fade under way. Then [[DelayLines.written]] has it, with no copy.
+fn DelayLines.is_direct(lines: DelayLines, user: u64, tap: Tap) -> bool {
+    lines.line_of[user] is .None && tap.left == 0
+}
+
+/// The last block a user without a line wrote.
+fn DelayLines.written(lines: DelayLines, len: u64) -> [f32] from { lines } { lines.scratch[0..len] }
+
+/// Whether a user's line holds `delay` frames of history. A new line starts empty.
+priv fn DelayLines.holds(lines: DelayLines, user: u64, delay: u64) -> bool {
+    lines.line_of[user] is .None || lines.clock - lines.born[user] >= delay
+}
+
+/// Fills `out` through `tap`, crossfading from its old delay to the new one while a fade of `fade`
+/// frames is under way. The fade waits until the line holds the new delay, so it never fades into
+/// silence that was never played. `old` is room for the old signal, as long as `out`.
+fn DelayLines.read_tap(lines: DelayLines, user: u64, mut tap: Tap, fade: u32, mut old: [f32], mut out: [f32]) {
+    if tap.left > 0 && !lines.holds(user, tap.delay) {
+        lines.read(user, tap.from, mut out)
+        return
+    }
+    lines.read(user, tap.delay, mut out)
+    if tap.left == 0 { return }
+    let frames = out.len() / OUTPUT_CHANNELS
+    let left = tap.left
+    lines.read(user, tap.from, mut old)
+    let span = std.num.max(fade, left).to_f32()
+    let fading = std.num.min(left.to_u64(), frames)
+    for i in 0..fading {
+        let old_gain = ((left - i.to_u32()).to_f32() / span).min(1.0)
+        out[i * 2] = old[i * 2] * old_gain + out[i * 2] * (1.0 - old_gain)
+        out[i * 2 + 1] = old[i * 2 + 1] * old_gain + out[i * 2 + 1] * (1.0 - old_gain)
+    }
+    tap.left = left - fading.to_u32()
+}
+
+/// Moves every line past a block of `frames`.
+fn DelayLines.advance(mut lines: DelayLines, frames: u64) {
+    lines.position = (lines.position + frames) % lines.memory.frames
+    lines.clock += frames
+}
+
+/// Gives a line to every user with a delay in `delays` and takes back the others. Users that keep a
+/// line keep its history; new lines start silent. Asks for a different pool when this one does not
+/// fit; until it arrives, users left without a line play undelayed.
+fn DelayLines.assign(mut lines: DelayLines, delays: [u64]) requires delays.len() <= lines.users() {
+    let needed: u64 = 0
+    let longest: u64 = 0
+    for user in 0..delays.len() {
+        if delays[user] > 0 {
+            needed += 1
+            longest = std.num.max(longest, delays[user])
+        } else if lines.line_of[user] is .Some(line) {
+            lines.owner[line.to_u64()] = .None
+            lines.line_of[user] = .None
+        }
+    }
+    lines.wanted = PoolSize.fitting(needed, longest, lines.users())
+    let free: u64 = 0
+    for user in 0..delays.len() {
+        if delays[user] == 0 || lines.has_line(user) { continue }
+        while free < lines.memory.size.lines && lines.owner[free] is .Some(_) { free += 1 }
+        if free == lines.memory.size.lines { break }
+        lines.owner[free] = .Some(user.to_u32())
+        lines.line_of[user] = .Some(free.to_u32())
+        lines.born[user] = lines.clock
+        let len = lines.memory.line_len()
+        clear_samples(mut lines.memory.data[free * len..(free + 1) * len])
+    }
+}
+
+fn DelayLines.users(lines: DelayLines) -> u64 { lines.line_of.len() }
+
+/// Allocates the wanted pool now. For offline rendering only.
+fn DelayLines.fit_now(mut lines: DelayLines) -> bool {
+    if lines.wanted == lines.memory.size { return false }
+    let memory = DelayMemory.new(lines.wanted, lines.max_block)
+    lines.switch_to(mut memory)
+    true
+}
+
+/// Moves every line into `fresh`, keeping the most recent frames, and leaves the old pool there.
+fn DelayLines.switch_to(mut lines: DelayLines, mut fresh: DelayMemory) {
+    let old_frames = lines.memory.frames
+    let new_frames = fresh.frames
+    let keep = std.num.min(old_frames, new_frames)
+    let next: u64 = 0
+    for line in 0..lines.owner.len() { lines.owner[line] = .None }
+    for user in 0..lines.users() {
+        let .Some(old) = lines.line_of[user] else { continue }
+        if next == fresh.size.lines {
+            lines.line_of[user] = .None
+            continue
+        }
+        let from = old.to_u64() * lines.memory.line_len()
+        let to = next * fresh.line_len()
+        for index in 0..keep {
+            let source = from + (lines.position + old_frames - keep + index) % old_frames * 2
+            let target = to + (new_frames - keep + index) % new_frames * 2
+            fresh.data[target] = lines.memory.data[source]
+            fresh.data[target + 1] = lines.memory.data[source + 1]
+        }
+        lines.line_of[user] = .Some(next.to_u32())
+        lines.owner[next] = .Some(user.to_u32())
+        next += 1
+    }
+    lines.position = 0
+    std.mem.swap(mut lines.memory, mut fresh)
+}

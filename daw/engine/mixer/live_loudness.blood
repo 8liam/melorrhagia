@@ -1,0 +1,125 @@
+/// Momentary loudness of the master output while it plays: ITU-R BS.1770 K-weighting over a 400 ms
+/// window that moves in 100 ms steps. Fixed size, so the audio thread never allocates.
+namespace engine
+
+/// One direct form I biquad with a leading coefficient, as libebur128 writes it.
+@derive(Copy, Default)
+struct KBiquad {
+    priv b0: f64 = 0.0
+    priv b1: f64 = 0.0
+    priv b2: f64 = 0.0
+    priv a1: f64 = 0.0
+    priv a2: f64 = 0.0
+    priv x1: f64 = 0.0
+    priv x2: f64 = 0.0
+    priv y1: f64 = 0.0
+    priv y2: f64 = 0.0
+}
+
+@inline
+priv fn KBiquad.process(mut f: KBiquad, input: f64) -> f64 {
+    let out = f.b0 * input + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2
+    f.x2 = f.x1
+    f.x1 = input
+    f.y2 = f.y1
+    f.y1 = out
+    out
+}
+
+/// The high shelf of K-weighting at `rate`, as libebur128 derives it.
+priv fn k_shelf(rate: f64) -> KBiquad {
+    let k = (std.f64.PI * K_SHELF_HZ / rate).tan()
+    let vh = std.f64.pow(10.0, K_SHELF_GAIN_DB / 20.0)
+    let vb = std.f64.pow(vh, K_SHELF_BAND_EXPONENT)
+    let a0 = 1.0 + k / K_SHELF_Q + k * k
+    KBiquad {
+        b0: (vh + vb * k / K_SHELF_Q + k * k) / a0,
+        b1: 2.0 * (k * k - vh) / a0,
+        b2: (vh - vb * k / K_SHELF_Q + k * k) / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / K_SHELF_Q + k * k) / a0,
+    }
+}
+
+/// The high pass of K-weighting at `rate`.
+priv fn k_high_pass(rate: f64) -> KBiquad {
+    let k = (std.f64.PI * K_HIGH_PASS_HZ / rate).tan()
+    let a0 = 1.0 + k / K_HIGH_PASS_Q + k * k
+    KBiquad {
+        b0: 1.0,
+        b1: -2.0,
+        b2: 1.0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / K_HIGH_PASS_Q + k * k) / a0,
+    }
+}
+
+/// Running momentary loudness of one stereo stream.
+struct LiveLoudness {
+    /// The shelf and the high pass of the left side, then of the right.
+    priv left: [KBiquad; 2]
+    priv right: [KBiquad; 2]
+    /// Frames in one 100 ms step.
+    priv step_frames: u32
+    priv step_fill: u32 = 0
+    priv step_energy: f64 = 0.0
+    /// Mean power of the last finished steps, as a ring of `LOUDNESS_BLOCK_STEPS`.
+    priv recent: [f64; 4] = [0.0; 4]
+    priv head: u64 = 0
+    /// Finished steps, up to `LOUDNESS_BLOCK_STEPS`.
+    priv filled: u64 = 0
+}
+
+fn LiveLoudness.new(sample_rate: u32) -> LiveLoudness {
+    let rate = std.num.max(sample_rate, 1)
+    let stages = [k_shelf(rate.to_f64()), k_high_pass(rate.to_f64())]
+    LiveLoudness { left: stages, right: stages, step_frames: std.num.max(rate / LOUDNESS_STEPS_PER_SECOND, 1) }
+}
+
+/// Feeds interleaved stereo frames.
+fn LiveLoudness.feed(mut meter: LiveLoudness, interleaved: [f32]) {
+    let frames = interleaved.len() / 2
+    let samples = interleaved[0..frames * 2]
+    let done: u64 = 0
+    while done < frames {
+        let count = std.num.min((meter.step_frames - meter.step_fill).to_u64(), frames - done)
+        meter.add_energy(samples[done * 2..(done + count) * 2])
+        meter.step_fill += count.to_u32()
+        done += count
+        if meter.step_fill == meter.step_frames { meter.finish_step() }
+    }
+}
+
+/// Adds the weighted energy of a run that ends no later than the step.
+priv fn LiveLoudness.add_energy(mut meter: LiveLoudness, samples: [f32]) {
+    let (ls, lh, rs, rh) = (meter.left[0], meter.left[1], meter.right[0], meter.right[1])
+    let energy = meter.step_energy
+    for at in 0..samples.len() / 2 {
+        let left = lh.process(ls.process(samples[at * 2].to_f64()))
+        energy += left * left
+        let right = rh.process(rs.process(samples[at * 2 + 1].to_f64()))
+        energy += right * right
+    }
+    meter.left = [ls, lh]
+    meter.right = [rs, rh]
+    meter.step_energy = energy
+}
+
+priv fn LiveLoudness.finish_step(mut meter: LiveLoudness) {
+    meter.recent[meter.head] = meter.step_energy / meter.step_frames.to_f64()
+    meter.head = (meter.head + 1) % LOUDNESS_BLOCK_STEPS
+    meter.filled = std.num.min(meter.filled + 1, LOUDNESS_BLOCK_STEPS)
+    meter.step_fill = 0
+    meter.step_energy = 0.0
+}
+
+/// Loudness of the last 400 ms in LUFS, or none below the absolute gate or before 400 ms have been
+/// fed.
+fn LiveLoudness.momentary(meter: LiveLoudness) -> Option<f32> {
+    if meter.filled < LOUDNESS_BLOCK_STEPS { return .None }
+    let sum: f64 = 0.0
+    for power in meter.recent { sum += power }
+    let power = sum / LOUDNESS_BLOCK_STEPS.to_f64()
+    let lufs = LOUDNESS_OFFSET_DB + 10.0 * power.max(std.f64.MIN_POSITIVE).log10()
+    if lufs >= LOUDNESS_ABSOLUTE_GATE_LUFS { .Some(lufs.to_f32()) } else { .None }
+}

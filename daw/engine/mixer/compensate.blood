@@ -1,0 +1,157 @@
+/// Plugin delay compensation: how long each path through the mixer waits.
+///
+/// The users of the delay lines are, in this order: the input of each track, the output of each
+/// track, the metronome, the output of each channel's instrument, and the dry signal of each partly
+/// mixed effect.
+namespace engine
+
+/// Delay line holding a track's output, after the input lines.
+fn output_line(track: u64) -> u64 { core.MAX_MIXER_TRACKS + track }
+
+/// Delay line holding the metronome, after the output lines.
+const CLICK_LINE: u64 = core.MAX_MIXER_TRACKS * 2
+
+/// Delay line holding an instrument channel's output, after the metronome.
+fn channel_line(channel: u64) -> u64 { CLICK_LINE + 1 + channel }
+
+/// Delay line holding the dry signal of a partly mixed effect, after the channels.
+fn dry_line(track: u64, effect: u64) -> u64 {
+    CLICK_LINE + 1 + core.MAX_CHANNELS + track * core.MAX_EFFECT_SLOTS + effect
+}
+
+/// Everything that can use a delay line.
+const DELAY_USERS: u64 = CLICK_LINE + 1 + core.MAX_CHANNELS + core.MAX_MIXER_TRACKS * core.MAX_EFFECT_SLOTS
+
+/// Works out the delays again if the routing or a latency changed.
+fn Mixer.refresh(mut mixer: Mixer, processors: ProcessorRack) {
+    if mixer.compensated == .Some(processors.revision) { return }
+    mixer.compensate(processors)
+    mixer.compensated = .Some(processors.revision)
+}
+
+/// Works out the delays and allocates the memory they need right away. For offline rendering, where
+/// allocating is allowed.
+fn Mixer.fit_delays(mut mixer: Mixer, processors: ProcessorRack) {
+    mixer.refresh(processors)
+    if mixer.delays.fit_now() {
+        mixer.compensated = .None
+        mixer.refresh(processors)
+    }
+}
+
+/// Works out the delays that line every path up at master. A track's output is late by the latency
+/// of its effects on top of its input; each bus waits for its latest input, instruments included,
+/// and every earlier input is held back by the difference. Delays are capped at
+/// `MAX_DELAY_COMPENSATION_FRAMES`. Lines go to the users with a delay.
+priv fn Mixer.compensate(mut mixer: Mixer, processors: ProcessorRack) {
+    let arrival: [u64; 33] = [0; 33]
+    let output: [u64; 33] = [0; 33]
+    for entry in mixer.instruments {
+        if entry is .Some(instrument) {
+            let latency = instrument_latency(instrument, processors)
+            arrival[instrument.track] = std.num.max(arrival[instrument.track], latency)
+        }
+    }
+    for position in 0..mixer.count {
+        let track = mixer.order[position]
+        let latency = mixer.effect_latency(track, processors)
+        if track == MASTER_TRACK { mixer.latency = arrival[track] + latency }
+        output[track] = std.num.min(arrival[track] + latency, MAX_DELAY_COMPENSATION_FRAMES)
+        for index in 0..core.MAX_MIXER_SENDS + 1 {
+            let .Some(to) = mixer.destination(track, index) else { break }
+            arrival[to] = std.num.max(arrival[to], output[track])
+        }
+    }
+    let snap = mixer.snap_delays
+    mixer.snap_delays = false
+    mixer.forget_unheld()
+    mixer.delay_instruments(arrival, processors, snap)
+    for track in 0..mixer.strips.len() { mixer.delay_strip(track, arrival, output[track], processors, snap) }
+    mixer.click_delay.set(mixer.latency, mixer.fade, snap)
+    mixer.assign_lines()
+}
+
+priv fn instrument_latency(instrument: Instrument, processors: ProcessorRack) -> u64 {
+    std.num.min(processors.latency(instrument.slot).to_u64(), MAX_DELAY_COMPENSATION_FRAMES)
+}
+
+/// A path without a line played undelayed, so it fades from there.
+priv fn Mixer.forget_unheld(mut mixer: Mixer) {
+    for track in 0..mixer.strips.len() {
+        if !mixer.delays.has_line(track) { mixer.strips[track].input_delay.clear() }
+        if !mixer.delays.has_line(output_line(track)) {
+            mixer.strips[track].route_delay.clear()
+            mixer.strips[track].send_delays = [Tap {}; 32]
+        }
+        for index in 0..core.MAX_EFFECT_SLOTS {
+            if !mixer.delays.has_line(dry_line(track, index)) { mixer.strips[track].dry_delays[index].clear() }
+        }
+    }
+    if !mixer.delays.has_line(CLICK_LINE) { mixer.click_delay.clear() }
+}
+
+priv fn Mixer.delay_instruments(mut mixer: Mixer, arrival: [u64; 33], processors: ProcessorRack, snap: bool) {
+    for channel in 0..mixer.instruments.len() {
+        let .Some(instrument) = mixer.instruments[channel] else { continue }
+        if !mixer.delays.has_line(channel_line(channel)) { instrument.delay.clear() }
+        let wait = arrival[instrument.track] - instrument_latency(instrument, processors)
+        instrument.delay.set(wait, mixer.fade, snap)
+        mixer.instruments[channel] = .Some(instrument)
+    }
+}
+
+/// Sets the delays of one strip. `output` is how late it comes out.
+priv fn Mixer.delay_strip(
+    mut mixer: Mixer,
+    track: u64,
+    arrival: [u64; 33],
+    output: u64,
+    processors: ProcessorRack,
+    snap: bool,
+) {
+    let fade = mixer.fade
+    mixer.strips[track].arrival = arrival[track]
+    mixer.strips[track].input_delay.set(arrival[track], fade, snap)
+    let to = mixer.strips[track].settings.route_to.to_u64()
+    let route: u64 = if track == MASTER_TRACK { 0 } else { wait_for(arrival, to, output) }
+    mixer.strips[track].route_delay.set(route, fade, snap)
+    for index in 0..core.MAX_EFFECT_SLOTS {
+        let latency: u64 = 0
+        if mixer.strips[track].settings.effects[index] is .Some(effect) {
+            if effect.wet() > 0.0 && effect.wet() < 1.0 { latency = processors.latency(effect.slot).to_u64() }
+        }
+        let held = std.num.min(latency, MAX_DELAY_COMPENSATION_FRAMES)
+        mixer.strips[track].dry_delays[index].set(held, fade, snap)
+    }
+    for index in 0..core.MAX_MIXER_SENDS {
+        let wait: u64 = 0
+        if mixer.strips[track].settings.sends[index] is .Some(send) { wait = wait_for(arrival, send.to.to_u64(), output) }
+        mixer.strips[track].send_delays[index].set(wait, fade, snap)
+    }
+}
+
+/// How long a signal that comes out `output` frames late waits for the latest input of track `to`.
+priv fn wait_for(arrival: [u64; 33], to: u64, output: u64) -> u64 {
+    if to < arrival.len() { arrival[to].saturating_sub(output) } else { 0 }
+}
+
+/// Hands the delay lines to the paths that wait.
+priv fn Mixer.assign_lines(mut mixer: Mixer) {
+    for user in 0..mixer.needs.len() { mixer.needs[user] = 0 }
+    for track in 0..mixer.count {
+        for index in 0..core.MAX_EFFECT_SLOTS {
+            mixer.needs[dry_line(track, index)] = mixer.strips[track].dry_delays[index].reach()
+        }
+        mixer.needs[track] = mixer.strips[track].input_delay.reach()
+        let longest = mixer.strips[track].route_delay.reach()
+        for tap in mixer.strips[track].send_delays { longest = std.num.max(longest, tap.reach()) }
+        mixer.needs[output_line(track)] = longest
+    }
+    mixer.needs[CLICK_LINE] = mixer.click_delay.reach()
+    for channel in 0..mixer.instruments.len() {
+        if mixer.instruments[channel] is .Some(instrument) {
+            mixer.needs[channel_line(channel)] = instrument.delay.reach()
+        }
+    }
+    mixer.delays.assign(mixer.needs)
+}
