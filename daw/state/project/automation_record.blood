@@ -1,0 +1,116 @@
+/// Turning control moves captured during playback into automation edits.
+namespace state
+
+/// Where an envelope's recorded points go and how far its clip reaches.
+struct Lane {
+    automation: core.AutomationId
+    /// Song tick of envelope time zero.
+    origin: core.Tick
+    points: Vec<core.AutomationPoint>
+    clip: core.Clip
+    /// The edits that add the envelope and the clip, for a new one.
+    new: Vec<core.Edit>
+    changed: bool
+}
+
+/// Edits that write captured control moves into automation: into the target's existing envelope through its
+/// clip, or into a new envelope and clip at the first move. Each pass replaces the range it covers; points
+/// are thinned first. Targets that are gone are skipped.
+pub fn Studio.recorded_automation_edits(mut s: Studio, captures: [AutomationCapture]) -> Vec<core.Edit> {
+    let targets: Vec<core.AutomationTarget> = []
+    for capture in captures { if !targets.contains(capture.target) { targets.push(capture.target) } }
+    let edits: Vec<core.Edit> = []
+    for target in targets {
+        let param = descriptor(s.engine.slots, target)
+        // A parameter that is gone has no scale either.
+        if target is .Processor { .. } && param is .None { continue }
+        let .Some(scale) = project.compile.automation_scale(target, param) else { continue }
+        let song = [
+            core.RecordedPoint { time: capture.time, value: scale.to_normalized(capture.plain).to_f32() }
+            for capture in captures if capture.target == target
+        ]
+        let .Some(lane) = s.lane(target, song[0]) else { continue }
+        for (from, to) in core.split_passes(song) { lane.record(song[from..to]) }
+        lane.finish(core.ticks_per_bar(s.store.model.time_signature).raw, mut edits)
+    }
+    edits
+}
+
+/// The target's envelope and the clip recording maps through, creating both when the target has no envelope
+/// yet.
+priv fn Studio.lane(mut s: Studio, target: core.AutomationTarget, first: core.RecordedPoint) -> Option<Lane> {
+    if s.store.model.automation.find_index({ each => each.target == target }) is .Some(at) {
+        let id = s.store.model.automation[at].id
+        if covering_clip(s.store.model, id, first.time) is .Some((clip, offset)) {
+            return .Some(Lane {
+                automation: id,
+                origin: core.Tick { raw: clip.start.raw.saturating_sub(offset.raw) },
+                points: s.store.model.automation[at].points.clone(),
+                clip,
+                new: [],
+                changed: false,
+            })
+        }
+    }
+    let (name, _) = automation_source(s.store.model, s.engine.slots, target)?
+    let made = s.automation_clip_edits(target, name, first.value, first.time)
+    let NewAutomation { id, clip, edits: new } = move made
+    // The new envelope holds only what was recorded.
+    .Some(Lane { automation: id, origin: first.time, points: [], clip, new, changed: true })
+}
+
+/// The last clip of an envelope that starts at or before `at`, else its first clip, with its offset.
+priv fn covering_clip(model: core.Project, id: core.AutomationId, at: core.Tick) -> Option<(core.Clip, core.Tick)> {
+    let first: Option<(core.Clip, core.Tick)> = .None
+    let best: Option<(core.Clip, core.Tick)> = .None
+    for clip in model.playlist.clips {
+        let .Automation { automation, offset } = clip.source else { continue }
+        if automation != id { continue }
+        if first is .None { first = .Some((clip, offset)) }
+        if clip.start.raw > at.raw { continue }
+        let later = if best is .Some((known, _)) { clip.start.raw >= known.start.raw } else { true }
+        if later { best = .Some((clip, offset)) }
+    }
+    if best.is_some() { best } else { first }
+}
+
+/// Writes one pass, given in song ticks, over the envelope.
+priv fn Lane.record(mut lane: Lane, pass: [core.RecordedPoint]) {
+    let mapped = [
+        core.RecordedPoint { time: core.Tick { raw: point.time.raw - lane.origin.raw }, value: point.value }
+        for point in pass if point.time.raw >= lane.origin.raw
+    ]
+    let thinned = core.thin_points(mapped, core.RECORDED_AUTOMATION_TOLERANCE, core.RECORDED_AUTOMATION_MIN_SPACING)
+    if thinned.is_empty() { return }
+    lane.points = core.overwrite_points(lane.points, thinned)
+    lane.changed = true
+}
+
+/// Pushes the envelope and clip edits, growing the clip to whole bars when the recording ran past its end.
+priv fn Lane.finish(move lane: Lane, bar_ticks: u64, mut edits: Vec<core.Edit>) {
+    if !lane.changed { return }
+    let end = if lane.points.is_empty() { 0 } else { lane.points[lane.points.len() - 1].time.raw }
+    let clip_end = lane.origin.raw + end + 1
+    let grown = clip_end > lane.clip.start.raw + lane.clip.length.raw
+    if grown {
+        let bar = std.num.max(bar_ticks, 1)
+        let length = clip_end - lane.clip.start.raw
+        lane.clip.length = core.Tick { raw: (length + bar - 1) / bar * bar }
+    }
+    let Lane { automation: id, points, clip, new, .. } = move lane
+    if new.is_empty() {
+        edits.push(.SetAutomation { id, field: .Points(points) })
+        if grown { edits.push(.ReplaceClips { clips: [clip] }) }
+        return
+    }
+    for edit in new {
+        edits.push(match edit {
+            .AddAutomation { automation, index } => .AddAutomation {
+                automation: core.Automation { points: points.clone(), ..automation.clone() },
+                index,
+            },
+            .AddClips { .. } => .AddClips { clips: [clip] },
+            other => other.clone(),
+        })
+    }
+}

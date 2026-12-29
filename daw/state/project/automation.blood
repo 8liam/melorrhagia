@@ -1,0 +1,142 @@
+/// Creating automation clips from a control, as FL's "Create automation clip".
+namespace state
+
+/// A display name for a target and its current value as an envelope value (0.0 to 1.0). `.None` when the
+/// target is gone or its plugin has no parameter list yet.
+pub fn automation_source(
+    model: core.Project,
+    slots: project.compile.ProcessorSlots,
+    target: core.AutomationTarget,
+) -> Option<(str, f32)> {
+    let name = match target {
+        .Channel { channel, param } => {
+            let part = match param {
+                .Volume => VOLUME_NAME,
+                .Pan => PAN_NAME,
+                .Pitch => PITCH_NAME,
+            }
+            "${model.channel(channel)?.name} $part"
+        }
+        .MixerTrack { track, param } => {
+            let part = match param {
+                .Volume => VOLUME_NAME,
+                .Pan => PAN_NAME,
+            }
+            "${model.mixer_track(track)?.name} $part"
+        }
+        .SendLevel { track, to } => "${model.mixer_track(track)?.name} $SEND_NAME ${model.mixer_track(to)?.name}",
+        .EffectSlot { slot, param } => {
+            let part = match param {
+                .Mix => MIX_NAME,
+                .Enabled => ENABLED_NAME,
+            }
+            let effect = model.effect(slot)?
+            let label = effect.name.clone() ?? short_name(effect.processor.processor)
+            "$label $part"
+        }
+        .Processor { owner, param } => {
+            let found = slots.param(owner, param)?
+            let config = model.processor(owner)?
+            let label = match owner {
+                .Channel(id) => model.channel(id)?.name.clone(),
+                _ => short_name(config.processor),
+            }
+            "$label ${found.name.lower()}"
+        }
+        .Tempo => TEMPO_NAME.clone(),
+    }
+    let value = project.compile.automation_current(model, target, descriptor(slots, target))?
+    .Some((name, value))
+}
+
+/// The parameter that `target` moves, for a parameter of a processor.
+fn descriptor(slots: project.compile.ProcessorSlots, target: core.AutomationTarget)
+    -> Option<plugin.ParamDescriptor> {
+    let .Processor { owner, param } = target else { return .None }
+    .Some(slots.param(owner, param)?.to_owned())
+}
+
+/// The last part of a processor's id.
+priv fn short_name(id: plugin.ProcessorId) -> str {
+    let parts = id.text.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// The first playlist track with no clip between `start` and `end`.
+pub fn free_track(model: core.Project, start: core.Tick, end: core.Tick) -> Option<core.PlaylistTrackId> {
+    for track in model.playlist.tracks {
+        let taken = model.playlist.clips.any { clip =>
+            clip.track == track.id && clip.start.raw < end.raw
+                && clip.start.saturating_add(clip.length).raw > start.raw
+        }
+        if !taken { return .Some(track.id) }
+    }
+    .None
+}
+
+/// An envelope with one clip of it, as edits.
+pub struct NewAutomation {
+    pub id: core.AutomationId
+    /// The clip that plays the envelope, which is in `edits` too.
+    pub clip: core.Clip
+    pub edits: Vec<core.Edit>
+}
+
+/// Edits that add an envelope holding `value` and one clip of it at `start`, on a free track or a new one
+/// at the bottom.
+pub fn Studio.automation_clip_edits(
+    mut s: Studio,
+    target: core.AutomationTarget,
+    name: str,
+    value: f32,
+    start: core.Tick,
+) -> NewAutomation {
+    let bar = core.ticks_per_bar(s.store.model.time_signature).raw
+    let length = core.Tick { raw: bar * AUTOMATION_CLIP_BARS }
+    let id = s.store.model.allocate_automation_id()
+    let edits: Vec<core.Edit> = [.AddAutomation {
+        automation: core.Automation.flat(id, name, target, value, length),
+        index: s.store.model.automation.len(),
+    }]
+    let track = match free_track(s.store.model, start, start.saturating_add(length)) {
+        .Some(track) => track,
+        .None => {
+            let added = s.store.model.allocate_playlist_track_id()
+            let index = s.store.model.playlist.tracks.len()
+            edits.push(.AddPlaylistTrack { track: core.PlaylistTrack.numbered(added, index + 1), index })
+            added
+        }
+    }
+    let clip = core.Clip {
+        id: s.store.model.allocate_clip_id(),
+        track,
+        start,
+        length,
+        source: .Automation { automation: id, offset: core.Tick.ZERO },
+        muted: false,
+    }
+    edits.push(.AddClips { clips: [clip] })
+    NewAutomation { id, clip, edits }
+}
+
+/// Creates an automation clip for `target` at the song playhead, or at the song start in pattern mode, and
+/// reports the result in the hint bar.
+pub fn Studio.create_automation_clip(mut s: Studio, target: core.AutomationTarget) -> Option<core.AutomationId> {
+    let .Some((name, value)) = automation_source(s.store.model, s.engine.slots, target) else {
+        s.set_hint(AUTOMATION_UNAVAILABLE_HINT)
+        return .None
+    }
+    let start = if s.engine.state.mode == .Song { s.engine.state.playhead } else { core.Tick.ZERO }
+    let made = s.automation_clip_edits(target, name, value, start)
+    let NewAutomation { id, edits, .. } = move made
+    match try s.apply_all(core.LABEL_ADD_AUTOMATION, edits) {
+        .Ok(_) => {
+            s.set_hint("$AUTOMATION_CREATED_HINT: $name")
+            .Some(id)
+        }
+        .Err(refused) => {
+            s.set_hint("$refused")
+            .None
+        }
+    }
+}
