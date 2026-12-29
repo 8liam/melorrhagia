@@ -1,0 +1,134 @@
+/// AAC-LC packets to samples (ISO/IEC 14496-3 subpart 4). One or two channels
+/// and frames of 1024 samples.
+namespace aac
+
+/// Sample frames in each packet.
+pub const FRAME: u64 = 1024
+
+/// What an AudioSpecificConfig or an ADTS header says about the stream.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub sample_rate: u32
+    pub channels: u8
+}
+
+priv const LOW_COMPLEXITY: u64 = 2
+/// Object type and rate index that say the real value follows.
+priv const ESCAPED_TYPE: u64 = 31
+priv const ESCAPED_RATE: u64 = 15
+priv const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/// The rate behind a four bit index.
+pub fn rate_of(index: u64) -> Option<u32> { if index < RATES.len() { .Some(RATES[index]) } else { .None } }
+
+/// Reads an AudioSpecificConfig (section 1.6.2.1).
+pub fn read_config(data: [u8]) -> Config fails { codec.Error } {
+    let r = bits.BitReader.new(data)
+    let kind = r.read(5)
+    if kind == ESCAPED_TYPE { kind = 32 + r.read(6) }
+    let index = r.read(4)
+    let rate = if index == ESCAPED_RATE { r.read(24).to_u32() } else { rate_of(index) ?? 0 }
+    let channels = r.read(4)
+    let short_frames = r.flag()
+    if r.is_overrun() { fail .Truncated }
+    if kind != LOW_COMPLEXITY || short_frames || channels == 0 || channels > 2 { fail .Unsupported }
+    if rate == 0 { fail .Malformed }
+    Config { sample_rate: rate, channels: channels.to_u8() }
+}
+
+/// Kinds of syntax element in a packet.
+priv const SINGLE: u64 = 0
+priv const PAIR: u64 = 1
+priv const COUPLING: u64 = 2
+priv const BASS: u64 = 3
+priv const DATA: u64 = 4
+priv const PROGRAM: u64 = 5
+priv const FILL: u64 = 6
+/// Fewer bits than an element's kind takes, so nothing can follow.
+priv const KIND_BITS: u64 = 3
+/// Seed of the noise that stands in for noisy bands. The standard leaves it
+/// open, and this is the one symphonia uses.
+priv const NOISE_SEED: u32 = 0x1f2e_3d4c
+
+/// Decodes the packets of one stream in order.
+pub struct Decoder {
+    config: Config
+    /// Row of the band tables.
+    bands: BandSet
+    books: Vec<Book>
+    scale_book: Book
+    filters: FilterBank
+    channels: Vec<Channel>
+    noise: u32
+}
+
+pub fn Decoder.new(config: Config) -> Decoder fails { codec.Error } {
+    if config.channels == 0 || config.channels > 2 { fail .Unsupported }
+    if config.sample_rate == 0 { fail .Malformed }
+    Decoder {
+        config
+        bands: band_set(config.sample_rate)
+        books: spectrum_books()
+        scale_book: build_book(SCALE_LENGTHS, SCALE_WORDS, 1, 0, 0)
+        filters: build_filters()
+        channels: [build_channel() for _ in 0..config.channels]
+        noise: NOISE_SEED
+    }
+}
+
+/// Decodes one packet and appends `FRAME` interleaved sample frames to `out`.
+/// A packet that fails adds nothing, and the next one can still be decoded.
+pub fn Decoder.decode(mut d: Decoder, packet: [u8], mut out: Vec<f32>) fails { codec.Error } {
+    let r = bits.BitReader.new(packet)
+    let done: u64 = 0
+    while r.left() > KIND_BITS {
+        let kind = r.read(KIND_BITS)
+        if kind == SINGLE || kind == BASS {
+            if done + 1 > d.channels.len() { fail .Malformed }
+            r.skip(4)
+            read_channel(mut d, mut r, done, false)?
+            fill_noise(mut d.channels[done], d.bands, mut d.noise)
+            done += 1
+        } else if kind == PAIR {
+            if done + 2 > d.channels.len() { fail .Malformed }
+            r.skip(4)
+            read_pair(mut d, mut r)?
+            done += 2
+        } else if kind == DATA {
+            skip_data(mut r)
+        } else if kind == FILL {
+            skip_fill(mut r)
+        } else if kind == COUPLING || kind == PROGRAM {
+            fail .Unsupported
+        } else {
+            break
+        }
+        if r.is_overrun() { fail .Truncated }
+    }
+    let from = out.len()
+    let count = d.channels.len()
+    out.reserve(FRAME * count)
+    for _ in 0..FRAME * count { out.push(0.0) }
+    for c in 0..count {
+        if c >= done { silence(mut d.channels[c]) }
+        shape_noise(mut d.channels[c], d.bands)
+        run_filters(mut d.filters, mut d.channels[c], c, count, mut out[from..])
+    }
+}
+
+priv fn skip_data(mut r: bits.BitReader) {
+    r.skip(4)
+    let aligned = r.flag()
+    let count = r.read(8)
+    if count == 255 { count += r.read(8) }
+    if aligned { r.align() }
+    r.skip(8 * count)
+}
+
+/// Fill elements may carry spectral band replication. This decoder plays the
+/// plain part of such a stream, as symphonia does.
+priv fn skip_fill(mut r: bits.BitReader) {
+    let count = r.read(4)
+    if count == 15 { count += r.read(8) - 1 }
+    r.skip(8 * count)
+}

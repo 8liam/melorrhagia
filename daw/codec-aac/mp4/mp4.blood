@@ -1,0 +1,171 @@
+namespace mp4
+
+/// What the packets of a track hold.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    Aac,
+    Alac,
+    Flac,
+    Mp3,
+    /// Plain samples in the given layout.
+    Pcm(Layout),
+    Other,
+}
+
+/// How plain samples are stored.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub bits: u8
+    pub is_float: bool
+    pub is_signed: bool
+    pub big_endian: bool
+}
+
+/// Where a packet lies in the file. Plain samples that follow each other are
+/// one packet.
+@derive(Copy, Eq, Show)
+pub struct Packet {
+    pub at: u64
+    pub size: u64
+}
+
+/// The part of the decoded audio that the file's edit list asks to play.
+@derive(Copy, Eq, Show)
+pub struct Edit {
+    /// Sample frames before the first one to play: the encoder's delay.
+    pub skip: u64
+    /// Sample frames to play. Zero when the list leaves it open.
+    pub frames: u64
+}
+
+/// An audio track.
+pub struct Track {
+    pub codec: Codec
+    /// Decoder settings: the AudioSpecificConfig, the ALAC cookie or the
+    /// payload of the `dfLa` atom.
+    pub config: Vec<u8>
+    /// As the sample entry says. The codec's own settings are more reliable.
+    pub sample_rate: u32
+    pub channels: u32
+    pub packets: Vec<Packet>
+    /// Not applied to anything here. symphonia ignores it as well, so the app
+    /// has always heard the encoder's delay.
+    pub edit: Option<Edit>
+    /// False when atoms or packets reach past the end of the file.
+    pub complete: bool
+    id: u32
+    timescale: u32
+    /// Packet size that fragments use when they give none.
+    fragment_size: u64
+    /// Bytes that packets may still take. Packets of an honest file never
+    /// overlap, so a short file cannot ask for long work.
+    budget: u64
+}
+
+priv const FTYP: u32 = kind_of("ftyp")
+priv const MOOV: u32 = kind_of("moov")
+priv const MOOF: u32 = kind_of("moof")
+priv const TRAK: u32 = kind_of("trak")
+priv const TKHD: u32 = kind_of("tkhd")
+priv const MVHD: u32 = kind_of("mvhd")
+priv const MVEX: u32 = kind_of("mvex")
+priv const TREX: u32 = kind_of("trex")
+priv const EDTS: u32 = kind_of("edts")
+priv const ELST: u32 = kind_of("elst")
+priv const MDIA: u32 = kind_of("mdia")
+priv const MDHD: u32 = kind_of("mdhd")
+priv const HDLR: u32 = kind_of("hdlr")
+priv const MINF: u32 = kind_of("minf")
+priv const STBL: u32 = kind_of("stbl")
+priv const STSD: u32 = kind_of("stsd")
+priv const SOUND: u64 = kind_of("soun").to_u64()
+
+/// Finds the first audio track with a known codec, or else the first one, and
+/// lists its packets.
+pub fn read_track(data: [u8]) -> Track fails { codec.Error } {
+    let file = Atom { kind: 0, start: 0, at: 0, end: data.len(), whole: true }
+    let .Some(moov) = find(data, file, MOOV) else {
+        if find(data, file, FTYP) is .Some(_) { fail .Truncated }
+        fail .WrongFormat
+    }
+    let movie_scale = if find(data, moov, MVHD) is .Some(atom) { read_timescale(data, atom) } else { 0u32 }
+    let best: Option<Track> = .None
+    let at = moov.at
+    while next_atom(data, mut at, moov.end) is .Some(atom) {
+        if atom.kind != TRAK { continue }
+        let .Some(track) = read_trak(data, atom, movie_scale)? else { continue }
+        if track.codec != .Other {
+            best = .Some(move track)
+            break
+        }
+        if best is .None { best = .Some(move track) }
+    }
+    let .Some(track) = best else { fail .Unsupported }
+    if !moov.whole { track.complete = false }
+    if find(data, moov, MVEX) is .Some(mvex) { read_defaults(data, mvex, mut track) }
+    at = 0
+    while next_atom(data, mut at, data.len()) is .Some(atom) {
+        if atom.kind == MOOF { read_fragment(data, atom, mut track) }
+        if !atom.whole { track.complete = false }
+    }
+    track
+}
+
+priv fn read_timescale(data: [u8], atom: Atom) -> u32 {
+    let f = fields(data, atom)
+    let version = number(mut f, 1)
+    f.at += if version == 1 { 19 } else { 11 }
+    number(mut f, 4).to_u32()
+}
+
+/// None for a track that is no audio.
+priv fn read_trak(data: [u8], trak: Atom, movie_scale: u32) -> Option<Track> fails { codec.Error } {
+    let .Some(mdia) = find(data, trak, MDIA) else { return .None }
+    let .Some(hdlr) = find(data, mdia, HDLR) else { return .None }
+    let f = fields(data, hdlr)
+    f.at = 8
+    if number(mut f, 4) != SOUND { return .None }
+    let .Some(minf) = find(data, mdia, MINF) else { fail .Malformed }
+    let .Some(stbl) = find(data, minf, STBL) else { fail .Malformed }
+    let .Some(stsd) = find(data, stbl, STSD) else { fail .Malformed }
+    let track = read_description(data, stsd)?
+    track.budget = data.len()
+    if find(data, trak, TKHD) is .Some(atom) {
+        f = fields(data, atom)
+        f.at = if number(mut f, 1) == 1 { 20 } else { 12 }
+        track.id = number(mut f, 4).to_u32()
+    }
+    if find(data, mdia, MDHD) is .Some(atom) { track.timescale = read_timescale(data, atom) }
+    if find(data, trak, EDTS) is .Some(edts) {
+        if find(data, edts, ELST) is .Some(atom) { track.edit = read_edit(data, atom, movie_scale, track) }
+    }
+    read_table(data, stbl, mut track)
+    .Some(track)
+}
+
+/// The first entry of an edit list that plays something.
+priv fn read_edit(data: [u8], atom: Atom, movie_scale: u32, track: Track) -> Option<Edit> {
+    if movie_scale == 0 || track.timescale == 0 { return .None }
+    let f = fields(data, atom)
+    let wide: u64 = if number(mut f, 1) == 1 { 8 } else { 4 }
+    f.at += 3
+    let count = number(mut f, 4)
+    let entry = 2 * wide + 4
+    for _ in 0..count {
+        if left(f) < entry { return .None }
+        let length = number(mut f, wide)
+        let from = number(mut f, wide)
+        f.at += 4
+        // An empty edit: silence before the track starts.
+        if from == (if wide == 8 { std.u64.MAX } else { 0xffff_ffff }) { continue }
+        return .Some(Edit {
+            skip: rescale(from, track.sample_rate, track.timescale)
+            frames: rescale(length, track.sample_rate, movie_scale)
+        })
+    }
+    .None
+}
+
+priv fn rescale(time: u64, rate: u32, scale: u32) -> u64 {
+    (time.to_f64() * rate.to_f64() / scale.to_f64()).round().to_u64()
+}
