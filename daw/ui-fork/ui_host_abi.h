@@ -43,6 +43,16 @@
 #define UI_CURSOR_TEXT      2u
 #define UI_CURSOR_RESIZE_EW 3u
 #define UI_CURSOR_RESIZE_NS 4u
+// Not in Blood's ui: the shapes a music editor needs.
+#define UI_CURSOR_CROSSHAIR   5u
+#define UI_CURSOR_MOVE        6u
+#define UI_CURSOR_GRAB        7u
+#define UI_CURSOR_GRABBING    8u
+#define UI_CURSOR_RESIZE_NWSE 9u
+#define UI_CURSOR_FORBIDDEN   10u
+#define UI_CURSOR_PENCIL      11u
+#define UI_CURSOR_SCISSORS    12u
+#define UI_CURSOR_LAST        UI_CURSOR_SCISSORS
 
 // blood_ui_present_frame flag bits: synchronous subview transaction, or offscreen-only render.
 #ifndef UI_PRESENT_SYNC_TX

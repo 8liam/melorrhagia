@@ -3718,10 +3718,14 @@ uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor) {
         case UI_WIN_CURSOR_WAIT:        idc = IDC_WAIT; break;
         case UI_WIN_CURSOR_CROSS:       idc = IDC_CROSS; break;
         case UI_WIN_CURSOR_NOT_ALLOWED: idc = IDC_NO; break;
+        case UI_WIN_CURSOR_SIZE_ALL:    idc = IDC_SIZEALL; break;
+        case UI_WIN_CURSOR_SIZE_NWSE:   idc = IDC_SIZENWSE; break;
+        case UI_WIN_CURSOR_PEN:         idc = MAKEINTRESOURCEW(32631); break; // The system's pen, which has no IDC name.
         default:                        idc = IDC_ARROW; break;
     }
     HCURSOR prev = s->hcursor;
     s->hcursor = LoadCursorW(NULL, idc);
+    if (!s->hcursor) s->hcursor = LoadCursorW(NULL, IDC_CROSS);
     if (!s->headless && s->hwnd && s->hcursor != prev && s->owner_tid == GetCurrentThreadId()
         && win_cursor_in_client(s->hwnd)) {
         SetCursor(s->hcursor);
@@ -4222,6 +4226,14 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
         case UI_CURSOR_TEXT:      win_kind = UI_WIN_CURSOR_IBEAM; break;
         case UI_CURSOR_RESIZE_EW: win_kind = UI_WIN_CURSOR_SIZE_WE; break;
         case UI_CURSOR_RESIZE_NS: win_kind = UI_WIN_CURSOR_SIZE_NS; break;
+        case UI_CURSOR_SCISSORS: // Windows has no scissors.
+        case UI_CURSOR_CROSSHAIR:   win_kind = UI_WIN_CURSOR_CROSS; break;
+        case UI_CURSOR_GRAB:        win_kind = UI_WIN_CURSOR_HAND; break;
+        case UI_CURSOR_GRABBING:
+        case UI_CURSOR_MOVE:        win_kind = UI_WIN_CURSOR_SIZE_ALL; break;
+        case UI_CURSOR_RESIZE_NWSE: win_kind = UI_WIN_CURSOR_SIZE_NWSE; break;
+        case UI_CURSOR_FORBIDDEN:   win_kind = UI_WIN_CURSOR_NOT_ALLOWED; break;
+        case UI_CURSOR_PENCIL:      win_kind = UI_WIN_CURSOR_PEN; break;
         default:                  return 0uLL;
     }
     return ui_win_set_cursor(host, win_kind);

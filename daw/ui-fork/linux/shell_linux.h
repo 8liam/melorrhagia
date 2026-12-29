@@ -237,7 +237,7 @@ typedef struct LinuxShell {
     uint16_t          x11_xkb_names_len;
     xcb_font_t        x11_cursor_font;
     bool              x11_cursor_font_failed;
-    xcb_cursor_t      x11_cursors[UI_CURSOR_RESIZE_NS + 1u];
+    xcb_cursor_t      x11_cursors[UI_CURSOR_LAST + 1u];
     xcb_atom_t        wm_state;
     xcb_atom_t        net_sticky;
     uint64_t          x11_withdraw_deadline_ns;

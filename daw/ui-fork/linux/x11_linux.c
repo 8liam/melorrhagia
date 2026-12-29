@@ -1922,7 +1922,7 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
     if (s->xcb) {
-        for (uint32_t i = 0u; i <= UI_CURSOR_RESIZE_NS; i++) {
+        for (uint32_t i = 0u; i <= UI_CURSOR_LAST; i++) {
             if (s->x11_cursors[i] != XCB_CURSOR_NONE) xcb_free_cursor(s->xcb, s->x11_cursors[i]);
         }
         if (s->x11_cursor_font != (xcb_font_t)XCB_NONE) xcb_close_font(s->xcb, s->x11_cursor_font);
@@ -2054,6 +2054,14 @@ static uint16_t x11_cursor_glyph(uint32_t kind) {
         case UI_CURSOR_TEXT:      return 152u; // XC_xterm
         case UI_CURSOR_RESIZE_EW: return 108u; // XC_sb_h_double_arrow
         case UI_CURSOR_RESIZE_NS: return 116u; // XC_sb_v_double_arrow
+        case UI_CURSOR_SCISSORS:               // The font has no scissors.
+        case UI_CURSOR_CROSSHAIR:   return 34u;  // XC_crosshair
+        case UI_CURSOR_GRABBING:
+        case UI_CURSOR_MOVE:        return 52u;  // XC_fleur
+        case UI_CURSOR_GRAB:        return 58u;  // XC_hand1
+        case UI_CURSOR_RESIZE_NWSE: return 14u;  // XC_bottom_right_corner
+        case UI_CURSOR_FORBIDDEN:   return 88u;  // XC_pirate
+        case UI_CURSOR_PENCIL:      return 86u;  // XC_pencil
         default:                  return 0u;
     }
 }
@@ -2076,7 +2084,7 @@ static bool x11_cursor_valid_xid(LinuxShell *s, uint32_t xid) {
 }
 
 UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind) {
-    if (!s || s->dead || !s->xcb || !s->xwin || kind > UI_CURSOR_RESIZE_NS) return 0uLL;
+    if (!s || s->dead || !s->xcb || !s->xwin || kind > UI_CURSOR_LAST) return 0uLL;
     if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
     if (s->cur_kind == kind) return 1uLL;
     xcb_cursor_t cid = XCB_CURSOR_NONE;

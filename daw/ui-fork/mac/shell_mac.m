@@ -1192,12 +1192,90 @@ static NSString *plain_string_from_ime(id string) {
     return @"";
 }
 
+// macOS has no pencil and no scissors: both are drawn here, white with a dark edge, hot at the tip.
+static NSCursor *drawn_cursor(NSBezierPath *shape, NSPoint tip) {
+    static const CGFloat side = 24.0, edge = 2.5;
+    NSImage *art = [NSImage imageWithSize:NSMakeSize(side, side) flipped:YES drawingHandler:^BOOL(NSRect rect) {
+        (void)rect;
+        shape.lineJoinStyle = NSLineJoinStyleRound;
+        shape.lineCapStyle = NSLineCapStyleRound;
+        shape.lineWidth = edge;
+        [NSColor.whiteColor setStroke];
+        [shape stroke];
+        shape.lineWidth = 1.0;
+        [NSColor.whiteColor setFill];
+        [shape fill];
+        [NSColor.blackColor setStroke];
+        [shape stroke];
+        return YES;
+    }];
+    return [[NSCursor alloc] initWithImage:art hotSpot:tip];
+}
+
+static NSCursor *pencil_cursor(void) {
+    static NSCursor *cursor;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSBezierPath *p = [NSBezierPath bezierPath];
+        // The body from its tip at the bottom left to the end at the top right, then the ferrule.
+        [p moveToPoint:NSMakePoint(3, 21)];
+        [p lineToPoint:NSMakePoint(4.5, 15.5)];
+        [p lineToPoint:NSMakePoint(16, 4)];
+        [p lineToPoint:NSMakePoint(20, 8)];
+        [p lineToPoint:NSMakePoint(8.5, 19.5)];
+        [p closePath];
+        [p moveToPoint:NSMakePoint(13.5, 6.5)];
+        [p lineToPoint:NSMakePoint(17.5, 10.5)];
+        cursor = drawn_cursor(p, NSMakePoint(3, 21));
+    });
+    return cursor;
+}
+
+static NSCursor *scissors_cursor(void) {
+    static NSCursor *cursor;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSBezierPath *p = [NSBezierPath bezierPath];
+        // Two blades that cross above two rings.
+        [p moveToPoint:NSMakePoint(8, 2)];
+        [p lineToPoint:NSMakePoint(15.5, 15)];
+        [p lineToPoint:NSMakePoint(13, 15.5)];
+        [p closePath];
+        [p moveToPoint:NSMakePoint(16, 2)];
+        [p lineToPoint:NSMakePoint(8.5, 15)];
+        [p lineToPoint:NSMakePoint(11, 15.5)];
+        [p closePath];
+        [p appendBezierPathWithOvalInRect:NSMakeRect(4.5, 15, 5.5, 5.5)];
+        [p appendBezierPathWithOvalInRect:NSMakeRect(14, 15, 5.5, 5.5)];
+        cursor = drawn_cursor(p, NSMakePoint(12, 3));
+    });
+    return cursor;
+}
+
+static NSCursor *diagonal_cursor(void) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        return [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
+                                          inDirections:NSCursorFrameResizeDirectionsAll];
+    }
+#endif
+    return [NSCursor crosshairCursor];
+}
+
 static NSCursor *ns_cursor_for(uint32_t kind) {
     switch (kind) {
         case UI_CURSOR_POINTER:   return [NSCursor pointingHandCursor];
         case UI_CURSOR_TEXT:      return [NSCursor IBeamCursor];
         case UI_CURSOR_RESIZE_EW: return [NSCursor resizeLeftRightCursor];
         case UI_CURSOR_RESIZE_NS: return [NSCursor resizeUpDownCursor];
+        case UI_CURSOR_CROSSHAIR:   return [NSCursor crosshairCursor];
+        case UI_CURSOR_MOVE: // AppKit has no four arrow cursor: the open hand says the same.
+        case UI_CURSOR_GRAB:        return [NSCursor openHandCursor];
+        case UI_CURSOR_GRABBING:    return [NSCursor closedHandCursor];
+        case UI_CURSOR_RESIZE_NWSE: return diagonal_cursor();
+        case UI_CURSOR_FORBIDDEN:   return [NSCursor operationNotAllowedCursor];
+        case UI_CURSOR_PENCIL:      return pencil_cursor();
+        case UI_CURSOR_SCISSORS:    return scissors_cursor();
         default:                  return [NSCursor arrowCursor];
     }
 }
@@ -4515,7 +4593,7 @@ static void apply_cursor_invalidation(uint64_t host) {
 }
 
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
+    if (kind > UI_CURSOR_LAST) return 0u;
     bool has_win = false;
     {
         BORROW_SHELL(s, host);
