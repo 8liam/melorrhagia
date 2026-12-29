@@ -18,6 +18,7 @@ use super::config::*;
 use super::types::{Launch, Pending, Workspace};
 use crate::audio;
 use crate::components::debug_overlay::DebugOverlay;
+use crate::components::glass::Glass;
 
 /// Identifies the audio notification, so a new one replaces it.
 pub(super) struct AudioNotice;
@@ -69,6 +70,7 @@ impl Workspace {
             devices: Default::default(),
             exporting: false,
             overlay: DebugOverlay::new(launch.started),
+            glass: cx.new(Glass::new),
             transient: None,
             _subscriptions: Vec::new(),
         };
@@ -279,6 +281,7 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .child(self.toolbar.clone())
             .child(self.main_area(cx))
+            .child(self.glass.clone())
             .children(self.overlay.element(cx))
             .child(self.overlay.probe());
         self.listen(root, cx)

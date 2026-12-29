@@ -1,7 +1,6 @@
 //! Channel rack labels, controls and dimensions.
 
-use studio_core::config::DEFAULT_CHANNEL_COLOR;
-use studio_core::{ArpChord, ArpDirection, Rgb};
+use studio_core::{ArpChord, ArpDirection};
 
 pub(super) const KEY_CONTEXT: &str = "ChannelRack";
 /// Name a screen reader speaks for the panel.
@@ -90,17 +89,6 @@ pub(super) const GRAPH_EDIT: &str = "Edit step values";
 /// FL's "Fill each N steps" spacings as (every, first step), with the
 /// off-beat fills that put claps on 2 and 4 or a hit on every third beat.
 pub(super) const FILL_SPACINGS: [(u32, u32); 5] = [(2, 0), (4, 0), (8, 0), (4, 2), (8, 4)];
-/// Channel colors offered by the channel menu, with their names.
-pub(super) const CHANNEL_COLORS: [(&str, Rgb); 8] = [
-    ("Grey", DEFAULT_CHANNEL_COLOR),
-    ("Red", Rgb(0xb5_4a_4a)),
-    ("Orange", Rgb(0xc0_7a_3a)),
-    ("Yellow", Rgb(0xb8_a4_3c)),
-    ("Green", Rgb(0x5a_9a_52)),
-    ("Teal", Rgb(0x3e_94_8e)),
-    ("Blue", Rgb(0x4a_6e_b0)),
-    ("Purple", Rgb(0x8a_5a_b0)),
-];
 pub(super) const SWING: &str = "Swing";
 pub(super) const SET_SWING: &str = "Change swing";
 /// Swing knob readout scale.

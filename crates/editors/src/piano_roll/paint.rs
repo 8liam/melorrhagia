@@ -2,7 +2,7 @@
 
 use gpui::{Bounds, Hsla, PathBuilder, Pixels, Window, fill, point, px, size};
 use studio_core::{Glide, Note};
-use studio_ui::ThemeColors;
+use studio_ui::{ThemeColors, aged};
 
 use super::config::{
     COLOR_GROUP_HUE_STEP, GLIDE_MARK_MIN_WIDTH, NOTE_CORNER, PORTA_FLAG_WIDTH, SLIDE_MARK_SHARE,
@@ -10,14 +10,17 @@ use super::config::{
 
 const MIN_NOTE_LIGHT: f32 = 0.42;
 
-/// `base` (the group 0 face) turned to the note's color group, before
-/// velocity shading.
+/// `base` (the group 0 face) in the blood of the note's color group, before
+/// velocity shading. Turned in hue as FL does, then shown as blood.
 pub(crate) fn group_color(note: &Note, base: Hsla) -> Hsla {
+    if note.expr.color.0 == 0 {
+        return base;
+    }
     let turn = f32::from(note.expr.color.0) * COLOR_GROUP_HUE_STEP;
-    Hsla {
+    aged(Hsla {
         h: (base.h + turn).fract(),
         ..base
-    }
+    })
 }
 
 pub(crate) fn note_color(note: &Note, selected: bool, colors: ThemeColors) -> Hsla {
@@ -84,8 +87,8 @@ mod tests {
     use studio_core::{NoteColor, NoteExpression, NoteId, Tick};
 
     #[test]
-    fn color_groups_turn_the_hue() {
-        let base = gpui::hsla(0.3, 0.5, 0.5, 1.0);
+    fn every_color_group_is_its_own_blood() {
+        let base = gpui::hsla(0.0, 0.7, 0.5, 1.0);
         let mut note = Note {
             id: NoteId(1),
             start: Tick(0),
@@ -96,10 +99,15 @@ mod tests {
             muted: false,
             expr: NoteExpression::default(),
         };
-        let first = group_color(&note, base);
-        note.expr.color = NoteColor::new(8);
-        let opposite = group_color(&note, base);
-        assert_eq!(first.l, opposite.l);
-        assert!((first.h - opposite.h).abs() > 0.4);
+        assert_eq!(group_color(&note, base), base);
+        let mut shown: Vec<Hsla> = Vec::new();
+        for group in 0..16 {
+            note.expr.color = NoteColor::new(group);
+            let color = group_color(&note, base);
+            assert_eq!(color.l, base.l);
+            assert!((color.h * 360.0 + 20.0) % 360.0 < 40.0, "{color:?}");
+            assert!(!shown.contains(&color), "group {group}");
+            shown.push(color);
+        }
     }
 }

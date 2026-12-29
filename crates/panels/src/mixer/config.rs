@@ -111,17 +111,6 @@ pub(crate) const RESAMPLE_REPLACE_LABEL: &str = "Replace with audio";
 pub(crate) const COLOR_LABEL: &str = "Color";
 pub(crate) const ICON_LABEL: &str = "Icon";
 pub(crate) const NAME_ICON_SIZE: f32 = 9.0;
-/// Track color presets for the name menu: label and `0xRRGGBB` value.
-pub(crate) const TRACK_COLORS: [(&str, u32); 8] = [
-    ("Slate", 0x485056),
-    ("Red", 0xC0504D),
-    ("Orange", 0xD9822B),
-    ("Yellow", 0xC9B03A),
-    ("Green", 0x5E9E4A),
-    ("Teal", 0x3E9A93),
-    ("Blue", 0x4A78B5),
-    ("Purple", 0x8A5BB0),
-];
 pub(crate) const MOVE_LABEL: &str = "Move mixer track";
 pub(crate) const LINK_LABEL: &str = "Route selected channels";
 
