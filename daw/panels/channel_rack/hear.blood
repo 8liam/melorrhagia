@@ -1,0 +1,269 @@
+/// What the pointer does to the rack, and what the rack hears from elsewhere.
+namespace channel_rack
+
+pub fn ChannelRack.on(
+    mut r: ChannelRack, move msg: Msg, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) {
+    match move msg {
+        .Touch(e) => r.touched(e, mut s, mut touch, mut cmds)
+        .Do(command) => r.run(command, mut s)
+        .Typed(change) => r.typed(change)
+        .Named(key) => r.name_key(key, mut s)
+        .FocusPlaylist => s.ask(.Playlist)
+        .CloseSettings => r.settings = .None
+    }
+}
+
+priv fn ChannelRack.touched(
+    mut r: ChannelRack, e: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) {
+    touch.hear(e, mut cmds, sent)
+    if e.id.family == bloodkit.MENUS {
+        r.pick(e, mut s, mut touch, mut cmds)
+        return
+    }
+    // A press elsewhere ends the name that is being typed, as the loss of the focus does.
+    if e.act is .Down { .. } && r.rename is .Some(_) { r.finish_rename(mut s) }
+    if e.act is .Down { clicks } { r.clicks = clicks }
+    let at = e.id.index.to_u64()
+    if e.id.family <= GRAPH && e.id.family >= ROW {
+        if at < s.project().channels.len() { r.row_touched(e, at, mut s, mut touch) }
+        return
+    }
+    match e.id.family {
+        LIST => r.wheel(e, mut s)
+        BAR_DOWN | BAR_ACROSS => r.scrolled(e, s, mut touch)
+        HEADER => if e.act is .Scroll { dx, dy } {
+            let way = if dy == 0.0 { dx } else { dy }
+            if way < 0.0 { s.prev_pattern() } else if way > 0.0 { s.next_pattern() }
+        }
+        ADD | OPTIONS | FILTER_BUTTON | TARGET_BUTTON => if touch.press(e) { touch.drop_down(e) }
+        GRAPH_BUTTON => if touch.press(e) { r.graph = !r.graph }
+        SWING_KNOB => {
+            let turn = touch.turn(e, swing_knob(s).range)
+            let swing = std.f32.clamp(turn.value * core.SWING_MAX, 0.0, core.SWING_MAX)
+            if turn.committed && swing != s.project().swing { let _ = commit(mut s, SET_SWING, [.SetSwing { swing }]) }
+        }
+        LENGTH => change_length(mut s, touch.steps(e))
+        _ => r.dialog_touched(e, mut s, mut touch)
+    }
+    r.settle_scroll(s)
+}
+
+priv fn ChannelRack.dialog_touched(mut r: ChannelRack, e: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch) {
+    let at = r.settled(s) ?? return
+    let channel = channel_at(s, at).id
+    let i = e.id.index.to_u64()
+    match e.id.family {
+        SHADE | DIALOG_CLOSE => if touch.press(e) { r.settings = .None }
+        DIALOG => { let _ = touch.press(e) }
+        DIALOG_KNOB => turn_knob(mut s, at, i == 0, touch.turn(e, dialog_knob(s, at, i).range))
+        DIALOG_LCD => {
+            let by = touch.steps(e)
+            // Only a click or a key turns this one over: a drag would flicker it.
+            if !(e.act is .Drag && FIELDS[i].field == .CutItself) { turn_field(mut s, channel, FIELDS[i].field, by) }
+        }
+        DIALOG_BUTTON => if touch.press(e) { set_children(mut s, channel) }
+        _ => {}
+    }
+}
+
+priv fn ChannelRack.row_touched(
+    mut r: ChannelRack, e: bloodkit.Event, at: u64, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    let channel = channel_at(s, at).id
+    match e.id.family {
+        MUTE => if touch.press(e) {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { r.solo_index(mut s, at) }
+            else if e.mods.shift { lock_mute(mut s, channel) } else { r.mute_channel(mut s, channel) }
+        }
+        PAN_KNOB => turn_knob(mut s, at, true, touch.turn(e, pan_knob(s, at).range))
+        VOLUME_KNOB => turn_knob(mut s, at, false, touch.turn(e, volume_knob(s, at).range))
+        TRACK => change_route(mut s, channel, touch.steps(e))
+        NAME_BUTTON => r.name_touched(e, channel, mut s, mut touch)
+        CRASH => if touch.press(e) { s.reload_processor(.Channel(channel)) }
+        SELECTOR => match e.act {
+            // The right button adds to the selection as it goes down.
+            .Down { .. } => if e.button is .Right { select_row(mut s, channel, true) }
+            _ => {
+                let right = touch.held_button() is .Right
+                if touch.press(e) && !right {
+                    if r.clicks >= DOUBLE_CLICK && e.act is .Up { select_all(mut s) }
+                    else { select_row(mut s, channel, e.mods.cmd || e.mods.ctrl) }
+                }
+            }
+        }
+        STEPS => r.steps_touched(e, at, mut s, mut touch)
+        GRAPH => r.graph_touched(e, mut s, mut touch)
+        _ => {}
+    }
+}
+
+/// A turn of a knob: heard at once, and written when the button comes up.
+priv fn turn_knob(mut s: state.Studio, at: u64, pan: bool, turn: bloodkit.Turn) {
+    if !turn.changed && !turn.committed { return }
+    let channel = channel_at(s, at).id
+    let value = if pan { turn.value * 2.0 - 1.0 } else { turn.value * core.CHANNEL_VOLUME_MAX }
+    if turn.changed {
+        s.send(.SetChannelParam { channel: at.to_u32(), param: if pan { .Pan } else { .Volume }, value })
+        s.touch_automation(.Channel { channel, param: if pan { .Pan } else { .Volume } }, value.to_f64())
+    }
+    if turn.committed {
+        let _ = apply(mut s, .SetChannel { id: channel, field: if pan { .Pan(value) } else { .Volume(value) } })
+    }
+}
+
+/// The name button. With Command it sounds the channel while it is down.
+priv fn ChannelRack.name_touched(
+    mut r: ChannelRack, e: bloodkit.Event, channel: core.ChannelId, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    match e.act {
+        .Down { .. } => if e.mods.cmd || e.mods.ctrl { r.start_preview(mut s, channel) }
+        .Up | .Cancel => {
+            let heard = r.preview is .Some(_)
+            r.stop_preview(mut s)
+            if touch.press(e) && !heard { r.open_settings(mut s, channel) }
+        }
+        _ => if touch.press(e) { r.open_settings(mut s, channel) }
+    }
+}
+
+priv fn ChannelRack.open_settings(mut r: ChannelRack, mut s: state.Studio, channel: core.ChannelId) {
+    s.select_channel(channel)
+    r.show_settings(mut s, channel)
+}
+
+/// The editor of an instrument, or the settings of any other channel.
+priv fn ChannelRack.show_settings(mut r: ChannelRack, mut s: state.Studio, channel: core.ChannelId) {
+    let own = s.project().channel(channel) ?? return
+    if own.kind is .Instrument { .. } { s.tell(.OpenProcessor(.Channel(channel))) } else { r.settings = .Some(channel) }
+}
+
+priv fn ChannelRack.steps_touched(
+    mut r: ChannelRack, e: bloodkit.Event, at: u64, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    let channel = channel_at(s, at).id
+    let inside = e.y >= PAD_TOP && e.y < PAD_TOP + bloodkit.STEP_HEIGHT
+    match e.act {
+        .Down { .. } => {
+            if !inside || e.button is .Middle { return }
+            let right = e.button is .Right
+            let notes = lane_of(s, channel)
+            if !core.plain_lane(notes) {
+                let along = e.x + r.across - STEPS_PADDING
+                if along < 0.0 || along >= steps_width(steps_of(s)) { return }
+                if right { s.open_piano_roll_at(.None, channel, melody_tick(along, steps_of(s)), .None) }
+                else { s.toggle_piano_roll(channel) }
+                return
+            }
+            let step = r.step_at(s, e.x) ?? return
+            if right && e.mods.shift {
+                s.open_piano_roll_at(.None, channel, core.step_to_tick(step.to_u64()), .None)
+                return
+            }
+            r.start_step(mut s, channel, step, !right && !has_step(notes, step))
+        }
+        .Drag => if inside && r.step_at(s, e.x) is .Some(step) { r.extend_step(channel, step) }
+        .Up => {
+            let _ = touch.press(e)
+            r.finish_step(mut s)
+        }
+        .Cancel => {
+            let _ = touch.press(e)
+            r.gesture = .None
+        }
+        _ => {}
+    }
+}
+
+priv fn ChannelRack.graph_touched(mut r: ChannelRack, e: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch) {
+    let step: Option<u32> = if e.y >= 0.0 && e.y < GRAPH_HEIGHT { r.step_at(s, e.x) } else { .None }
+    match e.act {
+        .Down { .. } => if !(e.button is .Middle) && step is .Some(at) {
+            r.start_graph(mut s, at, e.y, e.mods, e.button is .Right)
+        }
+        .Drag => if step is .Some(at) { r.move_graph(s, at, e.y) }
+        .Up | .Cancel => {
+            let _ = touch.press(e)
+            if r.drag is .Some(_) { r.finish_graph(mut s) }
+        }
+        _ => {}
+    }
+}
+
+/// The wheel over the rack. With Shift it moves the selected channels, sideways it scrolls the steps.
+priv fn ChannelRack.wheel(mut r: ChannelRack, e: bloodkit.Event, mut s: state.Studio) {
+    if e.act is .Scroll { dx, dy } {
+        if e.mods.shift {
+            let way = if dy == 0.0 { dx } else { dy }
+            if way != 0.0 { move_channels(mut s, if way < 0.0 { -1 } else { 1 }) }
+        } else if std.f32.abs(dx) > std.f32.abs(dy) { r.across += dx } else { r.down += dy }
+        r.settle_scroll(s)
+    }
+}
+
+/// A scrollbar: a press beside the thumb brings it to the pointer, a drag moves it.
+priv fn ChannelRack.scrolled(mut r: ChannelRack, e: bloodkit.Event, s: state.Studio, mut touch: bloodkit.Touch) {
+    let down = e.id.family == BAR_DOWN
+    let (now, room, content, length, at) = if down { (r.down, r.list_height(), r.content_height(s), e.box.h, e.y) }
+        else { (r.across, r.steps_room(), STEPS_PADDING + steps_width(steps_of(s)), e.box.w, e.x) }
+    let (from, size) = thumb(now, room, content, length) ?? return
+    match e.act {
+        .Down { .. } => r.grip = if at >= from && at < from + size { at - from } else { size / 2.0 }
+        .Drag => {}
+        .Up | .Cancel => {
+            let _ = touch.press(e)
+            return
+        }
+        _ => return
+    }
+    let free = length - size
+    let next = if free > 0.0 { (at - r.grip) / free * (content - room) } else { 0.0 }
+    if down { r.down = next } else { r.across = next }
+    r.settle_scroll(s)
+}
+
+/// Takes the news that concern the rack.
+pub fn ChannelRack.told(mut r: ChannelRack, news: state.News, mut s: state.Studio) {
+    match news {
+        .Loaded => r.forget(mut s)
+        .OpenChannelSettings(id) => r.show_settings(mut s, id)
+        .SampleReady { .. } | .Referred { .. } | .Sliced { .. } | .Finished { .. } => r.dropped(mut s, news)
+        _ => {}
+    }
+}
+
+/// Another project: nothing of the old one stays.
+priv fn ChannelRack.forget(mut r: ChannelRack, mut s: state.Studio) {
+    r.stop_preview(mut s)
+    r.gesture = .None
+    r.rename = .None
+    r.solo = .None
+    r.settings = .None
+    r.drag = .None
+    r.pending = []
+    r.drops = []
+    r.drop_empty_filter(s.project())
+    r.settle_scroll(s)
+}
+
+/// Follows the pattern and the channels. True when the view has to be built again.
+pub fn ChannelRack.follow(mut r: ChannelRack, s: state.Studio) -> bool {
+    let filter = r.filter.clone()
+    r.drop_empty_filter(s.project())
+    let changed = r.filter != filter
+    if r.seen != .Some(s.workspace.current_pattern) {
+        r.seen = .Some(s.workspace.current_pattern)
+        r.gesture = .None
+        changed = true
+    }
+    let (down, across) = (r.down, r.across)
+    r.settle_scroll(s)
+    changed || r.down != down || r.across != across
+}
+
+/// The activity lights follow the engine without a new view. Nothing in the rack moves by itself.
+pub fn ChannelRack.advance(mut r: ChannelRack, _s: state.Studio, now_ns: u64) -> bool {
+    r.clock = now_ns
+    false
+}

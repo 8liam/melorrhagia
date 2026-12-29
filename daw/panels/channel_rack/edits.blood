@@ -1,0 +1,223 @@
+/// Channels: adding, selecting, ordering, muting, routing, and the fields the menu sets.
+namespace channel_rack
+
+fn ChannelRack.add_sampler(mut r: ChannelRack, mut s: state.Studio) {
+    r.add_with(mut s, { id, index => core.Channel.sampler(id, "$CHANNEL_PREFIX ${index + 1}") })
+}
+
+/// Adds a channel that the instrument `processor` plays.
+fn ChannelRack.add_instrument(mut r: ChannelRack, mut s: state.Studio, processor: str, name: str) {
+    r.add_with(mut s, { id, index =>
+        core.Channel.instrument(id, "$name ${index + 1}", plugin.ProcessorConfig.new(processor))
+    })
+}
+
+/// Adds a layer whose children are the selected channels, as FL's Layer channel with "Set children" right
+/// away.
+fn ChannelRack.add_layer(mut r: ChannelRack, mut s: state.Studio) {
+    let children = layer_children(s, NO_CHANNEL)
+    r.add_with(mut s, { id, index => core.Channel.layer(id, "$LAYER_PREFIX ${index + 1}", children.clone()) })
+}
+
+priv fn ChannelRack.add_with(mut _r: ChannelRack, mut s: state.Studio, channel: |core.ChannelId, u64| -> core.Channel) {
+    let index = s.project().channels.len()
+    let id = s.allocate({ mut project => project.allocate_channel_id() })
+    if apply(mut s, .AddChannel { channel: channel(id, index), index }) { s.select_channel(id) }
+}
+
+/// The selected channels a layer can play: no other layer and not itself.
+fn layer_children(s: state.Studio, layer: core.ChannelId) -> Vec<core.ChannelId> {
+    [
+        channel.id for channel in s.project().channels
+        if channel.id != layer && !(channel.kind is .Layer { .. }) && is_selected(s, channel.id)
+    ]
+}
+
+fn ChannelRack.mute_index(mut r: ChannelRack, mut s: state.Studio, index: u64) {
+    if index >= s.project().channels.len() { return }
+    let id = s.project().channels[index].id
+    r.mute_channel(mut s, id)
+}
+
+fn ChannelRack.mute_channel(mut r: ChannelRack, mut s: state.Studio, id: core.ChannelId) {
+    let muted = if s.project().channel(id) is .Some(channel) { channel.muted } else { return }
+    if apply(mut s, .SetChannel { id, field: .Muted(!muted) }) { r.solo = .None }
+}
+
+/// Locks or unlocks the light of a channel (FL: Shift+click).
+fn lock_mute(mut s: state.Studio, id: core.ChannelId) {
+    let locked = if s.project().channel(id) is .Some(channel) { channel.mute_locked } else { return }
+    let _ = apply(mut s, .SetChannel { id, field: .MuteLocked(!locked) })
+}
+
+/// Whether the mutes are still those the solo made.
+priv fn Solo.stands(solo: Solo, project: core.Project) -> bool {
+    project.channels.all({ channel => channel.mute_locked || channel.muted == (channel.id != solo.channel) })
+}
+
+fn ChannelRack.solo_index(mut r: ChannelRack, mut s: state.Studio, index: u64) {
+    if index >= s.project().channels.len() { return }
+    let target = s.project().channels[index].id
+    let restoring = false
+    let mutes: Vec<(core.ChannelId, bool)> = [(channel.id, channel.muted) for channel in s.project().channels]
+    if r.solo is .Some(solo) && solo.stands(s.project()) {
+        restoring = solo.channel == target
+        mutes = solo.mutes.clone()
+    }
+    // A locked light keeps its state through solos, as in FL.
+    let edits: Vec<core.Edit> = []
+    for channel in s.project().channels {
+        if channel.mute_locked { continue }
+        let muted = channel.id != target
+        if restoring {
+            muted = channel.muted
+            for saved in mutes { if saved.0 == channel.id { muted = saved.1 } }
+        }
+        if muted != channel.muted { edits.push(.SetChannel { id: channel.id, field: .Muted(muted) }) }
+    }
+    let label = if restoring { RESTORE_MUTES } else { SOLO_CHANNEL }
+    if edits.is_empty() || commit(mut s, label, edits) {
+        r.solo = if restoring { .None } else { .Some(Solo { channel: target, mutes }) }
+    }
+}
+
+fn ChannelRack.select_adjacent(mut r: ChannelRack, mut s: state.Studio, way: i32) {
+    let count = s.project().channels.len()
+    if count == 0 { return }
+    let first: Option<u64> = if s.first_selected() is .Some(id) { s.project().channel_index(id) } else { .None }
+    let index = if first is .Some(at) { std.num.clamp(at.to_i64() + way.to_i64(), 0, count.to_i64() - 1).to_u64() }
+        else if way < 0 { count - 1 } else { 0 }
+    let id = s.project().channels[index].id
+    if s.workspace.selected_channels != [id] { s.select_channel(id) }
+    r.reveal(s, index)
+}
+
+/// Moves each selected channel one place, keeping their distances.
+fn move_channels(mut s: state.Studio, way: i32) {
+    let order: Vec<core.ChannelId> = [channel.id for channel in s.project().channels]
+    let edits: Vec<core.Edit> = []
+    for step in 1..order.len() {
+        // The one that moves and the place it goes to.
+        let (from, to) = if way < 0 { (step, step - 1) } else { (order.len() - 1 - step, order.len() - step) }
+        if !is_selected(s, order[from]) || is_selected(s, order[to]) { continue }
+        edits.push(.MoveChannel { id: order[from], to })
+        order.swap(from, to)
+    }
+    let _ = commit(mut s, MOVE_CHANNELS, edits)
+}
+
+fn clone_channels(mut s: state.Studio) {
+    let selected = s.workspace.selected_channels.clone()
+    if selected.is_empty() { return }
+    let planned = s.plan_with({ mut project => try core.clone_channels(mut project, selected) }) catch { refused => {
+        s.set_hint("$refused")
+        return
+    } }
+    let (edits, ids) = move planned
+    if commit(mut s, CLONE_CHANNELS, edits) && !ids.is_empty() { s.select_channels(ids) }
+}
+
+fn ChannelRack.delete_channels(mut r: ChannelRack, mut s: state.Studio) {
+    let channels = s.project().channels.view_of()
+    let first: Option<u64> = .None
+    let after: Option<core.ChannelId> = .None
+    let before: Option<core.ChannelId> = .None
+    let edits: Vec<core.Edit> = []
+    for i in 0..channels.len() {
+        let id = channels[i].id
+        if is_selected(s, id) {
+            if first is .None { first = .Some(i) }
+            edits.push(.RemoveChannel { id })
+        } else if first is .None { before = .Some(id) } else if after is .None { after = .Some(id) }
+    }
+    if !commit(mut s, DELETE_CHANNELS, edits) { return }
+    r.gesture = .None
+    r.rename = .None
+    r.solo = .None
+    let next = if after is .Some(_) { after } else { before }
+    s.select_channels(if next is .Some(id) { [id] } else { [] })
+}
+
+/// Gives each selected channel a mixer track of its own.
+fn route_channels(mut s: state.Studio) {
+    if s.workspace.selected_channels.is_empty() { return }
+    let routes = core.free_track_routes(s.project(), s.workspace.selected_channels) catch { refused => {
+        s.set_hint(if refused is .NoFreeMixerTrack { NO_FREE_MIXER_TRACKS } else { "$refused" })
+        return
+    } }
+    let edits: Vec<core.Edit> = [.SetChannel { id: route.0, field: .MixerTrack(route.1) } for route in routes]
+    let _ = commit(mut s, ROUTE_CHANNELS, edits)
+}
+
+/// Selects `id` alone when it was not selected, so that a menu acts on the clicked channel as in FL.
+fn target_channel(mut s: state.Studio, id: core.ChannelId) { if !is_selected(s, id) { s.select_channel(id) } }
+
+/// Sets a field on the selection with `id` in it, as one undo step.
+fn set_selection(mut s: state.Studio, id: core.ChannelId, label: str, field: core.ChannelField) {
+    target_channel(mut s, id)
+    let edits: Vec<core.Edit> = [
+        .SetChannel { id: channel, field: field.clone() } for channel in s.workspace.selected_channels
+    ]
+    let _ = commit(mut s, label, edits)
+}
+
+fn ChannelRack.color_on(mut r: ChannelRack, mut s: state.Studio, id: core.ChannelId, color: core.Rgb) {
+    r.last_color = .Some(color)
+    set_selection(mut s, id, SET_COLOR, .Color(color))
+}
+
+/// Another color of the palette than the one the channel has.
+fn ChannelRack.random_color_on(mut r: ChannelRack, mut s: state.Studio, id: core.ChannelId) {
+    let now: u32 = if s.project().channel(id) is .Some(channel) { channel.color.raw } else { return }
+    let others = [swatch.color for swatch in bloodkit.SWATCHES if swatch.color != now]
+    let pick = r.roll() % others.len()
+    r.color_on(mut s, id, core.Rgb { raw: others[pick] })
+}
+
+/// Clicks on a selector: `extend` adds or takes away one channel.
+fn select_row(mut s: state.Studio, id: core.ChannelId, extend: bool) {
+    if !extend {
+        s.select_channel(id)
+        return
+    }
+    let kept = [own for own in s.workspace.selected_channels if own != id]
+    if kept.len() == s.workspace.selected_channels.len() { kept.push(id) }
+    s.select_channels(kept)
+}
+
+fn select_all(mut s: state.Studio) { s.select_channels([channel.id for channel in s.project().channels]) }
+
+fn change_route(mut s: state.Studio, id: core.ChannelId, by: i32) {
+    let now = if s.project().channel(id) is .Some(channel) { channel.mixer_track.raw } else { return }
+    let last = std.num.min(s.project().mixer.tracks.len(), core.MAX_MIXER_TRACKS).saturating_sub(1)
+    let track = std.num.clamp(now.to_i64() + by.to_i64(), 0, last.to_i64()).to_u16()
+    if track != now { let _ = apply(mut s, .SetChannel { id, field: .MixerTrack(core.MixerTrackIndex { raw: track }) }) }
+}
+
+/// Sounds the channel at its root key until the button comes up.
+fn ChannelRack.start_preview(mut r: ChannelRack, mut s: state.Studio, id: core.ChannelId) {
+    r.stop_preview(mut s)
+    let index = s.project().channel_index(id) ?? return
+    let key = core.channel_root_key(s.project().channels[index].kind)
+    s.send(.NoteOn { channel: index.to_u32(), key, velocity: STEP_VELOCITY })
+    r.preview = .Some((index.to_u32(), key))
+}
+
+/// Ends a preview. Also call it when the window goes to the background: the release never comes then.
+pub fn ChannelRack.stop_preview(mut r: ChannelRack, mut s: state.Studio) {
+    let (channel, key) = std.mem.replace(mut r.preview, .None) ?? return
+    s.send(.NoteOff { channel, key })
+}
+
+/// FL's Auto pattern length: the end of the last note rounded up to a bar. Off keeps the length of now.
+fn toggle_auto_length(mut s: state.Studio) {
+    let length: core.PatternLength = if auto_length(s) { .Steps(steps_of(s)) } else { .Auto }
+    let _ = apply(mut s, .SetPattern { id: s.workspace.current_pattern, field: .Length(length) })
+}
+
+fn change_length(mut s: state.Studio, by: i32) {
+    if s.project().pattern(s.workspace.current_pattern) is .None { return }
+    let now = steps_of(s)
+    let next = std.num.max(now.to_i64() + by.to_i64(), 1).to_u32()
+    if next != now { let _ = apply(mut s, .SetPattern { id: s.workspace.current_pattern, field: .Length(.Steps(next)) }) }
+}

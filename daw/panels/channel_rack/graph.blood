@@ -1,0 +1,179 @@
+/// The graph editor: a bar for one value of each step of the first selected channel. A drag draws,
+/// Command+drag scales every bar, a right drag draws a ramp and Alt+click resets a bar.
+namespace channel_rack
+
+/// Every target, in menu order.
+const GRAPH_TARGETS: [GraphTarget; 10] = [
+    .Note, .Velocity, .Pan, .Release, .ModX, .ModY, .FinePitch, .Shift, .Slide, .Accent,
+]
+
+fn GraphTarget.label(target: GraphTarget) -> str {
+    match target {
+        .Note => GRAPH_NOTE.clone(),
+        .Velocity => GRAPH_VELOCITY.clone(),
+        .Pan => GRAPH_PAN.clone(),
+        .Release => GRAPH_RELEASE.clone(),
+        .ModX => GRAPH_MOD_X.clone(),
+        .ModY => GRAPH_MOD_Y.clone(),
+        .FinePitch => GRAPH_FINE_PITCH.clone(),
+        .Shift => GRAPH_SHIFT.clone(),
+        .Slide => GRAPH_SLIDE.clone(),
+        .Accent => GRAPH_ACCENT.clone(),
+    }
+}
+
+/// Whether values run from -1 to 1 around a line in the middle.
+fn GraphTarget.bipolar(target: GraphTarget) -> bool { target is (.Note | .Pan | .FinePitch) }
+
+/// Whether each bar is a switch, on at full height.
+fn GraphTarget.toggles(target: GraphTarget) -> bool { target is (.Slide | .Accent) }
+
+/// The height of the bar of `note`. The lane of notes is centered on `root`.
+fn GraphTarget.value(target: GraphTarget, note: core.Note, root: u8) -> f32 {
+    match target {
+        .Note => std.f32.clamp((note.key.to_f32() - root.to_f32()) / GRAPH_NOTE_RANGE, -1.0, 1.0),
+        .Shift => core.step_shift(note).to_f32() / core.ticks_per_step().raw.to_f32(),
+        .Velocity => note.velocity,
+        .Pan => note.pan,
+        .Release => note.expr.release,
+        .ModX => note.expr.mod_x,
+        .ModY => note.expr.mod_y,
+        .FinePitch => note.expr.fine_pitch / core.NOTE_FINE_PITCH_MAX,
+        .Slide => if note.expr.glide is .Slide { 1.0 } else { 0.0 },
+        .Accent => if note.expr.accent { 1.0 } else { 0.0 },
+    }
+}
+
+fn GraphTarget.reset_value(target: GraphTarget) -> f32 {
+    match target {
+        .Note | .Shift | .Slide | .Accent => 0.0,
+        .Velocity => STEP_VELOCITY,
+        .Pan => GRAPH_DEFAULT_PAN,
+        .Release => core.DEFAULT_NOTE_RELEASE,
+        .ModX | .ModY => core.DEFAULT_NOTE_MOD,
+        .FinePitch => core.DEFAULT_NOTE_FINE_PITCH,
+    }
+}
+
+/// Writes a value into `note`, clamped to the range of the target. A shift keeps the note in its step.
+fn GraphTarget.write(target: GraphTarget, mut note: core.Note, value: f32, root: u8) {
+    let unit = std.f32.clamp(value, 0.0, 1.0)
+    let both = std.f32.clamp(value, -1.0, 1.0)
+    match target {
+        .Note => {
+            let key = root.to_f32() + std.f32.round(both * GRAPH_NOTE_RANGE)
+            note.key = std.f32.clamp(key, 0.0, core.MIDI_KEY_MAX.to_f32()).to_u8()
+        }
+        .Shift => {
+            let shift = std.f32.round(unit * (core.ticks_per_step().raw - 1).to_f32()).to_u64()
+            note.start = core.Tick { raw: note.start.raw - core.step_shift(note) + shift }
+        }
+        .Velocity => note.velocity = unit
+        .Pan => note.pan = both
+        .Release => note.expr.release = unit
+        .ModX => note.expr.mod_x = unit
+        .ModY => note.expr.mod_y = unit
+        .FinePitch => note.expr.fine_pitch = both * core.NOTE_FINE_PITCH_MAX
+        .Slide => note.expr.glide = if unit >= GRAPH_TOGGLE_ON { .Slide } else { .Off }
+        .Accent => note.expr.accent = unit >= GRAPH_TOGGLE_ON
+    }
+}
+
+/// The value the height of the pointer stands for.
+fn GraphTarget.value_at(target: GraphTarget, y: f32, height: f32) -> f32 {
+    let up = 1.0 - std.f32.clamp(y / std.f32.max(height, 1.0), 0.0, 1.0)
+    if target.bipolar() { up * 2.0 - 1.0 }
+    else if target.toggles() { if up >= GRAPH_TOGGLE_ON { 1.0 } else { 0.0 } }
+    else { up }
+}
+
+/// How much a scaling drag multiplies every bar: twice as high a full lane up, nothing a full lane down.
+fn scale_factor(lift: f32) -> f32 { std.f32.max(1.0 + lift, 0.0) }
+
+/// The steps between two bars, both included, on the straight line between their values.
+fn ramp(from: Bar, to: Bar) -> Vec<Bar> {
+    let (low, high) = if from.step <= to.step { (from, to) } else { (to, from) }
+    let span = std.num.max(high.step - low.step, 1).to_f32()
+    [
+        Bar { step, value: low.value + (high.value - low.value) * ((step - low.step).to_f32() / span) }
+        for step in low.step..high.step + 1
+    ]
+}
+
+/// The channel under the graph editor, when it shows.
+fn ChannelRack.graph_channel(r: ChannelRack, s: state.Studio) -> Option<core.ChannelId> {
+    if r.graph { s.first_selected() } else { .None }
+}
+
+priv fn root_of(s: state.Studio, channel: core.ChannelId) -> u8 {
+    if s.project().channel(channel) is .Some(own) { core.channel_root_key(own.kind) } else { core.DEFAULT_ROOT_KEY }
+}
+
+/// The value of every bar, those of the drag first. A lane of piano roll notes has none.
+fn ChannelRack.bars(r: ChannelRack, s: state.Studio) -> Vec<Bar> {
+    let bars: Vec<Bar> = []
+    let channel = r.graph_channel(s) ?? return bars
+    let notes = lane_of(s, channel)
+    if !core.plain_lane(notes) { return bars }
+    let root = root_of(s, channel)
+    for note in notes {
+        let step = core.step_cell(note) ?? continue
+        let value = r.target.value(note, root)
+        for set in r.pending { if set.step == step { value = set.value } }
+        bars.push(Bar { step, value })
+    }
+    bars
+}
+
+priv fn ChannelRack.set_bar(mut r: ChannelRack, bars: [Bar], bar: Bar) {
+    if !bars.any({ own => own.step == bar.step }) { return }
+    r.pending.retain({ own => own.step != bar.step })
+    r.pending.push(bar)
+}
+
+/// A press at `step`, `y` from the top of the lane.
+fn ChannelRack.start_graph(mut r: ChannelRack, mut s: state.Studio, step: u32, y: f32, mods: ui.Mods, right: bool) {
+    let value = r.target.value_at(y, GRAPH_HEIGHT)
+    if mods.opt && !right {
+        r.set_bar(r.bars(s), Bar { step, value: r.target.reset_value() })
+        r.finish_graph(mut s)
+        return
+    }
+    r.drag = .Some(if right { .Ramp(Bar { step, value }) }
+        else if mods.cmd || mods.ctrl { .Scale { origin: y, base: r.bars(s) } } else { .Draw })
+    r.move_graph(s, step, y)
+}
+
+fn ChannelRack.move_graph(mut r: ChannelRack, s: state.Studio, step: u32, y: f32) {
+    let here = Bar { step, value: r.target.value_at(y, GRAPH_HEIGHT) }
+    let bars = r.bars(s)
+    let set: Vec<Bar> = match r.drag {
+        .Some(.Draw) => [here]
+        .Some(.Scale { origin, base }) => {
+            let factor = scale_factor((origin - y) / GRAPH_HEIGHT)
+            [Bar { step: bar.step, value: bar.value * factor } for bar in base]
+        }
+        .Some(.Ramp(from)) => ramp(from, here)
+        .None => return
+    }
+    for bar in set { r.set_bar(bars, bar) }
+}
+
+/// Writes the bars of the drag as one undo step.
+fn ChannelRack.finish_graph(mut r: ChannelRack, mut s: state.Studio) {
+    r.drag = .None
+    let pending = std.mem.replace(mut r.pending, [])
+    let channel = r.graph_channel(s) ?? return
+    let root = root_of(s, channel)
+    let notes: Vec<core.Note> = []
+    for note in lane_of(s, channel) {
+        for set in pending {
+            if core.step_cell(note) != .Some(set.step) { continue }
+            let next = note.clone()
+            r.target.write(mut next, set.value, root)
+            if next != note { notes.push(next) }
+        }
+    }
+    if notes.is_empty() { return }
+    let _ = commit(mut s, GRAPH_EDIT, [.ReplaceNotes { pattern: s.workspace.current_pattern, channel, notes }])
+}
