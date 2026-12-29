@@ -752,6 +752,8 @@ The tests that touch files or devices run every time, which is most of the last 
 - `Channel.recv` and values handed to a callback count as borrowed. Use `drain(mut list)` or clone.
 - `text[..at]` counts bytes and is a view.
 - `Processor`-like types that call C cannot implement a trait, because trait methods cannot ask for services. Give them plain methods and a case of their own in an enum.
+- A `shareable` layer cannot hold `std.Unsafe` or a window service, and cannot provide them inside a function. When its calls need them, put each into an exported `@c_fn`, which may provide anything, and call it through a `shareable extern service`. `daw/engine/hosted` does that.
+- `fork` cannot take a linear value along. Park it in a shared `std.hot` box and claim it on the other side, as `TakeWriter.park` does.
 - A pattern cannot bind `mut`, so a linear value inside an enum or an `Option` cannot be changed in place. Keep it in a `Vec` and use `xs[0].method()`, or take it out with `std.mem.replace` and put it back.
 - A test program takes no arguments of its own. A test that needs a second process starts itself with `std.os.args()` and a variable in the environment, as `daw/hosting/sandbox/sandbox_tests.blood` does.
 - A `CStr` or `Ptr` parameter of a C callback traps on NULL. Take a `u64` where a caller may pass none.
