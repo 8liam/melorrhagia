@@ -4662,7 +4662,7 @@ static bool verify_pointer_cursor_and_a11y_rects(void) {
         for (uint32_t kind = UI_CURSOR_CROSSHAIR; kind <= UI_CURSOR_LAST; kind++) {
             ok = ok && ui_shell_test_nscursor(kind) && ui_shell_test_nscursor(kind) != (__bridge void *)[NSCursor arrowCursor];
         }
-        ok = ok && ui_shell_test_nscursor(5u) == (__bridge void *)[NSCursor arrowCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_LAST + 1u) == (__bridge void *)[NSCursor arrowCursor];
         ok = ok && ui_shell_test_nscursor(999u) == (__bridge void *)[NSCursor arrowCursor];
 
         static const char ctitle[] = "Cursor";

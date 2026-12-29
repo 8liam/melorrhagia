@@ -3,8 +3,8 @@
 #import <AppKit/AppKit.h>
 #include <stdint.h>
 #include <string.h>
-#include "ui_host_abi.h"
-#include "native.h"
+#include "../ui_host_abi.h"
+#include "../native.h"
 
 extern void *blood_mac_nswindow(uint64_t host);
 

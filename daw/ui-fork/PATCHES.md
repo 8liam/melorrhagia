@@ -1,0 +1,54 @@
+# Our copy of Blood's ui
+
+This is `pkg/ui` of Blood 0.0.26 (MIT, see [LICENSE](LICENSE)) with the changes below. Blood finds a package by its name, so a program that depends on `ui` inside this workspace gets this copy. The commit "copy Blood's ui package 0.0.26" holds the untouched files, and `git diff 28c887d5 -- daw/ui-fork` shows every change since.
+
+Left out of the copy: `app/`, `desktop/`, `examples/`, `ios/`, `android/`, `web/` and `terminal/`. Nothing here uses them. File dialogs are in Blood's own `ui.desktop`, which works beside this copy.
+
+## Changes
+
+| Change | Files | Why |
+|---|---|---|
+| Packages of Blood get `source: .Blood` | `package.blood`, `render_plan/package.blood` | They are not in this workspace |
+| Tests read their sources from `daw/ui-fork` | `*_tests.blood` | They name files from the root of the repository. Checks of files that are not here are gone |
+| Marks in the image pass | `mac/shaders.metal.inc`, `linux/shaders.wgsl.inc`, `win/shaders.hlsl` and the built `mac/shaders.metallib`, `win/shaders_dxil.inc` | One ink, wet or dried, from a sheet that holds tone, gloss and coverage. Bent pieces make ribbons. Without a mark bit in `flags` the pass does what it did |
+| Canvases | `painting.blood`, `slab/slab.blood`, `gpu/abi.blood`, `gpu/encode.blood`, `routing/projection.blood`, `window/core.blood`, `window/shell.blood` | An app paints boxes of a view with instances of its own. `ui` places them in the right draw band and tells where they are. The app no longer reaches into `Window.core.fb` |
+| An unknown image id stops the program | `view.blood` | The hosts throw the whole frame away without a word when an instance names an image they do not have |
+| `ui.engine.RUN_OVERLAY` | `painting.blood` | Text over a menu needs a bit that had no name |
+| Eight more cursors | `host/abi.blood`, `ui_host_abi.h`, `mac/shell_mac.m`, `linux/{shell,x11,wayland}_linux.c`, `linux/shell_linux.h`, `win/shell_win.c`, `win/ui_win.h` | Cross, move, open and closed hand, diagonal, forbidden, pencil, scissors |
+| Menu bar, dropped files, plugin views | `native.blood`, `native.h`, `mac/native_mac.m`, `linux/native_linux.c`, `win/native_win.c`, `package.blood` | `ui` builds menus and encodes them, but no host shows them. The other two do not exist |
+
+New tests are in `painting_tests.blood`, `native_tests.blood` and `host/pointer_cursor_tests.blood`. `mac/smoke_mac.m` checks the new cursors as well.
+
+## What each system has
+
+| | macOS | Windows | Linux |
+|---|---|---|---|
+| Marks | drawn and tested | compiled, never run | checked with naga, never run |
+| Pencil and scissors | drawn here | pen of the system, cross | pencil on X11, else a cross |
+| Menu bar | yes | returns false, draw it in the window | returns false, draw it in the window |
+| Dropped files | hover and drop | drop only, never run | returns false |
+| Plugin view | `NSView` | declared, returns none | declared, returns none |
+
+A window that is resized by hand on macOS runs a loop of AppKit in which `poll` does not return. `ui` redraws by itself there, unless the view has a canvas, which it cannot paint. A program with canvases uses `Window.poll_live` and a callback of its own. `daw/blood-kit/README.md` shows it.
+
+## Build the shaders
+
+`sh daw/ui-fork/build-shaders.sh --check` tells whether the built files belong to the sources.
+
+- macOS: `sh daw/ui-fork/mac/build-metallib.sh` needs the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). With a stale library the program compiles the source when it starts, which took 0.3 to 0.5 s the first time on an M6 and is cached after that.
+- Windows: `DXC=<path to dxc> sh daw/ui-fork/win/build-dxil.sh` runs on Linux too. The files here come from DXC 1.10.2611.
+- Linux: the source ships. `naga daw/ui-fork/linux/shaders.wgsl.inc` checks it after a copy with the ending `.wgsl`.
+
+## Move to a newer release
+
+1. Copy `pkg/ui` of the new tag over this folder without the parts left out above, and commit that alone.
+2. Take `source: .Blood` into the two `package.blood` files, then change the paths of the tests:
+
+   ```sh
+   grep -rl 'pkg/ui' daw/ui-fork --include='*_tests.blood' |
+     xargs sed -i '' -e 's|"pkg/ui|"daw/ui-fork|g' -e 's|-Ipkg/ui|-Idaw/ui-fork|g'
+   ```
+
+3. Apply our commits with `git cherry-pick`. The files `painting.blood` and `native*` are ours and never conflict.
+4. Build the shaders, then run `blood check`, `blood lint` and `blood test` for the package.
+5. Change `toolchain` in `workspace.blood` and the version at the top of this page.
