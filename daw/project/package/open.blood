@@ -1,0 +1,122 @@
+/// Unpacking a zipped project into a folder.
+namespace project.package
+
+/// One entry to write.
+struct Planned { index: u64, path: str, is_folder: bool }
+
+/// What to write, and the project file in it.
+struct Plan { entries: Vec<Planned>, project: str }
+
+/// Unpacks the zip at `path` into `folder` and returns the project file in it. `folder` must be missing or
+/// empty. Every entry is checked before anything is written: entries that would land outside `folder`,
+/// symbolic links, and packages without exactly one `.osp` file at the top are refused. A failure leaves
+/// nothing behind in `folder`.
+pub fn unpack_package(path: str, folder: str) -> str
+    needs { std.Log, std.sys.Fs } fails { project.ProjectError, PackageError } {
+    let archive = utils.zip.open_zip(path) catch {
+        utils.zip.ZipError.Io(source) => fail project.ProjectError.Io { path: path.clone(), source: source.clone() },
+        source => fail PackageError.Zip { path: path.clone(), source },
+    }
+    defer archive.close()
+    let plan = plan_of(archive, path)?
+    let is_new = prepare_folder(folder)?
+    errdefer clean_up(folder, is_new)
+    write_entries(archive, plan.entries, path, folder)?
+    std.path.join(folder, plan.project)
+}
+
+/// Checks every entry and finds the project file.
+priv fn plan_of(archive: utils.zip.ZipArchive, path: str) -> Plan needs { std.sys.Fs } fails { PackageError } {
+    let entries: Vec<Planned> = []
+    let projects: Vec<str> = []
+    let total: u64 = 0
+    for index in 0..archive.entries.len() {
+        let _ = archive.check_entry(index) catch { source => fail .Zip { path: path.clone(), source } }
+        let entry = archive.entries[index]
+        if entry.is_link() { fail refusal(path, ENTRY_LINK) }
+        let .Some(inner) = entry.inner_path() else { fail refusal(path, ENTRY_ESCAPES) }
+        total = total.saturating_add(entry.size)
+        if total > MAX_BYTES { fail refusal(path, TOO_LARGE) }
+        let is_folder = entry.is_folder()
+        if !is_folder && is_top_project(inner) { projects.push(inner.clone()) }
+        entries.push(Planned { index, path: inner, is_folder })
+    }
+    match projects.len() {
+        0 => fail refusal(path, NO_PROJECT),
+        1 => Plan { entries, project: projects[0].clone() },
+        _ => fail refusal(path, MANY_PROJECTS),
+    }
+}
+
+priv fn refusal(path: str, reason: str) -> PackageError { .Refused { path: path.clone(), reason: reason.clone() } }
+
+priv fn is_top_project(inner: str) -> bool {
+    if inner.contains("/") || inner.contains("\\") && std.path.host_flavor() is .Windows { return false }
+    let extension = std.path.extension_view_in(std.path.host_flavor(), inner) ?? return false
+    std.text.eq_ignore_ascii_case(extension, PROJECT_EXTENSION)
+}
+
+/// Makes sure `folder` exists and is empty. Returns whether it was created.
+priv fn prepare_folder(folder: str) -> bool
+    needs { std.sys.Fs } fails { project.ProjectError, PackageError } {
+    let found = std.sys.Fs.exists(folder) catch {
+        source => fail project.ProjectError.Io { path: folder.clone(), source }
+    }
+    if !found {
+        std.sys.Fs.make_dir_all(folder) catch {
+            source => fail project.ProjectError.Io { path: folder.clone(), source }
+        }
+        return true
+    }
+    let content = std.sys.Fs.list(folder) catch { source => {
+        if source.kind is .NotDir { fail refusal(folder, NOT_FOLDER) }
+        fail project.ProjectError.Io { path: folder.clone(), source }
+    } }
+    if !content.is_empty() { fail refusal(folder, NOT_EMPTY) }
+    false
+}
+
+priv fn write_entries(archive: utils.zip.ZipArchive, entries: [Planned], path: str, folder: str)
+    needs { std.sys.Fs } fails { project.ProjectError, PackageError } {
+    // Declared sizes can lie, so the budget also caps the bytes copied.
+    let budget = MAX_BYTES
+    for entry in entries {
+        let target = std.path.join(folder, entry.path)
+        if entry.is_folder {
+            make_folder(target, target)?
+            continue
+        }
+        if std.path.parent_view_in(std.path.host_flavor(), target) is .Some(parent) {
+            make_folder(parent.to_owned(), target)?
+        }
+        let copied = write_entry(archive, entry.index, target, budget)?
+        if copied > budget { fail refusal(path, TOO_LARGE) }
+        budget -= copied
+    }
+}
+
+/// Makes a folder. `target` is what a failure names.
+priv fn make_folder(folder: str, target: str) needs { std.sys.Fs } fails { project.ProjectError } {
+    std.sys.Fs.make_dir_all(folder) catch { source => fail .Io { path: target.clone(), source } }
+}
+
+/// Writes one entry to a new file and returns its length, more than `budget` when it was stopped.
+priv fn write_entry(archive: utils.zip.ZipArchive, index: u64, target: str, budget: u64) -> u64
+    needs { std.sys.Fs } fails { project.ProjectError, PackageError } {
+    let output = std.sys.Fs.open(target, .CreateNew) catch {
+        source => fail project.ProjectError.Io { path: target.clone(), source }
+    }
+    defer std.sys.Fs.close_quiet(move output)
+    archive.copy_entry(index, output, budget) catch {
+        utils.zip.ZipError.Io(source) => fail project.ProjectError.Io { path: target.clone(), source: source.clone() },
+        source => fail PackageError.Zip { path: target.clone(), source },
+    }
+}
+
+/// Removes what a failed unpack wrote, leaving an empty folder that the caller had made.
+priv fn clean_up(folder: str, is_new: bool) needs { std.Log, std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(folder)?
+        if !is_new { std.sys.Fs.make_dir_all(folder)? }
+    } catch { error => std.Log.warn("could not clean up a failed unpack: $error", [.Str("path", folder)]) }
+}

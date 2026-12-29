@@ -1,0 +1,191 @@
+/// The multisample-style waves, built from formulas. Each wave has an attack spectrum and a body spectrum:
+/// a note starts on the attack table and morphs to the body over the wave's morph time, the way a sampled
+/// note changes colour after its onset. Every table is stored in `TABLE_BANDS` band-limited copies, each
+/// with half the harmonics of the one below, and a note reads the richest copy that stays under Nyquist.
+///
+/// Rust builds them once for all instances. Here each instance holds its own megabyte.
+namespace plugin.xenology
+
+/// How a generated wave changes over a note.
+@derive(Copy)
+struct WaveSpec {
+    /// How long the attack takes to become the body.
+    morph_ms: f64
+    /// How much noise opens the note.
+    chiff: f64
+}
+
+/// In `WAVE_LABELS` order from `WAVE_FIRST_TABLE`.
+priv const WAVE_SPECS: [WaveSpec; 9] = [
+    WaveSpec { morph_ms: 260.0, chiff: 0.08 },
+    WaveSpec { morph_ms: 1_400.0, chiff: 0.0 },
+    WaveSpec { morph_ms: 25.0, chiff: 0.05 },
+    WaveSpec { morph_ms: 320.0, chiff: 0.0 },
+    WaveSpec { morph_ms: 420.0, chiff: 0.0 },
+    WaveSpec { morph_ms: 90.0, chiff: 0.12 },
+    WaveSpec { morph_ms: 160.0, chiff: 0.25 },
+    WaveSpec { morph_ms: 40.0, chiff: 0.0 },
+    WaveSpec { morph_ms: 220.0, chiff: 0.08 },
+]
+
+/// Amplitude of harmonic `n`, from 1, as `wave` starts.
+priv fn attack_of(wave: u64, n: u64) -> f64 {
+    let x = n.to_f64()
+    match wave {
+        // Tine: a bright metallic bark near the 7th harmonic over a nearly pure body.
+        0 => (if n <= 3 { std.f64.pow(x, -1.2) } else { 0.0 }) + 0.6 * bump(x, 7.0, 1.2),
+        // Bell: strong upper partials that ring down to a hollow octave body.
+        1 => match n {
+            1 => 0.6,
+            2 => 0.9,
+            3 => 0.5,
+            5 => 0.7,
+            8 => 0.55,
+            11 => 0.35,
+            15 => 0.25,
+            _ => 0.0,
+        },
+        // Organ: drawbar harmonics with a short key click.
+        2 => organ(n) + (if n >= 10 && n <= 20 { 0.12 } else { 0.0 }),
+        // Strings: a soft bow attack that opens into a saw with a body resonance.
+        3 => std.f64.pow(x, -2.0),
+        // Choir: an "oo" onset that opens to an "ah" with two harmonic formants.
+        4 => bump(x, 1.5, 1.0),
+        // Brass: dark at the lip buzz, brightening as the note blooms.
+        5 => std.f64.pow(x, -2.2),
+        // Pluck: bright at the pick, dark as it rings.
+        6 => std.f64.pow(x, -0.7),
+        // Sine body: a pure sine under a short second-harmonic click.
+        7 => match n {
+            1 => 1.0,
+            2 => 0.5,
+            3 => 0.25,
+            _ => 0.0,
+        },
+        // Bass: a round finger bass whose upper harmonics fade.
+        _ => if n <= 24 { std.f64.pow(x, -1.2) } else { 0.0 },
+    }
+}
+
+/// Amplitude of harmonic `n`, from 1, as `wave` rings.
+priv fn body_of(wave: u64, n: u64) -> f64 {
+    let x = n.to_f64()
+    match wave {
+        0 => match n {
+            1 => 1.0,
+            2 => 0.22,
+            3 => 0.08,
+            _ => 0.0,
+        },
+        1 => match n {
+            1 => 1.0,
+            2 => 0.55,
+            4 => 0.3,
+            6 => 0.12,
+            _ => 0.0,
+        },
+        2 => organ(n),
+        3 => 1.0 / x * (1.0 + 0.6 * bump(x, 6.0, 2.5)),
+        4 => 0.5 * bump(x, 1.0, 0.8) + bump(x, 3.0, 1.2) + 0.45 * bump(x, 9.0, 2.0),
+        5 => std.f64.pow(x, -0.9),
+        6 => std.f64.pow(x, -2.6),
+        7 => if n == 1 { 1.0 } else { 0.0 },
+        _ => if n <= 12 { std.f64.pow(x, -2.0) } else { 0.0 },
+    }
+}
+
+priv fn bump(n: f64, centre: f64, width: f64) -> f64 {
+    let away = (n - centre) / width
+    (-(away * away)).exp()
+}
+
+priv fn organ(n: u64) -> f64 {
+    match n {
+        1 => 1.0,
+        2 => 0.8,
+        3 => 0.6,
+        4 => 0.5,
+        6 => 0.3,
+        8 => 0.35,
+        _ => 0.0,
+    }
+}
+
+/// Every generated table: wave, attack or body, band, then samples.
+struct WaveBank { priv samples: Vec<f32> }
+
+/// The attack and the body.
+priv const PHASES: u64 = 2
+
+/// Builds every table. Allocates.
+fn WaveBank.new() -> WaveBank {
+    let samples = Vec.filled(TABLE_WAVES * PHASES * TABLE_BANDS * TABLE_SIZE, 0.0f32)
+    let sines = [(n.to_f64() / TABLE_SIZE.to_f64() * std.f64.TAU).sin() for n in 0..TABLE_SIZE]
+    let table = Vec.filled(TABLE_SIZE, 0.0f64)
+    for wave in 0..TABLE_WAVES {
+        for phase in 0..PHASES {
+            for band in 0..TABLE_BANDS {
+                std.slice.fill(mut table[..], 0.0)
+                for n in 1..(TABLE_HARMONICS >> band) + 1 {
+                    let amp = if phase == 0 { attack_of(wave, n) } else { body_of(wave, n) }
+                    if amp == 0.0 { continue }
+                    // Alternate signs keep the peak low for rich spectra.
+                    add_harmonic(sines, n, if n % 2 == 0 { -amp } else { amp }, mut table[..])
+                }
+                let peak = 0.0f64
+                for sample in table { peak = peak.max(sample.abs()) }
+                let scale = if peak > 0.0 { 1.0 / peak } else { 0.0 }
+                let start = table_start(wave, phase, band)
+                for n in 0..TABLE_SIZE { samples[start + n] = (table[n] * scale).to_f32() }
+            }
+        }
+    }
+    WaveBank { samples }
+}
+
+/// Adds harmonic `n` of the cycle in `sines` to `table`.
+priv fn add_harmonic(sines: [f64], n: u64, amp: f64, mut table: [f64]) {
+    let mask = sines.len() - 1
+    for index in 0..table.len() { table[index] += amp * sines[index * n & mask] }
+}
+
+priv fn table_start(wave: u64, phase: u64, band: u64) -> u64 {
+    ((wave * PHASES + phase) * TABLE_BANDS + band) * TABLE_SIZE
+}
+
+/// The band to read for a phase increment of `step` cycles per frame.
+fn band_of(step: f64) -> u64 {
+    let band = 0
+    while band + 1 < TABLE_BANDS && (TABLE_HARMONICS >> band).to_f64() * step > TABLE_NYQUIST { band += 1 }
+    band
+}
+
+/// The attack and the body of one wave, in one band.
+@derive(Copy)
+struct WavePair {
+    attack: [f32]
+    body: [f32]
+}
+
+fn WaveBank.pair(bank: WaveBank, wave: u64, band: u64) -> WavePair from { bank } {
+    let (attack, body) = (table_start(wave, 0, band), table_start(wave, 1, band))
+    WavePair {
+        attack: bank.samples[attack..attack + TABLE_SIZE],
+        body: bank.samples[body..body + TABLE_SIZE],
+    }
+}
+
+/// The attack and body values at `phase`, 0 to 1, linearly interpolated.
+@inline(always)
+fn WavePair.read(pair: WavePair, phase: f64) -> (f64, f64) {
+    let position = phase * TABLE_SIZE.to_f64()
+    let whole = position.to_u64()
+    let index = if whole < TABLE_SIZE { whole } else { TABLE_SIZE - 1 }
+    let next = (index + 1) & (TABLE_SIZE - 1)
+    let share = position - index.to_f64()
+    let (attack, body) = (pair.attack[index].to_f64(), pair.body[index].to_f64())
+    (
+        attack + (pair.attack[next].to_f64() - attack) * share,
+        body + (pair.body[next].to_f64() - body) * share,
+    )
+}

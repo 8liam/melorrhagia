@@ -1,0 +1,393 @@
+/// One voice: a note, or one unison copy of it.
+namespace plugin.stack
+
+/// Where one unison copy of a note sits.
+@derive(Copy)
+struct Copy {
+    /// Detune in semitones.
+    detune: f64 = 0.0
+    pan: f64 = 0.0
+    /// Level against the other copies, from the unison mix.
+    gain: f64 = 1.0
+}
+
+/// A small random stream for drift and random phase, apart from the voice's noise so turning them on leaves
+/// every other random value alone.
+@derive(Copy)
+struct Wander { priv state: u32 = 1 }
+
+fn Wander.seeded(seed: u32) -> Wander { Wander { state: (seed ^ DRIFT_SEED_SALT) | 1 } }
+
+/// The next value, 0.0 up to 1.0.
+fn Wander.unit(mut wander: Wander) -> f64 {
+    let state = wander.state
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    wander.state = state
+    state.to_f64() / std.u32.MAX.to_f64()
+}
+
+fn Wander.bipolar(mut wander: Wander) -> f64 { wander.unit() * 2.0 - 1.0 }
+
+struct Voice {
+    priv phases: [[f64; 9]; 4] = [[0.0; 9]; 4]
+    priv noise: kit.Noise = kit.Noise.new()
+    priv envs: [CurveEnv; 4] = [CurveEnv.new(); 4]
+    priv memory: [FilterMemory; 2] = [FilterMemory.new(); 2]
+    priv key: f64 = 0.0
+    priv target: f64 = 0.0
+    priv glide_distance: f64 = 0.0
+    priv velocity: f64 = 0.0
+    priv random: f64 = 0.0
+    priv copy: Copy = Copy {}
+    priv wander: Wander = Wander {}
+    /// Drift position, -1 to 1, its target, and frames since the target moved.
+    priv drift: f64 = 0.0
+    priv drift_target: f64 = 0.0
+    priv drift_clock: f64 = 0.0
+    priv released: bool = false
+}
+
+impl std.Default for Voice {
+    fn default() -> Self { Voice {} }
+}
+
+/// Starts a note at `from` (the previous key when gliding), placed as unison copy `copy`. `random_phase`
+/// also scatters the first saw of each oscillator, which otherwise starts at zero.
+fn Voice.start(mut voice: Voice, note: plugin.NoteEvent, from: f64, copy: Copy, seed: u32, random_phase: bool) {
+    let noise = kit.Noise.seeded(seed)
+    let wander = Wander.seeded(seed)
+    voice = Voice { copy, key: from, target: note.pitch(), velocity: velocity_of(note) }
+    for osc in 0..OSCILLATORS {
+        for saw in 1..MAX_HYPER { voice.phases[osc][saw] = noise.next() * 0.5 + 0.5 }
+        if random_phase { voice.phases[osc][0] = wander.unit() }
+    }
+    voice.drift = wander.bipolar()
+    voice.drift_target = wander.bipolar()
+    voice.random = noise.next()
+    voice.noise = noise
+    voice.wander = wander
+    voice.glide_distance = (voice.target - voice.key).abs()
+    voice.trigger()
+}
+
+priv fn velocity_of(note: plugin.NoteEvent) -> f64 { note.velocity.clamp(0.0, 1.0).to_f64() }
+priv fn Voice.trigger(mut voice: Voice) { for index in 0..ENVELOPES { voice.envs[index].trigger() } }
+
+/// Moves a sounding mono voice to a new key, gliding if asked.
+fn Voice.retarget(mut voice: Voice, note: plugin.NoteEvent, glide: bool) {
+    voice.target = note.pitch()
+    if !glide { voice.key = voice.target }
+    voice.glide_distance = (voice.target - voice.key).abs()
+}
+
+/// Starts the envelopes of a sounding mono voice again, at the loudness of `note`.
+fn Voice.restrike(mut voice: Voice, note: plugin.NoteEvent) {
+    voice.velocity = velocity_of(note)
+    voice.released = false
+    voice.trigger()
+}
+
+fn Voice.release(mut voice: Voice) {
+    if voice.released { return }
+    voice.released = true
+    for index in 0..ENVELOPES { voice.envs[index].release() }
+}
+
+fn Voice.active(voice: Voice) -> bool { voice.envs[0].active() }
+
+/// Adds this voice into `left` and `right`. Returns whether it still sounds.
+fn Voice.render(mut voice: Voice, patch: Patch, mut left: [f32], mut right: [f32]) -> bool {
+    let velocity = 1.0 + patch.velocity * (voice.velocity - 1.0)
+    let start = 0
+    while start < left.len() {
+        let count = std.num.min(CONTROL_FRAMES, left.len() - start)
+        voice.glide(patch, count.to_f64())
+        let (mods, filter_env) = voice.modulation(patch, start, count.to_f64())
+        let tick = Tick.new(voice, patch, mods, filter_env)
+        let gain = velocity * patch.gain * (1.0 + mods[DEST_AMP]).clamp(0.0, 2.0) * voice.copy.gain
+        let levels: [f64; 16] = [0.0; 16]
+        let sounding = voice.levels(patch.envs[0], gain, mut levels[..count])
+        let (one, two): ([f64; 16], [f64; 16]) = ([0.0; 16], [0.0; 16])
+        voice.oscillate(patch, tick, mut one[..sounding], mut two[..sounding])
+        voice.filter(patch, tick, mut one[..sounding], mut two[..sounding])
+        add(one, levels, tick.pan.0, mut left[start..start + sounding])
+        add(two, levels, tick.pan.1, mut right[start..start + sounding])
+        if !voice.active() { return false }
+        start += count
+    }
+    true
+}
+
+@inline(always)
+priv fn add(samples: [f64; 16], levels: [f64; 16], pan: f64, mut out: [f32]) {
+    for n in 0..out.len() { out[n] += (samples[n] * levels[n] * pan).to_f32() }
+}
+
+/// The amp envelope times `gain` for the next frames. Returns how many of them play: the voice ends in the
+/// middle of a control period.
+@inline(always)
+priv fn Voice.levels(mut voice: Voice, shape: EnvShape, gain: f64, mut out: [f64]) -> u64 {
+    let env = voice.envs[0]
+    let count = out.len()
+    for n in 0..count {
+        out[n] = env.advance(shape, 1.0) * gain
+        if !env.active() {
+            count = n + 1
+            break
+        }
+    }
+    voice.envs[0] = env
+    count
+}
+
+/// Slides the key and the drift toward their targets over `frames`.
+priv fn Voice.glide(mut voice: Voice, patch: Patch, frames: f64) {
+    if voice.key != voice.target {
+        let step = voice.glide_distance * patch.glide_step * frames
+        voice.key += (voice.target - voice.key).clamp(-step, step)
+    }
+    if patch.drift <= 0.0 { return }
+    // A new drift target once a period has passed.
+    let period = DRIFT_PERIOD_SECONDS * patch.rate
+    voice.drift_clock += frames
+    if voice.drift_clock >= period {
+        voice.drift_clock -= period
+        voice.drift_target = voice.wander.bipolar()
+    }
+    let share = (1.0 / period * frames).min(1.0)
+    voice.drift += (voice.drift_target - voice.drift) * share
+}
+
+/// Moves the envelopes on by `frames` and sums the matrix at frame `start`: how far each destination moves,
+/// and the level of the filter envelope.
+priv fn Voice.modulation(mut voice: Voice, patch: Patch, start: u64, frames: f64) -> ([f64; 19], f64) {
+    let sources: [f64; 10] = [0.0; 10]
+    sources[SOURCE_ENV] = voice.envs[0].level
+    for index in 1..ENVELOPES { sources[SOURCE_ENV + index] = voice.envs[index].advance(patch.envs[index], frames) }
+    let mods: [f64; 19] = [0.0; 19]
+    if patch.slot_count > 0 {
+        for index in 0..LFOS { sources[SOURCE_LFO + index] = patch.lfos[index].value(start) }
+        sources[SOURCE_VELOCITY] = voice.velocity
+        sources[SOURCE_KEY] = (voice.key - KEY_CENTER) / KEY_SPAN
+        sources[SOURCE_RANDOM] = voice.random
+        for index in 0..patch.slot_count {
+            let slot = patch.slots[index]
+            mods[slot.destination] += sources[slot.source] * slot.amount
+        }
+    }
+    (mods, sources[SOURCE_ENV + 1])
+}
+
+priv fn Voice.filter(mut voice: Voice, patch: Patch, tick: Tick, mut left: [f64], mut right: [f64]) {
+    if tick.filters[0].kind == FILTER_LADDER && tick.filters[1].kind == FILTER_LADDER {
+        let (one, two) = (voice.memory[0], voice.memory[1])
+        climb_two(mut one, mut two, tick.filters, patch.parallel, mut left, mut right)
+        voice.memory = [one, two]
+        return
+    }
+    let both = tick.filters[0].kind != FILTER_OFF && tick.filters[1].kind != FILTER_OFF
+    if !patch.parallel || !both {
+        voice.memory[0].run(tick.filters[0], mut left, mut right)
+        voice.memory[1].run(tick.filters[1], mut left, mut right)
+        return
+    }
+    let (one, two): ([f64; 16], [f64; 16]) = ([0.0; 16], [0.0; 16])
+    for n in 0..left.len() {
+        one[n] = left[n]
+        two[n] = right[n]
+    }
+    voice.memory[0].run(tick.filters[0], mut left, mut right)
+    voice.memory[1].run(tick.filters[1], mut one[..left.len()], mut two[..left.len()])
+    for n in 0..left.len() {
+        left[n] += one[n]
+        right[n] += two[n]
+    }
+}
+
+/// What the first oscillator of a pair hands to the second, for each frame.
+@derive(Copy)
+struct Modulator {
+    first: [f64; 16] = [0.0; 16]
+    wrapped: [bool; 16] = [false; 16]
+}
+
+/// Mixes the oscillators into `left` and `right`, one after the other.
+priv fn Voice.oscillate(mut voice: Voice, patch: Patch, tick: Tick, mut left: [f64], mut right: [f64]) {
+    // Oscillators that play noise share one stream and take turns frame by frame.
+    let hiss: [[f64; 16]; 4] = [[0.0; 16]; 4]
+    let noisy = 0u64
+    for index in 0..OSCILLATORS { if patch.osc[index].used && patch.osc[index].wave == kit.WAVE_NOISE { noisy += 1 } }
+    if noisy > 0 {
+        for n in 0..left.len() {
+            for index in 0..OSCILLATORS {
+                if patch.osc[index].used && patch.osc[index].wave == kit.WAVE_NOISE { hiss[index][n] = voice.noise.next() }
+            }
+        }
+    }
+    for pair in 0u64..2 {
+        let partner = Modulator {}
+        let off = PairPatch { mode: PAIR_OFF, amount: 0.0 }
+        let master = 2 * pair
+        if patch.osc[master].used { voice.play(patch, tick, master, off, hiss[master], mut partner, mut left, mut right) }
+        if patch.osc[master + 1].used {
+            let how = PairPatch { mode: patch.pairs[pair].mode, amount: tick.pair_amount[pair] }
+            voice.play(patch, tick, master + 1, how, hiss[master + 1], mut partner, mut left, mut right)
+        }
+    }
+}
+
+/// Plays oscillator `index`, shaped by its `partner` as `how` says, and leaves its own first saw there.
+priv fn Voice.play(
+    mut voice: Voice,
+    patch: Patch,
+    tick: Tick,
+    index: u64,
+    how: PairPatch,
+    hiss: [f64; 16],
+    mut partner: Modulator,
+    mut left: [f64],
+    mut right: [f64],
+) {
+    let osc = patch.osc[index]
+    let level = tick.level[index]
+    let count = left.len()
+    let gains: [f64; 16] = [level; 16]
+    if how.mode == PAIR_RING {
+        for n in 0..count { gains[n] = 1.0 - how.amount + how.amount * partner.first[n] }
+    }
+    let own = Modulator {}
+    for saw in 0..osc.count {
+        let step = tick.steps[index][saw]
+        let heard_only = saw > 0 || index % 2 == 1 || patch.pairs[index / 2].mode == PAIR_OFF
+        let start = voice.phases[index][saw]
+        // Where no wrap and no corner of a saw lies within these frames, its smoothing is zero.
+        let straight = osc.wave == WAVE_SAW && start >= step && start + step * EDGE_FRAMES < 1.0
+        if straight && heard_only && osc.on && how.mode == PAIR_OFF {
+            let sides = (osc.saws.left[saw], osc.saws.right[saw])
+            voice.phases[index][saw] = ramp(start, step, level, sides, mut left, mut right)
+            continue
+        }
+        let reads: [f64; 16] = [0.0; 16]
+        if how.mode == PAIR_SYNC {
+            run_synced(mut voice.phases[index][saw], step, partner.wrapped, mut reads[..count])
+        } else {
+            run_phase(mut voice.phases[index][saw], step, mut reads[..count])
+        }
+        if saw == 0 { for n in 0..count { own.wrapped[n] = reads[n] + step >= 1.0 } }
+        if how.mode == PAIR_FM {
+            for n in 0..count { reads[n] = (reads[n] + how.amount * FM_DEPTH * partner.first[n]).rem_euclid(1.0) }
+        }
+        let samples = wave_at(osc.wave, reads, step, hiss, count)
+        if saw == 0 { own.first = samples }
+        if !osc.on { continue }
+        let (gain_left, gain_right) = (osc.saws.left[saw], osc.saws.right[saw])
+        for n in 0..count {
+            let sample = if how.mode == PAIR_RING { samples[n] * gains[n] * level } else { samples[n] * level }
+            left[n] += sample * gain_left
+            right[n] += sample * gain_right
+        }
+    }
+    partner = own
+}
+
+/// Adds the straight part of a saw to both channels and returns the phase after it.
+@inline(always)
+priv fn ramp(start: f64, step: f64, level: f64, gains: (f64, f64), mut left: [f64], mut right: [f64]) -> f64 {
+    let phase = start
+    for n in 0..left.len() {
+        let sample = (2.0 * phase - 1.0) * level
+        left[n] += sample * gains.0
+        right[n] += sample * gains.1
+        phase += step
+    }
+    phase
+}
+
+/// Writes the phase of each frame and moves on by `step` a frame.
+@inline(always)
+priv fn run_phase(mut state: f64, step: f64, mut out: [f64]) {
+    let phase = state
+    for n in 0..out.len() {
+        out[n] = phase
+        let next = phase + step
+        phase = if next >= 1.0 { next - 1.0 } else { next }
+    }
+    state = phase
+}
+
+/// `run_phase` that starts the cycle again where the partner `wrapped`.
+priv fn run_synced(mut state: f64, step: f64, wrapped: [bool; 16], mut out: [f64]) {
+    for n in 0..out.len() {
+        if wrapped[n] { state = 0.0 }
+        out[n] = state
+        state += step
+        if state >= 1.0 { state -= 1.0 }
+    }
+}
+
+/// Wave `wave` at each of the first `count` `phases`, all `step` apart.
+@inline(always)
+priv fn wave_at(wave: u64, phases: [f64; 16], step: f64, hiss: [f64; 16], count: u64) -> [f64; 16] {
+    if wave == kit.WAVE_NOISE { return hiss }
+    let samples: [f64; 16] = [0.0; 16]
+    let steps: [f64; 16] = [step; 16]
+    kit.fill_wave(wave, phases[..count], steps[..count], mut samples[..count])
+    samples
+}
+
+/// Values that hold for one control period.
+struct Tick {
+    steps: [[f64; 9]; 4]
+    level: [f64; 4]
+    pair_amount: [f64; 2]
+    filters: [Response; 2]
+    pan: (f64, f64)
+}
+
+fn Tick.new(voice: Voice, patch: Patch, mods: [f64; 19], filter_env: f64) -> Tick {
+    let pair_amount = [
+        (patch.pairs[0].amount + mods[DEST_PAIR_AMOUNT]).clamp(0.0, 1.0),
+        (patch.pairs[1].amount + mods[DEST_PAIR_AMOUNT + 1]).clamp(0.0, 1.0),
+    ]
+    let base = voice.key + patch.bend + voice.copy.detune + mods[DEST_PITCH] * MOD_PITCH_SEMITONES
+    if patch.drift > 0.0 { base += voice.drift * patch.drift }
+    let steps: [[f64; 9]; 4] = [[0.0; 9]; 4]
+    let level: [f64; 4] = [0.0; 4]
+    for index in 0..OSCILLATORS {
+        let osc = patch.osc[index]
+        if !osc.used { continue }
+        let pitch = base + osc.transpose + mods[DEST_OSC_PITCH + index] * MOD_PITCH_SEMITONES
+        if index % 2 == 1 && patch.pairs[index / 2].mode == PAIR_SYNC {
+            pitch += pair_amount[index / 2] * SYNC_RANGE_SEMITONES
+        }
+        let step = kit.hz(pitch) / patch.rate
+        let detune = (osc.detune + mods[DEST_DETUNE]).clamp(0.0, 1.0)
+        let width = detune * detune * osc.range
+        for saw in 0..osc.count { steps[index][saw] = (step * kit.ratio(osc.saws.offsets[saw] * width)).min(MAX_STEP) }
+        level[index] = (osc.level + mods[DEST_OSC_LEVEL + index]).clamp(0.0, 1.0)
+    }
+    let position = (voice.copy.pan + mods[DEST_PAN]).clamp(-1.0, 1.0)
+    Tick {
+        steps,
+        level,
+        pair_amount,
+        filters: [filter_at(voice, patch, mods, filter_env, 0), filter_at(voice, patch, mods, filter_env, 1)],
+        pan: ((1.0 - position).sqrt(), (1.0 + position).sqrt()),
+    }
+}
+
+priv fn filter_at(voice: Voice, patch: Patch, mods: [f64; 19], filter_env: f64, index: u64) -> Response {
+    let filter = patch.filters[index]
+    let semitones = filter_env * filter.env_amount
+        + (voice.key - KEY_CENTER) * filter.key_track
+        + mods[DEST_CUTOFF[index]] * MOD_CUTOFF_SEMITONES
+    Response.new(
+        filter.kind,
+        filter.cutoff * kit.ratio(semitones),
+        filter.resonance + mods[DEST_RESONANCE[index]],
+        filter.drive,
+        patch.rate,
+    )
+}
