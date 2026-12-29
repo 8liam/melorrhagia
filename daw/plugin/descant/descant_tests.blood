@@ -1,0 +1,239 @@
+/// Tests of Descant.
+namespace plugin.descant
+
+const SECOND: u64 = 48_000
+const A4: f64 = 440.0
+/// Frames skipped before measuring: detection, glide and latency.
+const SETTLED: u64 = 24_000
+
+/// The id of voice `index`'s parameter at `offset`.
+priv fn voice(index: u32, offset: u32) -> u32 { VOICE_BASE + index * VOICE_STRIDE + offset }
+
+/// Voice 1 alone, centered at unity, with the lead muted, then `changes`.
+priv fn solo(changes: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Descant>> {
+    let all: Vec<(u32, f64)> = [(LEAD_LEVEL, LEVEL_RANGE.0), (voice(0, LEVEL), 0.0), (voice(0, PAN), 0.0)]
+    for change in changes { all.push(change) }
+    testkit.Rig.with_state(new(), params(), all)
+}
+
+/// What `solo` makes of `input`.
+priv fn sung(changes: [(u32, f64)], input: [f32]) -> Vec<f32> {
+    let rig = solo(changes)
+    rig.mono(input)
+}
+
+priv fn tone(freq: f64, frames: u64) -> Vec<f32> { testkit.sine(freq.to_f32(), 0.5, frames) }
+
+/// A voice-like tone: harmonics under a formant at `formant` Hz.
+priv fn vowel(freq: f64, formant: f64, frames: u64) -> Vec<f32> {
+    let out = testkit.silence(frames)
+    for harmonic in 1..(6_000.0 / freq).to_u64() + 1 {
+        let at = freq * harmonic.to_f64()
+        let off = (at - formant) / 400.0
+        let amp = 0.3 * (-(off * off)).exp() + 0.01
+        let part = testkit.sine(at.to_f32(), amp.to_f32(), frames)
+        for i in 0..frames { out[i] += part[i] }
+    }
+    out
+}
+
+/// The power-weighted mean frequency of the harmonics of `freq`.
+priv fn centroid(samples: [f32], freq: f64) -> f64 {
+    let (sum, total) = (0.0f64, 0.0f64)
+    for harmonic in 1..(5_000.0 / freq).to_u64() + 1 {
+        let at = freq * harmonic.to_f64()
+        let power = testkit.tone_power(samples, at)
+        sum += at * power
+        total += power
+    }
+    sum / total
+}
+
+test "four semitones above A4 is 554 Hz" {
+    for keep in [0.0f64, 1.0] {
+        let changes: Vec<(u32, f64)> = [(voice(0, MODE), 1.0), (voice(0, SEMITONES), 4.0), (voice(0, KEEP_FORMANTS), keep)]
+        let output = sung(changes, tone(A4, SECOND * 2))
+        let tail = output[SETTLED..]
+        assert (testkit.peak_frequency(tail, 554.37, 100) / 554.37 - 1.0).abs() < 0.01
+        // The original pitch is not in the voice.
+        assert testkit.tone_power(tail, A4) < testkit.tone_power(tail, 554.37) * 1.0e-3
+    }
+}
+
+/// A shifted sine's level moves less than 1.5 dB and stays within 1.5 dB of the input.
+priv fn keeps_its_level(freq: f64, semitones: f64) -> bool {
+    let input = tone(freq, SECOND * 2)
+    let output = sung([(voice(0, MODE), 1.0), (voice(0, SEMITONES), semitones)], input)
+    let tail = output[SETTLED..]
+    let (quietest, loudest) = (std.f32.MAX, 0.0f32)
+    for chunk in 0..tail.len() / 960 {
+        let level = testkit.rms(tail[chunk * 960..(chunk + 1) * 960])
+        quietest = quietest.min(level)
+        loudest = loudest.max(level)
+    }
+    testkit.db(loudest) - testkit.db(quietest) < 1.5 && testkit.gain_db(input, tail).abs() < 1.5
+}
+
+// The taps are locked to the period, so their crossfade does not beat.
+test "a tone shifted up a third keeps a steady level" { assert keeps_its_level(A4, 4.0) }
+test "a tone shifted up a fifth keeps a steady level" { assert keeps_its_level(220.0, 7.0) }
+test "a tone shifted down a fourth keeps a steady level" { assert keeps_its_level(180.0, -5.0) }
+
+test "scale degrees follow the key" {
+    // A third above in C major: C to E, then D to F.
+    for (lead, want) in [(261.63f64, 329.63f64), (293.66, 349.23)] {
+        let output = sung([], tone(lead, SECOND * 2))
+        assert testkit.cents(testkit.peak_frequency(output[SETTLED..], want, 100), want).abs() < 5.0
+    }
+}
+
+test "held notes set the pitches" {
+    let rig = solo([(SOURCE, 1.0), (voice(1, ON), 1.0), (voice(1, LEVEL), 0.0), (voice(1, PAN), 0.0)])
+    let input = tone(A4, SECOND)
+    // No voice sings without a note.
+    assert testkit.peak(rig.mono(input)) < 1.0e-4
+    // C5 and E5 over an A4 lead.
+    let output = rig.mono_events(input, [testkit.on(72, 0), testkit.on(76, 0)])
+    for want in [523.25f64, 659.26] {
+        let tail = output[SETTLED..]
+        assert testkit.cents(testkit.peak_frequency(tail, want, 60), want).abs() < 5.0
+        assert testkit.tone_power(tail, want) > 100.0
+    }
+    let released = rig.mono_events(input, [testkit.off(72, 0), testkit.off(76, 0)])
+    assert testkit.peak(released[SETTLED..]) < 1.0e-3
+}
+
+/// Whether a lead 40 cents sharp and a voice an octave up both end `left_over` cents sharp.
+priv fn corrects(amount: f64, left_over: f64) -> bool {
+    let sharp = tone(A4 * (40.0f64 / 1_200.0).exp2(), SECOND * 2)
+    let rig = testkit.Rig.with_state(new(), params(), [(voice(0, ON), 0.0), (CORRECTION, amount)])
+    let lead = rig.mono(sharp)
+    let output = sung([(CORRECTION, amount), (voice(0, MODE), 1.0), (voice(0, SEMITONES), 12.0)], sharp)
+    let own = testkit.cents(testkit.peak_frequency(lead[SETTLED..], A4, 80), A4)
+    let octave = testkit.cents(testkit.peak_frequency(output[SETTLED..], A4 * 2.0, 80), A4 * 2.0)
+    (own - left_over).abs() < 4.0 && (octave - left_over).abs() < 4.0
+}
+
+test "no correction leaves the lead and the chord sharp" { assert corrects(0.0, 40.0) }
+test "half the correction pulls the lead and the chord halfway" { assert corrects(0.5, 20.0) }
+test "full correction pulls the lead and the chord to the note" { assert corrects(1.0, 0.0) }
+
+test "an uncorrected lead is only delayed by the reported latency" {
+    let rig = testkit.Rig.with_state(new(), params(), [(voice(0, ON), 0.0)])
+    let latency = rig.latency().to_u64()
+    assert latency > 0
+    let input = testkit.noise(0.5, SECOND / 2, 7)
+    let output = rig.mono(input)
+    for frame in 0..output.len() - latency { assert (input[frame] - output[latency + frame]).abs() < 1.0e-6 }
+    // No setting moves it.
+    rig.change(voice(0, ON), 1.0)
+    rig.change(voice(0, KEEP_FORMANTS), 0.0)
+    rig.change(CORRECTION, 1.0)
+    assert rig.latency().to_u64() == latency
+}
+
+test "kept formants stay and shifted ones move" {
+    let input = vowel(200.0, 1_200.0, SECOND * 2)
+    let heard = centroid(input[SETTLED..], 200.0)
+    let pitch = 200.0 * (7.0f64 / 12.0).exp2()
+    let found: Vec<f64> = []
+    for (keep, formant) in [(1.0f64, 0.0f64), (0.0, 0.0), (1.0, -5.0)] {
+        let changes: Vec<(u32, f64)> = [
+            (voice(0, MODE), 1.0),
+            (voice(0, SEMITONES), 7.0),
+            (voice(0, KEEP_FORMANTS), keep),
+            (voice(0, FORMANT), formant),
+        ]
+        let output = sung(changes, input)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < 4.0
+        found.push(centroid(output[SETTLED..], pitch))
+    }
+    let (kept, followed, lowered) = (found[0], found[1], found[2])
+    assert (kept / heard - 1.0).abs() < 0.12
+    assert followed > kept * 1.25
+    assert lowered < kept * 0.9
+}
+
+test "detune moves one voice" {
+    let changes: Vec<(u32, f64)> = [(voice(0, MODE), 1.0), (voice(0, SEMITONES), 0.0), (voice(0, DETUNE), 20.0)]
+    let output = sung(changes, tone(A4, SECOND * 2))
+    assert (testkit.cents(testkit.peak_frequency(output[SETTLED..], A4, 60), A4) - 20.0).abs() < 2.0
+}
+
+/// The first frame a voice delayed by `delay` ms sounds after a quarter second of silence.
+priv fn start(delay: f64) -> f64 {
+    let input = testkit.silence(SECOND / 4)
+    for sample in tone(A4, SECOND / 2) { input.push(sample) }
+    let output = sung([(voice(0, MODE), 1.0), (voice(0, SEMITONES), 0.0), (voice(0, DELAY), delay)], input)
+    for frame in 0..output.len() { if output[frame].abs() > 0.1 { return frame.to_f64() } }
+    // A voice always sounds.
+    assert false
+    0.0
+}
+
+test "delay moves one voice" {
+    let moved = (start(50.0) - start(0.0)) / SECOND.to_f64() * 1_000.0
+    assert (moved - 50.0).abs() < 2.0
+}
+
+priv fn reading(rig: testkit.Rig<kit.EffectProcessor<Descant>>) -> plugin.HarmonyReading {
+    if rig.live().readout is .Some(.Harmony(found)) { return found }
+    // Descant always reports a harmony.
+    assert false
+    SILENT
+}
+
+test "the readout shows the lead and the open voices" {
+    let rig = testkit.Rig.with_state(new(), params(), [(voice(0, MODE), 1.0), (voice(0, SEMITONES), 4.0)])
+    assert (reading(rig) == SILENT)
+    let _ = rig.mono(tone(A4, SECOND))
+    let found = reading(rig)
+    assert !(found.lead is .None)
+    if found.lead is .Some(lead) { assert lead.key == 69 }
+    assert !(found.voices[0] is .None)
+    if found.voices[0] is .Some(first) {
+        assert first.key == 73
+        assert (first.frequency - 554.37).abs() < 1.0
+    }
+    for other in found.voices[1..] { assert other is .None }
+    let _ = rig.mono(testkit.silence(SECOND / 2))
+    assert (reading(rig) == SILENT)
+}
+
+test "live changes on four voices stay finite and do not allocate" {
+    let rig = testkit.Rig.new(new(), params())
+    for index in 0u32..4 { rig.change(voice(index, ON), 1.0) }
+    let outputs: Vec<Vec<f32>> = []
+    outputs.push(rig.mono(testkit.sweep(80.0, 900.0, 0.5, SECOND)))
+    rig.change(SCALE, 5.0)
+    rig.change(KEY, 9.0)
+    rig.change(CORRECTION, 1.0)
+    rig.change(GLIDE, 0.0)
+    rig.change(voice(1, DELAY), 80.0)
+    rig.change(voice(2, KEEP_FORMANTS), 0.0)
+    rig.change(voice(3, FORMANT), -12.0)
+    outputs.push(rig.mono(testkit.noise(0.5, SECOND, 3)))
+    rig.change(SOURCE, 1.0)
+    outputs.push(rig.mono(testkit.sweep(900.0, 80.0, 0.5, SECOND)))
+    for output in outputs {
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < 6.0
+    }
+}
+
+test "the block size does not change the sound" {
+    let input = vowel(220.0, 900.0, SECOND / 2)
+    let one = testkit.Rig.new(new(), params())
+    let other = testkit.Rig.new(new(), params())
+    let whole = one.mono(input)
+    let furthest = 0.0f32
+    let start = 0u64
+    while start < input.len() {
+        let end = std.num.min(start + 77, input.len())
+        let piece = other.mono(input[start..end])
+        for i in 0..piece.len() { furthest = furthest.max((whole[start + i] - piece[i]).abs()) }
+        start = end
+    }
+    assert furthest < 1.0e-4
+}
