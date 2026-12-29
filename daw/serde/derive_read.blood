@@ -1,0 +1,258 @@
+/// The part of `@derive(serde.Json)` that writes the reader.
+namespace serde
+
+priv fn slot_name(i: u64) -> str { std.meta.numbered("slot_", i) }
+
+/// Declares one empty slot per field and reads the object at the cursor into them.
+priv fn read_slots(
+    mut b: std.meta.Builder,
+    cx: Context,
+    plans: Vec<FieldPlan>,
+    known: str,
+    mut steps: Vec<std.meta.Step>,
+) {
+    let r = std.meta.param(mut b, 0)
+    for i in 0..plans.len() {
+        let ty = std.meta.push_ty(mut b, .Named { def: cx.option, args: [plans[i].ty] })
+        let none = std.meta.push_expr(
+            mut b,
+            .EnumInit { ty: cx.option, type_args: [plans[i].ty], variant: "None", fields: [] },
+        )
+        steps.push(.Let { name: slot_name(i), ty, value: none })
+    }
+    let step = if cx.deny_unknown { quote { fail Reader.unknown_field($r) } } else { quote { Reader.skip(mut $r)? } }
+    if cx.deny_unknown && known.len() > 0 {
+        step = quote { if Reader.is_name($r, $known) { Reader.skip(mut $r)? } else { $step } }
+    }
+    for k in 0..plans.len() {
+        let i = plans.len() - 1 - k
+        if plans[i].flat { continue }
+        let slot = std.meta.local(mut b, slot_name(i))
+        let wire = plans[i].wire
+        let fill = quote { Reader.fill(mut $r, mut $slot)? }
+        step = quote { if Reader.is_name($r, $wire) { $fill } else { $step } }
+        let alias = plans[i].alias
+        if alias.len() > 0 {
+            step = quote { if Reader.is_name($r, $alias) { $fill } else { $step } }
+        }
+    }
+    steps.push(.Do { expr: quote { Reader.open_object(mut $r)? } })
+    steps.push(.Do { expr: quote { while Reader.next_key(mut $r)? { $step } } })
+}
+
+/// The initial value of every field without a declared default, and the later writes to the others.
+priv fn build_fields(
+    mut b: std.meta.Builder,
+    plans: Vec<FieldPlan>,
+    place: std.meta.Expr,
+    mut writes: Vec<std.meta.Expr>,
+) -> Vec<std.meta.FieldInit> {
+    let r = std.meta.param(mut b, 0)
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..plans.len() {
+        let slot = std.meta.local(mut b, slot_name(i))
+        if plans[i].has_default {
+            let field = std.meta.field_expr(mut b, place, plans[i].name)
+            writes.push(quote { set_present(mut $field, move $slot) })
+            continue
+        }
+        let wire = plans[i].wire
+        let fallback = plans[i].fallback
+        let value = if plans[i].flat {
+            let start = std.meta.local(mut b, "start")
+            quote { Reader.flat(mut $r, $start)? }
+        } else if fallback.len() > 0 {
+            quote { Reader.require_or($r, move $slot, $fallback)? }
+        } else {
+            quote { Reader.require($r, move $slot, $wire)? }
+        }
+        inits.push(std.meta.FieldInit { name: plans[i].name.clone(), value })
+    }
+    inits
+}
+
+priv fn read_struct(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: Context,
+    fields: Vec<std.meta.Field>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let plans = [plan_field(s, f)? for f in fields]
+    let steps: Vec<std.meta.Step> = []
+    if plans.any({ p => p.flat }) {
+        let r = std.meta.param(mut b, 0)
+        let mark = std.meta.named_ty(mut b, std.meta.declared_use(s, "serde.Mark")?)
+        steps.push(.Let { name: "start", ty: mark, value: quote { Reader.mark($r) } })
+    }
+    read_slots(mut b, cx, plans, "", mut steps)
+    let place = std.meta.local(mut b, "made")
+    let writes: Vec<std.meta.Expr> = []
+    let inits = build_fields(mut b, plans, place, mut writes)
+    let ty = std.meta.push_ty(mut b, .SelfType)
+    steps.push(.Let { name: "made", ty, value: std.meta.quote_record(mut b, cx.target, inits) })
+    for write in writes { steps.push(.Do { expr: write }) }
+    std.meta.seq(mut b, steps, place)
+}
+
+/// Reads a variant's named fields. A field with a declared default cannot be written after the
+/// value is built, so it takes the default of its type when it is missing.
+priv fn read_variant_fields(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: Context,
+    v: std.meta.Variant,
+    tag: str,
+    mut steps: Vec<std.meta.Step>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.param(mut b, 0)
+    let plans = [plan_field(s, f)? for f in v.fields]
+    read_slots(mut b, cx, plans, tag, mut steps)
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..plans.len() {
+        let slot = std.meta.local(mut b, slot_name(i))
+        let wire = plans[i].wire
+        let fallback = plans[i].fallback
+        let value = match v.fields[i].default {
+            .Required if fallback.len() > 0 => quote { Reader.require_or($r, move $slot, $fallback)? },
+            .Required => quote { Reader.require($r, move $slot, $wire)? },
+            .Computed => quote { or_default(move $slot) },
+            .Literal { value } => {
+                let lit = std.meta.push_expr(mut b, .Lit { lit: value.clone() })
+                quote { Option.unwrap_or(move $slot, $lit) }
+            },
+        }
+        inits.push(std.meta.FieldInit { name: plans[i].name.clone(), value })
+    }
+    std.meta.push_expr(mut b, .EnumInit { ty: cx.target, type_args: [], variant: v.name.clone(), fields: inits })
+}
+
+priv fn read_items(
+    mut b: std.meta.Builder,
+    cx: Context,
+    v: std.meta.Variant,
+    mut steps: Vec<std.meta.Step>,
+) -> std.meta.Expr {
+    let r = std.meta.param(mut b, 0)
+    let tr = cx.trait_def
+    steps.push(.Do { expr: quote { Reader.open_list(mut $r)? } })
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in v.fields {
+        steps.push(.Do { expr: quote { Reader.need_item(mut $r)? } })
+        steps.push(.Let { name: "v_${f.name}", ty: f.ty, value: quote { $tr.read(mut $r)? } })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "v_${f.name}") })
+    }
+    steps.push(.Do { expr: quote { Reader.end_list(mut $r)? } })
+    std.meta.positional_variant(mut b, cx.target, v.name, inits)
+}
+
+/// Reads the payload of `v`, whose name was just read.
+priv fn read_variant(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: Context,
+    v: std.meta.Variant,
+    tag: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.param(mut b, 0)
+    let external = tag.len() == 0
+    let form = std.meta.local(mut b, "form")
+    let steps: Vec<std.meta.Step> = []
+    let self_ty = std.meta.push_ty(mut b, .SelfType)
+    if v.fields.len() == 0 {
+        let end = if external { quote { Reader.close_unit(mut $r, $form)? } } else { quote { Reader.skip(mut $r)? } }
+        let unit = std.meta.enum_unit(mut b, cx.target, v.name)
+        return quote { $end; $unit }
+    }
+    if external { steps.push(.Do { expr: quote { Reader.need_value($r, $form)? } }) }
+    let made = if is_newtype(v) {
+        let tr = cx.trait_def
+        steps.push(.Let { name: "v_0", ty: v.fields[0].ty, value: quote { $tr.read(mut $r)? } })
+        let value = std.meta.local(mut b, "v_0")
+        std.meta.positional_variant(mut b, cx.target, v.name, [std.meta.FieldInit { name: "0", value }])
+    } else if v.positional {
+        read_items(mut b, cx, v, mut steps)
+    } else {
+        read_variant_fields(mut b, s, cx, v, tag, mut steps)?
+    }
+    if external {
+        steps.push(.Let { name: "made", ty: self_ty, value: made })
+        steps.push(.Do { expr: quote { Reader.close_variant(mut $r)? } })
+        made = std.meta.local(mut b, "made")
+    }
+    std.meta.seq(mut b, steps, made)
+}
+
+/// Reads the payload of `v` from the field `content` of the next object.
+priv fn read_content(
+    mut b: std.meta.Builder,
+    cx: Context,
+    v: std.meta.Variant,
+    content: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if !is_newtype(v) { fail refuse(v.name, "`content` needs variants with one value without a name") }
+    let r = std.meta.param(mut b, 0)
+    let steps: Vec<std.meta.Step> = [
+        .Let { name: "v_0", ty: v.fields[0].ty, value: quote { Reader.content(mut $r, $content)? } },
+    ]
+    let value = std.meta.local(mut b, "v_0")
+    let made = std.meta.positional_variant(mut b, cx.target, v.name, [std.meta.FieldInit { name: "0", value }])
+    std.meta.seq(mut b, steps, made)
+}
+
+/// Reads the first variant that fits.
+priv fn read_untagged(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: Context,
+    variants: Vec<std.meta.Variant>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.param(mut b, 0)
+    let name = std.meta.def_info(s, s.target).name
+    let tail = quote { fail Reader.no_variant($r, $name) }
+    for k in 0..variants.len() {
+        let v = variants[variants.len() - 1 - k]
+        if !is_newtype(v) { fail refuse(v.name, "`untagged` needs variants with one value without a name") }
+        let ty = std.meta.push_ty(mut b, .Named { def: cx.option, args: [v.fields[0].ty] })
+        let steps: Vec<std.meta.Step> = [
+            .Let { name: slot_name(k), ty, value: quote { Reader.attempt(mut $r) } },
+        ]
+        let slot = std.meta.local(mut b, slot_name(k))
+        let value = quote { Reader.require($r, move $slot, "")? }
+        let made = std.meta.positional_variant(mut b, cx.target, v.name, [std.meta.FieldInit { name: "0", value }])
+        tail = std.meta.seq(mut b, steps, quote { if Option.is_some($slot) { $made } else { $tail } })
+    }
+    tail
+}
+
+priv fn read_enum(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: Context,
+    variants: Vec<std.meta.Variant>,
+    case: str,
+    tag: str,
+    content: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.param(mut b, 0)
+    if cx.untagged { return read_untagged(mut b, s, cx, variants)? }
+    let tail = quote { fail Reader.unknown_variant($r) }
+    for k in 0..variants.len() {
+        let v = variants[variants.len() - 1 - k]
+        let body = if content.len() > 0 && v.fields.len() > 0 {
+            read_content(mut b, cx, v, content)?
+        } else {
+            read_variant(mut b, s, cx, v, tag)?
+        }
+        let wire = variant_name(v, case)?
+        let alias = std.meta.attr_str(v.attrs, "alias", "")?
+        let hit = quote { Reader.is_name($r, $wire) }
+        if alias.len() > 0 { hit = quote { $hit || Reader.is_name($r, $alias) } }
+        tail = quote { if $hit { $body } else { $tail } }
+    }
+    if tag.len() > 0 { return quote { Reader.find_tag(mut $r, $tag)?; $tail } }
+    let form = std.meta.declared_use(s, "serde.Form")?
+    let steps: Vec<std.meta.Step> = [
+        .Let { name: "form", ty: std.meta.named_ty(mut b, form), value: quote { Reader.open_variant(mut $r)? } },
+    ]
+    std.meta.seq(mut b, steps, tail)
+}
