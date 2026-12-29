@@ -1,0 +1,120 @@
+/// Live input heard through mixer tracks, and the track printed while recording.
+namespace engine
+
+/// The live input source and where it goes.
+linear struct Monitor {
+    input: Option<MonitorInput>
+    routes: core.MonitorRoutes = core.MonitorRoutes.NONE
+    /// Interleaved input for one stretch, sized for the largest block.
+    scratch: Vec<f32>
+    /// Frames that waited in the input ring at the last read: how long ago the oldest of them
+    /// arrived.
+    queued: u64 = 0
+    /// The track printed while recording.
+    print: Option<PrintCapture>
+    /// Frames still to drop before the printed take starts, once the recording clock runs. `.None`
+    /// until then.
+    print_skip: Option<u64> = .None
+    /// Frame of the current block where the recording clock started.
+    print_from: u64 = 0
+}
+
+fn Monitor.new(max_block: u64) -> Monitor {
+    Monitor {
+        input: .None,
+        scratch: Vec.filled(max_block * core.MAX_MONITOR_CHANNELS, 0.0f32),
+        print: .None,
+    }
+}
+
+fn Monitor.close(move monitor: Monitor) {
+    let Monitor { input, print, .. } = move monitor
+    match move input {
+        .Some(source) => source.close(),
+        .None => {},
+    }
+    match move print {
+        .Some(capture) => capture.close(),
+        .None => {},
+    }
+}
+
+/// Follows the capture that was just exchanged.
+fn Renderer.follow_print_capture(mut renderer: Renderer) {
+    let track: Option<u64> = .None
+    if renderer.monitor.print is .Some(capture) { track = .Some(capture.track.to_u64()) }
+    renderer.mixer.set_print_track(track)
+    renderer.monitor.print_skip = .None
+}
+
+/// Starts the printed take at `offset` of the block heard at `playback` once the recording clock
+/// runs. The take drops what came in before the first transport frame was heard: the track's effect
+/// latency, the master's latency, the time the input waited in the ring and the time until the
+/// block plays.
+fn Renderer.start_print(mut renderer: Renderer, offset: u64, playback: u64) {
+    let started = renderer.recording is .Some(recording) && recording.started_at is .Some(_)
+    let .Some(capture) = renderer.monitor.print else { return }
+    if !started || renderer.monitor.print_skip is .Some(_) { return }
+    let track = capture.track.to_u64()
+    let early = playback.saturating_sub(std.perf.now_ns()).to_f64() / NANOS_PER_SECOND
+    let lead = (early * renderer.sample_rate.to_f64()).round().to_u64()
+    let latency = renderer.mixer.effect_latency(track, renderer.stage.processors) + renderer.mixer.latency
+    renderer.monitor.print_skip = .Some(latency.saturating_add(renderer.monitor.queued).saturating_add(lead))
+    renderer.monitor.print_from = offset
+}
+
+/// Hands the printed track's `frames` from `offset` to its ring.
+fn Renderer.push_print(mut renderer: Renderer, offset: u64, frames: u64) {
+    if renderer.recording is .None { return }
+    let .Some(capture) = renderer.monitor.print else { return }
+    let .Some(skip) = renderer.monitor.print_skip else { return }
+    let end = offset + frames
+    let start = std.num.min(std.num.max(renderer.monitor.print_from, offset), end)
+    let dropped = std.num.min(skip, end - start)
+    renderer.monitor.print_skip = .Some(skip - dropped)
+    let first = start + dropped
+    let samples = renderer.mixer.printed(first, end - first)
+    let _ = capture.ring.with { ring => ring.write(samples) }
+}
+
+/// Fills `out` from the ring, with silence where it has too little. Input beyond a couple of blocks is
+/// dropped first. Returns how many samples waited after that.
+priv fn pull_input(shared: std.sync.Shared<realtime.SampleRing>, mut out: [f32]) -> u64 {
+    shared.with { ring =>
+        let waiting = ring.ready()
+        if waiting > out.len() * core.MONITOR_MAX_QUEUED_BLOCKS {
+            let _ = ring.skip(waiting - out.len())
+            waiting = out.len()
+        }
+        let read = ring.read(mut out)
+        clear_samples(mut out[read..])
+        waiting
+    }
+}
+
+/// Adds `frames` of live input to every monitoring track's bus, before its effects. Old input is
+/// dropped so the delay stays short.
+fn Renderer.add_monitor(mut renderer: Renderer, offset: u64, frames: u64) {
+    let channels: u64 = 0
+    let waiting: u64 = 0
+    if renderer.monitor.input is .Some(input) {
+        channels = std.num.clamp(input.channels, 1, core.MAX_MONITOR_CHANNELS)
+        waiting = pull_input(input.ring, mut renderer.monitor.scratch[0..frames * channels])
+    }
+    if channels == 0 { return }
+    renderer.monitor.queued = waiting / channels
+    for entry in renderer.monitor.routes.routes {
+        let .Some(route) = entry else { return }
+        let track = renderer.mixer.bus_index(route.track)
+        if track != route.track.to_u64() { continue }
+        let left = route.pair.to_u64() * 2
+        if left >= channels { continue }
+        let right = if left + 1 < channels { left + 1 } else { left }
+        let start = renderer.mixer.bus_start(track, offset)
+        for frame in 0..frames {
+            let at = start + frame * OUTPUT_CHANNELS
+            renderer.mixer.buses[at] += renderer.monitor.scratch[frame * channels + left]
+            renderer.mixer.buses[at + 1] += renderer.monitor.scratch[frame * channels + right]
+        }
+    }
+}

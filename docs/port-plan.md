@@ -26,13 +26,14 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
-| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. The case of `hosting.Processor` in the enum of processors belongs to C2 |
+| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. A layer of `engine.Guests` for `hosting.Processor` belongs to C2 |
+| `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. Missing are the device driver and the export (C2). Tests that need a processor of another task are named in their files |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
 ### What changed in core
 
-`crates/core` holds some types only because the engine and the app share them. They own channels or sound buffers, which a package without capabilities should not, and go to the engine: `EngineCommand`, `Garbage`, `ProcessorBox`, `PreviewRequest`, `ChannelParam`, `MixerParam`, `EngineControl`, `EngineSendError`, `MonitorSource`, `MonitorInput`, `PrintSink` and `PrintCapture`. Task C1 ports them.
+`crates/core` holds some types only because the engine and the app share them. They own channels or sound buffers, which a package without capabilities should not, and go to the engine: `EngineCommand`, `Garbage`, `ProcessorBox`, `PreviewRequest`, `ChannelParam`, `MixerParam`, `EngineControl`, `EngineSendError`, `MonitorSource`, `MonitorInput`, `PrintSink` and `PrintCapture`. In `daw/engine` some look different: `Garbage`, `ProcessorBox`, `PreviewRequest` and `PrintSink` became boxes and words in a queue, `EngineControl` is the methods of `EngineHandle`, `EngineSendError` is a `false`, and the trait `MonitorSource` is the ring in `MonitorInput`.
 
 | Rust | Blood |
 |---|---|
@@ -66,6 +67,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
 | The rest of B1, and B12 | `port/effects-a` |
 | B4 | `port/reverbs` |
+| C1 | `port/engine` |
 
 ## Order
 
@@ -165,7 +167,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
 | C1 | `engine/renderer`, `voice`, `mixer` without their tests' long tail, and the engine types of `core` | 7,900 | 110 | A1, builtins |
-| C2 | `engine` driver, handle, processors, export, preview, metronome, monitor, and `renderer/tests` | 7,700 | 114 | C1 |
+| C2 | `engine` driver and export with their tests, and the hosted plugins as `Guests`. The rest came with C1 | 7,700 | 114 | C1 |
 | C3 | `project`: compile, midi, history, processors, package, presets, templates, controller, settings | 9,500 | 100 | A2, C1, B15 |
 | C4 | `analysis` | 9,005 | 72 | B15, B16 |
 | C5 | `hosting` | 3,564 | 18 | B19, C3 |

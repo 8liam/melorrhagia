@@ -1,0 +1,159 @@
+/// One mixer strip and its gains.
+namespace engine
+
+struct Strip {
+    settings: core.RenderMixerTrack
+    left: Smoothed = Smoothed {}
+    right: Smoothed = Smoothed {}
+    /// The pan `sides` was worked out for. The pan law costs a sine and a cosine.
+    priv panned: f32 = 0.0
+    priv sides: Option<(f32, f32)> = .None
+    /// Gain of each entry of `settings.sends`.
+    sends: [Smoothed; 32] = [Smoothed {}; 32]
+    /// Wet share each entry of `settings.effects` plays at, so mix changes and switching an effect
+    /// on or off fade instead of clicking.
+    wet: [Smoothed; 10] = [Smoothed {}; 10]
+    meter: core.StereoPeak = core.StereoPeak {}
+    /// Mean square per side after the fader, smoothed over `RMS_SECONDS`.
+    power: core.StereoPeak = core.StereoPeak {}
+    /// Loudest sample of the last stretch, after the effects and stereo tools and before the fader.
+    /// Peak controllers follow it.
+    level: f32 = 0.0
+    /// Frames the bus input trails the song once every source lines up.
+    arrival: u64 = 0
+    /// How long the bus input waits, so it lines up with routed signals that went through latent
+    /// effects.
+    input_delay: Tap = Tap {}
+    /// How long the output waits on its way to `route_to`.
+    route_delay: Tap = Tap {}
+    /// How long the output waits on its way to each send destination.
+    send_delays: [Tap; 32] = [Tap {}; 32]
+    /// How long the dry signal of each effect waits, so it lines up with the wet signal of an effect
+    /// mixed below 100%.
+    dry_delays: [Tap; 10] = [Tap {}; 10]
+}
+
+/// A strip that changes nothing and feeds master.
+fn unity_track() -> core.RenderMixerTrack {
+    core.RenderMixerTrack {
+        volume: 1.0,
+        pan: 0.0,
+        muted: false,
+        solo: false,
+        route_to: 0,
+        effects: [.None; 10],
+        sends: [.None; 32],
+        stereo: core.RenderStereo.NEUTRAL,
+    }
+}
+
+/// The wet share an effect entry plays at. An empty one is silent.
+priv fn wet_of(effect: Option<core.RenderEffect>) -> f32 { if effect is .Some(e) { e.wet() } else { 0.0 } }
+
+/// The slot of an effect entry.
+priv fn slot_of(effect: Option<core.RenderEffect>) -> Option<u32> {
+    if effect is .Some(e) { .Some(e.slot) } else { .None }
+}
+
+/// Takes over the settings of a new song. A different processor in a position starts at its own mix
+/// rather than fading from the one it replaced.
+fn Strip.load(mut strip: Strip, settings: core.RenderMixerTrack) {
+    for i in 0..core.MAX_EFFECT_SLOTS {
+        if slot_of(strip.settings.effects[i]) != slot_of(settings.effects[i]) {
+            strip.wet[i].snap(wet_of(settings.effects[i]))
+        }
+    }
+    strip.settings = settings.clone()
+}
+
+/// Moves a strip's fader, pan, sends and mixes towards its settings.
+fn Strip.retarget(mut strip: Strip, audible: bool, ramp: u32, snap: bool) {
+    strip.retarget_fader(audible, ramp, snap)
+    strip.retarget_sends(ramp, snap)
+    for i in 0..core.MAX_EFFECT_SLOTS { strip.wet[i].aim(wet_of(strip.settings.effects[i]), ramp, snap) }
+}
+
+/// Moves a strip's fader and pan towards its settings.
+fn Strip.retarget_fader(mut strip: Strip, audible: bool, ramp: u32, snap: bool) {
+    let gain = if strip.settings.muted || !audible { 0.0 } else { strip.settings.volume.max(0.0) }
+    // Constant power, scaled so a centered strip passes audio unchanged. The -3 dB of a centered pan
+    // is applied once, at the sampler voice.
+    let (left, right) = strip.pan_sides()
+    strip.left.aim(gain * left * CENTER_MAKEUP, ramp, snap)
+    strip.right.aim(gain * right * CENTER_MAKEUP, ramp, snap)
+}
+
+/// Moves a strip's send gains towards its settings.
+fn Strip.retarget_sends(mut strip: Strip, ramp: u32, snap: bool) {
+    for i in 0..core.MAX_MIXER_SENDS {
+        let level: f32 = if strip.settings.sends[i] is .Some(send) { send.level.max(0.0) } else { 0.0 }
+        strip.sends[i].aim(level, ramp, snap)
+    }
+}
+
+/// The pan law at the strip's pan.
+priv fn Strip.pan_sides(mut strip: Strip) -> (f32, f32) {
+    let pan = strip.settings.pan
+    if strip.sides is .Some(sides) { if strip.panned == pan { return sides } }
+    let sides = utils.pan_law(pan)
+    strip.panned = pan
+    strip.sides = .Some(sides)
+    sides
+}
+
+/// Jumps or ramps to `target`.
+fn Smoothed.aim(mut gain: Smoothed, target: f32, ramp: u32, snap: bool) {
+    if snap { gain.snap(target) } else { gain.set_target(target, ramp) }
+}
+
+/// Runs the stereo tools over a bus.
+fn apply_tools(tools: core.RenderStereo, mut bus: [f32]) {
+    if is_neutral(tools) { return }
+    for i in 0..bus.len() / 2 {
+        let (left, right) = apply_stereo(bus[i * 2], bus[i * 2 + 1], tools)
+        bus[i * 2] = left
+        bus[i * 2 + 1] = right
+    }
+}
+
+/// Applies the fader to a bus and reads its meters. `decay` and `keep` are what the peak and the
+/// RMS meter keep over a block.
+fn Strip.fade(mut strip: Strip, mut bus: [f32], decay: f32, keep: f32) {
+    let frames = bus.len() / 2
+    let (left_gain, right_gain) = (strip.left, strip.right)
+    let (level, loud_left, loud_right) = (0.0f32, 0.0f32, 0.0f32)
+    let (energy_left, energy_right) = (0.0f32, 0.0f32)
+    for i in 0..frames {
+        let (a, b) = (bus[i * 2], bus[i * 2 + 1])
+        level = dsp.larger(dsp.larger(level, a.abs()), b.abs())
+        a = a * left_gain.tick()
+        b = b * right_gain.tick()
+        bus[i * 2] = a
+        bus[i * 2 + 1] = b
+        loud_left = dsp.larger(loud_left, a.abs())
+        loud_right = dsp.larger(loud_right, b.abs())
+        energy_left += a * a
+        energy_right += b * b
+    }
+    strip.left = left_gain
+    strip.right = right_gain
+    strip.level = level
+    strip.settle(
+        core.StereoPeak { left: loud_left, right: loud_right },
+        core.StereoPeak { left: energy_left, right: energy_right },
+        frames,
+        decay,
+        keep,
+    )
+}
+
+/// Moves the meters on by one block.
+fn Strip.settle(mut strip: Strip, peak: core.StereoPeak, energy: core.StereoPeak, frames: u64, decay: f32, keep: f32) {
+    strip.meter = fall_stereo(strip.meter, peak, decay)
+    strip.power = smooth_power(strip.power, energy, frames, keep)
+}
+
+/// Whether both meters read silence.
+fn Strip.is_quiet(strip: Strip) -> bool {
+    strip.meter.left == 0.0 && strip.meter.right == 0.0 && strip.power.left == 0.0 && strip.power.right == 0.0
+}

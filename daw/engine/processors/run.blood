@@ -1,0 +1,253 @@
+/// Running instruments and effects for one block.
+namespace engine
+
+/// What a slot plays in this block.
+@derive(Copy)
+enum Role {
+    /// An instrument, with the mixer track its notes are forwarded to.
+    Instrument { forward: Option<u64> },
+    /// An effect on mixer `track`; `keyed` says the sidechain buffer holds a key for this block.
+    Effect {
+        track: u64
+        keyed: bool
+    },
+}
+
+/// Whether an event is a note event an effect can follow.
+priv fn is_note(kind: plugin.EventKind) -> bool {
+    match kind {
+        .Param { .. } => false,
+        _ => true,
+    }
+}
+
+/// Reads a processor's latency again after a parameter change, such as a lookahead, or when it says
+/// it changed. Returns whether it changed.
+priv fn Installed.refresh_latency(mut installed: Installed) -> bool needs { Guests } {
+    let latency = installed.processor.facts().latency
+    let changed = latency != installed.latency
+    installed.latency = latency
+    changed
+}
+
+/// Follows the volume, pan and mute of an instrument channel.
+fn ProcessorRack.set_gains(mut rack: ProcessorRack, slot: u32, channel: core.RenderChannel, snap: bool) {
+    let at = slot.to_u64()
+    if at >= rack.gains.len() { return }
+    let volume = if channel.muted { 0.0 } else { channel.volume.max(0.0) }
+    let (left, right) = voice_gains(volume, channel.pan)
+    if snap {
+        rack.gains[at].left.snap(left)
+        rack.gains[at].right.snap(right)
+    } else {
+        rack.gains[at].left.set_target(left, rack.ramp)
+        rack.gains[at].right.set_target(right, rack.ramp)
+    }
+}
+
+/// Processes one slot from the input buffers into the output buffers with its queued events. An
+/// instrument's note events, or the ones it sends out itself, are also forwarded to its channel's
+/// note target; an effect that accepts notes gets those forwarded to its track, on their frames. A
+/// key reaches an effect only if it has a sidechain input. Returns false when the slot is empty.
+priv fn ProcessorRack.run(mut rack: ProcessorRack, slot: u32, frames: u64, role: Role) -> bool needs { Guests } {
+    let at = slot.to_u64()
+    if role is .Instrument { forward } { rack.retarget_notes(at, forward) }
+    if at >= rack.slots.len() { return false }
+    let taken = std.mem.replace(mut rack.slots[at], .None)
+    match move taken {
+        .None => false,
+        .Some(installed) => {
+            rack.collect_events(slot, installed.accepts_notes, role)
+            rack.render_slot(mut installed, frames, role)
+            rack.forward_notes(installed, role)
+            rack.loans.serve(slot, installed.processor)
+            if rack.latency_may_move(mut installed) && installed.refresh_latency() {
+                rack.revision = rack.revision.wrapping_add(1)
+            }
+            rack.slots[at] = .Some(installed)
+            rack.check_output(frames)
+            true
+        }
+    }
+}
+
+/// Fills `events` with what waits for a slot, and with the notes forwarded to its track.
+priv fn ProcessorRack.collect_events(mut rack: ProcessorRack, slot: u32, accepts_notes: bool, role: Role) {
+    rack.events.clear()
+    if rack.slot_events[slot.to_u64()].queued > 0 {
+        for queued in rack.pending { if queued.slot == slot { let _ = rack.events.push(queued.event) } }
+        rack.pending.retain { queued => queued.slot != slot }
+        rack.slot_events[slot.to_u64()].queued = 0
+    }
+    if role is .Effect { track, .. } {
+        if !accepts_notes { return }
+        for note in rack.forwarded {
+            if note.track == track && !rack.events.push(note.event) { rack.dropped = rack.dropped.saturating_add(1) }
+        }
+    }
+}
+
+priv fn ProcessorRack.render_slot(mut rack: ProcessorRack, mut installed: Installed, frames: u64, role: Role)
+    needs { Guests } {
+    let quiet = plugin.Stereo { left: rack.silence[0..frames], right: rack.silence[0..frames] }
+    let input = plugin.Stereo { left: rack.in_left[0..frames], right: rack.in_right[0..frames] }
+    let key = plugin.Stereo { left: rack.key_left[0..frames], right: rack.key_right[0..frames] }
+    let block = match role {
+        .Instrument { .. } => plugin.Block {
+            frames,
+            input: quiet,
+            events: rack.events.view_of(),
+            transport: rack.transport,
+        },
+        // An effect follows the song position of the audio it is given.
+        .Effect { keyed, .. } => plugin.Block {
+            frames,
+            input,
+            sidechain: if keyed && installed.sidechain_input { .Some(key) } else { .None },
+            events: rack.events.view_of(),
+            transport: rack.transport.behind(rack.input_late, rack.sample_rate),
+        },
+    }
+    let late = installed.processor.process(
+        block,
+        rack.deadline,
+        mut rack.out_left[0..frames],
+        mut rack.out_right[0..frames],
+    )
+    if late { rack.missed_deadline = true }
+}
+
+/// Sends the notes of an instrument on to the effects of its note target.
+priv fn ProcessorRack.forward_notes(mut rack: ProcessorRack, installed: Installed, role: Role) needs { Guests } {
+    let .Instrument { forward: .Some(track) } = role else { return }
+    rack.sent.clear()
+    let own = installed.processor.note_output(mut rack.sent)
+    let count = if own { rack.sent.view_of().len() } else { rack.events.view_of().len() }
+    for i in 0..count {
+        let event = if own { rack.sent.view_of()[i] } else { rack.events.view_of()[i] }
+        if is_note(event.kind) { rack.forward(track, event) }
+    }
+}
+
+/// Whether the processor that just ran may have another latency now.
+priv fn ProcessorRack.latency_may_move(rack: ProcessorRack, mut installed: Installed) -> bool needs { Guests } {
+    installed.processor.take_latency_change() || rack.events.view_of().any { event => !is_note(event.kind) }
+}
+
+/// Silences samples that are not numbers and remembers that there were some.
+priv fn ProcessorRack.check_output(mut rack: ProcessorRack, frames: u64) {
+    if silence_non_finite(mut rack.out_left[0..frames]) { rack.non_finite_output = true }
+    if silence_non_finite(mut rack.out_right[0..frames]) { rack.non_finite_output = true }
+}
+
+/// Returns whether there were any. A sum of `x * 0` is a number exactly when every sample is, which
+/// needs no branch in the loop.
+priv fn silence_non_finite(mut samples: [f32]) -> bool {
+    let probe: f32 = 0.0
+    for sample in samples { probe += sample * 0.0 }
+    if probe == 0.0 { return false }
+    for i in 0..samples.len() { if !samples[i].is_finite() { samples[i] = 0.0 } }
+    true
+}
+
+/// Runs an instrument and adds its output, after channel gains, into an interleaved bus. Its note
+/// events are also forwarded to mixer track `forward`, when the channel has a note target. Returns
+/// the loudest values added.
+fn ProcessorRack.run_instrument(mut rack: ProcessorRack, slot: u32, forward: Option<u64>, mut bus: [f32])
+    -> core.StereoPeak needs { Guests } {
+    let frames = bus.len() / OUTPUT_CHANNELS
+    if !rack.run(slot, frames, .Instrument { forward }) { return core.StereoPeak {} }
+    let gains = rack.gains[slot.to_u64()]
+    let peak = add_planar(rack.out_left[0..frames], rack.out_right[0..frames], mut gains, mut bus)
+    rack.gains[slot.to_u64()] = gains
+    peak
+}
+
+/// Adds planar stereo into an interleaved bus after `gains`. Returns the loudest values added.
+priv fn add_planar(left: [f32], right: [f32], mut gains: SlotGains, mut bus: [f32]) -> core.StereoPeak
+    requires left.len() == right.len() && bus.len() >= left.len() * 2 {
+    let (loud_left, loud_right) = (0.0f32, 0.0f32)
+    let (left_gain, right_gain) = (gains.left, gains.right)
+    for i in 0..left.len() {
+        let a = left[i] * left_gain.tick()
+        let b = right[i] * right_gain.tick()
+        bus[i * 2] += a
+        bus[i * 2 + 1] += b
+        loud_left = dsp.larger(loud_left, a.abs())
+        loud_right = dsp.larger(loud_right, b.abs())
+    }
+    gains = SlotGains { left: left_gain, right: right_gain }
+    core.StereoPeak { left: loud_left, right: loud_right }
+}
+
+/// What an effect works on beside its bus.
+struct EffectSignals {
+    /// Mixer track the effect sits on, whose forwarded notes it gets if it accepts notes.
+    track: u64
+    /// The dry signal lined up with a latent effect. The bus as it came in without one.
+    dry: Option<[f32]> = .None
+    /// The track's interleaved sidechain input, if it receives any.
+    key: Option<[f32]> = .None
+}
+
+/// Runs an effect in place on an interleaved bus, blending `wet` of the result with the dry signal,
+/// frame by frame. An empty slot passes audio unchanged.
+fn ProcessorRack.run_effect(
+    mut rack: ProcessorRack,
+    slot: u32,
+    mut wet: Smoothed,
+    mut bus: [f32],
+    signals: EffectSignals,
+) needs { Guests } {
+    let frames = bus.len() / OUTPUT_CHANNELS
+    deinterleave(bus, mut rack.in_left, mut rack.in_right)
+    let keyed = false
+    if signals.key is .Some(key) {
+        deinterleave(key, mut rack.key_left, mut rack.key_right)
+        keyed = true
+    }
+    if !rack.run(slot, frames, .Effect { track: signals.track, keyed }) || wet.is_silent() { return }
+    if signals.dry is .Some(dry) { let _ = std.slice.copy_from(mut bus, dry) }
+    blend(rack.out_left[0..frames], rack.out_right[0..frames], mut wet, mut bus)
+}
+
+/// Mixes `wet` of a planar signal into an interleaved one.
+priv fn blend(left: [f32], right: [f32], mut wet: Smoothed, mut bus: [f32])
+    requires left.len() == right.len() && bus.len() >= left.len() * 2 {
+    if wet.resting() is .Some(mix) {
+        let dry = 1.0 - mix
+        for i in 0..left.len() {
+            bus[i * 2] = bus[i * 2] * dry + left[i] * mix
+            bus[i * 2 + 1] = bus[i * 2 + 1] * dry + right[i] * mix
+        }
+        return
+    }
+    for i in 0..left.len() {
+        let mix = wet.tick()
+        let dry = 1.0 - mix
+        bus[i * 2] = bus[i * 2] * dry + left[i] * mix
+        bus[i * 2 + 1] = bus[i * 2 + 1] * dry + right[i] * mix
+    }
+}
+
+/// Ends a block: parameter changes for processors that did not run are applied directly, and every
+/// other leftover event is dropped.
+fn ProcessorRack.finish_block(mut rack: ProcessorRack) needs { Guests } {
+    for i in 0..rack.pending.len() {
+        let queued = rack.pending[i]
+        let at = queued.slot.to_u64()
+        rack.slot_events[at].queued = 0
+        let .Param { id, value } = queued.event.kind else { continue }
+        let taken = std.mem.replace(mut rack.slots[at], .None)
+        match move taken {
+            .None => {}
+            .Some(installed) => {
+                installed.processor.set_param(id, value)
+                if installed.refresh_latency() { rack.revision = rack.revision.wrapping_add(1) }
+                rack.slots[at] = .Some(installed)
+            }
+        }
+    }
+    rack.pending.clear()
+    rack.forwarded.clear()
+}

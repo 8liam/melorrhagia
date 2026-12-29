@@ -1,0 +1,261 @@
+/// The processor slots and the events queued for them.
+namespace engine
+
+/// An installed processor.
+struct Installed {
+    processor: EngineProcessor
+    /// Frames of delay reported at install, for delay compensation.
+    latency: u32
+    /// Whether it has a sidechain input, read once at install.
+    sidechain_input: bool
+    /// Whether it reads forwarded notes, read once at install.
+    accepts_notes: bool
+}
+
+/// What waits for one slot.
+struct SlotEvents {
+    /// The live keys that sound, by key.
+    live: [bool; 256] = [false; 256]
+    /// How many of `live` are true.
+    playing: u32 = 0
+    queued: u64 = 0
+    reserved: u64 = 0
+}
+
+/// Channel volume and pan of an instrument slot.
+@derive(Copy)
+struct SlotGains {
+    left: Smoothed = Smoothed {}
+    right: Smoothed = Smoothed {}
+}
+
+/// An event for one slot.
+@derive(Copy)
+struct SlotEvent {
+    slot: u32
+    event: plugin.Event
+}
+
+/// A note event for the note-reading effects of one mixer track.
+@derive(Copy)
+struct TrackEvent {
+    track: u64
+    event: plugin.Event
+}
+
+/// Every engine processor slot, the events waiting for them and the scratch buffers they process
+/// in. Allocated once.
+struct ProcessorRack {
+    slots: Vec<Option<Installed>>
+    /// Events for the current block, tagged with their slot, in send order.
+    pending: Vec<SlotEvent>
+    slot_events: Vec<SlotEvents>
+    /// One queue entry reserved for the release of each admitted note.
+    reserved: u64 = 0
+    /// One processor's events, sorted, while it runs.
+    events: plugin.EventList
+    /// The notes a processor sent out itself in the block it just ran.
+    sent: plugin.EventList
+    /// Note events of instruments whose channel forwards its notes, tagged with the mixer track they
+    /// go to, for that track's note-reading effects in the same block.
+    forwarded: Vec<TrackEvent>
+    /// The mixer track each instrument slot last forwarded its notes to, so a change or removal can
+    /// end the notes it left held there.
+    note_targets: Vec<Option<u64>>
+    held: Vec<HeldNote>
+    next_scheduled_id: u32 = FIRST_SCHEDULED_ID
+    /// Channel volume and pan of each instrument slot.
+    gains: Vec<SlotGains>
+    in_left: Vec<f32>
+    in_right: Vec<f32>
+    out_left: Vec<f32>
+    out_right: Vec<f32>
+    /// The key signal of the effect running now, planar.
+    key_left: Vec<f32>
+    key_right: Vec<f32>
+    silence: Vec<f32>
+    transport: plugin.TransportInfo = plugin.TransportInfo {}
+    /// Frames the input of the effect about to run trails the song, from latent effects before it
+    /// and delay compensation.
+    input_late: u64 = 0
+    sample_rate: u32
+    /// Frames of a gain ramp.
+    ramp: u32
+    /// When every processor of this callback must be done waiting.
+    deadline: Option<u64> = .None
+    /// Whether a processor missed `deadline` in this callback.
+    missed_deadline: bool = false
+    /// Events dropped because a queue was full.
+    dropped: u64 = 0
+    /// Whether a processor put out something that is not a number.
+    non_finite_output: bool = false
+    /// Counts installs, removals and latency changes, so the mixer knows when to work out delay
+    /// compensation again.
+    revision: u64 = 0
+    /// Live values editors wait for.
+    loans: LiveLoans = LiveLoans {}
+}
+
+fn ProcessorRack.new(sample_rate: u32, max_block: u64) -> ProcessorRack {
+    let count = core.MAX_PROCESSORS
+    let slots: Vec<Option<Installed>> = Vec.with_capacity(count)
+    let slot_events: Vec<SlotEvents> = Vec.with_capacity(count)
+    for _ in 0..count {
+        slots.push(.None)
+        slot_events.push(SlotEvents {})
+    }
+    ProcessorRack {
+        slots,
+        pending: Vec.with_capacity(MAX_PENDING_EVENTS),
+        slot_events,
+        events: plugin.EventList.new(),
+        sent: plugin.EventList.new(),
+        forwarded: Vec.with_capacity(MAX_PENDING_EVENTS),
+        note_targets: Vec.filled(count, Option.None),
+        held: Vec.with_capacity(MAX_HELD_NOTES),
+        gains: Vec.filled(count, SlotGains {}),
+        in_left: Vec.filled(max_block, 0.0f32),
+        in_right: Vec.filled(max_block, 0.0f32),
+        out_left: Vec.filled(max_block, 0.0f32),
+        out_right: Vec.filled(max_block, 0.0f32),
+        key_left: Vec.filled(max_block, 0.0f32),
+        key_right: Vec.filled(max_block, 0.0f32),
+        silence: Vec.filled(max_block, 0.0f32),
+        sample_rate,
+        ramp: ramp_frames(sample_rate),
+    }
+}
+
+/// Frees every processor. UI thread.
+fn ProcessorRack.close(move rack: ProcessorRack) needs { Guests } {
+    for installed in move rack.slots { if move installed is .Some(entry) { entry.processor.close() } }
+}
+
+/// Puts a processor in a slot and returns what has to be freed: the one it replaced, or the
+/// processor itself when there is no such slot.
+fn ProcessorRack.install(mut rack: ProcessorRack, slot: u32, move processor: EngineProcessor)
+    -> Option<EngineProcessor> needs { Guests } {
+    let at = slot.to_u64()
+    if at >= rack.slots.len() { return .Some(processor) }
+    let facts = processor.facts()
+    let fresh = Installed {
+        processor,
+        latency: facts.latency,
+        sidechain_input: facts.sidechain_input,
+        accepts_notes: facts.accepts_notes,
+    }
+    let old = std.mem.replace(mut rack.slots[at], .Some(fresh))
+    rack.revision = rack.revision.wrapping_add(1)
+    rack.forget(at)
+    match move old {
+        .Some(installed) => .Some(installed.processor),
+        .None => .None,
+    }
+}
+
+/// Empties a slot and returns the processor it held.
+fn ProcessorRack.remove(mut rack: ProcessorRack, slot: u32) -> Option<EngineProcessor> {
+    let at = slot.to_u64()
+    if at >= rack.slots.len() { return .None }
+    let old = std.mem.replace(mut rack.slots[at], .None)
+    rack.revision = rack.revision.wrapping_add(1)
+    rack.forget(at)
+    match move old {
+        .Some(installed) => .Some(installed.processor),
+        .None => .None,
+    }
+}
+
+/// Drops what was queued for a slot's previous processor, and ends the notes it forwarded.
+priv fn ProcessorRack.forget(mut rack: ProcessorRack, slot: u64) {
+    rack.retarget_notes(slot, .None)
+    rack.reserved -= rack.slot_events[slot].reserved
+    rack.slot_events[slot] = SlotEvents {}
+    rack.pending.retain { queued => queued.slot.to_u64() != slot }
+    rack.held.retain { note => note.slot.to_u64() != slot }
+}
+
+/// Queues an event without using room already promised to note releases.
+fn ProcessorRack.queue(mut rack: ProcessorRack, slot: u32, offset: u64, kind: plugin.EventKind) {
+    let _ = rack.try_queue(slot, offset, kind, false)
+}
+
+fn ProcessorRack.try_queue(mut rack: ProcessorRack, slot: u32, offset: u64, kind: plugin.EventKind, reserve: bool)
+    -> bool {
+    let at = slot.to_u64()
+    if at >= rack.slot_events.len() { return false }
+    let kept: u64 = if reserve { 1 } else { 0 }
+    let needed = 1 + kept
+    let used = rack.slot_events[at].queued + rack.slot_events[at].reserved
+    if used + needed > plugin.MAX_EVENTS_PER_BLOCK
+        || rack.pending.len() + rack.reserved + needed > MAX_PENDING_EVENTS {
+        rack.dropped = rack.dropped.saturating_add(1)
+        return false
+    }
+    rack.slot_events[at].reserved += kept
+    rack.reserved += kept
+    rack.slot_events[at].queued += 1
+    rack.pending.push(SlotEvent { slot, event: plugin.Event { offset: event_offset(offset), kind } })
+    true
+}
+
+/// An offset an event can hold.
+priv fn event_offset(offset: u64) -> u32 { std.num.min(offset, 0xFFFF_FFFF).to_u32() }
+
+fn ProcessorRack.queue_release(mut rack: ProcessorRack, slot: u32, offset: u64, kind: plugin.EventKind) {
+    rack.slot_events[slot.to_u64()].reserved -= 1
+    rack.reserved -= 1
+    rack.queue(slot, offset, kind)
+}
+
+/// Points an instrument slot's forwarded notes at `track`. A change ends the notes still held on the
+/// old track's effects.
+fn ProcessorRack.retarget_notes(mut rack: ProcessorRack, slot: u64, track: Option<u64>) {
+    if slot >= rack.note_targets.len() { return }
+    let previous = rack.note_targets[slot]
+    rack.note_targets[slot] = track
+    if previous is .Some(old) {
+        if previous != track { rack.forward(old, plugin.Event { offset: 0, kind: .AllNotesOff }) }
+    }
+}
+
+/// Queues a note event for the note-reading effects of `track`, or counts it as dropped when the
+/// queue is full.
+fn ProcessorRack.forward(mut rack: ProcessorRack, track: u64, event: plugin.Event) {
+    if rack.forwarded.len() >= MAX_PENDING_EVENTS {
+        rack.dropped = rack.dropped.saturating_add(1)
+    } else {
+        rack.forwarded.push(TrackEvent { track, event })
+    }
+}
+
+/// Slots, filled or not.
+fn ProcessorRack.slot_count(rack: ProcessorRack) -> u32 { rack.slot_events.len().to_u32() }
+
+/// Frames of delay the processor in a slot adds. Empty slots add none.
+fn ProcessorRack.latency(rack: ProcessorRack, slot: u32) -> u32 {
+    let at = slot.to_u64()
+    if at < rack.slots.len() && rack.slots[at] is .Some(installed) { installed.latency } else { 0 }
+}
+
+/// Whether a slot holds a processor.
+fn ProcessorRack.has(rack: ProcessorRack, slot: u32) -> bool {
+    slot.to_u64() < rack.slots.len() && rack.slots[slot.to_u64()] is .Some(_)
+}
+
+/// Queues a parameter change at the start of the next block.
+fn ProcessorRack.set_param(mut rack: ProcessorRack, slot: u32, id: plugin.ParamId, value: f64) {
+    rack.queue(slot, 0, .Param { id, value })
+}
+
+/// Sends all-notes-off to every installed processor.
+fn ProcessorRack.panic(mut rack: ProcessorRack) {
+    rack.held.clear()
+    for slot in 0..rack.slots.len() {
+        rack.reserved -= rack.slot_events[slot].reserved
+        rack.slot_events[slot].live = [false; 256]
+        rack.slot_events[slot].playing = 0
+        rack.slot_events[slot].reserved = 0
+        if rack.slots[slot] is .Some(_) { rack.queue(slot.to_u32(), 0, .AllNotesOff) }
+    }
+}
