@@ -1,0 +1,198 @@
+/// `IEventList` and `IParameterChanges` with the queues in it, in memory that is reused every block.
+namespace host.vst3
+
+/// A count, its limit, and the address of the first item: events, or addresses of queue objects.
+@repr(C) @derive(Copy)
+priv struct ListData { count: u32, limit: u32, first: u64 }
+
+/// The points of one parameter in one block.
+@repr(C) @derive(Copy)
+priv struct QueueData { id: u32, count: u32, points: [Point; 64] }
+
+@repr(C) @derive(Copy)
+priv struct Point { offset: i32, value: f64 }
+
+/// Byte offsets in `QueueData`.
+const QUEUE_COUNT_AT: u64 = 4
+const QUEUE_POINTS_AT: u64 = 8
+
+/// `sizeof(Vst::Event)`.
+const EVENT_BYTES: u64 = 48
+
+/// What `ProcessData` points to for notes and parameters.
+@derive(Copy)
+struct BlockLists {
+    events: u64
+    changes: u64
+    changes_out: u64
+    event_list: u64
+    change_list: u64
+    change_out_list: u64
+}
+
+/// Queues for a plugin with `params` parameters: one each, so a restore that sets every parameter in the
+/// first block loses none.
+priv fn queue_count(params: u64) -> u32 { std.num.max(params, PARAM_QUEUES).to_u32() }
+
+fn BlockLists.new(pool: native.Pool, params: u64) -> BlockLists needs { Native, std.Unsafe } {
+    let base = native.com.unknown()
+    let first = pool.zeroed(NOTE_CAPACITY.to_u64() * EVENT_BYTES)
+    let event_list = pool.place(ListData { count: 0, limit: NOTE_CAPACITY, first })
+    let table = pool.place(EventsTable {
+        base, count: Callbacks.events_count(), get: Callbacks.events_get(), add: Callbacks.events_add()
+    })
+    let queue = pool.place(QueueTable {
+        base, id: Callbacks.queue_id(), count: Callbacks.queue_count(), point: Callbacks.queue_point()
+        add: Callbacks.queue_add()
+    })
+    let changes = pool.place(ChangesTable {
+        base, count: Callbacks.changes_count(), data: Callbacks.changes_data(), add: Callbacks.changes_add()
+    })
+    let change_list = queues(pool, queue, queue_count(params))
+    let change_out_list = queues(pool, queue, queue_count(params))
+    BlockLists {
+        events: native.com.object(pool, plugabi.vst3.iid_events(), table, event_list)
+        changes: native.com.object(pool, plugabi.vst3.iid_changes(), changes, change_list)
+        changes_out: native.com.object(pool, plugabi.vst3.iid_changes(), changes, change_out_list)
+        event_list
+        change_list
+        change_out_list
+    }
+}
+
+priv fn queues(pool: native.Pool, table: u64, count: u32) -> u64 needs { native.Memory, std.Unsafe } {
+    let first = pool.array<u64>(count.to_u64())
+    for i in 0..count.to_u64() {
+        let data = pool.zeroed(std.mem.size_of<QueueData>())
+        native.write(first + i * 8, native.com.object(pool, plugabi.vst3.iid_queue(), table, data))
+    }
+    pool.place(ListData { count: 0, limit: count, first })
+}
+
+/// Empties the lists for the next block.
+fn BlockLists.clear(l: BlockLists) needs { std.Unsafe } {
+    native.write<u32>(l.event_list, 0)
+    native.write<u32>(l.change_list, 0)
+    native.write<u32>(l.change_out_list, 0)
+}
+
+/// Adds a note event. What does not fit is dropped.
+fn BlockLists.push<T: std.Copy>(l: BlockLists, move event: T) needs { std.Unsafe } {
+    let list = native.read<ListData>(l.event_list)
+    if list.count == list.limit { return }
+    native.write(list.first + list.count.to_u64() * EVENT_BYTES, move event)
+    native.write(l.event_list, list.count + 1)
+}
+
+/// Adds a value of a parameter. What does not fit is dropped.
+fn BlockLists.set(l: BlockLists, id: u32, offset: u32, value: f64) needs { std.Unsafe } {
+    let .Some((queue, _)) = queue_for(l.change_list, id) else { return }
+    let at = native.com.data_of(queue)
+    let count = native.read<u32>(at + QUEUE_COUNT_AT)
+    if count.to_u64() < QUEUE_POINTS { put_point(at, count, offset.to_i32(), value) }
+}
+
+/// The queue object for `id` and its index, made if there is room.
+priv fn queue_for(list: u64, id: u32) -> Option<(u64, u32)> needs { std.Unsafe } {
+    let data = native.read<ListData>(list)
+    for i in 0..data.count {
+        let queue = native.read_at<u64>(data.first, i.to_u64())
+        if native.read<u32>(native.com.data_of(queue)) == id { return .Some((queue, i)) }
+    }
+    if data.count == data.limit { return .None }
+    let queue = native.read_at<u64>(data.first, data.count.to_u64())
+    native.write(native.com.data_of(queue), [id, 0])
+    native.write(list, data.count + 1)
+    .Some((queue, data.count))
+}
+
+/// Makes point `index` the last one.
+priv fn put_point(at: u64, index: u32, offset: i32, value: f64) needs { std.Unsafe } {
+    native.write(at + QUEUE_POINTS_AT + index.to_u64() * std.mem.size_of<Point>(), Point { offset, value })
+    native.write(at + QUEUE_COUNT_AT, index + 1)
+}
+
+/// Hands the last value of every parameter the plugin changed during the block to `reports`.
+fn BlockLists.report(l: BlockLists, reports: native.Ring<host.Edit>) needs { Native, std.Unsafe } {
+    let data = native.read<ListData>(l.change_out_list)
+    for i in 0..data.count {
+        let at = native.com.data_of(native.read_at<u64>(data.first, i.to_u64()))
+        let count = native.read<u32>(at + QUEUE_COUNT_AT)
+        if count == 0 { continue }
+        let point = native.read_at<Point>(at + QUEUE_POINTS_AT, count.to_u64() - 1)
+        let _ = reports.push(host.Edit { id: native.read<u32>(at), value: point.value })
+    }
+}
+
+priv fn list_of(this: u64) -> ListData needs { std.Unsafe } { native.read<ListData>(native.com.data_of(this)) }
+
+@c_fn("host_vst3_events_count")
+priv fn on_events_count(this: u64) -> i32 { provide { std.Unsafe } { list_of(this).count.to_i32() } }
+
+@c_fn("host_vst3_events_get")
+priv fn on_events_get(this: u64, index: i32, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        let list = list_of(this)
+        if to == 0 || index < 0 || index.to_u32() >= list.count { return plugabi.vst3.invalid() }
+        provide { native.Memory } { native.copy_raw(to, list.first + index.to_u64() * EVENT_BYTES, EVENT_BYTES) }
+    }
+    plugabi.vst3.OK
+}
+
+/// The list goes to the plugin only.
+@c_fn("host_vst3_events_add")
+priv fn on_events_add(_this: u64, _event: u64) -> i32 { plugabi.vst3.FALSE }
+
+@c_fn("host_vst3_changes_count")
+priv fn on_changes_count(this: u64) -> i32 { provide { std.Unsafe } { list_of(this).count.to_i32() } }
+
+@c_fn("host_vst3_changes_data")
+priv fn on_changes_data(this: u64, index: i32) -> u64 {
+    provide { std.Unsafe } {
+        let list = list_of(this)
+        if index < 0 || index.to_u32() >= list.count { 0 } else { native.read_at<u64>(list.first, index.to_u64()) }
+    }
+}
+
+@c_fn("host_vst3_changes_add")
+priv fn on_changes_add(this: u64, id: u64, index: u64) -> u64 {
+    if id == 0 { return 0 }
+    provide { std.Unsafe } {
+        let .Some((queue, place)) = queue_for(native.com.data_of(this), native.read<u32>(id)) else { return 0 }
+        native.write_if(index, place.to_i32())
+        queue
+    }
+}
+
+@c_fn("host_vst3_queue_id")
+priv fn on_queue_id(this: u64) -> u32 { provide { std.Unsafe } { native.read<u32>(native.com.data_of(this)) } }
+
+@c_fn("host_vst3_queue_count")
+priv fn on_queue_count(this: u64) -> i32 {
+    provide { std.Unsafe } { native.read<i32>(native.com.data_of(this) + QUEUE_COUNT_AT) }
+}
+
+@c_fn("host_vst3_queue_point")
+priv fn on_queue_point(this: u64, index: i32, offset: u64, value: u64) -> i32 {
+    provide { std.Unsafe } {
+        let at = native.com.data_of(this)
+        if index < 0 || index.to_u32() >= native.read<u32>(at + QUEUE_COUNT_AT) { return plugabi.vst3.invalid() }
+        let point = native.read_at<Point>(at + QUEUE_POINTS_AT, index.to_u64())
+        native.write_if(offset, point.offset)
+        native.write_if(value, point.value)
+    }
+    plugabi.vst3.OK
+}
+
+/// A value from the plugin. When the queue is full it takes the last place, since only the last counts.
+@c_fn("host_vst3_queue_add")
+priv fn on_queue_add(this: u64, offset: i32, value: f64, index: u64) -> i32 {
+    if !value.is_finite() { return plugabi.vst3.invalid() }
+    provide { std.Unsafe } {
+        let at = native.com.data_of(this)
+        let place = std.num.min(native.read<u32>(at + QUEUE_COUNT_AT), QUEUE_POINTS.to_u32() - 1)
+        put_point(at, place, offset, value)
+        native.write_if(index, place.to_i32())
+    }
+    plugabi.vst3.OK
+}

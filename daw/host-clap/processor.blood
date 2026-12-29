@@ -1,0 +1,202 @@
+/// The audio-thread half of a CLAP instance.
+namespace host.clap
+
+/// Fixed facts about the activated plugin.
+struct Layout {
+    /// Channels of every input and output port, in port order.
+    inputs: Vec<u32>
+    outputs: Vec<u32>
+    notes: NoteDialect
+    latency: u32
+    max_frames: u64
+    sample_rate: u32
+}
+
+/// Renders blocks through the plugin.
+pub linear struct Processor {
+    priv pool: native.Pool
+    priv it: Instance
+    priv layout: Layout
+    /// The `clap_process` every call reuses, and the transport it points to.
+    priv process: u64
+    priv transport: u64
+    /// Address of the samples of every input channel, over all ports, and of the first output port.
+    priv inputs: Vec<u64>
+    priv outputs: Vec<u64>
+    priv events: EventQueue
+    /// Values to send at the start of the next block.
+    priv pending: Vec<host.Edit>
+    priv pending_limit: u64
+    priv notes: NoteSender
+    priv started: bool
+    priv steady: i64
+}
+
+/// Allocates everything `process` uses.
+fn Processor.new(
+    move pool: native.Pool, move it: Instance, move layout: Layout, initial: [host.Edit],
+    changes: native.Ring<host.Change>
+) -> Processor needs { Native, std.Unsafe } {
+    let limit = host.EVENT_CAPACITY + initial.len()
+    let events = EventQueue.new(pool, limit.to_u32())
+    let transport = pool.place(transport_event(plugin.TransportInfo {}))
+    let (input_ports, inputs) = ports(pool, layout.inputs, layout.max_frames)
+    let (output_ports, all_outputs) = ports(pool, layout.outputs, layout.max_frames)
+    let main = if layout.outputs.is_empty() { 0 } else { layout.outputs[0].to_u64() }
+    let process = pool.place(plugabi.clap.Process {
+        steady_time: 0, frames: 0, transport, inputs: input_ports, outputs: output_ports
+        input_count: layout.inputs.len().to_u32(), output_count: layout.outputs.len().to_u32(), in_events: events.list
+        out_events: pool.place(plugabi.clap.OutputEvents { ctx: changes.address(), try_push: Callbacks.events_push() })
+    })
+    let pending: Vec<host.Edit> = Vec.with_capacity(limit)
+    for edit in initial { pending.push(edit) }
+    let notes = NoteSender.new(layout.notes)
+    Processor {
+        pool: move pool, it: move it, layout: move layout, process, transport, inputs,
+        outputs: all_outputs[..main].to_vec(), events, pending
+        pending_limit: limit, notes, started: false, steady: 0
+    }
+}
+
+/// Buffers for ports with these numbers of channels: the array of `clap_audio_buffer` and the address of
+/// each channel's samples.
+priv fn ports(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<u64>) needs { Native, std.Unsafe } {
+    let list = pool.array<plugabi.clap.AudioBuffer>(std.num.max(channels.len(), 1))
+    let samples: Vec<u64> = []
+    for port in 0..channels.len() {
+        let count = channels[port].to_u64()
+        let pointers = pool.array<u64>(std.num.max(count, 1))
+        for channel in 0..count {
+            let at = pool.array<f32>(std.num.max(frames, 1))
+            native.write(pointers + channel * 8, at)
+            samples.push(at)
+        }
+        native.write(list + port * std.mem.size_of<plugabi.clap.AudioBuffer>(), plugabi.clap.AudioBuffer {
+            data32: pointers, data64: 0, channels: channels[port], latency: 0, constant_mask: 0
+        })
+    }
+    (list, samples)
+}
+
+/// CLAP counts beats and seconds in steps of 2^-31.
+priv fn fixed_point(value: f64) -> i64 { (value * plugabi.clap.FIXED_ONE).round().to_i64() }
+
+priv fn transport_event(at: plugin.TransportInfo) -> plugabi.clap.Transport {
+    let flags = plugabi.clap.TRANSPORT_HAS_TEMPO | plugabi.clap.TRANSPORT_HAS_BEATS
+        | plugabi.clap.TRANSPORT_HAS_SECONDS
+        | plugabi.clap.TRANSPORT_HAS_SIGNATURE
+    let beats_per_bar = std.num.max(at.beats_per_bar, 1)
+    let bar = (at.position_beats / beats_per_bar.to_f64()).floor()
+    plugabi.clap.Transport {
+        header: header<plugabi.clap.Transport>(0, plugabi.clap.EVENT_TRANSPORT)
+        flags: if at.playing { flags | plugabi.clap.TRANSPORT_IS_PLAYING } else { flags }
+        beats: fixed_point(at.position_beats)
+        seconds: fixed_point(at.position_seconds())
+        tempo: at.tempo
+        tempo_inc: 0.0
+        loop_start_beats: 0, loop_end_beats: 0, loop_start_seconds: 0, loop_end_seconds: 0
+        bar_start: fixed_point(bar * beats_per_bar.to_f64())
+        bar_number: bar.to_i32()
+        signature_num: beats_per_bar.to_u16()
+        signature_denom: SIGNATURE_DENOMINATOR
+    }
+}
+
+priv fn Processor.queue_events(mut p: Processor, events: [plugin.Event]) needs { std.Unsafe } {
+    p.events.clear()
+    for edit in p.pending { p.events.push(param_event(0, edit.id, edit.value)) }
+    p.pending.clear()
+    for event in events {
+        match event.kind {
+            .Param { id, value } => p.events.push(param_event(event.offset, id.raw, value))
+            .NoteOn(note) => p.notes.note(p.events, event.offset, note, true)
+            .NoteOff(note) => p.notes.note(p.events, event.offset, note, false)
+            .AllNotesOff => p.notes.all_notes_off(p.events, event.offset)
+            .NoteExpression(expression) => p.notes.expression(p.events, event.offset, expression)
+            .PitchBend { channel, value } => p.notes.pitch_bend(p.events, event.offset, channel, value)
+        }
+    }
+}
+
+/// The main input goes to the first port and the sidechain to the second. Others hear silence.
+priv fn Processor.fill_inputs(p: Processor, block: plugin.Block, frames: u64) needs { Native, std.Unsafe } {
+    let at: u64 = 0
+    for port in 0..p.layout.inputs.len() {
+        for channel in 0..p.layout.inputs[port].to_u64() {
+            let to = p.inputs[at]
+            at += 1
+            if port == 0 {
+                native.copy_in(to, side(block.input, channel)[..frames])
+            } else if port == 1 && block.sidechain is .Some(key) {
+                native.copy_in(to, side(key, channel)[..frames])
+            } else {
+                native.clear(to, frames * 4)
+            }
+        }
+    }
+}
+
+priv fn side(x: plugin.Stereo, channel: u64) -> [f32] from { x } {
+    if channel % plugin.CHANNELS == 0 { x.left } else { x.right }
+}
+
+/// Renders one block. Allocates nothing and takes no lock. The plugin may, so it is not safe to call
+/// where that is forbidden. A plugin that fails plays silence.
+pub fn Processor.process(mut p: Processor, block: plugin.Block, mut left: [f32], mut right: [f32])
+needs { Native, std.Unsafe } {
+    p.it.tables.enter_audio()
+    let frames = std.num.min(block.frames, p.layout.max_frames)
+    p.queue_events(block.events)
+    p.fill_inputs(block, frames)
+    native.write(p.transport, transport_event(block.transport))
+    if !p.started { p.started = Calls.ask(p.it.table.start_processing.raw(), p.it.plugin) }
+    let played = p.started && p.run(frames)
+    p.it.tables.leave_audio()
+    for i in 0..left.len() { left[i] = 0.0 }
+    for i in 0..right.len() { right[i] = 0.0 }
+    if !played || p.outputs.is_empty() { return }
+    native.copy_out(mut left[..frames], p.outputs[0])
+    native.copy_out(mut right[..frames], p.outputs[std.num.min(1, p.outputs.len() - 1)])
+}
+
+priv fn Processor.run(mut p: Processor, frames: u64) -> bool needs { Native, std.Unsafe } {
+    let call = native.read<plugabi.clap.Process>(p.process)
+    native.write(p.process, plugabi.clap.Process { steady_time: p.steady, frames: frames.to_u32(), ..call })
+    p.steady = p.steady.saturating_add(frames.to_i64())
+    Calls.process(p.it.table.process.raw(), p.it.plugin, p.process) != plugabi.clap.PROCESS_ERROR
+}
+
+pub fn Processor.reset(p: Processor) needs { Native, std.Unsafe } {
+    if !p.started { return }
+    p.it.tables.enter_audio()
+    Calls.act(p.it.table.reset.raw(), p.it.plugin)
+    p.it.tables.leave_audio()
+}
+
+/// Sends a value with the next block.
+pub fn Processor.set_param(mut p: Processor, id: plugin.ParamId, value: f64) {
+    if p.pending.len() < p.pending_limit { p.pending.push(host.Edit { id: id.raw, value }) }
+}
+
+pub fn Processor.latency(p: Processor) -> u32 { p.layout.latency }
+
+/// Whether the plugin has a second input port, which gets the sidechain.
+pub fn Processor.sidechain_input(p: Processor) -> bool { p.layout.inputs.len() > 1 }
+
+/// Frames that sound after the input ends. `u32.MAX` is without end.
+pub fn Processor.tail(p: Processor) -> u32 needs { Native, std.Unsafe } {
+    match extension<plugabi.clap.PluginTail>(p.it, c"clap.tail") {
+        .Some(table) => Calls.number(table.get.raw(), p.it.plugin)
+        .None => 0
+    }
+}
+
+pub fn Processor.close(move p: Processor) needs { Native, std.Unsafe } {
+    let Processor { pool, it, started, .. } = move p
+    if started {
+        it.tables.enter_audio()
+        Calls.act(it.table.stop_processing.raw(), it.plugin)
+        it.tables.leave_audio()
+    }
+    it.leave(move pool, true)
+}

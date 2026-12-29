@@ -24,6 +24,8 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
+| `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
+| `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. The case of `hosting.Processor` in the enum of processors belongs to C2 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
 
@@ -60,7 +62,6 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | Task | Branch |
 |---|---|
 | B17 | `port/ui-base` |
-| B19, C5 | `port/hosting` |
 | The device driver for C2 | `port/audio-io` |
 | A3, A4, the compressor of B1 | `port/plugin-kit` |
 | B4 | `port/reverbs` |
@@ -156,7 +157,7 @@ These need only `core`.
 
 B17 fixes how a gpui view becomes a Blood view, so its author should write that chapter of the guide before wave D starts.
 
-Hosting needs no C: a spike loaded plug-ins of all formats from Blood. A trait in Blood cannot ask for services, and a hosted plug-in needs some, so it enters the engine as its own case of the enum of processors.
+Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Blood cannot ask for services, and a hosted plugin needs some, so `hosting.Processor` enters the engine as its own case of the enum of processors. `daw/hosting/run.sh compare` compares it with the Rust hosts.
 
 ### Wave C: engine and project
 

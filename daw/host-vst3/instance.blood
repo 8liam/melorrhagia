@@ -1,0 +1,153 @@
+/// The objects of a running plugin, which both halves use.
+namespace host.vst3
+
+@derive(Copy)
+struct Instance {
+    component: u64
+    processor: u64
+    controller: u64
+    /// The controller is an object of its own, with its own `initialize` and `terminate`.
+    separate: bool
+    /// The connection points of the component and the controller, or 0 when they are not connected.
+    left: u64
+    right: u64
+    objects: HostObjects
+    module: host.Module
+}
+
+/// A new object of class `cid`, or 0.
+priv fn make(factory: u64, cid: plugabi.vst3.Tuid, iid: plugabi.vst3.Tuid) -> u64 needs { Native, std.Unsafe } {
+    let made: u64 = 0
+    let result = Calls.create(method(factory, plugabi.vst3.FACTORY_CREATE), factory, cid, iid, mut made)
+    if result == plugabi.vst3.OK { made } else { 0 }
+}
+
+/// Asks the factory for a plugin, starts both halves and connects them.
+fn Instance.new(module: host.Module, id: str, objects: HostObjects) -> Instance
+needs { Native, std.Unsafe } fails { native.HostError } {
+    let .Some(cid) = class_id(id) else { fail native.HostError { reason: "bad class id" } }
+    let component = make(module.factory(), cid, plugabi.vst3.iid_component())
+    if component == 0 { fail native.HostError { reason: "the factory did not create the component" } }
+    if act_with(component, plugabi.vst3.BASE_INITIALIZE, objects.application) != plugabi.vst3.OK {
+        native.com.release(component)
+        fail native.HostError { reason: "the component failed to initialize" }
+    }
+    let it = Instance {
+        component, processor: native.com.query(component, plugabi.vst3.iid_processor()) ?? 0, controller: 0
+        separate: false, left: 0, right: 0, objects, module
+    }
+    if (try it.join()) is .Err(error) {
+        it.shut(false)
+        fail error
+    }
+    it
+}
+
+/// Finds or makes the controller, connects it to the component and gives it the handler.
+priv fn Instance.join(mut it: Instance) needs { Native, std.Unsafe } fails { native.HostError } {
+    if it.processor == 0 { fail native.HostError { reason: "the component is not an audio processor" } }
+    it.controller = native.com.query(it.component, plugabi.vst3.iid_controller()) ?? 0
+    if it.controller == 0 {
+        it.controller = it.new_controller()?
+        it.separate = true
+        it.left = native.com.query(it.component, plugabi.vst3.iid_connection()) ?? 0
+        it.right = native.com.query(it.controller, plugabi.vst3.iid_connection()) ?? 0
+        if it.connected() {
+            let _ = act_with(it.left, plugabi.vst3.CONNECTION_CONNECT, it.right)
+            let _ = act_with(it.right, plugabi.vst3.CONNECTION_CONNECT, it.left)
+        }
+    }
+    let _ = act_with(it.controller, plugabi.vst3.CONTROLLER_SET_HANDLER, it.objects.handler)
+}
+
+priv fn Instance.connected(it: Instance) -> bool { it.left != 0 && it.right != 0 }
+
+priv fn Instance.new_controller(it: Instance) -> u64 needs { Native, std.Unsafe } fails { native.HostError } {
+    let cid = plugabi.vst3.Tuid { bytes: [0; 16] }
+    let asked = Calls.controller_id(
+        method(it.component, plugabi.vst3.COMPONENT_CONTROLLER_ID), it.component, mut cid
+    )
+    if asked != plugabi.vst3.OK { fail native.HostError { reason: "the plugin has no edit controller" } }
+    let made = make(it.module.factory(), cid, plugabi.vst3.iid_controller())
+    if made == 0 { fail native.HostError { reason: "the edit controller was not created" } }
+    if act_with(made, plugabi.vst3.BASE_INITIALIZE, it.objects.application) == plugabi.vst3.OK { return made }
+    native.com.release(made)
+    fail native.HostError { reason: "the edit controller failed to initialize" }
+}
+
+/// Undoes `new`, in the opposite order.
+priv fn Instance.shut(it: Instance, active: bool) needs { Native, std.Unsafe } {
+    if active {
+        let _ = act_flag(it.processor, plugabi.vst3.PROCESSOR_SET_PROCESSING, false)
+        let _ = act_flag(it.component, plugabi.vst3.COMPONENT_SET_ACTIVE, false)
+    }
+    if it.connected() {
+        let _ = act_with(it.left, plugabi.vst3.CONNECTION_DISCONNECT, it.right)
+        let _ = act_with(it.right, plugabi.vst3.CONNECTION_DISCONNECT, it.left)
+    }
+    native.com.release(it.left)
+    native.com.release(it.right)
+    if it.controller != 0 {
+        let _ = act_with(it.controller, plugabi.vst3.CONTROLLER_SET_HANDLER, 0)
+        if it.separate { let _ = act(it.controller, plugabi.vst3.BASE_TERMINATE) }
+    }
+    let _ = act(it.component, plugabi.vst3.BASE_TERMINATE)
+    native.com.release(it.controller)
+    native.com.release(it.processor)
+    native.com.release(it.component)
+}
+
+/// Ends one half's use of the plugin. The last half shuts it down and frees what it pointed to. Both
+/// halves end on the main thread.
+fn Instance.leave(it: Instance, move pool: native.Pool, active: bool) needs { Native, std.Unsafe } {
+    if pool.is_last() {
+        it.shut(active)
+        it.module.release()
+    }
+    let _ = pool.free()
+}
+
+/// The state of both halves as one blob, the same as the Rust version writes. `.None` when the component
+/// did not save. A controller without a state of its own adds nothing.
+fn Instance.save(it: Instance) -> Option<Vec<u8>> needs { Native, std.Unsafe } {
+    let component = write_state(it.component, plugabi.vst3.COMPONENT_GET_STATE)?
+    .Some(join_blob(component, write_state(it.controller, plugabi.vst3.CONTROLLER_GET_STATE) ?? []))
+}
+
+/// Restores a blob from `save`. An empty one tells the controller the component's defaults.
+fn Instance.restore(it: Instance, blob: [u8]) needs { Native, std.Unsafe } fails { native.HostError } {
+    if blob.is_empty() {
+        if write_state(it.component, plugabi.vst3.COMPONENT_GET_STATE) is .Some(state) {
+            let _ = read_state(it.controller, plugabi.vst3.CONTROLLER_SET_COMPONENT_STATE, state)
+        }
+        return
+    }
+    let .Some(length) = component_length(blob) else {
+        fail native.HostError { reason: "the saved state is not VST3 state" }
+    }
+    let component = blob[BLOB_START..BLOB_START + length]
+    if !read_state(it.component, plugabi.vst3.COMPONENT_SET_STATE, component) {
+        fail native.HostError { reason: "the plugin rejected its saved state" }
+    }
+    let _ = read_state(it.controller, plugabi.vst3.CONTROLLER_SET_COMPONENT_STATE, component)
+    let controller = blob[BLOB_START + length..]
+    if !controller.is_empty() { let _ = read_state(it.controller, plugabi.vst3.CONTROLLER_SET_STATE, controller) }
+}
+
+/// The magic, the length of the component's state in four bytes, that state, then the controller's own.
+priv fn join_blob(component: [u8], controller: [u8]) -> Vec<u8> {
+    let blob = std.bytes.Bytes.new()
+    blob.push_bytes(BLOB_MAGIC)
+    blob.push_u32_le(component.len().to_u32())
+    blob.push_bytes(component)
+    blob.push_bytes(controller)
+    std.bytes.Bytes.into_vec(move blob)
+}
+
+/// Bytes of the component's state in a blob. `.None` when this is no such blob.
+priv fn component_length(blob: [u8]) -> Option<u64> {
+    if blob.len() < BLOB_START || blob[..BLOB_MAGIC.len()] != std.bytes.of_str(BLOB_MAGIC) { return .None }
+    let length: u64 = 0
+    for i in 0..4 { length |= blob[BLOB_MAGIC.len() + i].to_u64() << (i * 8) }
+    if length > blob.len() - BLOB_START { .None } else { .Some(length) }
+}

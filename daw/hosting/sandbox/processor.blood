@@ -1,0 +1,131 @@
+/// The audio-thread half in the app: posts each block to the helper and waits for it. It never
+/// allocates or locks, and it stops waiting when the helper is late, so a broken plugin costs silence
+/// and never the app's audio.
+namespace hosting
+
+/// What both halves in the app share, in a pool. The one that leaves last frees it.
+@derive(Copy)
+struct Line {
+    /// Address of a flag: the helper ended or hung.
+    dead: u64
+    /// Process of the helper.
+    pid: u32
+    blocks: Blocks
+    memory: native.SharedMap
+}
+
+fn Line.is_dead(line: Line) -> bool needs { native.System, std.Unsafe } { native.load(line.dead) != 0 }
+fn Line.kill(line: Line) needs { native.System, std.Unsafe } { native.store(line.dead, 1) }
+
+fn Line.leave(line: Line, move pool: native.Pool) needs { native.System, std.Unsafe } {
+    if pool.is_last() {
+        BlockMemory { memory: line.memory.into_owner(), blocks: line.blocks }.close()
+    }
+    let _ = pool.free()
+}
+
+linear struct SandboxProcessor {
+    priv pool: native.Pool
+    priv line: Line
+    priv setup: plugin.ProcessSetup
+    priv sidechain_input: bool
+    priv tail: u32
+    /// Number of the last posted block.
+    priv posted: u32
+    /// Events for the next block that gets posted. Never grows.
+    priv kept: Vec<WireEvent>
+    priv reset: bool
+    priv offline: bool
+    /// When the host needs the next block, if it said so.
+    priv deadline: Option<u64>
+    /// Whether the last block came too late.
+    priv late: bool
+}
+
+fn SandboxProcessor.new(
+    move pool: native.Pool, line: Line, setup: plugin.ProcessSetup, sidechain_input: bool, tail: u32
+) -> SandboxProcessor {
+    SandboxProcessor {
+        pool: move pool, line, setup, sidechain_input, tail, posted: 0, kept: Vec.with_capacity(KEPT_EVENTS)
+        reset: false, offline: false, deadline: .None, late: false
+    }
+}
+
+priv fn SandboxProcessor.keep(mut p: SandboxProcessor, event: WireEvent) {
+    if p.kept.len() < KEPT_EVENTS { p.kept.push(event.at_start()) }
+}
+
+/// Nanoseconds that `frames` play.
+fn play_time(frames: u64, sample_rate: u32) -> u64 {
+    (frames.to_f64() / std.num.max(sample_rate, 1).to_f64() * native.NANOS.to_f64()).to_u64()
+}
+
+/// When to give up on a block of `frames` that starts now.
+priv fn SandboxProcessor.give_up_at(p: SandboxProcessor, frames: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if p.offline { return now + OFFLINE_WAIT_NS }
+    p.deadline ?? now + (play_time(frames, p.setup.sample_rate).to_f64() * plugin.DEADLINE_SHARE).to_u64()
+}
+
+/// Waits for the last posted block. False when the helper is late or gone.
+priv fn SandboxProcessor.wait(p: SandboxProcessor, frames: u64) -> bool needs { native.System, std.Unsafe } {
+    let line = p.line
+    let arrived = line.blocks.wait_for_reply(p.posted, p.give_up_at(frames), { =>
+        // The interface marks the end too, but an offline render may not give it time to.
+        line.is_dead() || native.process_ended(line.pid)
+    })
+    // A render must not go on with a gap in it.
+    if !arrived && p.offline { line.kill() }
+    arrived
+}
+
+fn SandboxProcessor.process(mut p: SandboxProcessor, block: plugin.Block, mut left: [f32], mut right: [f32])
+needs { native.System, std.Unsafe } {
+    p.late = false
+    if p.line.is_dead() { return silence(mut left, mut right) }
+    let blocks = p.line.blocks
+    let behind = blocks.behind()
+    if behind >= RING_BLOCKS {
+        // A late note on would sound at the wrong time, but a lost note off would hang a note.
+        for event in block.events { if !(event.kind is .NoteOn(_)) { p.keep(WireEvent.encode(event)) } }
+        p.late = true
+        return silence(mut left, mut right)
+    }
+    let frames = std.num.min(block.frames, p.setup.max_block_frames)
+    p.posted = p.posted.wrapping_add(1)
+    blocks.post(p.posted, block, frames, p.kept, p.reset)
+    p.kept.clear()
+    p.reset = false
+    // Behind already: let the helper catch up instead of waiting again.
+    if (behind == 0 || p.offline) && p.wait(frames) {
+        blocks.read_output(p.posted, mut left[..frames], mut right[..frames])
+        // More frames than the plugin was made for.
+        silence(mut left[frames..], mut right[frames..])
+    } else {
+        p.late = true
+        silence(mut left, mut right)
+    }
+}
+
+priv fn silence(mut left: [f32], mut right: [f32]) {
+    for i in 0..left.len() { left[i] = 0.0 }
+    for i in 0..right.len() { right[i] = 0.0 }
+}
+
+fn SandboxProcessor.set_reset(mut p: SandboxProcessor) { p.reset = true }
+
+fn SandboxProcessor.set_param(mut p: SandboxProcessor, id: plugin.ParamId, value: f64) {
+    p.keep(WireEvent { kind: PARAM, id: id.raw, value })
+}
+
+fn SandboxProcessor.set_deadline(mut p: SandboxProcessor, deadline: u64) { p.deadline = .Some(deadline) }
+fn SandboxProcessor.set_offline(mut p: SandboxProcessor) { p.offline = true }
+fn SandboxProcessor.missed_deadline(p: SandboxProcessor) -> bool { p.late }
+fn SandboxProcessor.sidechain_input(p: SandboxProcessor) -> bool { p.sidechain_input }
+fn SandboxProcessor.tail(p: SandboxProcessor) -> u32 { p.tail }
+fn SandboxProcessor.latency(p: SandboxProcessor) -> u32 needs { native.System, std.Unsafe } { p.line.blocks.latency() }
+
+fn SandboxProcessor.close(move p: SandboxProcessor) needs { native.System, std.Unsafe } {
+    let SandboxProcessor { pool, line, .. } = move p
+    line.leave(move pool)
+}

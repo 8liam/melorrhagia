@@ -1,0 +1,101 @@
+/// Standard input and output as a private channel to the process that started this one. Code loaded
+/// later that reads or prints cannot disturb it.
+namespace native
+
+pub shareable extern service Descriptors {
+    priv fn dup(fd: i32) -> i32 = "dup"
+    priv fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    /// Variadic in C, see `shm_open`.
+    priv fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    priv fn read(fd: i32, @ptr mut to: [u8], count: std.ffi.CSize) -> i64 fails { std.os.Errno } = "read"
+    priv fn write(fd: i32, @ptr from: [u8], count: std.ffi.CSize) -> i64 fails { std.os.Errno } = "write"
+    priv fn exit(code: i32) = "_exit"
+    priv fn standard(which: u32) -> u64 = "GetStdHandle"
+    priv fn set_standard(which: u32, handle: u64) -> i32 = "SetStdHandle"
+    priv fn read_file(handle: u64, @ptr mut to: [u8], count: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    priv fn write_file(handle: u64, @ptr from: [u8], count: u32, mut put: u32, overlapped: u64) -> i32 = "WriteFile"
+}
+
+const STD_INPUT: u32 = 0xFFFF_FFF6
+const STD_OUTPUT: u32 = 0xFFFF_FFF5
+const STD_ERROR: u32 = 0xFFFF_FFF4
+/// Most bytes one call to the system moves.
+const PIECE_BYTES: u64 = 1 << 20
+
+/// Two descriptors, or handles on Windows. They stay open until the process ends.
+@derive(Copy)
+pub struct Channel { priv input: u64, priv output: u64 }
+
+/// Takes standard input and output as the channel. From then on reading standard input gives nothing
+/// and what is printed goes to standard error.
+pub fn Channel.take() -> Channel needs { Descriptors } fails { HostError } {
+    if std.os.target() is .Windows {
+        let channel = Channel {
+            input: Descriptors.standard(STD_INPUT), output: Descriptors.standard(STD_OUTPUT)
+        }
+        let _ = Descriptors.set_standard(STD_INPUT, 0)
+        let _ = Descriptors.set_standard(STD_OUTPUT, Descriptors.standard(STD_ERROR))
+        return channel
+    }
+    let (input, output) = (Descriptors.dup(0), Descriptors.dup(1))
+    let nothing = Descriptors.open(c"/dev/null", O_RDWR, 0)
+    if input < 0 || output < 0 || nothing < 0 || Descriptors.dup2(nothing, 0) < 0 || Descriptors.dup2(2, 1) < 0 {
+        fail HostError { reason: "could not take over standard input and output" }
+    }
+    Channel { input: input.to_u64(), output: output.to_u64() }
+}
+
+/// Waits for bytes and answers how many came. 0 is the end.
+pub fn Channel.read_some(c: Channel, mut to: [u8]) -> u64 needs { Descriptors } {
+    let most = std.num.min(to.len(), PIECE_BYTES)
+    if std.os.target() is .Windows {
+        let got: u32 = 0
+        return if Descriptors.read_file(c.input, mut to, most.to_u32(), mut got, 0) != 0 { got.to_u64() } else { 0 }
+    }
+    loop {
+        match (try Descriptors.read(c.input.to_i32(), mut to, size_of(most))) {
+            .Ok(count) => return std.num.max(count, 0).to_u64()
+            // A signal cut the call short.
+            .Err(error) => if error.code != std.os.EINTR { return 0 }
+        }
+    }
+}
+
+/// Fills `to`. False when the other side is gone first.
+pub fn Channel.read_all(c: Channel, mut to: [u8]) -> bool needs { Descriptors } {
+    let at: u64 = 0
+    while at < to.len() {
+        let got = c.read_some(mut to[at..])
+        if got == 0 { return false }
+        at += got
+    }
+    true
+}
+
+/// Writes all of `bytes`. False when the other side is gone.
+pub fn Channel.write_all(c: Channel, bytes: [u8]) -> bool needs { Descriptors } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let put = c.write_some(bytes[at..std.num.min(bytes.len(), at + PIECE_BYTES)])
+        if put == 0 { return false }
+        at += put
+    }
+    true
+}
+
+priv fn Channel.write_some(c: Channel, bytes: [u8]) -> u64 needs { Descriptors } {
+    if std.os.target() is .Windows {
+        let put: u32 = 0
+        let done = Descriptors.write_file(c.output, bytes, bytes.len().to_u32(), mut put, 0) != 0
+        return if done { put.to_u64() } else { 0 }
+    }
+    loop {
+        match (try Descriptors.write(c.output.to_i32(), bytes, size_of(bytes.len()))) {
+            .Ok(count) => return std.num.max(count, 0).to_u64()
+            .Err(error) => if error.code != std.os.EINTR { return 0 }
+        }
+    }
+}
+
+/// Ends the process without running exit handlers, which a hung plugin may have installed.
+pub fn exit_now(code: i32) needs { Descriptors } { Descriptors.exit(code) }
