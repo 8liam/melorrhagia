@@ -32,7 +32,6 @@ impl Render for PatternDrag {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let colors = theme(cx).colors;
         div()
-            .font_family(studio_ui::HAND)
             .px_2()
             .py_1()
             .bg(colors.panel_header)
