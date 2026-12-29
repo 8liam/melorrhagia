@@ -29,6 +29,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `compile`, `history` and `processors` of `crates/project`, `tests/fuzz.rs` | `daw/project/{compile,history,processors}` | Done, except the tests of chains and the layer that hosts plugins |
+| `controller`, `midi`, `package`, `presets`, `settings` and `templates` of `crates/project` | `daw/project/{controller,midi,package,presets,settings,templates}`, the preset format in `daw/plugin/preset`, zip archives in `daw/utils/zip` | Done. The tags of factory presets come from B14, and FL Studio import is B18 |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | Saved state of `builtin/{wavetable,atlas}` | `daw/plugin/{wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B6 and B7 go on in the same folders |
@@ -68,6 +69,21 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `compile_offline`, `compile_offline_hosted` | `load_offline(model, pool, packs, setup, mut renderer, mut handle)` |
 | `host.defer_analysis`, `take_pending`, `analyze_resynthesis(path, ..)` | the same, and `keep_analysis` takes what `analyze_resynthesis` returns: the host owns the list of analyzed files |
 | `Registry` with hosted plugins | the service `project.processors.Plugins`. `NoPlugins` refuses them all |
+
+### What changed in the other files of users
+
+The files, their names and their folders are the same. What Rust kept in a global is a value that the app owns.
+
+| Rust | Blood |
+|---|---|
+| `update_settings(change)` with a global lock | `project.settings.update_settings(gate, change)`. The app owns one `SettingsGate` |
+| `list_presets(id)`, `list_user_presets()` with a global cache | `PresetLibrary.new(factory)`, then `presets.list(id, factory_tags)` and `presets.list_user()`. The app keeps one `PresetLibrary` |
+| `builtin::factory_tags(id)` | the function that `list` takes, until B14 lands |
+| `save_user_preset` returns a path and a preset | a `SavedPreset` |
+| `preset_key(path)` | `preset_key(path, factory)`, with the folder of the factory presets |
+| `ProjectError` for everything | `ProjectError` for the file, and `PresetFileError`, `TemplateError`, `MidiFileError` or `PackageError` for the rest, with the same messages |
+| `ScoreLog` with `Instant` | the same, with `std.time.Instant` |
+| `save_user_template(project, dir, name)`, `load_user_template(dir, name)` | both take the folder of the packs last |
 
 ### What changed in media and library
 
