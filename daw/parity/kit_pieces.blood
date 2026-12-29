@@ -1,0 +1,191 @@
+/// The shared building blocks at work, one render each. `crates/plugin/src/builtin/kit_goldens.rs`
+/// holds the same pieces with the same names.
+namespace parity
+
+const RATE: f64 = 48_000.0
+
+/// A render of one building block.
+struct Piece {
+    name: str
+    make: fn(Audio) -> Audio
+}
+
+fn kit_pieces() -> Vec<Piece> {
+    [
+        Piece { name: "biquads", make: play_biquads },
+        Piece { name: "follower", make: play_follower },
+        Piece { name: "allpass", make: play_allpass },
+        Piece { name: "oversampler", make: play_oversampler },
+        Piece { name: "tap-shifter", make: play_tap_shifter },
+        Piece { name: "pitch-detector", make: play_pitch_detector },
+        Piece { name: "formant", make: play_formant },
+        Piece { name: "formant-tilted", make: play_formant_tilted },
+        Piece { name: "formant-adaptive", make: play_formant_adaptive },
+        Piece { name: "spectrum", make: play_spectrum },
+        Piece { name: "band-splitter", make: play_band_splitter },
+        Piece { name: "band-engine", make: play_band_engine },
+        Piece { name: "band-engine-keyed", make: play_band_engine_keyed },
+        Piece { name: "peak-limiter", make: play_peak_limiter },
+        Piece { name: "fast-maths", make: { input => play_maths<kit.Fast>(input) } },
+        Piece { name: "libm-maths", make: { input => play_maths<kit.Libm>(input) } },
+        Piece { name: "oscillators", make: play_oscillators },
+        Piece { name: "voices", make: play_voices },
+    ]
+}
+
+priv fn filter(coeffs: dsp.Coeffs) -> dsp.Biquad {
+    let filter = dsp.Biquad.new()
+    filter.set(coeffs)
+    filter
+}
+
+priv fn play_biquads(input: Audio) -> Audio {
+    let left = [
+        filter(dsp.Coeffs.peaking(900.0, 1.2, 7.0, RATE)),
+        filter(dsp.Coeffs.low_shelf(150.0, 0.7, -5.0, RATE)),
+        filter(dsp.Coeffs.high_shelf(6000.0, 0.7, 4.0, RATE)),
+        filter(dsp.Coeffs.notch(2000.0, 3.0, RATE)),
+    ]
+    let right = [
+        filter(dsp.Coeffs.low_pass(9000.0, 0.9, RATE)),
+        filter(dsp.Coeffs.high_pass(60.0, 0.6, RATE)),
+        filter(dsp.Coeffs.band_pass(1500.0, 0.4, RATE)),
+        filter(dsp.Coeffs.butterworth_low_pass(12_000.0, RATE)),
+    ]
+    let out = input.clone()
+    for n in 0..input.left.len() {
+        for i in 0..4u64 {
+            out.left[n] = left[i].process(out.left[n])
+            out.right[n] = right[i].process(out.right[n])
+        }
+    }
+    out
+}
+
+priv fn play_follower(input: Audio) -> Audio {
+    let follower = dsp.Follower.default()
+    follower.set(3.0, 120.0, RATE)
+    let blocker = dsp.DcBlocker.default()
+    blocker.set_rate(RATE)
+    let out = Audio.silence(input.left.len())
+    for n in 0..input.left.len() {
+        out.left[n] = follower.follow(input.left[n])
+        out.right[n] = blocker.process(dsp.saturate(input.right[n], 4.0, 0.6) + 0.1)
+    }
+    out
+}
+
+priv fn play_allpass(input: Audio) -> Audio {
+    let (swept, fixed) = (dsp.Allpass.default(), dsp.Allpass.default())
+    swept.allocate(400)
+    fixed.allocate(400)
+    let lfo = dsp.Lfo.default()
+    let shift = dsp.phase_offset(0.3)
+    let out = Audio.silence(input.left.len())
+    for n in 0..input.left.len() {
+        let delay = 200.0 + 100.0 * shift.sine(lfo.sin_cos())
+        lfo.advance((0.7f64 / RATE).to_f32())
+        out.left[n] = swept.process(input.left[n], 0.6, delay)
+        out.right[n] = fixed.process_at(input.right[n], 0.5, 149)
+    }
+    out
+}
+
+priv fn play_oversampler(input: Audio) -> Audio {
+    let (two, four) = (dsp.Oversampler.new(), dsp.Oversampler.new())
+    let out = Audio.silence(input.left.len())
+    for n in 0..input.left.len() {
+        out.left[n] = two.process(.Two, input.left[n] * 4.0, { x => x / (1.0 + x.abs()) })
+        out.right[n] = four.process(.Four, input.right[n] * 4.0, { x => x / (1.0 + x.abs()) })
+    }
+    out
+}
+
+priv fn play_tap_shifter(input: Audio) -> Audio {
+    Audio { left: shifted(input.left, .None, 1.5), right: shifted(input.right, .Some(211.3), 0.8) }
+}
+
+priv fn shifted(input: [f32], period: Option<f64>, ratio: f64) -> Vec<f32> {
+    let line = dsp.DelayLine.new()
+    line.allocate(4096)
+    let shifter = dsp.TapShifter.new()
+    shifter.set_half(960)
+    shifter.set_period(period)
+    let out: Vec<f32> = []
+    for sample in input {
+        line.push(sample)
+        out.push(shifter.taps().read(line))
+        shifter.advance(shifter.speed(ratio))
+    }
+    out
+}
+
+/// The pitch of each channel in kilohertz, 0 while there is none.
+priv fn play_pitch_detector(input: Audio) -> Audio {
+    let (left, right) = (dsp.PitchDetector.new(), dsp.PitchDetector.new())
+    left.allocate(RATE, 256)
+    right.allocate(RATE, 256)
+    right.set_range(90.0, 1500.0)
+    Audio { left: pitches(mut left, input.left), right: pitches(mut right, input.right) }
+}
+
+priv fn pitches(mut detector: dsp.PitchDetector, input: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for sample in input {
+        let _ = detector.push(sample)
+        out.push(match detector.latest() {
+            .Some(pitch) => (pitch.frequency / 1000.0).to_f32(),
+            .None => 0.0,
+        })
+    }
+    out
+}
+
+priv fn play_formant(input: Audio) -> Audio {
+    let warp = dsp.FormantWarp.new()
+    warp.allocate(RATE)
+    let out = Audio.silence(input.left.len())
+    for n in 0..input.left.len() {
+        let (left, right) = warp.tick(input.left[n], input.right[n], 1.3)
+        out.left[n] = left
+        out.right[n] = right
+    }
+    out
+}
+
+priv fn play_formant_tilted(input: Audio) -> Audio {
+    let warp = dsp.FormantWarp.new()
+    warp.allocate_frame(RATE, 0.02)
+    let out = Audio.silence(input.left.len())
+    for n in 0..input.left.len() {
+        let (left, right) = warp.tick_tilted(input.left[n], input.right[n], 0.8, 0.5)
+        out.left[n] = left
+        out.right[n] = right
+    }
+    out
+}
+
+priv fn play_formant_adaptive(input: Audio) -> Audio {
+    let warp = dsp.FormantWarp.new()
+    warp.allocate_adaptive(RATE, 0.04)
+    let out = Audio.silence(input.left.len())
+    for n in 0..input.left.len() {
+        let (left, right) = warp.tick_each(input.left[n], input.right[n], (1.2, 0.7))
+        out.left[n] = left
+        out.right[n] = right
+    }
+    out
+}
+
+/// The points of the spectrum display: their places on the left, their levels on the right.
+priv fn play_spectrum(input: Audio) -> Audio {
+    let tap = dsp.SpectrumTap.new()
+    tap.set_rate(RATE)
+    // Before the silent gap of the input.
+    let heard = 12_000u64
+    tap.push(input.left[..heard], input.right[..heard])
+    let newest: Vec<f32> = Vec.filled(dsp.SPECTRUM_FFT, 0.0)
+    let rate = tap.newest(mut newest)
+    let points = dsp.spectrum_points(newest, rate)
+    Audio { left: [point[0] for point in points], right: [point[1] for point in points] }
+}

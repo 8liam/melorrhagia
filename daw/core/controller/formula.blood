@@ -1,0 +1,577 @@
+/// The formula controller's expression language: a small arithmetic parser
+/// that compiles to a bounded postfix program. Nothing is ever executed as
+/// code; evaluation is a loop over a fixed-size stack, allocation free.
+///
+/// Grammar, loosest binding first:
+///
+/// ```text
+/// expr    = term   (("+" | "-") term)*
+/// term    = unary  (("*" | "/" | "%") unary)*
+/// unary   = "-" unary | power
+/// power   = atom   ("^" unary)?           right associative
+/// atom    = number | name | name "(" expr ("," expr)* ")" | "(" expr ")"
+/// ```
+///
+/// Names are the inputs `a`, `b`, `c`, `time` (seconds), `beat` (playhead
+/// beats) and the constant `pi`. Functions: sin, cos, tan, abs, sqrt, exp,
+/// log, floor, ceil, frac, min, max, pow, clamp.
+namespace core
+
+/// A value a formula reads.
+@derive(Show, Copy, Eq, serde.Json)
+pub enum FormulaVar {
+    /// Input knob a.
+    A,
+    /// Input knob b.
+    B,
+    /// Input knob c.
+    C,
+    /// Seconds since the engine started.
+    Time,
+    /// Playhead position in beats.
+    Beat,
+}
+
+/// A built-in function.
+@derive(Show, Copy, Eq, serde.Json)
+pub enum FormulaFunc {
+    /// Sine of radians.
+    Sin,
+    /// Cosine of radians.
+    Cos,
+    /// Tangent of radians.
+    Tan,
+    /// Absolute value.
+    Abs,
+    /// Square root.
+    Sqrt,
+    /// e to the power.
+    Exp,
+    /// Natural logarithm.
+    Log,
+    /// Round down.
+    Floor,
+    /// Round up.
+    Ceil,
+    /// Fractional part, always 0.0 to 1.0.
+    Frac,
+    /// Smaller of two.
+    Min,
+    /// Larger of two.
+    Max,
+    /// First to the power of the second.
+    Pow,
+    /// First kept between the second and third.
+    Clamp,
+}
+
+/// Names of the functions, as written in a formula.
+const FUNCS: [(str, FormulaFunc); 14] = [
+    ("sin", FormulaFunc.Sin),
+    ("cos", FormulaFunc.Cos),
+    ("tan", FormulaFunc.Tan),
+    ("abs", FormulaFunc.Abs),
+    ("sqrt", FormulaFunc.Sqrt),
+    ("exp", FormulaFunc.Exp),
+    ("log", FormulaFunc.Log),
+    ("floor", FormulaFunc.Floor),
+    ("ceil", FormulaFunc.Ceil),
+    ("frac", FormulaFunc.Frac),
+    ("min", FormulaFunc.Min),
+    ("max", FormulaFunc.Max),
+    ("pow", FormulaFunc.Pow),
+    ("clamp", FormulaFunc.Clamp),
+]
+
+/// Names of the inputs and constants.
+const VARS: [(str, FormulaVar); 5] = [
+    ("a", FormulaVar.A),
+    ("b", FormulaVar.B),
+    ("c", FormulaVar.C),
+    ("time", FormulaVar.Time),
+    ("beat", FormulaVar.Beat),
+]
+
+/// Name of pi.
+const PI_NAME: str = "pi"
+
+/// How many arguments it takes.
+pub fn FormulaFunc.arity(func: FormulaFunc) -> u64 {
+    match func {
+        .Min | .Max | .Pow => 2,
+        .Clamp => 3,
+        _ => 1,
+    }
+}
+
+/// One step of a compiled formula.
+@derive(Show, Copy, Eq, serde.Json)
+pub enum FormulaOp {
+    /// Push a number.
+    Num(f64),
+    /// Push an input.
+    Var(FormulaVar),
+    /// Negate the top.
+    Neg,
+    /// Add the top two.
+    Add,
+    /// Subtract the top from the one below.
+    Sub,
+    /// Multiply the top two.
+    Mul,
+    /// Divide the one below by the top.
+    Div,
+    /// Remainder of the one below by the top, never negative.
+    Rem,
+    /// The one below to the power of the top.
+    Pow,
+    /// Call a function on its arguments.
+    Call(FormulaFunc),
+}
+
+/// Why a formula does not parse. Positions are byte offsets.
+@derive(Eq)
+pub enum FormulaError {
+    /// Nothing to evaluate.
+    Empty,
+    /// Longer than `MAX_FORMULA_BYTES`.
+    TooLong,
+    /// Too many operations, too deep a stack or too much nesting.
+    TooComplex,
+    /// A character that has no meaning.
+    UnexpectedChar {
+        /// Offset.
+        at: u64,
+        /// The character.
+        found: str,
+    },
+    /// A token in the wrong place, or the end too early.
+    Unexpected {
+        /// Offset.
+        at: u64,
+        /// What was there.
+        found: str,
+    },
+    /// A name that is no input, constant or function.
+    UnknownName {
+        /// Offset.
+        at: u64,
+        /// The name.
+        name: str,
+    },
+    /// A function called with the wrong number of arguments.
+    Arity {
+        /// The function.
+        name: str,
+        /// Arguments it takes.
+        expected: u64,
+        /// Arguments given.
+        found: u64,
+    },
+    /// A malformed number.
+    BadNumber {
+        /// Offset.
+        at: u64,
+    },
+}
+
+impl Show for FormulaError {
+    fn show(x: Self, mut s: str) {
+        let text = match x {
+            .Empty => "the formula is empty",
+            .TooLong => "the formula is longer than ${MAX_FORMULA_BYTES} bytes",
+            .TooComplex => "the formula is too complex",
+            .UnexpectedChar { at, found } => "unexpected character '${found}' at ${at}",
+            .Unexpected { at, found } => "unexpected ${found} at ${at}",
+            .UnknownName { at, name } => "unknown name '${name}' at ${at}",
+            .Arity { name, expected, found } => "${name} takes ${expected} argument(s), got ${found}",
+            .BadNumber { at } => "bad number at ${at}",
+        }
+        s.push(text)
+    }
+}
+
+/// A parsed formula, ready to evaluate.
+@derive(Show, Eq, serde.Json)
+pub struct Formula { ops: Vec<FormulaOp> }
+
+/// What a formula reads when it is evaluated.
+@derive(Show, Copy, Default, Eq)
+pub struct FormulaInputs {
+    /// Knob a.
+    pub a: f64
+    /// Knob b.
+    pub b: f64
+    /// Knob c.
+    pub c: f64
+    /// Seconds.
+    pub time: f64
+    /// Beats.
+    pub beat: f64
+}
+
+@derive(Eq)
+priv enum Token {
+    Num(f64),
+    Name(str),
+    Op(u8),
+    Open,
+    Close,
+    Comma,
+    End,
+}
+
+priv fn Token.describe(token: Token) -> str {
+    match token {
+        .Num(value) => "number $value",
+        .Name(name) => "'$name'",
+        .Op(op) => "'${letter(op)}'",
+        .Open => "'('",
+        .Close => "')'",
+        .Comma => "','",
+        .End => "end of formula",
+    }
+}
+
+/// An operator as text.
+priv fn letter(op: u8) -> str {
+    match op {
+        '+' => "+",
+        '-' => "-",
+        '*' => "*",
+        '/' => "/",
+        '%' => "%",
+        _ => "^",
+    }
+}
+
+priv fn tokenize(text: str) -> Vec<Placed> fails { FormulaError } {
+    let bytes = std.bytes.of_str(text)
+    let tokens: Vec<Placed> = []
+    let at = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        let start = at
+        if is_space(byte) {
+            at += 1
+            continue
+        }
+        if is_digit(byte) || byte == '.' {
+            at = number_end(bytes, at)
+            let value = std.num.parse_f64(text[start..at]) catch {
+                std.Malformed { .. } => fail FormulaError.BadNumber { at: start }
+            }
+            tokens.push(Placed { at: start, token: .Num(value) })
+            continue
+        }
+        if is_letter(byte) {
+            while at < bytes.len() && (is_letter(bytes[at]) || is_digit(bytes[at])) { at += 1 }
+            tokens.push(Placed { at: start, token: .Name(text[start..at].clone()) })
+            continue
+        }
+        let token = match byte {
+            '+' | '-' | '*' | '/' | '%' | '^' => Token.Op(byte),
+            '(' => Token.Open,
+            ')' => Token.Close,
+            ',' => Token.Comma,
+            _ => fail FormulaError.UnexpectedChar { at: start, found: first_character(text[start..]) },
+        }
+        tokens.push(Placed { at: start, token })
+        at += 1
+    }
+    tokens.push(Placed { at: text.len(), token: .End })
+    tokens
+}
+
+/// A token and the byte it starts at.
+@derive(Eq)
+priv struct Placed {
+    at: u64
+    token: Token
+}
+
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 12 }
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+priv fn is_letter(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte == '_'
+}
+
+/// The end of the number that starts at `at`: digits and points, then an exponent if there is one.
+priv fn number_end(bytes: [u8], at: u64) -> u64 {
+    let end = at
+    while end < bytes.len() && (is_digit(bytes[end]) || bytes[end] == '.') { end += 1 }
+    if end < bytes.len() && (bytes[end] == 'e' || bytes[end] == 'E') {
+        let power = end + 1
+        if power < bytes.len() && (bytes[power] == '+' || bytes[power] == '-') { power += 1 }
+        if power < bytes.len() && is_digit(bytes[power]) {
+            end = power
+            while end < bytes.len() && is_digit(bytes[end]) { end += 1 }
+        }
+    }
+    end
+}
+
+priv fn first_character(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let end = 1u64
+    // Bytes that start with 10 go on with the character before them.
+    while end < bytes.len() && bytes[end] & 0xc0 == 0x80 { end += 1 }
+    text[..end].clone()
+}
+
+priv struct Parser {
+    tokens: Vec<Placed>
+    next: u64
+    ops: Vec<FormulaOp>
+    depth: u64
+}
+
+priv fn Parser.peek(parser: Parser) -> view Placed from { parser } {
+    parser.tokens[std.num.min(parser.next, parser.tokens.len() - 1)]
+}
+
+/// The operator at the front, or 0.
+priv fn Parser.operator(parser: Parser) -> u8 { if parser.peek().token is .Op(op) { op } else { 0 } }
+
+priv fn Parser.bump(mut parser: Parser) -> Placed {
+    let token: Placed = parser.tokens[std.num.min(parser.next, parser.tokens.len() - 1)].clone()
+    parser.next += 1
+    token
+}
+
+/// Takes the next token, which must be `wanted`.
+priv fn Parser.expect(mut parser: Parser, wanted: Token) fails { FormulaError } {
+    let found = parser.bump()
+    if found.token != wanted { fail Parser.unexpected(found) }
+}
+
+priv fn Parser.unexpected(found: Placed) -> FormulaError {
+    FormulaError.Unexpected { at: found.at, found: found.token.describe() }
+}
+
+priv fn Parser.emit(mut parser: Parser, op: FormulaOp) fails { FormulaError } {
+    if parser.ops.len() >= MAX_FORMULA_OPS {
+        fail FormulaError.TooComplex
+    }
+    parser.ops.push(op)
+}
+
+priv fn Parser.enter(mut parser: Parser) fails { FormulaError } {
+    parser.depth += 1
+    if parser.depth > MAX_FORMULA_NESTING { fail FormulaError.TooComplex }
+}
+
+priv fn Parser.expr(mut parser: Parser) fails { FormulaError } {
+    parser.enter()?
+    parser.term()?
+    while true {
+        let op = parser.operator()
+        if op != '+' && op != '-' { break }
+        let _ = parser.bump()
+        parser.term()?
+        parser.emit(if op == '+' { .Add } else { .Sub })?
+    }
+    parser.depth -= 1
+}
+
+priv fn Parser.term(mut parser: Parser) fails { FormulaError } {
+    parser.unary()?
+    while true {
+        let step: FormulaOp = match parser.operator() {
+            '*' => .Mul,
+            '/' => .Div,
+            '%' => .Rem,
+            _ => return,
+        }
+        let _ = parser.bump()
+        parser.unary()?
+        parser.emit(step)?
+    }
+}
+
+priv fn Parser.unary(mut parser: Parser) fails { FormulaError } {
+    if parser.operator() != '-' { return parser.power()? }
+    let _ = parser.bump()
+    parser.enter()?
+    parser.unary()?
+    parser.emit(.Neg)?
+    parser.depth -= 1
+}
+
+priv fn Parser.power(mut parser: Parser) fails { FormulaError } {
+    parser.atom()?
+    if parser.operator() == '^' {
+        let _ = parser.bump()
+        parser.enter()?
+        parser.unary()?
+        parser.depth -= 1
+        parser.emit(.Pow)?
+    }
+}
+
+priv fn Parser.atom(mut parser: Parser) fails { FormulaError } {
+    let found = parser.bump()
+    match found.token {
+        .Num(value) => parser.emit(.Num(value))?,
+        .Open => {
+            parser.expr()?
+            parser.expect(.Close)?
+        }
+        .Name(name) => parser.name(found.at, name)?,
+        _ => fail Parser.unexpected(found),
+    }
+}
+
+priv fn Parser.name(mut parser: Parser, at: u64, name: str) fails { FormulaError } {
+    for (known, func) in FUNCS {
+        if known != name { continue }
+        parser.expect(.Open)?
+        let found = 1u64
+        parser.expr()?
+        while parser.peek().token is .Comma {
+            let _ = parser.bump()
+            parser.expr()?
+            found += 1
+        }
+        parser.expect(.Close)?
+        if found != func.arity() { fail FormulaError.Arity { name: name.clone(), expected: func.arity(), found } }
+        return parser.emit(.Call(func))?
+    }
+    if name == PI_NAME { return parser.emit(.Num(std.f64.PI))? }
+    for (known, value) in VARS { if known == name { return parser.emit(.Var(value))? } }
+    fail FormulaError.UnknownName { at, name: name.clone() }
+}
+
+/// Stack height after each op, or `.None` when an op lacks operands.
+priv fn stack_depth(ops: [FormulaOp]) -> Option<u64> {
+    let height = 0u64
+    let deepest = 0u64
+    for op in ops {
+        let pops = match op {
+            .Num(_) | .Var(_) => 0,
+            .Neg => 1,
+            .Call(func) => func.arity(),
+            _ => 2,
+        }
+        if height < pops { return .None }
+        height = height - pops + 1
+        deepest = std.num.max(deepest, height)
+    }
+    if height == 1 { .Some(deepest) } else { .None }
+}
+
+/// Parses a formula. See the module docs for the grammar.
+pub fn parse_formula(text: str) -> Formula fails { FormulaError } {
+    if text.len() > MAX_FORMULA_BYTES {
+        fail FormulaError.TooLong
+    }
+    if std.text.trim(text).is_empty() {
+        fail FormulaError.Empty
+    }
+    let parser = Parser {
+        tokens: tokenize(text)?,
+        next: 0,
+        ops: [],
+        depth: 0,
+    }
+    parser.expr()?
+    parser.expect(.End)?
+    if stack_depth(parser.ops) is .Some(depth) && depth <= MAX_FORMULA_STACK { return Formula { ops: parser.ops } }
+    fail FormulaError.TooComplex
+}
+
+priv fn call(func: FormulaFunc, args: [f64]) -> f64 {
+    let x = args[0]
+    match func {
+        FormulaFunc.Sin => x.sin(),
+        FormulaFunc.Cos => x.cos(),
+        FormulaFunc.Tan => x.tan(),
+        FormulaFunc.Abs => x.abs(),
+        FormulaFunc.Sqrt => x.sqrt(),
+        FormulaFunc.Exp => x.exp(),
+        FormulaFunc.Log => x.ln(),
+        FormulaFunc.Floor => x.floor(),
+        FormulaFunc.Ceil => x.ceil(),
+        FormulaFunc.Frac => remainder(x, 1.0),
+        FormulaFunc.Min => x.min(args[1]),
+        FormulaFunc.Max => x.max(args[1]),
+        FormulaFunc.Pow => std.f64.pow(x, args[1]),
+        FormulaFunc.Clamp => {
+            let (low, high) = (args[1].min(args[2]), args[1].max(args[2]))
+            x.clamp(low, high)
+        }
+    }
+}
+
+/// The compiled steps.
+pub fn Formula.ops(formula: Formula) -> [FormulaOp] { formula.ops }
+
+/// The raw value. Not a number when the maths has none, such as 0 / 0.
+pub fn Formula.eval(formula: Formula, inputs: FormulaInputs) -> f64 { eval_ops(formula.ops, inputs) }
+
+/// Evaluates compiled steps on a fixed stack. Steps that came from
+/// `parse_formula` always fit; anything else reads as 0.0.
+pub fn eval_ops(ops: [FormulaOp], inputs: FormulaInputs) -> f64 {
+    let stack = [0.0f64; 16]
+    let height = 0u64
+    for op in ops {
+        let (pops, value) = match op {
+            FormulaOp.Num(value) => (0u64, value),
+            FormulaOp.Var(var) => (
+                0u64,
+                match var {
+                    FormulaVar.A => inputs.a,
+                    FormulaVar.B => inputs.b,
+                    FormulaVar.C => inputs.c,
+                    FormulaVar.Time => inputs.time,
+                    FormulaVar.Beat => inputs.beat,
+                },
+            ),
+            FormulaOp.Neg => {
+                if height < 1 {
+                    return 0.0
+                }
+                (1u64, -stack[height - 1])
+            }
+            FormulaOp.Call(func) => {
+                let arity = func.arity()
+                if height < arity {
+                    return 0.0
+                }
+                (arity, call(func, stack[height - arity..height]))
+            }
+            binary => {
+                if height < 2 {
+                    return 0.0
+                }
+                let (x, y) = (stack[height - 2], stack[height - 1])
+                let value = match binary {
+                    FormulaOp.Add => x + y,
+                    FormulaOp.Sub => x - y,
+                    FormulaOp.Mul => x * y,
+                    FormulaOp.Div => x / y,
+                    FormulaOp.Rem => remainder(x, y),
+                    _ => std.f64.pow(x, y),
+                }
+                (2u64, value)
+            }
+        }
+        height -= pops
+        if height >= MAX_FORMULA_STACK {
+            return 0.0
+        }
+        stack[height] = value
+        height += 1
+    }
+    if height == 1 { stack[0] } else { 0.0 }
+}
+
+/// A formula value as a controller output: 0.0 to 1.0, and 0.0 when it is
+/// not a finite number.
+pub fn formula_output(value: f64) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0).to_f32()
+    } else {
+        0.0
+    }
+}

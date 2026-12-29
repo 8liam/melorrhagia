@@ -1,0 +1,262 @@
+/// Monophonic pitch detection with the YIN method.
+///
+/// The detector keeps the latest input. Every hop it takes the newest two
+/// windows, computes the difference function of the older window against
+/// every lag up to one window, through an FFT cross-correlation, normalises
+/// it by its running mean, and takes the first dip below a threshold as the
+/// period. The three differences around the dip are then recomputed exactly
+/// in the time domain and a parabola through them gives the fractional
+/// period.
+///
+/// A detection range (`set_range`) narrows the lags searched and picks the
+/// shortest window that still holds the lowest period, so a high voice is
+/// followed sooner and octave errors outside the range cannot happen.
+/// Transforms for every window size are planned in `allocate`.
+///
+/// Everything is allocated in `allocate`; `push`, `set_range` and `set_hop`
+/// only read and write buffers.
+namespace dsp
+
+/// A detected pitch.
+@derive(Copy, Eq, Show)
+pub struct Pitch {
+    /// Frequency in Hz.
+    pub frequency: f64
+}
+
+/// The transform and spectra of one window size.
+struct DetectorPlan {
+    fft: Fft
+    frame_re: Vec<f64>
+    frame_im: Vec<f64>
+    head_re: Vec<f64>
+    head_im: Vec<f64>
+}
+
+/// Plans transforms of `size` frames. Allocates.
+priv fn DetectorPlan.new(size: u64) -> DetectorPlan {
+    let bins = size / 2 + 1
+    DetectorPlan {
+        fft: Fft.new(size),
+        frame_re: Vec.filled(bins, 0.0),
+        frame_im: Vec.filled(bins, 0.0),
+        head_re: Vec.filled(bins, 0.0),
+        head_im: Vec.filled(bins, 0.0),
+    }
+}
+
+/// A sliding YIN detector for one mono signal.
+pub struct PitchDetector {
+    priv rate: f64 = 0.0
+    /// Integration window and longest lag, in frames.
+    priv window: u64 = 0
+    /// Frames between analyses.
+    priv hop: u64 = 1
+    /// Shortest lag looked at.
+    priv min_lag: u64 = 0
+    /// Longest lag looked at, at most `window - 2`.
+    priv max_lag: u64 = 0
+    /// The latest input, oldest at `write`. Two of the widest windows long.
+    priv history: Vec<f64> = []
+    priv write: u64 = 0
+    /// Frames pushed since the last analysis.
+    priv since: u64 = 0
+    /// Frames pushed since `clear`, up to the history length.
+    priv filled: u64 = 0
+    /// One plan per window size, smallest first, each double the last.
+    priv plans: Vec<DetectorPlan> = []
+    /// Index of the plan for `window`.
+    priv plan: u64 = 0
+    /// The newest `2 * window` frames in time order.
+    priv frame: Vec<f64> = []
+    /// The older window, zero padded.
+    priv head: Vec<f64> = []
+    priv correlation: Vec<f64> = []
+    /// Running sums of squares of `frame`.
+    priv energy: Vec<f64> = []
+    /// Normalised difference by lag.
+    priv difference: Vec<f64> = []
+    priv latest: Option<Pitch> = .None
+}
+
+/// A detector that hears nothing until `allocate` ran.
+pub fn PitchDetector.new() -> PitchDetector { PitchDetector {} }
+
+/// The power-of-two window that holds one period of `low` Hz.
+priv fn window_for(sample_rate: f64, low: f64) -> u64 { next_power_of_two((sample_rate / low).ceil().to_u64()) }
+
+/// Sizes the detector for `sample_rate`, analysing every `hop` frames,
+/// over the full pitch range. Allocates.
+pub fn PitchDetector.allocate(mut d: PitchDetector, sample_rate: f64, hop: u64) {
+    d.rate = sample_rate
+    d.hop = std.num.max(hop, 1)
+    let widest = window_for(sample_rate, PITCH_MIN_FREQ)
+    d.plans.clear()
+    let window = std.num.min(PITCH_MIN_WINDOW, widest)
+    while window <= widest {
+        d.plans.push(DetectorPlan.new(2 * window))
+        window *= 2
+    }
+    let size = 2 * widest
+    d.history = Vec.filled(size, 0.0)
+    d.frame = Vec.filled(size, 0.0)
+    d.head = Vec.filled(size, 0.0)
+    d.correlation = Vec.filled(size, 0.0)
+    d.energy = Vec.filled(size + 1, 0.0)
+    d.difference = Vec.filled(widest, 0.0)
+    d.set_range(PITCH_MIN_FREQ, PITCH_MAX_FREQ)
+    d.clear()
+}
+
+/// Looks only for pitches from `low` to `high` Hz, inside the full
+/// range, with the shortest window that holds the period of `low`.
+/// Never allocates.
+pub fn PitchDetector.set_range(mut d: PitchDetector, low: f64, high: f64) {
+    if d.plans.is_empty() { return }
+    let lowest = low.clamp(PITCH_MIN_FREQ, PITCH_MAX_FREQ)
+    let highest = high.clamp(lowest, PITCH_MAX_FREQ)
+    let wanted = window_for(d.rate, lowest)
+    let plan = 0u64
+    let window = std.num.min(PITCH_MIN_WINDOW, window_for(d.rate, PITCH_MIN_FREQ))
+    while window < wanted && plan + 1 < d.plans.len() {
+        plan += 1
+        window *= 2
+    }
+    d.plan = plan
+    d.window = window
+    d.min_lag = std.num.max((d.rate / highest).floor().to_u64(), 2)
+    d.max_lag = std.num.clamp((d.rate / lowest).ceil().to_u64(), d.min_lag, window - 2)
+}
+
+/// Sets the frames between analyses. Never allocates.
+pub fn PitchDetector.set_hop(mut d: PitchDetector, hop: u64) {
+    d.hop = std.num.max(hop, 1)
+    d.since = std.num.min(d.since, d.hop - 1)
+}
+
+/// Frames of input one analysis reads, newest last.
+pub fn PitchDetector.span(d: PitchDetector) -> u64 { 2 * d.window }
+
+/// Forgets the input and the last pitch.
+pub fn PitchDetector.clear(mut d: PitchDetector) {
+    for n in 0..d.history.len() { d.history[n] = 0.0 }
+    d.write = 0
+    d.since = 0
+    d.filled = 0
+    d.latest = .None
+}
+
+/// The pitch found by the last analysis, if the input had one.
+pub fn PitchDetector.latest(d: PitchDetector) -> Option<Pitch> { d.latest }
+
+/// Adds a frame. Returns true when it completed a hop and `latest` was
+/// updated.
+pub fn PitchDetector.push(mut d: PitchDetector, sample: f32) -> bool {
+    let length = d.history.len()
+    if length == 0 { return false }
+    d.history[d.write] = sample.to_f64()
+    d.write += 1
+    if d.write == length { d.write = 0 }
+    d.filled = std.num.min(d.filled + 1, length)
+    d.since += 1
+    if d.since < d.hop { return false }
+    d.since = 0
+    d.latest = if d.filled >= d.span() { d.analyse() } else { .None }
+    true
+}
+
+priv fn PitchDetector.analyse(mut d: PitchDetector) -> Option<Pitch> {
+    let window = d.window
+    let size = 2 * window
+    // The newest `size` frames end just before `write`.
+    let length = d.history.len()
+    let start = (d.write + length - size) % length
+    let first = std.num.min(length - start, size)
+    for n in 0..first { d.frame[n] = d.history[start + n] }
+    for n in first..size { d.frame[n] = d.history[n - first] }
+    let sum = 0.0
+    d.energy[0] = 0.0
+    for n in 0..size {
+        sum += d.frame[n] * d.frame[n]
+        d.energy[n + 1] = sum
+    }
+    let recent = (d.energy[size] - d.energy[window]) / window.to_f64()
+    if recent.sqrt() < PITCH_SILENCE_RMS { return .None }
+    d.correlate()
+    // d(lag) = sum x[j]^2 + sum x[j + lag]^2 - 2 sum x[j] x[j + lag].
+    let base = d.energy[window]
+    let running = 0.0
+    d.difference[0] = 1.0
+    for lag in 1..window {
+        let lagged = d.energy[lag + window] - d.energy[lag]
+        let raw = (base + lagged - 2.0 * d.correlation[lag]).max(0.0)
+        running += raw
+        d.difference[lag] = if running > 0.0 { raw * lag.to_f64() / running } else { 1.0 }
+    }
+    let lag = d.dip()?
+    .Some(Pitch { frequency: d.rate / (lag.to_f64() + d.refine(lag)) })
+}
+
+/// Fills `correlation[lag]` with the sum of `x[j] * x[j + lag]` over the
+/// older window.
+priv fn PitchDetector.correlate(mut d: PitchDetector) {
+    let window = d.window
+    let size = 2 * window
+    for n in 0..window { d.head[n] = d.frame[n] }
+    for n in window..size { d.head[n] = 0.0 }
+    d.plans[d.plan].correlate(d.frame[0..size], d.head[0..size], mut d.correlation[0..size])
+    let scale = 1.0 / size.to_f64()
+    for n in 0..size { d.correlation[n] *= scale }
+}
+
+priv fn DetectorPlan.correlate(mut plan: DetectorPlan, frame: [f64], head: [f64], mut out: [f64]) {
+    plan.fft.forward(frame, mut plan.frame_re, mut plan.frame_im)
+    plan.fft.forward(head, mut plan.head_re, mut plan.head_im)
+    let last = plan.frame_re.len() - 1
+    for bin in 0..last + 1 {
+        let (ar, ai) = (plan.frame_re[bin], plan.frame_im[bin])
+        let (br, bi) = (plan.head_re[bin], -plan.head_im[bin])
+        plan.frame_re[bin] = ar * br - ai * bi
+        plan.frame_im[bin] = ar * bi + ai * br
+    }
+    plan.frame_im[0] = 0.0
+    plan.frame_im[last] = 0.0
+    plan.fft.inverse(plan.frame_re, plan.frame_im, mut out)
+}
+
+/// The lag of the first dip below the threshold, followed down to its
+/// bottom, or of the deepest dip if it is still clear enough.
+priv fn PitchDetector.dip(d: PitchDetector) -> Option<u64> {
+    let last = d.max_lag
+    let best = d.min_lag
+    for start in d.min_lag..last + 1 {
+        if d.difference[start] < PITCH_THRESHOLD {
+            let lag = start
+            while lag < last && d.difference[lag + 1] < d.difference[lag] { lag += 1 }
+            return .Some(lag)
+        }
+        if d.difference[start] < d.difference[best] { best = start }
+    }
+    if d.difference[best] < PITCH_UNVOICED { .Some(best) } else { .None }
+}
+
+/// The fractional offset of the true minimum from `lag`, from a parabola
+/// through the exact differences at `lag - 1`, `lag` and `lag + 1`.
+priv fn PitchDetector.refine(d: PitchDetector, lag: u64) -> f64 {
+    let (before, at, after) = (d.exact(lag - 1), d.exact(lag), d.exact(lag + 1))
+    let curve = before - 2.0 * at + after
+    if curve <= 0.0 { return 0.0 }
+    (0.5 * (before - after) / curve).clamp(-0.5, 0.5)
+}
+
+/// The difference at `lag`, summed directly.
+priv fn PitchDetector.exact(d: PitchDetector, lag: u64) -> f64 {
+    let now = d.frame[0..d.window]
+    let later = d.frame[lag..lag + d.window]
+    let sum = 0.0
+    for n in 0..now.len() {
+        let apart = now[n] - later[n]
+        sum += apart * apart
+    }
+    sum
+}

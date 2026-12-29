@@ -1,0 +1,309 @@
+/// Tests of `audio_clip`.
+namespace core
+
+const FADE_CURVES: [FadeCurve; 5] = [
+    FadeCurve.Linear,
+    FadeCurve.EqualPower,
+    FadeCurve.Exponential,
+    FadeCurve.Logarithmic,
+    FadeCurve.SCurve,
+]
+
+priv fn audio_clip(id: u64, start: u64, length: u64, audio: AudioClipParams) -> Clip {
+    Clip {
+        id: ClipId { raw: id },
+        track: PlaylistTrackId { raw: 1 },
+        start: Tick { raw: start },
+        length: Tick { raw: length },
+        source: ClipSource.Audio { channel: ChannelId { raw: 1 }, offset_frames: 0, audio },
+        muted: false,
+    }
+}
+
+test "every curve runs from silence to full and never falls" {
+    for curve in FADE_CURVES {
+        assert fade_gain(curve, 0.0) == 0.0
+        assert (fade_gain(curve, 1.0) - 1.0).abs() < 1.0e-6
+        let last = 0.0
+        for step in 0..=100 {
+            let gain = fade_gain(curve, step.to_f32() / 100.0)
+            assert gain >= last - 1.0e-6
+            last = gain
+        }
+        assert fade_gain(curve, -1.0) == 0.0
+        assert (fade_gain(curve, 2.0) - 1.0).abs() < 1.0e-6
+    }
+}
+
+test "curves have their shape at the midpoint" {
+    assert (fade_gain(FadeCurve.Linear, 0.5) - 0.5).abs() < 1.0e-6
+    assert (fade_gain(FadeCurve.EqualPower, 0.5) - 0.5f32.sqrt()).abs() < 1.0e-6
+    assert (fade_gain(FadeCurve.Exponential, 0.5) - 0.25).abs() < 1.0e-6
+    assert (fade_gain(FadeCurve.Logarithmic, 0.5) - 0.75).abs() < 1.0e-6
+    assert (fade_gain(FadeCurve.SCurve, 0.5) - 0.5).abs() < 1.0e-6
+}
+
+test "fades gain combines both ends" {
+    let fades = ClipFades { fade_in: Tick { raw: 10 }, fade_out: Tick { raw: 20 }, ..ClipFades {} }
+    assert fades_gain(fades, 0.0, 100.0) == 0.0
+    assert (fades_gain(fades, 5.0, 100.0) - 0.5).abs() < 1.0e-6
+    assert fades_gain(fades, 50.0, 100.0) == 1.0
+    assert (fades_gain(fades, 90.0, 100.0) - 0.5).abs() < 1.0e-6
+    assert fades_gain(fades, 100.0, 100.0) == 0.0
+}
+
+test "overlapping clips crossfade with constant power" {
+    let first = audio_clip(1, 0, 100, AudioClipParams {})
+    let second = audio_clip(2, 60, 100, AudioClipParams {})
+    let clips = [first, second]
+    let a = clip_fades(first, clips).get()?
+    let b = clip_fades(second, clips).get()?
+    assert a.fade_out == Tick { raw: 40 }
+    assert a.fade_out_curve == FadeCurve.EqualPower
+    assert a.fade_in == Tick.ZERO
+    assert b.fade_in == Tick { raw: 40 }
+    assert b.fade_in_curve == FadeCurve.EqualPower
+    assert b.fade_out == Tick.ZERO
+    for song_tick in [60.0f64, 70.0, 80.0, 95.0, 100.0] {
+        let ga = fades_gain(a, song_tick, 100.0)
+        let gb = fades_gain(b, song_tick - 60.0, 100.0)
+        let power = ga * ga + gb * gb
+        assert (power - 1.0).abs() < 1.0e-5
+    }
+}
+
+test "crossfades skip other tracks muted clips and contained clips" {
+    let user = AudioClipParams {
+        fade_out: Tick { raw: 50 },
+        fade_out_curve: FadeCurve.SCurve,
+        ..AudioClipParams {}
+    }
+    let first = audio_clip(1, 0, 100, user)
+    let other_track = audio_clip(2, 60, 100, AudioClipParams {})
+    other_track.track = PlaylistTrackId { raw: 2 }
+    let muted = audio_clip(3, 60, 100, AudioClipParams {})
+    muted.muted = true
+    let inside = audio_clip(4, 10, 20, AudioClipParams {})
+    let short_overlap = audio_clip(5, 80, 100, AudioClipParams {})
+    let clips = [first, other_track, muted, inside, short_overlap]
+    let fades = clip_fades(first, clips).get()?
+    // The user's longer fade wins over the 20 tick overlap and keeps its curve.
+    assert fades.fade_out == Tick { raw: 50 }
+    assert fades.fade_out_curve == FadeCurve.SCurve
+    assert fades.fade_in == Tick.ZERO
+    assert clip_fades(inside, clips).get()?.fade_in == Tick.ZERO
+}
+
+test "fades never exceed the clip" {
+    let clip = audio_clip(
+        1,
+        0,
+        30,
+        AudioClipParams { fade_in: Tick { raw: 100 }, fade_out: Tick { raw: 100 }, ..AudioClipParams {} },
+    )
+    let fades = clip_fades(clip, [clip]).get()?
+    assert (fades.fade_in, fades.fade_out) == (Tick { raw: 30 }, Tick { raw: 30 })
+}
+
+test "stretch and pitch factors" {
+    let tempo = Bpm { raw: 140.0 }
+    let plain = AudioClipParams {}
+    assert plain.time_ratio(tempo) == 1.0
+    assert plain.is_unprocessed(tempo)
+    let up = AudioClipParams { pitch_cents: 1200, ..plain }
+    assert (up.pitch_factor() - 2.0).abs() < 1.0e-12
+    assert (up.buffer_ratio(tempo) - 2.0).abs() < 1.0e-12
+    let fifth_down = AudioClipParams { pitch_cents: -700, ..plain }
+    assert (fifth_down.pitch_factor() - std.f64.pow(2.0, -7.0 / 12.0)).abs() < 1.0e-12
+    let fit = AudioClipParams { stretch: ClipStretch.from_source_tempo(Bpm { raw: 120.0 }), ..plain }
+    assert (fit.time_ratio(tempo) - 120.0 / 140.0).abs() < 1.0e-9
+    let double = AudioClipParams { stretch: ClipStretch.from_ratio(2.0), pitch_cents: 1200, ..plain }
+    assert (double.buffer_ratio(tempo) - 4.0).abs() < 1.0e-9
+    assert ClipStretch.from_ratio(1.0) == ClipStretch.Off
+    assert ClipStretch.from_ratio(10.0) == ClipStretch.Ratio { ppm: 4_000_000 }
+    let over = AudioClipParams { pitch_cents: 5000, ..plain }
+    assert (over.pitch_factor() - 2.0).abs() < 1.0e-12
+}
+
+test "varispeed ties the length to the pitch" {
+    let tempo = Bpm { raw: 140.0 }
+    let tape = AudioClipParams { pitch_cents: 1200, varispeed: true, ..AudioClipParams {} }
+    // An octave up plays twice as fast: half the length, no stretching.
+    assert (tape.time_ratio(tempo) - 0.5).abs() < 1.0e-12
+    assert (tape.buffer_ratio(tempo) - 1.0).abs() < 1.0e-12
+    assert tape.is_unprocessed(tempo)
+    let stretched = AudioClipParams { stretch: ClipStretch.from_ratio(2.0), ..tape }
+    assert (stretched.stretch_ratio(tempo) - 2.0).abs() < 1.0e-12
+    assert (stretched.time_ratio(tempo) - 1.0).abs() < 1.0e-12
+    assert (stretched.buffer_ratio(tempo) - 2.0).abs() < 1.0e-12
+    let reversed = AudioClipParams { reverse: true, ..AudioClipParams {} }
+    assert !reversed.is_unprocessed(tempo)
+}
+
+test "old clip json without settings loads with defaults" {
+    let json = "{\"Audio\":{\"channel\":1,\"offset_frames\":5}}"
+    let source: ClipSource = from_json(json)?
+    assert source == ClipSource.Audio {
+            channel: ChannelId { raw: 1 },
+            offset_frames: 5,
+            audio: AudioClipParams {},
+        }
+    assert to_json(source) == json
+    let set = ClipSource.Audio {
+        channel: ChannelId { raw: 1 },
+        offset_frames: 5,
+        audio: AudioClipParams {
+            fade_in: Tick { raw: 48 },
+            stretch: ClipStretch.Ratio { ppm: 1_500_000 },
+            reverse: true,
+            varispeed: true,
+            source_bpm_milli: 174_000,
+            ..AudioClipParams {}
+        },
+    }
+    let text = to_json(set)
+    assert from_json<ClipSource>(text)? == set
+}
+
+test "neighbor index matches comparing every pair" {
+    let user = AudioClipParams {
+        fade_in: Tick { raw: 7 },
+        fade_out: Tick { raw: 30 },
+        fade_out_curve: FadeCurve.SCurve,
+        ..AudioClipParams {}
+    }
+    // A fixed pseudo-random mix of tracks, starts, lengths, mutes and
+    // pattern clips, with long clips spanning many short ones.
+    let random = SplitMix { raw: 0x9e37_79b9 }
+    let clips: Vec<Clip> = []
+    for id in 1..=600u64 {
+        let length = if random.below(20) == 0 { 2_000 } else { 1 + random.below(200) }
+        let clip = audio_clip(id, random.below(5_000), length, user)
+        clip.track = PlaylistTrackId { raw: 1 + random.below(4).to_u32() }
+        clip.muted = random.below(9) == 0
+        if random.below(11) == 0 { clip.source = .Pattern { pattern: PatternId { raw: 1 }, offset: Tick.ZERO } }
+        clips.push(clip)
+    }
+    let neighbors = ClipNeighbors.new(clips)
+    let crossfaded = 0u64
+    for clip in clips {
+        let fades = clip_fades(clip, clips)
+        assert neighbors.fades(clip) == fades
+        let .Some(fades) = fades else { continue }
+        if fades.fade_in_curve == .EqualPower || fades.fade_out_curve == .EqualPower { crossfaded += 1 }
+    }
+    assert crossfaded > 100
+}
+
+test "clip gain follows decibels and stays in range" {
+    let unity = AudioClipParams {}
+    assert unity.gain() == 1.0
+    let half = AudioClipParams { gain_millibels: -602, ..unity }
+    assert (half.gain() - 0.5).abs() < 1.0e-3
+    let loud = AudioClipParams { gain_millibels: 600, ..unity }
+    assert (loud.gain() - 1.995).abs() < 1.0e-3
+    assert clip_gain(32_767) == clip_gain(CLIP_GAIN_MILLIBELS_MAX)
+    assert clip_gain(-32_768) == clip_gain(CLIP_GAIN_MILLIBELS_MIN)
+    assert half.is_unprocessed(Bpm { raw: 120.0 })
+}
+
+test "a resampled stretch changes the speed instead of the buffer" {
+    let tempo = Bpm { raw: 120.0 }
+    let tape = AudioClipParams {
+        stretch: ClipStretch.from_ratio(2.0),
+        stretch_mode: StretchMode.Resample,
+        ..AudioClipParams {}
+    }
+    // Twice as long by playing at half speed: an octave down, nothing to
+    // stretch.
+    assert (tape.time_ratio(tempo) - 2.0).abs() < 1.0e-12
+    assert (tape.speed(tempo) - 0.5).abs() < 1.0e-12
+    assert (tape.buffer_ratio(tempo) - 1.0).abs() < 1.0e-12
+    assert tape.is_unprocessed(tempo)
+    // A pitch shift on top still keeps the length.
+    let shifted = AudioClipParams { pitch_cents: 1200, ..tape }
+    assert (shifted.time_ratio(tempo) - 2.0).abs() < 1.0e-12
+    assert (shifted.speed(tempo) - 1.0).abs() < 1.0e-12
+    assert (shifted.buffer_ratio(tempo) - 2.0).abs() < 1.0e-12
+    // Keeping the pitch plays the stretched buffer at the pitch speed.
+    let kept = AudioClipParams { stretch_mode: StretchMode.KeepPitch, ..shifted }
+    assert (kept.speed(tempo) - 2.0).abs() < 1.0e-12
+    assert (kept.buffer_ratio(tempo) - 4.0).abs() < 1.0e-12
+}
+
+test "clip settings saved before gain and stretch mode load with defaults" {
+    let json = "{\"fade_in\":96,\"fade_in_curve\":\"s_curve\",\"pitch_cents\":300,\"reverse\":true}"
+    let audio: AudioClipParams = from_json(json)?
+    assert audio.gain_millibels == 0
+    assert audio.stretch_mode == StretchMode.KeepPitch
+    assert audio.pitch_cents == 300
+    assert audio.reverse
+    // Defaults stay out of the file, so older builds read new files.
+    assert to_json(audio) == json
+    let new = AudioClipParams { gain_millibels: -350, stretch_mode: StretchMode.Resample, ..audio }
+    let saved = to_json(new)
+    assert saved.contains("\"gain_millibels\":-350")
+    assert saved.contains("\"stretch_mode\":\"resample\"")
+    assert from_json<AudioClipParams>(saved)? == new
+}
+
+test "every curve has its gain at known fade positions" {
+    // Quarter of the way into a fade in, and the same distance before the
+    // end of a 400 tick clip.
+    let expected: Vec<(FadeCurve, f32)> = [
+        (FadeCurve.Linear, 0.25),
+        (FadeCurve.EqualPower, std.f32.sin(0.25 * std.f32.PI * 0.5)),
+        (FadeCurve.Exponential, 0.0625),
+        (FadeCurve.Logarithmic, 0.4375),
+        (FadeCurve.SCurve, 0.15625),
+    ]
+    for (curve, gain) in expected {
+        let hundred = Tick { raw: 100 }
+        let fades = ClipFades { fade_in: hundred, fade_out: hundred, fade_in_curve: curve, fade_out_curve: curve }
+        let at_in = fades_gain(fades, 25.0, 400.0)
+        let at_out = fades_gain(fades, 375.0, 400.0)
+        assert (at_in - gain).abs() < 1.0e-6
+        assert (at_out - gain).abs() < 1.0e-6
+        assert fades_gain(fades, 200.0, 400.0) == 1.0
+    }
+}
+
+test "fades are exact at both ends for every curve" {
+    for curve in FADE_CURVES {
+        let fades = ClipFades {
+            fade_in: Tick { raw: 48 },
+            fade_out: Tick { raw: 96 },
+            fade_in_curve: curve,
+            fade_out_curve: curve,
+        }
+        assert fades_gain(fades, 0.0, 384.0) == 0.0
+        assert fades_gain(fades, 48.0, 384.0) == 1.0
+        assert fades_gain(fades, 288.0, 384.0) == 1.0
+        assert fades_gain(fades, 384.0, 384.0) == 0.0
+        assert fade_gain(curve, 1.0) == 1.0
+    }
+}
+
+test "following the tempo remembers the source tempo" {
+    let audio = AudioClipParams {}
+    assert !audio.set_follow_tempo(true)
+    assert audio.is_default()
+    audio.set_source_bpm(Bpm { raw: 174.0 })
+    assert !audio.follows_tempo()
+    assert audio.time_ratio(Bpm { raw: 87.0 }) == 1.0
+    assert audio.set_follow_tempo(true)
+    assert audio.time_ratio(Bpm { raw: 87.0 }) == 2.0
+    // Correcting the tempo of a following clip restretches it.
+    audio.set_source_bpm(Bpm { raw: 87.0 })
+    assert audio.time_ratio(Bpm { raw: 87.0 }) == 1.0
+    assert audio.set_follow_tempo(false)
+    assert audio.stretch == ClipStretch.Off
+    assert audio.source_bpm() == .Some(Bpm { raw: 87.0 })
+    // A clip saved before the source tempo had its own field keeps it too.
+    let old = AudioClipParams {
+        stretch: ClipStretch.from_source_tempo(Bpm { raw: 100.0 }),
+        ..AudioClipParams {}
+    }
+    old.set_stretch(ClipStretch.from_ratio(2.0))
+    assert old.source_bpm() == .Some(Bpm { raw: 100.0 })
+}
