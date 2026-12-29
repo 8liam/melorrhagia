@@ -1,0 +1,190 @@
+/// FL's mixer in Melorrhagia's: which insert goes where, its effects, sends
+/// and levels.
+namespace project.flp
+
+/// The Melorrhagia mixer track of FL insert `insert`.
+fn Converter.track(c: Converter, insert: u16) -> Option<u16> {
+    if insert.to_u64() < c.inserts.len() { c.inserts[insert.to_u64()] } else { .None }
+}
+
+/// The effect made for FL slot `slot` of `insert`.
+fn Converter.effect(c: Converter, insert: u16, slot: u16) -> Option<view MadeEffect> from { c } {
+    let effects = c.effects.get_view(insert)?
+    for at in 0..effects.len() { if effects[at].slot == slot.to_u64() { return .Some(effects[at]) } }
+    .None
+}
+
+/// The inserts that need a track: a channel plays through them, they hold
+/// effects or a name, or automation drives them. Routes alone do not count:
+/// FL 9 routes every insert to its four send tracks.
+priv fn used_inserts(fl: FlProject, total: u64) -> Vec<bool> {
+    // Channels, targets and routes name inserts in 16 bits.
+    let used = Vec.filled(std.num.max(total, std.u16.MAX.to_u64() + 1), false)
+    used[0] = true
+    for channel in fl.channels {
+        if channel.insert is .Some(insert) && insert >= 0 { used[insert.to_u64()] = true }
+    }
+    for at in 0..fl.inserts.len() {
+        if !fl.inserts[at].slots.is_empty() || fl.inserts[at].name.is_some() { used[at] = true }
+    }
+    for link in fl.links {
+        match target_of(link.target) {
+            .Mixer { insert, .. } | .Slot { insert, .. } => used[insert.to_u64()] = true,
+            .Send { insert, to } => {
+                used[insert.to_u64()] = true
+                used[to.to_u64()] = true
+            }
+            _ => {}
+        }
+    }
+    used
+}
+
+/// Gives each FL insert a Melorrhagia mixer track. Inserts up to the
+/// last Melorrhagia one keep their number. Higher inserts that are used move
+/// to the lowest unused tracks while there is room.
+fn Converter.map_inserts(mut c: Converter, fl: FlProject) {
+    let count = c.project.mixer.tracks.len()
+    let total = std.num.max(fl.inserts.len(), count)
+    let used = used_inserts(fl, total)
+    let map: Vec<Option<u16>> = Vec.with_capacity(total)
+    for index in 0..total { map.push(if index < count { .Some(index.to_u16()) } else { .None }) }
+    let free = 1u64
+    let moved: Vec<str> = []
+    let dropped: Vec<str> = []
+    for index in count..used.len() {
+        if !used[index] { continue }
+        while free < count && used[free] { free += 1 }
+        if free == count {
+            dropped.push("$index")
+            continue
+        }
+        // The unused insert there gives its track up.
+        map[free] = .None
+        if index < total { map[index] = .Some(free.to_u16()) }
+        moved.push("$index to $free")
+        free += 1
+    }
+    let room = count - 1
+    if !moved.is_empty() {
+        let list = std.text.join(moved, ", ")
+        c.warnings.push("Melorrhagia has $room inserts; FL inserts were moved to unused ones: $list.")
+    }
+    if !dropped.is_empty() {
+        let list = std.text.join(dropped, ", ")
+        c.warnings.push(
+            "Melorrhagia has $room inserts and none were free for FL inserts $list; what played through them plays through master.",
+        )
+    }
+    c.inserts = map
+}
+
+fn Converter.add_mixer(mut c: Converter, fl: FlProject) {
+    for index in 0..std.num.min(fl.inserts.len(), std.u16.MAX.to_u64() + 1) {
+        if c.track(index.to_u16()) is .Some(track) {
+            c.add_effects(index.to_u16(), track, fl.inserts[index])
+            c.add_routes(index, track, fl.inserts[index])
+        }
+    }
+    for param in fl.params { c.set_param(param) }
+}
+
+/// The slot number that orders and names a slot. FL 9 has it in the wrapper
+/// event, and a slot without any counts by its place.
+priv fn slot_number(slot: FlSlot, order: u64) -> u64 {
+    if slot.index is .Some(index) { return index.to_u64() }
+    if slot.wrapper_slot is .Some(index) { return index.to_u64() }
+    order
+}
+
+/// The names to find a stand-in by. A wrapped plugin only has its own.
+priv fn slot_names(slot: FlSlot) -> Vec<str> {
+    let names: Vec<str> = []
+    if slot.internal is .Some(internal) && internal != WRAPPER_NAME { names.push(internal.clone()) }
+    if slot.name is .Some(name) { names.push(name.clone()) }
+    names
+}
+
+priv fn Converter.add_effects(mut c: Converter, index: u16, track: u16, insert: FlInsert) {
+    let order = [(slot_number(insert.slots[at], at), at) for at in 0..insert.slots.len()]
+    order.sort()
+    let made: Vec<MadeEffect> = []
+    let effects: Vec<core.EffectSlot> = []
+    for (number, at) in order {
+        let slot = insert.slots[at]
+        let names = slot_names(slot)
+        if names.is_empty() { continue }
+        if effects.len() >= core.MAX_EFFECT_SLOTS {
+            c.warnings.push("Only ${core.MAX_EFFECT_SLOTS} effects per insert were imported.")
+            break
+        }
+        let shown = names[0].clone()
+        let effect = c.effect_of(slot, names)
+        made.push(MadeEffect { slot: number, id: effect.id, plugin: shown, track: track.to_u64(), at: effects.len() })
+        effects.push(effect)
+    }
+    c.effects.insert(index, made)
+    c.project.mixer.tracks[track.to_u64()].effects = effects
+}
+
+/// The effect that stands in for the plugin of `slot`, or a silent placeholder.
+priv fn Converter.effect_of(mut c: Converter, slot: FlSlot, names: [str]) -> core.EffectSlot {
+    let shown = names[0]
+    let found = mapped(names, EFFECT_MAP)
+    let config = stand_in_config(found, shown)
+    if found.is_some() {
+        c.take_settings(mut config, shown, slot.internal, slot.data)
+    } else {
+        c.warnings.push("$shown has no Melorrhagia match; its mixer slot keeps a silent placeholder.")
+    }
+    let effect = core.EffectSlot.new(c.project.allocate_effect_slot_id(), config)
+    if found.is_none() { effect.name = .Some(shown.clone()) }
+    effect
+}
+
+/// Names, colors and routes the track of FL insert `index`.
+priv fn Converter.add_routes(mut c: Converter, index: u64, track: u16, insert: FlInsert) {
+    let targets: Vec<u16> = []
+    for at in 0..std.num.min(insert.routes.len(), c.inserts.len()) {
+        if !insert.routes[at] || at == index { continue }
+        if c.inserts[at] is .Some(target) && target != track { targets.push(target) }
+    }
+    let place = track.to_u64()
+    if insert.name is .Some(name) { c.project.mixer.tracks[place].name = name.clone() }
+    if insert.color is .Some(value) { c.project.mixer.tracks[place].color = color_of(value) }
+    if place == 0 || targets.is_empty() { return }
+    let main = if targets.contains(0) { 0 } else { targets[0] }
+    let sends: Vec<core.MixerSend> = []
+    for target in targets {
+        if target == main || sends.len() == core.MAX_MIXER_SENDS { continue }
+        sends.push(core.MixerSend.audio(core.MixerTrackIndex { raw: target }, 1.0))
+    }
+    c.project.mixer.tracks[place].route_to = core.MixerTrackIndex { raw: main }
+    c.project.mixer.tracks[place].sends = sends
+}
+
+priv fn Converter.set_param(mut c: Converter, param: FlParam) {
+    let track = (c.track(param.insert) ?? return).to_u64()
+    match param.id {
+        PARAM_VOLUME => c.project.mixer.tracks[track].volume = mixer_gain(param.value),
+        PARAM_PAN => c.project.mixer.tracks[track].pan = (param.value.to_f32() / MIXER_PAN_RANGE).clamp(-1.0, 1.0),
+        PARAM_SLOT_ENABLED | PARAM_SLOT_MIX => {
+            let at = match c.effect(param.insert, param.slot) {
+                .Some(effect) => effect.at,
+                .None => return,
+            }
+            if param.id == PARAM_SLOT_ENABLED {
+                c.project.mixer.tracks[track].effects[at].enabled = param.value != 0
+            } else {
+                let mix = (param.value.to_f32() / MIXER_LEVEL_FULL).clamp(0.0, 1.0)
+                c.project.mixer.tracks[track].effects[at].mix = mix
+            }
+        }
+        id if is_route(id) => {
+            let target = c.track((id - PARAM_ROUTE_FIRST).to_u16()) ?? return
+            let level = (param.value.to_f32() / MIXER_LEVEL_FULL).clamp(0.0, core.MIXER_SEND_LEVEL_MAX)
+            for send in mut c.project.mixer.tracks[track].sends { if send.to.raw == target { send.level = level } }
+        }
+        _ => {}
+    }
+}

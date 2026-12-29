@@ -38,7 +38,7 @@ Port what the code does and write it the way Blood wants it. A line-by-line copy
 
 ```text
 daw/serde             JSON with the layout Rust's serde writes
-daw/utils             pure helpers, with utils.paths and utils.parallel below it
+daw/utils             pure helpers, with utils.paths, utils.parallel and utils.zip below it
 daw/plugin            the processor API: parameters, events, state, chains
 daw/plugin/dsp        filters, delay lines, smoothing (package dsp)
 daw/plugin/dynamics   band splitter, band compressor, peak limiter (package dynamics)
@@ -65,9 +65,16 @@ daw/engine/hosted     hosted plugins as `engine.Guests`
 daw/library           sample folders: scan, index, search, favorites
 daw/library/packs     installed sample packs and `pack:/` references
 daw/project           reading, checking and writing `.osp` files
+daw/project/flp       opens FL Studio projects
 daw/project/compile   a project as the song that the engine plays
 daw/project/history   undo and redo
 daw/project/processors  keeps processors and sounds of the engine in step with a project
+daw/project/controller  what a knob of a MIDI controller does to a project
+daw/project/midi      MIDI files, and the notes played lately
+daw/project/settings  the settings of the app
+daw/project/templates  projects to start from
+daw/project/presets   presets on disk and the favourites among them
+daw/project/package   a project and its files in one zip
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface
@@ -501,7 +508,18 @@ What brought the engine from 20% behind to this:
 | Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
 | `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
 
+The same command times presets and MIDI files, in ms:
+
+| Work | Rust | Blood |
+|---|---:|---:|
+| Read all 543 factory presets | 8.4 | 9.4 |
+| List the presets of the Wavetable again, with the files known | 1.76 | 1.38 |
+| Write `night-drive` as a MIDI file, 50 times | 1.52 | 1.35 |
+| Read that file, 50 times | 1.78 | 1.74 |
+
 The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. Envelopes are slower because Rust shares the points of an envelope between its clips, and here each clip gets a copy, 19 MB in this project.
+
+`daw/parity.sh flp-speed` imports an FL Studio project of 400,000 notes, measured the same way: Rust takes 36.9 ms, Blood 29.1 ms, 21 % less.
 
 ## Tests
 
@@ -531,7 +549,9 @@ test "output never passes the threshold" {
 | `compile` | 24 projects as the song the engine plays: the demos, all format versions, twelve after hundreds of random edits and six with every kind of clip, controller and launch slot. Rust compiles the same files | every field the same, stretched sounds within -138 dBFS, and the first ten seconds, or all of `night-drive`, within -117 dBFS, one song within -105 |
 | `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced. Those that load are compiled too | the same bytes, and the same files refused |
 | `edits` | 4,500 random edits of three projects: the inverse, the project after the edit, the project after the undo, and the message when an edit is refused | no difference |
+| `files` | 400 settings files, six templates, 543 factory presets and 600 damaged copies, the preset lists of 71 processors with favourites, 59 exported MIDI files, 600 random and 1,500 damaged ones read, 200 score logs, 2,000 turns of a linked knob, and two packages. Each side unpacks the packages of the other | the same bytes and messages. Only the compressed size of the project in a package may differ |
 | `media` | decoding ten files at 44.1 and 48 kHz, four stretches, 17 edits, loudness, the pitch of a voice with its notes, edits and rendering, a search in 10,000 files, a peak file and the library lists | see below |
+| `flp` | 26 FL Studio projects that the goldens build after the Rust tests, and 7,384 damaged copies of them: cut short, bytes changed, pieces taken from elsewhere, extreme numbers. Each is imported and saved | the same `.osp` bytes, warnings and missing samples, and the same files refused |
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
 | `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
 
@@ -870,6 +890,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - A function whose error holds text borrows its text argument, so `parse(text[..n])?` on a local view is refused. Let an inner function return an option and build the error outside of it.
 - `(try f(x)) is .Err(.Missing(_))` tests a failure in one expression.
 - A release build of Rust wraps where `+ - *` overflow, and Blood traps. When a golden traps, find out what Rust computed there and write `wrapping_sub` with the reason. `compose.bassline` has one: a hit that starts after a short chord.
+- `Fs.resolve` also answers for a file that is not there, unlike `canonicalize`. Ask `Fs.stat` whether it exists.
+- A closure for a function without `needs` cannot touch files. `project.map_file_refs` therefore runs twice in `project.package`: first to list the files, then to put in the new names.
+- `catch` takes a borrowed view of what the error holds. Clone a text before you keep it or fail with it.
+- A struct with an `Fd` is linear. Close it on every path with `defer x.close()`, and use `errdefer` in the function that opens it.
+- `std.compress` reads gzip but no bare deflate stream. `daw/utils/zip` puts a gzip header before it and a trailer after it.
 - An `assert` cannot run in a callback that is passed to a function with `needs { std.tasks.Tasks }`. Take notes in the callback and assert afterwards.
 - In `f(g()?) catch { .. }` a failure of `g` lands in the `catch` too. Bind the result of `g` first.
 - `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, so eight items for eight workers on 12 cores use four. For a few long jobs call `std.tasks.for_n_bounded(n, workers, f)`.
@@ -901,6 +926,11 @@ The tests that touch files or devices run every time, which is most of the last 
 - Read which signal a loop over filter states takes. `for state in split { state += (x - state) * c }` in Rust runs two filters beside each other on the same `x`. Two poles in a row write `x = state` as well. The rotary speaker of the Drawbar was off by -24 dBFS over this.
 - A default case can hide a processor. Slackline's first slots change nothing, so its goldens `drawn` and `keys` in `players.rs` give it curves and keys of their own.
 - LLVM works out a function of a constant while it compiles, so a library that answers for `tanh` never sees `BIAS.tanh()`.
+- A `match` pattern takes a constant only when its value is one literal. `const NAME: i32 = TEXT + 1` is refused there, so write the number out.
+- `assert x is .P { b }` does not bind `b` for the lines after it. Write `let .P { b } = x else { fail .. }`.
+- `\x` in a text takes ASCII only.
+- The arms of a `catch` cover every case of an error. `_ => ?` passes the rest on and is not reported as a silent catch.
+- `std::path::absolute` keeps a `/` at the end of a path, and joining an empty path adds one. A sample without a name showed it.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
 
 ## Finish gate

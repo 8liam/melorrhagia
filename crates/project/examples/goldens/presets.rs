@@ -61,6 +61,7 @@ struct PresetCase {
 struct Listing {
     processor: String,
     ids: Vec<String>,
+    tags: Vec<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -168,9 +169,12 @@ fn listings() -> Result<Vec<Listing>, Box<dyn Error>> {
         .list()
         .into_iter()
         .map(|info| {
-            let ids = list_presets(&info.id)
+            let shown: Vec<_> = list_presets(&info.id)
                 .into_iter()
                 .filter(|entry| entry.source == PresetSource::Factory)
+                .collect();
+            let ids = shown
+                .iter()
                 .filter_map(|entry| preset_key(&entry.path))
                 .map(|key| {
                     Ok(key
@@ -182,6 +186,7 @@ fn listings() -> Result<Vec<Listing>, Box<dyn Error>> {
             Ok(Listing {
                 processor: info.id.as_str().to_owned(),
                 ids,
+                tags: shown.into_iter().map(|entry| entry.tags).collect(),
             })
         })
         .collect()

@@ -1,0 +1,276 @@
+/// Turning raw events into channels, patterns, playlist items and inserts.
+///
+/// FL writes a project as one flat event list. "New channel" and "new
+/// pattern" events set what the following events describe, and each mixer
+/// insert ends with its output event.
+namespace project.flp
+
+/// What plugin events belong to.
+@derive(Copy, Eq)
+enum Owner { Nothing, Channel, Insert }
+
+struct Parser {
+    project: FlProject
+    owner: Owner = .Nothing
+    pattern: Option<u16> = .None
+    /// Where each pattern number is in the list of patterns.
+    pattern_places: Map<u16, u64> = Map.new()
+    track: Option<u16> = .None
+    slot: Option<FlSlot> = .None
+    insert: FlInsert = FlInsert {}
+    unicode: bool
+}
+
+/// Reads every event into a project still in FL's own terms.
+fn parse(bytes: [u8], raw: RawFile) -> FlProject {
+    let data = bytes[raw.from..raw.to]
+    let version = version_of(data)
+    let parser = Parser {
+        project: FlProject { version, ppq: raw.ppq },
+        unicode: version >= UNICODE_VERSION,
+    }
+    let truncated = raw.truncated
+    let at = 0u64
+    while at < data.len() {
+        let event = next_event(data, mut at) ?? {
+            truncated = true
+            break
+        }
+        if event.id < TEXT { parser.value(event.id, event.value) } else {
+            parser.data(event.id, data[event.from..event.to])
+        }
+    }
+    parser.finish_slot()
+    let project = parser.project
+    if truncated {
+        project.warnings.push("The file is cut short; only the part before the cut was imported.")
+    }
+    project.patterns.sort_by_key { pattern => pattern.number }
+    project
+}
+
+/// The version in the first version event. It says how text is stored, also in front of it.
+priv fn version_of(data: [u8]) -> FlVersion {
+    let at = 0u64
+    while at < data.len() {
+        let event = next_event(data, mut at) ?? break
+        if event.id == FL_VERSION { return parse_version(data[event.from..event.to]) }
+    }
+    FlVersion.default()
+}
+
+/// "20.8.4.2576" as numbers; parts that are not numbers read as zero.
+priv fn parse_version(bytes: [u8]) -> FlVersion {
+    let numbers: [u32; 3] = [0; 3]
+    let at = 0u64
+    for part in latin1(bytes).split(".") {
+        if at == numbers.len() { break }
+        numbers[at] = std.num.parse_u32(trimmed(part) ?? "") ?? 0
+        at += 1
+    }
+    FlVersion { major: numbers[0], minor: numbers[1], patch: numbers[2] }
+}
+
+/// The low 16 bits; FL widens word events to 32 for us.
+priv fn word(value: u32) -> u16 { (value & 0xffff).to_u16() }
+
+/// The low 8 bits.
+priv fn low_byte(value: u32) -> u8 { (value & 0xff).to_u8() }
+
+priv fn Parser.text(parser: Parser, bytes: [u8]) -> Option<str> {
+    trimmed(if parser.unicode { utf16(bytes) } else { latin1(bytes) })
+}
+
+/// The place of the channel that events describe.
+priv fn Parser.channel(parser: Parser) -> Option<u64> {
+    if parser.owner != .Channel || parser.project.channels.is_empty() { return .None }
+    .Some(parser.project.channels.len() - 1)
+}
+
+/// The place of the pattern that events describe, which starts to exist with the first of them.
+priv fn Parser.current_pattern(mut parser: Parser) -> Option<u64> {
+    let number = parser.pattern?
+    if parser.pattern_places.get_view(number) is .Some(place) { return .Some(place) }
+    let place = parser.project.patterns.len()
+    parser.project.patterns.push(FlPattern { number })
+    parser.pattern_places.insert(number, place)
+    .Some(place)
+}
+
+/// The slot that events describe. From the first insert event on, plugin events describe effect slots.
+priv fn Parser.take_slot(mut parser: Parser) -> FlSlot {
+    std.mem.replace(mut parser.slot, .None) ?? FlSlot {}
+}
+
+priv fn Parser.finish_slot(mut parser: Parser) {
+    let slot = std.mem.replace(mut parser.slot, .None) ?? return
+    if slot.internal.is_some() || slot.name.is_some() { parser.insert.slots.push(slot) }
+}
+
+/// Whether events now belong to an arrangement after the first.
+priv fn Parser.is_later_arrangement(parser: Parser) -> bool { parser.project.arrangements > 1 }
+
+priv fn Parser.value(mut parser: Parser, id: u8, value: u32) {
+    match id {
+        CHANNEL_NEW => {
+            parser.owner = .Channel
+            parser.project.channels.push(FlChannel { iid: word(value) })
+        }
+        PATTERN_NEW => parser.pattern = .Some(word(value)),
+        TEMPO => parser.project.tempo = .Some(value.to_f64() / MILLI_PER_UNIT),
+        TEMPO_COARSE => parser.project.tempo_coarse = .Some(value),
+        TEMPO_FINE => parser.project.tempo_fine = .Some(value),
+        TIME_SIGNATURE_NUMERATOR => parser.project.numerator = .Some(low_byte(value)),
+        TIME_SIGNATURE_BEAT => parser.project.beat = .Some(low_byte(value)),
+        ARRANGEMENT_NEW => {
+            parser.project.arrangements += 1
+            parser.project.arrangement_names.push(.None)
+            // Tracks of later arrangements are not imported.
+            if parser.is_later_arrangement() { parser.track = .None }
+        }
+        STEP_DOT => {
+            let owner = parser.channel()
+            let place = parser.current_pattern() ?? return
+            if owner is .Some(at) {
+                let channel = parser.project.channels[at].iid
+                parser.project.patterns[place].steps.push(FlStep { channel, number: word(value) & STEP_MASK })
+            }
+        }
+        PATTERN_COLOR => {
+            let place = parser.current_pattern() ?? return
+            parser.project.patterns[place].color = .Some(value)
+        }
+        INSERT_COLOR => {
+            parser.owner = .Insert
+            parser.insert.color = .Some(value)
+        }
+        SLOT_INDEX => {
+            // The index event starts a slot (PyFLP reads it so).
+            parser.owner = .Insert
+            parser.finish_slot()
+            parser.slot = .Some(FlSlot { index: .Some(word(value)) })
+        }
+        INSERT_INPUT => parser.owner = .Insert,
+        INSERT_OUTPUT => {
+            parser.owner = .Insert
+            parser.finish_slot()
+            parser.project.inserts.push(std.mem.replace(mut parser.insert, FlInsert {}))
+        }
+        _ => {
+            let at = parser.channel() ?? return
+            parser.project.channels[at].set_value(id, value)
+        }
+    }
+}
+
+/// Takes a one, two or four byte event that describes a channel.
+priv fn FlChannel.set_value(mut channel: FlChannel, id: u8, value: u32) {
+    match id {
+        CHANNEL_TYPE => channel.kind = low_byte(value),
+        CHANNEL_ENABLED => channel.enabled = .Some(value != 0),
+        CHANNEL_ROUTED_TO => channel.insert = .Some(low_byte(value).to_i8()),
+        CHANNEL_VOLUME_WORD => if channel.volume.is_none() { channel.volume = .Some(word(value).to_f32()) },
+        CHANNEL_PAN_WORD => if channel.pan.is_none() { channel.pan = .Some(word(value).to_f32()) },
+        CHANNEL_ROOT_NOTE => channel.root_note = .Some(value),
+        LAYER_CHILD => channel.children.push(word(value)),
+        PLUGIN_COLOR => channel.color = .Some(value),
+        _ => {}
+    }
+}
+
+priv fn Parser.data(mut parser: Parser, id: u8, bytes: [u8]) {
+    match id {
+        PROJECT_TITLE => parser.project.title = parser.text(bytes),
+        PROJECT_COMMENTS => parser.project.comments = parser.text(bytes),
+        PROJECT_GENRE => parser.project.genre = parser.text(bytes),
+        PROJECT_ARTISTS => parser.project.artists = parser.text(bytes),
+        PROJECT_TIMESTAMP => parser.project.created_days = f64_at(bytes, 0),
+        PATTERN_NAME => {
+            let place = parser.current_pattern() ?? return
+            parser.project.patterns[place].name = parser.text(bytes)
+        }
+        PATTERN_NOTES => {
+            let place = parser.current_pattern() ?? return
+            add_notes(mut parser.project.patterns[place].notes, bytes)
+        }
+        PATTERN_CONTROLS => {
+            let place = parser.current_pattern() ?? return
+            add_controls(mut parser.project.patterns[place].controls, bytes)
+        }
+        AUTOMATION_LINK => if parse_link(bytes) is .Some(link) { parser.project.links.push(link) },
+        ARRANGEMENT_NAME => {
+            let count = parser.project.arrangement_names.len()
+            if count > 0 { parser.project.arrangement_names[count - 1] = parser.text(bytes) }
+        }
+        PLUGIN_DATA | PLUGIN_INTERNAL_NAME | PLUGIN_NAME | PLUGIN_WRAPPER => match parser.owner {
+            .Insert => parser.slot_data(id, bytes),
+            .Channel => parser.channel_data(id, bytes),
+            .Nothing => {}
+        },
+        PLAYLIST_ITEMS => {
+            // Later arrangements are not imported; the first is the song.
+            if !parser.is_later_arrangement() && parser.project.items.is_empty() {
+                parser.project.items = parse_items(bytes)
+            }
+        }
+        TRACK_DATA => {
+            if !parser.is_later_arrangement() {
+                parser.track = .Some(match parser.track {
+                    .Some(track) => track.saturating_add(1),
+                    .None => 0,
+                })
+            }
+        }
+        TRACK_NAME => {
+            let track = parser.track ?? return
+            if parser.text(bytes) is .Some(name) { parser.project.track_names.insert(track, name) }
+        }
+        INSERT_NAME => {
+            parser.owner = .Insert
+            parser.insert.name = parser.text(bytes)
+        }
+        INSERT_FLAGS => parser.owner = .Insert,
+        INSERT_ROUTING => {
+            parser.owner = .Insert
+            parser.insert.routes = [byte != 0 for byte in bytes]
+        }
+        MIXER_PARAMS => parser.project.params = parse_params(bytes),
+        _ => parser.channel_data(id, bytes),
+    }
+}
+
+/// Takes a data event that describes a channel.
+priv fn Parser.channel_data(mut parser: Parser, id: u8, bytes: [u8]) {
+    let at = parser.channel() ?? return
+    match id {
+        AUTOMATION_DATA => parser.project.channels[at].automation = parse_automation(bytes),
+        PLUGIN_DATA => parser.project.channels[at].data = .Some(bytes.to_vec()),
+        CHANNEL_NAME_OLD => parser.project.channels[at].old_name = parser.text(bytes),
+        SAMPLE_PATH => parser.project.channels[at].sample = parser.text(bytes),
+        PLUGIN_INTERNAL_NAME => parser.project.channels[at].plugin = parser.text(bytes),
+        PLUGIN_NAME => parser.project.channels[at].name = parser.text(bytes),
+        CHANNEL_LEVELS => {
+            if i32_at(bytes, 0) is .Some(pan) { parser.project.channels[at].pan = .Some(pan.to_f32()) }
+            if u32_at(bytes, 4) is .Some(volume) { parser.project.channels[at].volume = .Some(volume.to_f32()) }
+        }
+        _ => {}
+    }
+}
+
+/// Takes a data event that describes an effect slot.
+priv fn Parser.slot_data(mut parser: Parser, id: u8, bytes: [u8]) {
+    // FL 9 writes no slot index event: a new internal name starts the next slot.
+    if id == PLUGIN_INTERNAL_NAME && parser.slot is .Some(open) && open.internal.is_some() { parser.finish_slot() }
+    let slot = parser.take_slot()
+    match id {
+        PLUGIN_DATA => slot.data = .Some(bytes.to_vec()),
+        PLUGIN_INTERNAL_NAME => slot.internal = parser.text(bytes),
+        PLUGIN_NAME => slot.name = parser.text(bytes),
+        PLUGIN_WRAPPER => slot.wrapper_slot = match u32_at(bytes, WRAPPER_SLOT_OFFSET) {
+            .Some(index) if index <= std.u16.MAX.to_u32() => .Some(index.to_u16()),
+            _ => .None,
+        },
+        _ => {}
+    }
+    parser.slot = .Some(slot)
+}
