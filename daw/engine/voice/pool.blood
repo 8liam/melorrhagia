@@ -1,0 +1,174 @@
+/// The fixed set of sampler voices.
+namespace engine
+
+/// Length of the release fade in frames.
+fn declick_frames(sample_rate: u32) -> u32 {
+    std.num.max((sample_rate.to_f64() * DECLICK_SECONDS).round().to_u32(), 1)
+}
+
+/// `core.MAX_VOICES` slots, allocated once.
+struct VoicePool {
+    slots: Vec<Option<Voice>>
+    priv started: u64 = 0
+    priv declick: u32
+    priv ramp: u32
+}
+
+/// Gain and mute of a voice's channel.
+priv fn channel_gains(channel: core.RenderChannel, note_pan: f32) -> (f32, f32) {
+    let volume = if channel.muted { 0.0 } else { channel.volume.max(0.0) }
+    voice_gains(volume, channel.pan + note_pan)
+}
+
+fn VoicePool.new(sample_rate: u32) -> VoicePool {
+    VoicePool {
+        slots: Vec.filled(core.MAX_VOICES, Option.None),
+        declick: declick_frames(sample_rate),
+        ramp: ramp_frames(sample_rate),
+    }
+}
+
+/// Starts a voice in an empty slot, or in place of the oldest released voice, or else of the
+/// oldest.
+fn VoicePool.start(mut pool: VoicePool, start: VoiceStart, channel: core.RenderChannel) {
+    let slot = pool.free_slot()
+    pool.started += 1
+    let voice = Voice.new(start, pool.declick)
+    voice.age = pool.started
+    voice.snap_gains(channel_gains(channel, voice.note_pan))
+    pool.slots[slot] = .Some(voice)
+}
+
+priv fn VoicePool.free_slot(pool: VoicePool) -> u64 {
+    let victim: u64 = 0
+    let best = (true, 0xFFFF_FFFF_FFFF_FFFFu64)
+    for i in 0..pool.slots.len() {
+        let .Some(voice) = pool.slots[i] else { return i }
+        let playing = !voice.released()
+        if playing != best.0 { if playing { continue } } else if voice.age >= best.1 { continue }
+        victim = i
+        best = (playing, voice.age)
+    }
+    victim
+}
+
+/// Releases every voice that matches.
+fn VoicePool.release_where(mut pool: VoicePool, matches: Voice -> bool) {
+    for i in 0..pool.slots.len() {
+        let .Some(voice) = pool.slots[i] else { continue }
+        if !matches(voice) { continue }
+        let released = voice
+        released.release()
+        pool.slots[i] = .Some(released)
+    }
+}
+
+/// Releases the note voices of a channel, scheduled and live, for cut groups and mono. Audio clips
+/// and previews keep playing.
+fn VoicePool.release_notes(mut pool: VoicePool, channel: u32) {
+    pool.release_where { voice => voice.channel == channel && (voice.origin == .Note || voice.origin == .Live) }
+}
+
+/// Whether an unreleased voice already plays this clip.
+fn VoicePool.plays_clip(
+    pool: VoicePool,
+    channel: u32,
+    origin: VoiceOrigin,
+    owner: Option<core.PlaylistTrackId>,
+) -> bool {
+    for slot in pool.slots {
+        if slot is .Some(voice) {
+            if voice.channel == channel && voice.origin == origin && voice.owner == owner && !voice.released() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Releases the audio clips launched on a track. Its notes keep playing.
+fn VoicePool.release_clips_of(mut pool: VoicePool, owner: core.PlaylistTrackId) {
+    pool.release_where { voice => voice.owner == .Some(owner) && voice.origin is .Clip { .. } }
+}
+
+/// Follows channel changes. Voices of vanished channels are released.
+fn VoicePool.refresh_gains(mut pool: VoicePool, channels: [core.RenderChannel]) {
+    for i in 0..pool.slots.len() {
+        let .Some(voice) = pool.slots[i] else { continue }
+        let moved = voice
+        let channel = voice.channel.to_u64()
+        if channel < channels.len() {
+            moved.set_gains(channel_gains(channels[channel], voice.note_pan), pool.ramp)
+        } else {
+            moved.release()
+        }
+        pool.slots[i] = .Some(moved)
+    }
+}
+
+fn VoicePool.stretch(mut pool: VoicePool, ratio: f64) {
+    for i in 0..pool.slots.len() {
+        let .Some(voice) = pool.slots[i] else { continue }
+        let moved = voice
+        moved.stretch(ratio)
+        pool.slots[i] = .Some(moved)
+    }
+}
+
+/// Mixes every voice into its channel's bus and records channel peaks.
+fn VoicePool.render(
+    mut pool: VoicePool,
+    song: core.RenderSong,
+    bends: [f32],
+    bank: SampleBank,
+    mut mixer: Mixer,
+    offset: u64,
+    frames: u64,
+    mut activity: [f32],
+) {
+    for i in 0..pool.slots.len() {
+        let .Some(entry) = pool.slots[i] else { continue }
+        let voice = entry
+        let index = voice.channel.to_u64()
+        let track: u16 = 0
+        let pitch: f64 = 0.0
+        if index < song.channels.len() {
+            track = song.channels[index].mixer_track
+            let bend: f32 = if index < bends.len() { bends[index] } else { 0.0 }
+            pitch = (song.channels[index].pitch + bend).to_f64()
+        }
+        voice.bend = if pitch == 0.0 { 1.0 } else { std.f64.pow(2.0, pitch / SEMITONES_PER_OCTAVE) }
+        let start = mixer.bus_start(mixer.bus_index(track), offset)
+        let peak = bank.play(mut voice, mut mixer.buses[start..start + frames * OUTPUT_CHANNELS])
+        pool.slots[i] = .Some(voice)
+        if index < activity.len() { activity[index] = activity[index].max(peak.left).max(peak.right) }
+    }
+}
+
+/// Plays `voice` from its buffer into `out`. A voice whose buffer is gone ends.
+fn SampleBank.play(bank: SampleBank, mut voice: Voice, mut out: [f32]) -> core.StereoPeak {
+    if voice.buffer.to_u64() < bank.slots.len() && bank.slots[voice.buffer.to_u64()] is .Some(shared) {
+        return shared.with { sample => voice.render(sample, mut out) }
+    }
+    voice.finished = true
+    core.StereoPeak {}
+}
+
+/// Frees the slots of finished voices.
+fn VoicePool.reap(mut pool: VoicePool) {
+    for i in 0..pool.slots.len() {
+        if pool.slots[i] is .Some(voice) { if voice.finished { pool.slots[i] = .None } }
+    }
+}
+
+/// Whether a voice plays the buffer in a slot.
+fn VoicePool.plays_buffer(pool: VoicePool, buffer: u32) -> bool {
+    pool.slots.any { slot => slot is .Some(voice) && voice.buffer == buffer }
+}
+
+/// Voices that sound.
+fn VoicePool.active(pool: VoicePool) -> u64 {
+    let count: u64 = 0
+    for slot in pool.slots { if slot is .Some(_) { count += 1 } }
+    count
+}

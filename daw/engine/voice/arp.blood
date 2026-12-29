@@ -1,0 +1,236 @@
+/// The per-channel arpeggiator. Every buffer is allocated once, so holding keys and firing steps
+/// never allocate on the audio thread.
+namespace engine
+
+/// Semitones an arpeggio moves up per octave of its range.
+priv const ARP_OCTAVE: u64 = 12
+
+/// One note the arpeggiator holds or plays.
+@derive(Copy, Default, Eq, Show)
+struct ArpNote {
+    key: u8 = 0
+    velocity: f32 = 0.0
+    /// Note-off velocity.
+    release: f32 = 0.0
+    pan: f32 = 0.0
+    /// Playlist track that launched it in performance mode.
+    owner: Option<core.PlaylistTrackId> = .None
+}
+
+@derive(Copy, Default)
+struct HeldKey {
+    note: ArpNote = ArpNote {}
+    /// Frames until the written note ends.
+    remaining: u64 = 0
+}
+
+/// The keys one channel holds and where its arpeggio is.
+@derive(Copy)
+struct ArpLane {
+    /// Room for `MAX_ARP_KEYS`.
+    keys: [HeldKey; 16] = [HeldKey {}; 16]
+    len: u64 = 0
+    /// Steps fired since the first key went down.
+    step: u64 = 0
+    /// Frames until the next step.
+    until_next: u64 = 0
+}
+
+/// Takes the key at `index` out. The last one takes its place.
+priv fn ArpLane.drop_key(mut lane: ArpLane, index: u64) {
+    lane.len -= 1
+    lane.keys[index] = lane.keys[lane.len]
+}
+
+/// A step due now: what to play and for how long.
+@derive(Copy, Eq, Show)
+struct ArpStep {
+    note: ArpNote
+    frames: u64
+}
+
+/// Arpeggiator state of every channel.
+struct Arpeggiator { priv lanes: Vec<ArpLane> }
+
+fn Arpeggiator.new() -> Arpeggiator { Arpeggiator { lanes: Vec.filled(core.MAX_CHANNELS, ArpLane {}) } }
+
+/// Holds a written note for `frames`. The first key of a chord starts the arpeggio at the next
+/// `fire`. Keys beyond `MAX_ARP_KEYS` are ignored.
+fn Arpeggiator.hold(mut arps: Arpeggiator, channel: u32, note: ArpNote, frames: u64) {
+    let at = channel.to_u64()
+    if at >= arps.lanes.len() || frames == 0 { return }
+    arps.lanes[at].hold(note, frames)
+}
+
+priv fn ArpLane.hold(mut lane: ArpLane, note: ArpNote, frames: u64) {
+    // Keys about to end belong to the chord before: a new chord that starts as they end, such as on
+    // a pattern loop, starts over.
+    let index: u64 = 0
+    while index < lane.len {
+        if lane.keys[index].remaining <= ARP_END_SLACK_FRAMES { lane.drop_key(index) } else { index += 1 }
+    }
+    for i in 0..lane.len {
+        if lane.keys[i].note.key == note.key {
+            lane.keys[i] = HeldKey { note, remaining: frames }
+            return
+        }
+    }
+    if lane.len == MAX_ARP_KEYS { return }
+    if lane.len == 0 {
+        lane.step = 0
+        lane.until_next = 0
+    }
+    lane.keys[lane.len] = HeldKey { note, remaining: frames }
+    lane.len += 1
+}
+
+/// The step of `channel` if it is due now. `step_frames` is the length of a step. Keys with only
+/// `ARP_END_SLACK_FRAMES` left count as released, so rounding never adds a stray step at the end of
+/// a chord; a key shorter than a step still plays once.
+fn Arpeggiator.fire(mut arps: Arpeggiator, channel: u32, settings: core.ArpSettings, step_frames: u64)
+    -> Option<ArpStep> {
+    let at = channel.to_u64()
+    if at >= arps.lanes.len() || arps.lanes[at].len == 0 || arps.lanes[at].until_next > 0 { return .None }
+    let step_frames = std.num.max(step_frames, 1)
+    let held: [ArpNote; 16] = [ArpNote {}; 16]
+    let count: u64 = 0
+    for i in 0..arps.lanes[at].len {
+        if arps.lanes[at].keys[i].remaining > ARP_END_SLACK_FRAMES {
+            held[count] = arps.lanes[at].keys[i].note
+            count += 1
+        }
+    }
+    let step = arps.lanes[at].step
+    arps.lanes[at].until_next = step_frames
+    arps.lanes[at].step = step.wrapping_add(1)
+    let note = arp_note(settings, held[0..count], step, channel.to_u64())?
+    let frames = (step_frames.to_f64() * settings.gate.to_f64()).round().to_u64()
+    .Some(ArpStep { note, frames: std.num.max(frames, 1) })
+}
+
+/// Frames until the next step of any channel holding keys.
+fn Arpeggiator.next_in(arps: Arpeggiator) -> Option<u64> {
+    let next: Option<u64> = .None
+    for lane in arps.lanes {
+        if lane.len == 0 { continue }
+        if next is .Some(earliest) { if earliest <= lane.until_next { continue } }
+        next = .Some(lane.until_next)
+    }
+    next
+}
+
+/// Moves every lane `frames` on and lets go of keys whose notes ended.
+fn Arpeggiator.advance(mut arps: Arpeggiator, frames: u64) {
+    for lane in mut arps.lanes {
+        if lane.len == 0 { continue }
+        lane.until_next = lane.until_next.saturating_sub(frames)
+        let index: u64 = 0
+        while index < lane.len {
+            lane.keys[index].remaining = lane.keys[index].remaining.saturating_sub(frames)
+            if lane.keys[index].remaining == 0 { lane.drop_key(index) } else { index += 1 }
+        }
+    }
+}
+
+/// Lets go of the keys a launched track holds.
+fn Arpeggiator.release_owner(mut arps: Arpeggiator, owner: core.PlaylistTrackId) {
+    for lane in mut arps.lanes {
+        let index: u64 = 0
+        while index < lane.len {
+            if lane.keys[index].note.owner == .Some(owner) { lane.drop_key(index) } else { index += 1 }
+        }
+    }
+}
+
+/// Lets go of every key, for stop, seek and song changes.
+fn Arpeggiator.clear(mut arps: Arpeggiator) { for lane in mut arps.lanes { lane.len = 0 } }
+
+/// Rescales the time left when the tempo changes.
+fn Arpeggiator.stretch(mut arps: Arpeggiator, ratio: f64) {
+    for lane in mut arps.lanes {
+        if lane.len == 0 { continue }
+        lane.until_next = scale_frames(lane.until_next, ratio)
+        for i in 0..lane.len {
+            lane.keys[i].remaining = std.num.max(scale_frames(lane.keys[i].remaining, ratio), 1)
+        }
+    }
+}
+
+/// `frames` at another tempo.
+fn scale_frames(frames: u64, ratio: f64) -> u64 { (frames.to_f64() * ratio).round().to_u64() }
+
+/// Whether any channel holds keys.
+fn Arpeggiator.active(arps: Arpeggiator) -> bool { arps.lanes.any { lane => lane.len > 0 } }
+
+/// A fixed-size mix of `seed` and `step`, for the random direction: SplitMix64.
+@overflow(wrap)
+priv fn scramble(seed: u64, step: u64) -> u64 {
+    let z = seed * 0x9E37_79B9_7F4A_7C15 + step + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Position, out of `count`, that `direction` plays at `step`.
+priv fn walk_index(direction: core.ArpDirection, step: u64, count: u64, seed: u64) -> u64 {
+    if count == 0 { return 0 }
+    match direction {
+        .Off | .Up => step % count,
+        .Down => count - 1 - step % count,
+        .UpDown => {
+            if count < 2 { return 0 }
+            let period = 2 * count - 2
+            let at = step % period
+            if at < count { at } else { period - at }
+        }
+        .Sticky => {
+            let period = 2 * count
+            let at = step % period
+            if at < count { at } else { period - 1 - at }
+        }
+        .Random => scramble(seed, step) % count,
+    }
+}
+
+/// The keys an arpeggio walks, sorted and free of repeats.
+struct ArpPool {
+    /// Room for `MAX_ARP_POOL`.
+    notes: [ArpNote; 64] = [ArpNote {}; 64]
+    len: u64 = 0
+}
+
+priv fn ArpPool.add(mut pool: ArpPool, note: ArpNote) {
+    if pool.len == MAX_ARP_POOL { return }
+    let at: u64 = 0
+    while at < pool.len && pool.notes[at].key < note.key { at += 1 }
+    if at < pool.len && pool.notes[at].key == note.key { return }
+    let end = pool.len
+    while end > at {
+        pool.notes[end] = pool.notes[end - 1]
+        end -= 1
+    }
+    pool.notes[at] = note
+    pool.len += 1
+}
+
+/// The note an arpeggio over `held` plays at `step`, or `.None` when nothing is held or the key
+/// would be above MIDI range. Chord keys take the velocity of the held key they are built on.
+fn arp_note(settings: core.ArpSettings, held: [ArpNote], step: u64, seed: u64) -> Option<ArpNote> {
+    let pool = ArpPool {}
+    let intervals = settings.chord.intervals()
+    for note in held {
+        if intervals.is_empty() && note.key <= ARP_KEY_MAX { pool.add(note) }
+        for interval in intervals {
+            let key = note.key.to_u32() + interval.to_u32()
+            if key <= ARP_KEY_MAX.to_u32() { pool.add(ArpNote { key: key.to_u8(), ..note }) }
+        }
+    }
+    if pool.len == 0 { return .None }
+    let range = std.num.max(settings.range.to_u64(), 1)
+    let repeat = std.num.max(settings.repeat.to_u64(), 1)
+    let index = walk_index(settings.direction, step / repeat, pool.len * range, seed)
+    let base = pool.notes[index % pool.len]
+    let key = base.key.to_u64() + index / pool.len * ARP_OCTAVE
+    if key > ARP_KEY_MAX.to_u64() { return .None }
+    .Some(ArpNote { key: key.to_u8(), ..base })
+}

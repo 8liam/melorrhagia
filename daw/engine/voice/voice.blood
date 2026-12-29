@@ -1,0 +1,207 @@
+/// One playing sample.
+namespace engine
+
+/// Why a voice was started.
+@derive(Copy, Eq, Show)
+enum VoiceOrigin {
+    /// A scheduled pattern note.
+    Note,
+    /// A `NoteOn` command, ended by `NoteOff`.
+    Live,
+    /// A playlist audio clip. `audio` leaves out the buffer index.
+    Clip {
+        start: u64
+        offset_frames: u64
+        audio: core.RenderClipAudio
+    },
+    /// The browser preview.
+    Preview,
+}
+
+/// Everything needed to start a voice.
+@derive(Copy)
+struct VoiceStart {
+    buffer: u32
+    origin: VoiceOrigin
+    /// Playlist track that launched it in performance mode.
+    owner: Option<core.PlaylistTrackId> = .None
+    channel: u32 = 0
+    key: u8 = 0
+    /// Buffer frame to start at.
+    position: f64 = 0.0
+    /// Buffer frames per output frame.
+    step: f64
+    velocity: f32 = 1.0
+    note_pan: f32 = 0.0
+    /// Output frames until the release starts. `.None` waits for a release.
+    release_in: Option<u64> = .None
+    /// Portamento from the previous note's pitch, if any.
+    glide: Option<VoiceGlide> = .None
+    /// Fades of a playlist audio clip.
+    envelope: Option<ClipEnvelope> = .None
+}
+
+/// A pitch glide at the start of a voice.
+@derive(Copy, Eq, Show)
+struct VoiceGlide {
+    /// Speed factor the voice starts at: the previous key's pitch over this one's.
+    from: f64
+    /// Output frames until it reaches its own pitch.
+    frames: u32
+}
+
+/// Fade in and fade out of a playlist audio clip, in output frames.
+@derive(Copy, Eq, Show)
+struct ClipEnvelope {
+    /// Frames since the clip start.
+    played: f64
+    /// Frames from the clip start to its end.
+    length: f64
+    fade_in: f64
+    fade_out: f64
+    fade_in_curve: core.FadeCurve
+    fade_out_curve: core.FadeCurve
+    /// Linear clip gain.
+    gain: f32
+}
+
+/// Gain of the current frame, then steps one frame on.
+fn ClipEnvelope.next_gain(mut clip: ClipEnvelope) -> f32 {
+    let gain = clip.gain
+    if clip.fade_in > 0.0 && clip.played < clip.fade_in {
+        gain = gain * core.fade_gain(clip.fade_in_curve, (clip.played / clip.fade_in).to_f32())
+    }
+    let left = clip.length - clip.played
+    if clip.fade_out > 0.0 && left < clip.fade_out {
+        gain = gain * core.fade_gain(clip.fade_out_curve, (left / clip.fade_out).to_f32())
+    }
+    clip.played += 1.0
+    gain
+}
+
+/// Whether the next `frames` frames all play at `gain`, with no fade among them.
+fn ClipEnvelope.is_level(clip: ClipEnvelope, frames: f64) -> bool {
+    let faded_in = clip.fade_in <= 0.0 || clip.played >= clip.fade_in
+    faded_in && (clip.fade_out <= 0.0 || clip.length - (clip.played + frames) >= clip.fade_out)
+}
+
+/// Moves on by whole frames, to the same bits as one frame at a time.
+fn ClipEnvelope.skip(mut clip: ClipEnvelope, frames: u64) {
+    if clip.played == clip.played.floor() {
+        clip.played += frames.to_f64()
+    } else {
+        for _ in 0..frames { clip.played += 1.0 }
+    }
+}
+
+/// Whether a clip starting at buffer frame `position` cuts into sounding audio with no fade of its
+/// own to hide it. A clip that plays its sample from the start keeps its attack.
+priv fn ClipEnvelope.cuts_in(clip: ClipEnvelope, position: f64) -> bool {
+    let fades_from_silence = clip.fade_in > 0.0 && clip.played <= 0.0
+    position > 0.0 && !fades_from_silence
+}
+
+priv fn ClipEnvelope.stretch(mut clip: ClipEnvelope, ratio: f64) {
+    clip.played = clip.played * ratio
+    clip.length = clip.length * ratio
+    clip.fade_in = clip.fade_in * ratio
+    clip.fade_out = clip.fade_out * ratio
+}
+
+/// A sampler voice.
+@derive(Copy)
+struct Voice {
+    /// Slot of the [[SampleBank]] it plays.
+    buffer: u32
+    origin: VoiceOrigin
+    /// Playlist track that launched it in performance mode.
+    owner: Option<core.PlaylistTrackId>
+    channel: u32
+    key: u8
+    velocity: f32
+    note_pan: f32
+    /// Set by the owner to pick a voice to steal. Lower is older.
+    age: u64 = 0
+    release_in: Option<u64>
+    /// Frames of fade left once released.
+    priv fade_left: Option<u32> = .None
+    priv fade_frames: u32
+    /// Frames of declick fade left at the start.
+    priv attack_left: u32
+    position: f64
+    priv step: f64
+    /// Speed factor from the channel's pitch offset.
+    bend: f64 = 1.0
+    /// Speed factor of a portamento glide, 1.0 once it has arrived.
+    glide: f64 = 1.0
+    /// Factor `glide` is multiplied by each frame.
+    priv glide_rate: f64 = 1.0
+    priv glide_left: u32 = 0
+    priv envelope: Option<ClipEnvelope>
+    priv left: Smoothed = Smoothed {}
+    priv right: Smoothed = Smoothed {}
+    finished: bool = false
+}
+
+fn Voice.new(start: VoiceStart, fade_frames: u32) -> Voice {
+    let fade_frames = std.num.max(fade_frames, 1)
+    // The frame at gain 1.0 is the first one after the fade.
+    let attack_left: u32 = 0
+    if start.envelope is .Some(clip) { if clip.cuts_in(start.position) { attack_left = fade_frames - 1 } }
+    let voice = Voice {
+        buffer: start.buffer,
+        origin: start.origin,
+        owner: start.owner,
+        channel: start.channel,
+        key: start.key,
+        velocity: start.velocity,
+        note_pan: start.note_pan,
+        release_in: start.release_in,
+        fade_frames,
+        attack_left,
+        position: start.position,
+        step: start.step,
+        envelope: start.envelope,
+    }
+    if start.glide is .Some(glide) {
+        if glide.frames > 0 && glide.from > 0.0 && glide.from.is_finite() {
+            voice.glide = glide.from
+            voice.glide_rate = std.f64.pow(glide.from, -1.0 / glide.frames.to_f64())
+            voice.glide_left = glide.frames
+        }
+    }
+    voice
+}
+
+fn Voice.released(voice: Voice) -> bool { voice.fade_left is .Some(_) || voice.finished }
+
+/// Starts the declick fade.
+@inline
+fn Voice.release(mut voice: Voice) { if voice.fade_left is .None { voice.fade_left = .Some(voice.fade_frames) } }
+
+/// Sets the gains without a ramp, for a voice that has not played yet.
+fn Voice.snap_gains(mut voice: Voice, gains: (f32, f32)) {
+    voice.left.snap(gains.0 * voice.velocity)
+    voice.right.snap(gains.1 * voice.velocity)
+}
+
+/// Ramps to new gains.
+fn Voice.set_gains(mut voice: Voice, gains: (f32, f32), ramp: u32) {
+    voice.left.set_target(gains.0 * voice.velocity, ramp)
+    voice.right.set_target(gains.1 * voice.velocity, ramp)
+}
+
+/// Rescales the time left when the tempo changes.
+fn Voice.stretch(mut voice: Voice, ratio: f64) {
+    // Preview and live voices are not tied to the tempo.
+    let timed = match voice.origin {
+        .Note | .Clip { .. } => true,
+        .Live | .Preview => false,
+    }
+    if timed && voice.release_in is .Some(frames) { voice.release_in = .Some(scale_frames(frames, ratio)) }
+    if voice.envelope is .Some(clip) {
+        let stretched = clip
+        stretched.stretch(ratio)
+        voice.envelope = .Some(stretched)
+    }
+}
