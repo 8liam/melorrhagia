@@ -1,0 +1,88 @@
+/// What a message of a MIDI controller does to the values it is linked to.
+namespace state
+
+/// What a MIDI message did to the controller links.
+@derive(Eq, Show, Default)
+pub struct ControlOutcome {
+    /// A link or the open "Link to controller" dialog took the message, so it should not also play a note
+    /// or bend the live channel.
+    pub consumed: bool = false
+    /// Transport buttons the message pressed, in link order.
+    pub transport: Vec<core.TransportControl> = []
+}
+
+/// Soft takeover and button state of a link that a message has reached.
+@derive(Copy, Eq)
+struct MovingLink { link: core.ControllerLink, motion: core.LinkMotion }
+
+fn same_link(a: core.ControllerLink, b: core.ControllerLink) -> bool { a.same_control(b) && a.target == b.target }
+
+/// Handles a MIDI message, received at `now_ns`: fills the open "Link to controller" dialog when it auto
+/// detects, else moves every value linked to the message. Project links override global links on the same
+/// control. Moves are recorded as automation while automation recording runs.
+pub fn Studio.control_input(mut s: Studio, input: core.ControlInput, now_ns: u64) -> ControlOutcome {
+    if s.workspace.controller_learn.feed(input) {
+        s.revs.workspace += 1
+        return ControlOutcome { consumed: true }
+    }
+    let links = core.active_links(s.store.model.controller_links, s.settings.controller_links, input)
+    let outcome = ControlOutcome { consumed: !links.is_empty() }
+    for link in links {
+        let known = s.links.moving.find_index({ each => same_link(each.link, link) })
+        let motion = if known is .Some(at) { s.links.moving[at].motion } else { core.LinkMotion.default() }
+        if link.target.transport() is .Some(button) {
+            if motion.pressed(input) { outcome.transport.push(button) }
+        } else {
+            s.move_link(link, input, mut motion, now_ns)
+        }
+        let moved = MovingLink { link, motion }
+        if known is .Some(at) { s.links.moving[at] = moved } else { s.links.moving.push(moved) }
+        if link.feedback {
+            let at = s.links.shown_at(link)
+            s.links.shown[at].heard = .Some((now_ns, input.channel))
+        }
+    }
+    outcome
+}
+
+/// [[Studio.control_input]] for a plain control change.
+pub fn Studio.control_change(mut s: Studio, channel: u8, cc: u8, value: u8, now_ns: u64) -> ControlOutcome {
+    s.control_input(core.ControlInput { channel, source: .Cc, number: cc, value: value.to_u16() }, now_ns)
+}
+
+/// The parameter that a link moves, for a parameter of a processor.
+fn link_param(slots: project.compile.ProcessorSlots, target: core.LinkTarget) -> Option<plugin.ParamDescriptor> {
+    descriptor(slots, target.value()?)
+}
+
+priv fn Studio.move_link(
+    mut s: Studio, link: core.ControllerLink, input: core.ControlInput, mut motion: core.LinkMotion, now_ns: u64,
+) {
+    let param = link_param(s.engine.slots, link.target)
+    let .Some(current) = project.controller.link_current(s.store.model, link.target, param) else { return }
+    let .Some(position) = motion.next_position(link, input, current) else { return }
+    let .Some((edit, plain)) = project.controller.link_edit(s.store.model, link.target, position, param) else { return }
+    s.apply_controller(edit, link.target, now_ns) catch { refused => {
+        s.warn("controller change refused: $refused")
+        return
+    } }
+    if link.target.value() is .Some(target) { s.capture_automation(target, plain) }
+}
+
+/// Applies an edit made by a linked controller. Changes to one target in a burst share the undo step of the
+/// first.
+pub fn Studio.apply_controller(mut s: Studio, move edit: core.Edit, target: core.LinkTarget, now_ns: u64)
+    fails { core.EditError } {
+    let goes_on = if s.store.burst is .Some(burst) {
+        burst.target == target && now_ns.saturating_sub(burst.at_ns) < CONTROLLER_BURST_NS
+            && burst.depth == s.history_len()
+    } else { false }
+    if goes_on {
+        let scope = change_scope(edit)
+        let _ = core.apply(mut s.store.model, edit)?
+        s.changed(scope)
+    } else {
+        s.apply_all(CONTROLLER_MOVE_LABEL, [edit])?
+    }
+    s.store.burst = .Some(ControllerBurst { target, at_ns: now_ns, depth: s.history_len() })
+}
