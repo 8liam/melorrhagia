@@ -1,0 +1,207 @@
+/// Sample rate conversion.
+///
+/// The method is rubato's `Fft`: cut the input into blocks, multiply the spectrum of each with a
+/// low-pass filter, make it longer or shorter to match the new rate, and add up the overlapping
+/// results. Two neighbouring blocks travel as the real and imaginary part of one transform, and
+/// four such pairs in the lanes of a vector.
+namespace media.signal
+
+/// Blocks converted together.
+priv const BATCH_BLOCKS: u64 = 8
+
+/// Converts between two fixed rates. Make one and use it for every channel of a file.
+pub struct Resampler {
+    /// Frames of one block on each side.
+    priv block_in: u64
+    priv block_out: u64
+    priv forward: Fourier
+    priv inverse: Fourier
+    /// Spectrum of the filter up to the highest input frequency.
+    priv filter_re: Vec<f32>
+    priv filter_im: Vec<f32>
+    priv in_re: Vec<simd<f32, 4>>
+    priv in_im: Vec<simd<f32, 4>>
+    priv out_re: Vec<simd<f32, 4>>
+    priv out_im: Vec<simd<f32, 4>>
+}
+
+/// Plans a conversion. Allocates.
+pub fn Resampler.new(rate_in: u32, rate_out: u32) -> Resampler requires rate_in > 0 && rate_out > 0 {
+    let step = common_divisor(rate_in.to_u64(), rate_out.to_u64())
+    let (unit_in, unit_out) = (rate_in.to_u64() / step, rate_out.to_u64() / step)
+    let units = (RESAMPLE_BLOCK_FRAMES + unit_in - 1) / unit_in
+    let (block_in, block_out) = (units * unit_in, units * unit_out)
+    let zero = std.simd.f32x4.splat(0.0)
+    let forward = Fourier.new(2 * block_in)
+    let in_re = Vec.filled(2 * block_in, zero)
+    let in_im = Vec.filled(2 * block_in, zero)
+    let filter = low_pass(block_in, block_out)
+    for n in 0..block_in { in_re[n] = std.simd.f32x4.splat(filter[n].to_f32()) }
+    forward.run(mut in_re, mut in_im)
+    Resampler {
+        block_in,
+        block_out,
+        forward,
+        inverse: Fourier.new(2 * block_out),
+        filter_re: [value.lane(0) for value in in_re[..block_in + 1]],
+        filter_im: [value.lane(0) for value in in_im[..block_in + 1]],
+        in_re,
+        in_im,
+        out_re: Vec.filled(2 * block_out, zero),
+        out_im: Vec.filled(2 * block_out, zero),
+    }
+}
+
+/// The filter: a sinc under a squared Blackman-Harris window, as long as a block. It is scaled so
+/// that the two transforms around it leave the level alone.
+priv fn low_pass(block_in: u64, block_out: u64) -> Vec<f64> {
+    let least = std.num.min(block_in, block_out).to_f64()
+    let fit = RESAMPLE_CUTOFF_FIT
+    let below = fit[0] / least + fit[1] / (least * least) + fit[2] / (least * least * least)
+    let cutoff = least / block_in.to_f64() / (1.0 + below)
+    let points: Vec<f64> = Vec.with_capacity(block_in)
+    let sum = 0.0
+    for n in 0..block_in {
+        let turn = std.f64.TAU * n.to_f64() / block_in.to_f64()
+        let w = BLACKMAN_HARRIS
+        let window = w[0] - w[1] * turn.cos() + w[2] * (2.0 * turn).cos() - w[3] * (3.0 * turn).cos()
+        let x = (n.to_f64() - (block_in / 2).to_f64()) * cutoff * std.f64.PI
+        let value = window * window * (if x == 0.0 { 1.0 } else { x.sin() / x })
+        sum += value
+        points.push(value)
+    }
+    let scale = 1.0 / (sum * (2 * block_in).to_f64())
+    for n in 0..block_in { points[n] *= scale }
+    points
+}
+
+/// Frames that `frames` frames become. Rounding can give one frame more than the exact ratio, as in
+/// the Rust version, so that both sides agree on the length of a clip.
+pub fn Resampler.output_frames(r: Resampler, frames: u64) -> u64 {
+    (r.block_out.to_f64() / r.block_in.to_f64() * frames.to_f64()).ceil().to_u64()
+}
+
+/// Converts one channel. The result lines up with the input, or is half an output frame late where
+/// `block_out` is odd, as it is with rubato.
+pub fn Resampler.run(mut r: Resampler, plane: [f32]) -> Vec<f32> {
+    let wanted = r.output_frames(plane.len())
+    if wanted == 0 { return [] }
+    let delay = r.block_out / 2
+    let blocks = (wanted + delay + r.block_out - 1) / r.block_out
+    // Each block writes two blocks of output, and a batch always writes all of its blocks.
+    let output: Vec<f32> = Vec.filled((blocks + BATCH_BLOCKS + 1) * r.block_out, 0.0)
+    let block = 0
+    while block < blocks {
+        r.load(plane, block)
+        r.convert()
+        r.store(block, mut output)
+        block += BATCH_BLOCKS
+    }
+    output[delay..delay + wanted].to_vec()
+}
+
+/// One channel at another rate, see `Resampler`.
+pub fn resample(plane: [f32], rate_in: u32, rate_out: u32) -> Vec<f32> requires rate_in > 0 && rate_out > 0 {
+    let resampler = Resampler.new(rate_in, rate_out)
+    resampler.run(plane)
+}
+
+/// Puts eight blocks from `first` on into the lanes: even ones as real parts, odd ones as imaginary
+/// parts. Past the end of the input is silence.
+priv fn Resampler.load(mut r: Resampler, plane: [f32], first: u64) {
+    let size = r.block_in
+    let from = first * size
+    let re = r.in_re.view_of_mut()
+    let im = r.in_im.view_of_mut()
+    if from + BATCH_BLOCKS * size <= plane.len() {
+        let input = plane[from..from + BATCH_BLOCKS * size]
+        for n in 0..size {
+            re[n] = std.simd.f32x4.from_array([input[n], input[n + 2 * size], input[n + 4 * size], input[n + 6 * size]])
+            im[n] = std.simd.f32x4.from_array(
+                [input[n + size], input[n + 3 * size], input[n + 5 * size], input[n + 7 * size]],
+            )
+        }
+    } else {
+        for n in 0..size {
+            let i = from + n
+            re[n] = std.simd.f32x4.from_array(
+                [heard(plane, i), heard(plane, i + 2 * size), heard(plane, i + 4 * size), heard(plane, i + 6 * size)],
+            )
+            let i = i + size
+            im[n] = std.simd.f32x4.from_array(
+                [heard(plane, i), heard(plane, i + 2 * size), heard(plane, i + 4 * size), heard(plane, i + 6 * size)],
+            )
+        }
+    }
+    let zero = std.simd.f32x4.splat(0.0)
+    for n in size..2 * size {
+        re[n] = zero
+        im[n] = zero
+    }
+}
+
+priv fn heard(plane: [f32], at: u64) -> f32 { if at < plane.len() { plane[at] } else { 0.0 } }
+
+/// From the blocks in `in_re` and `in_im` to the converted ones in `out_re` and `out_im`.
+priv fn Resampler.convert(mut r: Resampler) {
+    r.forward.run(mut r.in_re, mut r.in_im)
+    let (size_in, size_out) = (2 * r.block_in, 2 * r.block_out)
+    // The highest input frequency is kept when there is room for it, and the highest output
+    // frequency never is.
+    let bins = if r.block_in < r.block_out { r.block_in + 1 } else { r.block_out }
+    let (in_re, in_im) = (r.in_re.view_of(), r.in_im.view_of())
+    let (out_re, out_im) = (r.out_re.view_of_mut(), r.out_im.view_of_mut())
+    out_re[0] = in_re[0] * std.simd.f32x4.splat(r.filter_re[0])
+    out_im[0] = in_im[0] * std.simd.f32x4.splat(r.filter_re[0])
+    for bin in 1..bins {
+        let (c, s) = (std.simd.f32x4.splat(r.filter_re[bin]), std.simd.f32x4.splat(r.filter_im[bin]))
+        let (ar, ai) = (in_re[bin], in_im[bin])
+        out_re[bin] = ar * c - ai * s
+        out_im[bin] = ar * s + ai * c
+        // The filter is real, so its negative frequencies mirror the positive ones.
+        let (br, bi) = (in_re[size_in - bin], in_im[size_in - bin])
+        out_re[size_out - bin] = br * c + bi * s
+        out_im[size_out - bin] = bi * c - br * s
+    }
+    let zero = std.simd.f32x4.splat(0.0)
+    for bin in bins..size_out - bins + 1 {
+        out_re[bin] = zero
+        out_im[bin] = zero
+    }
+    // Exchanged, so this is the inverse.
+    r.inverse.run(mut r.out_im, mut r.out_re)
+}
+
+/// Adds the eight converted blocks to the output, where each reaches into the next.
+priv fn Resampler.store(r: Resampler, first: u64, mut output: [f32]) {
+    let size = r.block_out
+    let from = first * size
+    add_blocks(r.out_re, r.out_im, mut output[from..from + (BATCH_BLOCKS + 1) * size])
+}
+
+priv fn add_blocks(re: [simd<f32, 4>], im: [simd<f32, 4>], mut out: [f32]) {
+    let length = re.len()
+    let size = length / 2
+    for n in 0..length {
+        let even = re[n].to_array()
+        let odd = im[n].to_array()
+        out[n] += even[0]
+        out[n + size] += odd[0]
+        out[n + 2 * size] += even[1]
+        out[n + 3 * size] += odd[1]
+        out[n + 4 * size] += even[2]
+        out[n + 5 * size] += odd[2]
+        out[n + 6 * size] += even[3]
+        out[n + 7 * size] += odd[3]
+    }
+}
+
+priv fn common_divisor(a: u64, b: u64) -> u64 {
+    let (a, b) = (a, b)
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    a
+}
