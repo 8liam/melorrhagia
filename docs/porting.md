@@ -59,9 +59,15 @@ daw/media/edit        what the audio editor does to samples (package media.edit)
 daw/media/pitch       following and changing the pitch of a voice (package media.pitch)
 daw/codec-*           the file formats
 daw/engine            the audio engine: renderer, voices, mixer, and the handle that controls them
+daw/engine/driver     the engine on a device: opening, faults, inputs, recording, MIDI input
+daw/engine/export     songs and stems to files, faster than real time
+daw/engine/hosted     hosted plugins as `engine.Guests`
 daw/library           sample folders: scan, index, search, favorites
 daw/library/packs     installed sample packs and `pack:/` references
 daw/project           reading, checking and writing `.osp` files
+daw/project/compile   a project as the song that the engine plays
+daw/project/history   undo and redo
+daw/project/processors  keeps processors and sounds of the engine in step with a project
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
 daw/blood-kit         marks, themes and widgets of the interface
@@ -366,6 +372,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Synth, four notes | 12.5 | 11.9 | 0.96 | 0.96, low |
 | Tape | 35.0 | 23.9 | 0.68 | 0.70, low |
 | Thump, struck | 12.7 | 10.2 | 0.80 | 1.14, low |
+| Tideline | 10.9 | 2.1 | 0.19 | 0.62, eight bands that all move |
 | Transient | 10.0 | 9.1 | 0.91 | 0.90, low |
 | Tremolo | 7.3 | 5.2 | 0.70 | 0.88, low |
 | Tri Osc, four notes | 57.2 | 60.8 | 1.06 | 0.88, low |
@@ -373,6 +380,8 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Undertow | 36.5 | 33.8 | 0.92 | 1.07, mixed |
 | Vocal Rider | 4.9 | 5.6 | 1.13 | 1.13, low |
 | Waveshaper | 23.8 | 23.8 | 1.00 | 1.02, low |
+| Weave | 2.7 | 1.3 | 0.47 | 0.62, a chain of several nodes |
+| Weave Synth, four notes | 15.9 | 13.8 | 0.87 | 0.84, a chain of several nodes |
 
 Only the convolver is more than 15 % behind in one of these cases, with its shortest space. With an empty kernel, where little runs but the transforms, it was 3.2 ns behind, which is most of the 5.5 ns. The likely reason is that `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. That is not proven.
 
@@ -443,11 +452,12 @@ Seen with Blood 0.0.26. The compiler already runs `clang -O3` for the same proce
 | controllers | 20.4 | 21.8 | +7% | 3.4 / 3.6 | 4.1 / 4.3 | 12.1 / 10.6 |
 | launch | 22.1 | 23.7 | +7% | 3.8 / 4.0 | 4.8 / 5.0 | 12.6 / 10.8 |
 | live | 13.8 | 14.7 | +7% | 2.1 / 2.3 | 3.7 / 4.0 | 32.3 / 9.8 |
-| night-drive | 1113.8 | 1091.8 | -2% | 17.7 / 17.4 | 19.6 / 19.8 | 31.2 / 35.2 |
-| black-ice | 3041.0 | 3168.7 | +4% | 30.5 / 31.9 | 34.3 / 36.3 | 71.3 / 98.7 |
-| night-drive-swing | 1099.3 | 1086.0 | -1% | 17.5 / 17.3 | 19.0 / 19.2 | 35.1 / 37.7 |
+| night-drive | 1556.8 | 1543.6 | -1% | 24.3 / 23.7 | 30.9 / 33.4 | 43.7 / 47.5 |
+| black-ice | 6654.5 | 4517.6 | -32% | 67.6 / 45.7 | 72.8 / 50.9 | 104.1 / 72.0 |
 
-Two numbers are more than 15% behind. The 99th percentile of `automation` is, because those callbacks are cut where a curve is read again, and each part costs a little more than in Rust. The longest callback of `black-ice` is one of the first two of the song. All later ones stay below 55 µs. The cause was not traced.
+The two demos were measured later than the rest, with the instruments and effects of B2, B3, B10 and B13 in them. `automation` is more than 15% behind in its 99th percentile, because those callbacks are cut where a curve is read again, and each part costs a little more than in Rust.
+
+The longest callback of `black-ice` was its second, at 242 µs where the ones after it took 75. By then the interface thread has sent the bigger pool of delay lines that the latency of the soft clippers needs, and the callback moved the history of every line into it frame by frame, with two divisions for each. The empty pages of the new pool were also touched for the first time there. The history now moves in slices and the interface thread touches the pages, which left 97 µs.
 
 What brought the engine from 20% behind to this:
 
@@ -455,6 +465,19 @@ What brought the engine from 20% behind to this:
 - When one gain moves, set the target of that gain, not of every strip.
 - Keep the end of the used part of a pool. Every loop over the voices went through all 128 slots, mostly empty ones.
 - Write a log into the snapshot of the state only when it has changed.
+
+### Opening and compiling a project
+
+`daw/parity.sh compile-speed`, the fastest of many runs, taken in turns on a busy Apple Silicon Mac. Compiling is what the UI thread does after every edit.
+
+| Project | Load, Rust ms | Blood ms | Compile, Rust µs | Blood µs |
+|---|---:|---:|---:|---:|
+| 5,000 notes in 50 patterns | 1.05 | 0.94 | 48 | 33 |
+| 4,000 audio clips, half of them stretched | 1.35 | 1.18 | 281 | 335 |
+| Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
+| `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
+
+The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. Envelopes are slower because Rust shares the points of an envelope between its clips, and here each clip gets a copy, 19 MB in this project.
 
 ## Tests
 
@@ -477,11 +500,12 @@ test "output never passes the threshold" {
 
 | Part | What it compares | Accepted |
 |---|---|---|
-| `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. A processor with a sidechain input is also played with a key, and the settings of old projects from Rust's `legacy_tests.rs` are cases too. 24,000 frames | null test at or below -120 dBFS |
+| `audio` | 71 processors with five settings each: defaults, everything low, everything high, a mix, and parameters that move while notes play. A processor with a sidechain input is also played with a key, and the settings of old projects from Rust's `legacy_tests.rs` are cases too. `keyed-wired` plays a chain with several nodes on the two Weave processors. 24,000 frames | null test at or below -120 dBFS |
 | `kit` | 18 pieces that families share, such as the oscillators, the crossover or the pitch detector, called without a processor around them | the same |
 | `maths` | the functions in the table above | reports only |
 | `engine` | 15 whole songs with everything the engine reports: 12 made up for one feature each, and the demos of `assets/demo`, one of them with swing. Callbacks of 700 frames | null test at or below -120 dBFS, and no heap allocation while it plays |
-| `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced | the same bytes, and the same files refused |
+| `compile` | 24 projects as the song the engine plays: the demos, all format versions, twelve after hundreds of random edits and six with every kind of clip, controller and launch slot. Rust compiles the same files | every field the same, stretched sounds within -138 dBFS, and the first ten seconds, or all of `night-drive`, within -117 dBFS, one song within -105 |
+| `project` | five `.osp` files of versions 1 to 4, loaded and saved again, and 3,092 damaged copies of them: cut short, one byte changed, one number replaced. Those that load are compiled too | the same bytes, and the same files refused |
 | `edits` | 4,500 random edits of three projects: the inverse, the project after the edit, the project after the undo, and the message when an edit is refused | no difference |
 | `media` | decoding ten files at 44.1 and 48 kHz, four stretches, 17 edits, loudness, the pitch of a voice with its notes, edits and rendering, a search in 10,000 files, a peak file and the library lists | see below |
 | `compose` | 31,770 calls: every generator with 60 seeds, 16 genres and none, and random requests, some of them refused | the same notes, reports and messages |
@@ -535,6 +559,7 @@ Results so far:
 | Synth | bit equal |
 | Tape | -102.4 dBFS at a peak of 25.2, from `tanh` and `sinf` |
 | Thump | bit equal |
+| Tideline | bit equal in natural phase, -162.6 dBFS while it moves, from `sin_cos` and `pow(10, x)`; in linear phase -79.5 dBFS at a peak of 48.8, from the `f32` transform of `realfft` |
 | Transient | -126.4 dBFS, from `pow(10, x)` |
 | Tremolo | bit equal |
 | Tri Osc | bit equal |
@@ -542,6 +567,9 @@ Results so far:
 | Undertow | bit equal at rest, -105.3 dBFS with everything moving, from `sin` and `tanh` |
 | Vocal Rider | -126.4 dBFS, from `log10f` and `powf` |
 | Waveshaper | bit equal |
+| Weave, Weave Synth | bit equal, a chain of several nodes -144.5 dBFS, from `log10f` and `pow(10, x)` in the compressor node |
+
+All 24 compiled songs have the same fields, and the same time in seconds at 17 places of each. Their processors are the ones both sides have. `night-drive` is opened, decoded, compiled and played by the Blood code alone, all 83 seconds of it, and stays at -117.6 dBFS. With the maths library of the demos below the stretched sounds are bit equal and the worst song goes from -105.9 to -124.9 dBFS. The other songs take the samples as Rust decoded them: the two resamplers differ by -120 dBFS, and in one sample that moves the splice of a time stretch. The tempos of these projects are whole numbers, because of the numbers of 17 digits below.
 
 All five project files come out byte for byte equal, and all 4,500 edits agree. Of the damaged copies 20 differ on purpose: a number too large for an `f32` field, such as a panel 1e300 wide. Rust reads it as infinity and saves `null`. The Blood code refuses the file. The report counts them apart.
 
@@ -553,13 +581,14 @@ With `realfft` planned in `f64` in the Rust code Filament is bit equal, and so i
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Thirty-two cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
+Thirty-four cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - Ten cases of the chorus, the flanger and the phaser follow the sine of `dsp.Lfo`. Apple's `sinf` does not return the nearest `f32` for one input in 75, and is up to 0.56 ULP off. Blood's stays within 0.51. The sine moves the read position or the notches by a step, and feedback repeats it. With Blood's sine written into Rust's `Lfo::sine`, all 15 cases of the three are bit equal.
 - Nine cases of the doubler, grit, stereo, tape and trisquash miss it through `sinf`, `cosf`, `tanhf`, `powf` and `log10f`. With each of them worked out in 64 bits and rounded to `f32` in the Rust code, every case of the nine effects of B12 is bit equal. Several of these cases are loud besides: the limit is absolute, and one step of an `f32` at 3266 is already -72 dBFS.
 - The Dust Deck with everything high (-98.2 dBFS) and moving (-119.4 dBFS) reads its tape at an `f32` position that `sinf` moves, and `tanhf` follows. With both rounded from 64 bits in the Rust code the two cases are bit equal.
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
+- Tideline in linear phase reaches -108.1 dBFS with everything high and -79.5 dBFS with mixed settings, where the output peaks at 12.8 and 48.8. Rust's transform counts in `f32`. With `RealFftPlanner<f64>` in the Rust code, Rust's own output moves by -108.4 and -79.3 dBFS. The Blood output is nearer to that one: -114.4 and -100.0 dBFS.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
 - Three slicer cases go through that warp and reach -115.4, -102.0 and -118.2 dBFS. One step on every sample of the loop moves Rust's own output by -109.2, -100.0 and -114.9 dBFS.
 - Hex FM with everything moving reaches -18.4 dBFS. Six operators modulate each other and themselves, which is chaotic: a step in the last bit grows until the two renderings only share their character. With the functions of `std.f64`, 27,025 of 595,372 calls of `exp2`, `sin` and `tan` differ from Apple's. With Apple's answers fed in from a table the case is bit equal, so the code is the same and only the maths library differs.
@@ -572,10 +601,12 @@ The songs of the `engine` part:
 | plain, tempo, automation, glides, voices, controllers, launch, live | bit equal | |
 | clips, latency, routing | -150.5 dBFS | `sinf` and `cosf` in the fades, `tanhf` and `powf` in the effects |
 | transport | -144.5 dBFS | the 64-bit sine of the metronome |
-| night-drive, with and without swing | -117.8 dBFS | the effects |
-| black-ice | -119.6 dBFS | the effects |
+| night-drive, with and without swing | -122.9 dBFS | the instruments and effects |
+| black-ice | -120.4 dBFS | the instruments and effects |
 
-The demos are exceptions, in `SONG_EXCEPTIONS` of `engine_report.blood`. The proof is a small library that was loaded into the Rust program and answers `sinf`, `cosf`, `tanhf`, `expf`, `powf` and the `f32` logarithms with the 64-bit result, rounded. With it black-ice was at -122.4 dBFS and night-drive at -120.5 and -120.3, measured before the effects of B2 and B13 joined the songs. Latency and routing become bit equal. macOS loads such a library through `DYLD_INSERT_LIBRARIES` and an `__interpose` section, and the Rust code needs no change for it.
+No song needs an exception. The proof that the maths functions are the cause is a small library that was loaded into the Rust program and answers `sinf`, `cosf`, `tanhf`, `expf`, `powf` and the `f32` logarithms with the 64-bit result, rounded. With it black-ice was at -124.5 dBFS and night-drive at -130.1, measured before the effects of B2 and B13 joined the songs. Latency and routing become bit equal. macOS loads such a library through `DYLD_INSERT_LIBRARIES` and an `__interpose` section, and the Rust code needs no change for it.
+
+The `export` part writes two of the songs in 12 ways each: every format and bit depth, a range, a wrapped tail, both kinds of normalising. `tempo` gives the same bytes in every WAV, and FLAC and Ogg decode to the same samples. `latency` differs where the song itself does: -150.5 dBFS in float, -138.5 in 24 bits, -141.0 normalised, nothing in 16 bits. MP3 differs by -25.2 dBFS because Rust uses another encoder, and Ogg by up to -57.9 dBFS, where a small step in the input changes what the encoder decides. FLAC files never have the same bytes, because the two encoders pack the samples in other ways.
 
 In the demos, an instrument that is not ported plays as the synth and an effect that is not ported is left out. When you port a processor, add its id to `PORTED` in `crates/project/examples/goldens/engine.rs`. Compiled songs have no freezing: a frozen channel is an audio clip, which `clips` covers.
 
@@ -746,6 +777,8 @@ The tests that touch files or devices run every time, which is most of the last 
 - `Channel.recv` and values handed to a callback count as borrowed. Use `drain(mut list)` or clone.
 - `text[..at]` counts bytes and is a view.
 - `Processor`-like types that call C cannot implement a trait, because trait methods cannot ask for services. Give them plain methods and a case of their own in an enum.
+- A `shareable` layer cannot hold `std.Unsafe` or a window service, and cannot provide them inside a function. When its calls need them, put each into an exported `@c_fn`, which may provide anything, and call it through a `shareable extern service`. `daw/engine/hosted` does that.
+- `fork` cannot take a linear value along. Park it in a shared `std.hot` box and claim it on the other side, as `TakeWriter.park` does.
 - A pattern cannot bind `mut`, so a linear value inside an enum or an `Option` cannot be changed in place. Keep it in a `Vec` and use `xs[0].method()`, or take it out with `std.mem.replace` and put it back.
 - A test program takes no arguments of its own. A test that needs a second process starts itself with `std.os.args()` and a variable in the environment, as `daw/hosting/sandbox/sandbox_tests.blood` does.
 - A `CStr` or `Ptr` parameter of a C callback traps on NULL. Take a `u64` where a caller may pass none.
@@ -754,6 +787,7 @@ The tests that touch files or devices run every time, which is most of the last 
 - Rust reads a JSON number of 17 digits up to 1 ULP off, because `serde_json` is built without `float_roundtrip`. Blood reads it exactly.
 - `xs.view_of_mut()[a..b]` is read only. Take `xs.slice_mut(a, b)`.
 - A function stored in a field cannot fail or take an argument with `move`, and what it returns counts as a view of its arguments.
+- `let kernel = if fresh { x.a } else { x.b }` copies the one it picks when it owns memory, on the heap and without a message. Call the function in each branch, or `match` with one call per arm.
 - A `static` list has no counterpart. What Rust shares that way, such as the convolver's kernels, every instance owns.
 - `blood check` in a fresh worktree needs a `package.lock`. Run `blood pkg lock`, and do not commit the file.
 - `Dep { name: "utils.paths" }` is not enough for a package with capabilities. Grant them: `Dep { name: "utils.paths", caps: [.Env, .Fs] }`.
@@ -783,6 +817,10 @@ The tests that touch files or devices run every time, which is most of the last 
 - A service with a default layer still has to be in `needs`, and `main` or the test still has to provide it.
 - Names of test helpers, their methods and the tests themselves are unique in the whole package.
 - A test that counts heap allocations also counts its own mock. A mock that logs events needs a fixed capacity.
+- A pattern borrows, so `match try f()` cannot move the value out. Write `let made = f() catch { .. }` and take `move made` apart.
+- `Renderer.settle_offline` stops when the queue of garbage is full, after 256 commands. To empty a full command queue, call it in turns with `collect_garbage`.
+- A parameter called `project` hides the package `project.compile`. Call it `model`.
+- `sample` and `blood profile --sample` may time out on a busy Mac. Time the steps with `std.perf.now_ns()`.
 - Blood's `rem_euclid(1.0)` gives 0.0 just under a whole turn where Rust's gives 1.0. `x - x.floor()` agrees with Rust and is faster. `dsp.part_of_turn` does it.
 - Text of a whole float differs: Blood prints `1.0` where Rust's `Display` prints `1`. Compare messages that hold numbers.
 - `blood test` prints `refused .. superseded before execution` when a source changes while it runs. Those tests did not run: start it again.

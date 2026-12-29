@@ -1,0 +1,228 @@
+/// Played notes: what a keyboard or a MIDI device sends, as engine commands.
+///
+/// The UI thread owns this. It decides which channel hears a note, and may let a controller link take
+/// a message first. Every note a source holds ends on the channel it started on, whatever is selected
+/// by then.
+namespace engine.driver
+
+/// Where a held note comes from. Two sources can hold the same key.
+@derive(Copy, Eq, Show)
+pub enum NoteSource {
+    /// The computer's keyboard, or the piano on screen.
+    Typing {
+        key: u8
+    },
+    /// A MIDI key. `port` is `MidiEvent.source`.
+    Midi {
+        port: u64
+        channel: u8
+        key: u8
+    },
+}
+
+pub fn NoteSource.key(source: NoteSource) -> u8 {
+    match source {
+        .Typing { key } => key,
+        .Midi { key, .. } => key,
+    }
+}
+
+/// A held note.
+@derive(Copy, Eq, Show)
+pub struct HeldNote {
+    pub source: NoteSource
+    /// The engine channel that plays it.
+    pub channel: u32
+    /// Its key is up, and the sustain pedal holds it.
+    pub sustained: bool = false
+}
+
+/// A MIDI channel of a port, which has a pedal of its own.
+@derive(Copy, Eq)
+priv struct Pedal {
+    port: u64
+    channel: u8
+}
+
+/// The held notes, pedals and bends of every source.
+pub struct LiveNotes {
+    priv held: Vec<HeldNote> = []
+    priv pedals: Vec<Pedal> = []
+    /// The channel the wheel left off its center, and the port that did it.
+    priv bent: Option<(u32, u64)> = .None
+    priv mpe: midi_io.Mpe
+}
+
+pub fn LiveNotes.new() -> LiveNotes { LiveNotes { mpe: midi_io.Mpe.new() } }
+
+pub fn LiveNotes.held(notes: LiveNotes) -> [HeldNote] from { notes } { notes.held }
+
+/// Whether no key is held and the wheel is centered.
+pub fn LiveNotes.is_idle(notes: LiveNotes) -> bool { notes.held.len() == 0 && notes.bent is .None }
+
+/// Starts a note on `channel`. A key that another source already holds there goes on sounding.
+pub fn LiveNotes.down(
+    mut notes: LiveNotes,
+    source: NoteSource,
+    velocity: f32,
+    channel: u32,
+    mut out: Vec<engine.EngineCommand>,
+) {
+    if notes.find(source) is .Some(_) { return }
+    let sounding = notes.sounds(channel, source.key())
+    notes.held.push(HeldNote { source, channel })
+    if !sounding { out.push(.NoteOn { channel, key: source.key(), velocity }) }
+}
+
+/// Ends a note, unless another source holds its key on the same channel.
+pub fn LiveNotes.up(mut notes: LiveNotes, source: NoteSource, mut out: Vec<engine.EngineCommand>) {
+    let .Some(index) = notes.find(source) else { return }
+    let channel = notes.held[index].channel
+    let _ = notes.held.swap_remove(index) ?? return
+    if !notes.sounds(channel, source.key()) { out.push(.NoteOff { channel, key: source.key() }) }
+}
+
+/// Ends every held note that `ends` picks. Call it before the project's channels change their order,
+/// for the notes on those that move, and with `true` before the engine goes away.
+pub fn LiveNotes.release(mut notes: LiveNotes, ends: HeldNote -> bool, mut out: Vec<engine.EngineCommand>) {
+    let ended = [note.source for note in notes.held if ends(note)]
+    for source in ended { notes.up(source, mut out) }
+}
+
+/// Takes in a MIDI message. `target` is the engine channel that plays: the selected one. Notes and
+/// bends are dropped when it is `.None`.
+pub fn LiveNotes.take(
+    mut notes: LiveNotes,
+    event: midi_io.MidiEvent,
+    target: Option<u32>,
+    settings: core.MpeSettings,
+    mut out: Vec<engine.EngineCommand>,
+) {
+    let .Some(message) = event.voice() else { return }
+    let port = event.source
+    let zones = mpe_settings(settings)
+    match notes.mpe.read(port, message, zones) {
+        .Plain => {},
+        .Setup => return,
+        .Note { kind, value } => {
+            for note in notes.held {
+                if note.source is .Midi { port: from, channel, key } {
+                    if from != port || channel != message.channel { continue }
+                    out.push(.NoteExpression { channel: note.channel, key, kind: expression_kind(kind), value })
+                }
+            }
+            return
+        }
+    }
+    let pedal = Pedal { port, channel: message.channel }
+    match message.voice {
+        .NoteOn { key, velocity } => {
+            let source: NoteSource = .Midi { port, channel: message.channel, key }
+            // A key that the pedal holds is struck again.
+            notes.up(source, mut out)
+            let .Some(channel) = target else { return }
+            notes.down(source, velocity, channel, mut out)
+            for start in notes.mpe.current(port, message.channel, zones) {
+                out.push(.NoteExpression { channel, key, kind: expression_kind(start.kind), value: start.value })
+            }
+        }
+        .NoteOff { key } => {
+            let source: NoteSource = .Midi { port, channel: message.channel, key }
+            let master = Pedal { port, channel: notes.mpe.master(port, message.channel, zones) }
+            if notes.pedals.contains(pedal) || notes.pedals.contains(master) {
+                if notes.find(source) is .Some(index) { notes.held[index].sustained = true }
+            } else {
+                notes.up(source, mut out)
+            }
+        }
+        .Sustain { down: true } => if !notes.pedals.contains(pedal) { notes.pedals.push(pedal) },
+        .Sustain { down: false } => notes.let_go(pedal, zones, false, mut out),
+        .AllNotesOff => notes.let_go(pedal, zones, true, mut out),
+        .PitchBend { value, .. } => notes.bend(value, port, target, mut out),
+        // Pressure outside an MPE zone plays nothing, and other controllers are for links.
+        .Pressure { .. } | .Controller { .. } => {},
+    }
+}
+
+/// Lifts a pedal and ends the notes it holds, or `all` notes it reaches.
+priv fn LiveNotes.let_go(
+    mut notes: LiveNotes,
+    pedal: Pedal,
+    zones: midi_io.MpeSettings,
+    all: bool,
+    mut out: Vec<engine.EngineCommand>,
+) {
+    notes.pedals.retain { other => other != pedal }
+    let ended: Vec<NoteSource> = []
+    for note in notes.held {
+        if note.source is .Midi { port, channel, .. } {
+            let own = Pedal { port, channel } == pedal
+            let reached = own || Pedal { port, channel: notes.mpe.master(port, channel, zones) } == pedal
+            if reached && (all || note.sustained) { ended.push(note.source) }
+        }
+    }
+    for source in ended { notes.up(source, mut out) }
+}
+
+/// Bends `target`. A channel that an earlier selection left bent goes back to its center first.
+priv fn LiveNotes.bend(
+    mut notes: LiveNotes,
+    value: f32,
+    port: u64,
+    target: Option<u32>,
+    mut out: Vec<engine.EngineCommand>,
+) {
+    if notes.bent is .Some(bent) { if target != Option<u32>.Some(bent.0) { notes.center(mut out) } }
+    let .Some(channel) = target else { return }
+    out.push(.PitchBend { channel, value })
+    notes.bent = if value == 0.0 { .None } else { .Some((channel, port)) }
+}
+
+/// Centers the channel the wheel left bent.
+pub fn LiveNotes.center(mut notes: LiveNotes, mut out: Vec<engine.EngineCommand>) {
+    if notes.bent is .Some(bent) { out.push(.PitchBend { channel: bent.0, value: 0.0 }) }
+    notes.bent = .None
+}
+
+/// Lets go of everything a port held, when it was disconnected: nobody can lift those keys any more.
+pub fn LiveNotes.forget_port(mut notes: LiveNotes, port: u64, mut out: Vec<engine.EngineCommand>) {
+    notes.release({ note => note.source is .Midi { port: from, .. } && from == port }, mut out)
+    notes.pedals.retain { pedal => pedal.port != port }
+    notes.mpe.forget(port)
+    if notes.bent is .Some(bent) { if bent.1 == port { notes.center(mut out) } }
+}
+
+/// Lets go of every MIDI note, for when `MidiInput.dropped` grew: their ends may be among the lost
+/// messages.
+pub fn LiveNotes.lost_messages(mut notes: LiveNotes, mut out: Vec<engine.EngineCommand>) {
+    notes.release({ note => note.source is .Midi { .. } }, mut out)
+    notes.pedals.clear()
+}
+
+priv fn LiveNotes.find(notes: LiveNotes, source: NoteSource) -> Option<u64> {
+    for i in 0..notes.held.len() { if notes.held[i].source == source { return .Some(i) } }
+    .None
+}
+
+priv fn LiveNotes.sounds(notes: LiveNotes, channel: u32, key: u8) -> bool {
+    for note in notes.held { if note.channel == channel && note.source.key() == key { return true } }
+    false
+}
+
+priv fn expression_kind(kind: midi_io.Expression) -> plugin.ExpressionKind {
+    match kind {
+        .Bend => .Bend,
+        .Pressure => .Pressure,
+        .Timbre => .Timbre,
+    }
+}
+
+priv fn mpe_settings(settings: core.MpeSettings) -> midi_io.MpeSettings {
+    let mode: midi_io.MpeMode = match settings.mode {
+        .Auto => .Auto,
+        .Off => .Off,
+        .Lower => .Lower,
+        .Upper => .Upper,
+    }
+    midi_io.MpeSettings { mode, members: settings.members, bend_range: settings.bend_range }
+}

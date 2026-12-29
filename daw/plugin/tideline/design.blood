@@ -1,0 +1,257 @@
+/// Band filters designed to follow their analog prototype up to Nyquist.
+///
+/// A bilinear-transform biquad squeezes everything towards Nyquist, so a bell at 12 kHz comes out
+/// narrower than the same bell at 1 kHz. Here the poles come from the prototype's impulse response
+/// and the zeros are solved so the magnitude is exact at DC, at Nyquist and at the band's frequency
+/// (after M. Vicanek, "Matched Second Order Digital Filters", 2016).
+namespace plugin.tideline
+
+/// Second-order digital filter, `a0` being 1.
+@derive(Copy)
+struct Section {
+    b0: f64 = 1.0
+    b1: f64 = 0.0
+    b2: f64 = 0.0
+    a1: f64 = 0.0
+    a2: f64 = 0.0
+}
+
+/// Weights of a squared polynomial at DC, Nyquist and in between.
+@derive(Copy)
+struct Squares {
+    dc: f64
+    nyquist: f64
+    middle: f64
+}
+
+/// The squared magnitude of a section as two quadratics in `sin^2(w/2)`.
+@derive(Copy)
+struct Power {
+    num: Squares
+    den: Squares
+}
+
+@inline(always)
+priv fn square(x: f64) -> f64 { x * x }
+
+priv fn squares(p0: f64, p1: f64, p2: f64) -> Squares {
+    Squares { dc: square(p0 + p1 + p2), nyquist: square(p0 - p1 + p2), middle: -4.0 * p0 * p2 }
+}
+
+/// The squared polynomial at `phi = sin^2(w/2)`.
+@inline(always)
+priv fn Squares.at(weights: Squares, phi: f64) -> f64 {
+    let rest = 1.0 - phi
+    weights.dc * rest + weights.nyquist * phi + weights.middle * 4.0 * phi * rest
+}
+
+/// `sin^2(w/2)` of a frequency.
+fn phi_of(freq: f64, rate: f64) -> f64 { square((std.f64.PI * freq / rate).sin()) }
+
+/// Squared magnitude at `phi`.
+fn Power.at(power: Power, phi: f64) -> f64 { (power.num.at(phi) / power.den.at(phi).max(LEAST_POWER)).max(0.0) }
+
+/// A squared polynomial over its power of `phi`: `dc + phi * (slope + phi * bend)`.
+@derive(Copy)
+priv struct Parabola {
+    dc: simd<f64, 2>
+    slope: simd<f64, 2>
+    bend: simd<f64, 2>
+}
+
+priv fn Squares.parabola(weights: Squares) -> Parabola {
+    let middle = 4.0 * weights.middle
+    Parabola {
+        dc: std.simd.f64x2.splat(weights.dc),
+        slope: std.simd.f64x2.splat(weights.nyquist - weights.dc + middle),
+        bend: std.simd.f64x2.splat(-middle),
+    }
+}
+
+@inline(always)
+priv fn Parabola.at(p: Parabola, phi: simd<f64, 2>) -> simd<f64, 2> {
+    std.simd.f64x2.fma(std.simd.f64x2.fma(p.bend, phi, p.slope), phi, p.dc)
+}
+
+/// Multiplies `out` by the squared magnitudes of `powers` at each of `phis`. Four go in one pass with
+/// one division, which is what costs most here.
+fn multiply_all(powers: [Power], phis: [f64], mut out: [f64]) {
+    let flat = Power { num: squares(1.0, 0.0, 0.0), den: squares(1.0, 0.0, 0.0) }
+    let first: u64 = 0
+    while first < powers.len() {
+        let four = [flat; 4]
+        for n in 0..std.num.min(POWERS_AT_ONCE, powers.len() - first) { four[n] = powers[first + n] }
+        multiply_four(four[0], four[1], (four[2], four[3]), phis, mut out)
+        first += POWERS_AT_ONCE
+    }
+}
+
+priv fn multiply_four(a: Power, b: Power, others: (Power, Power), phis: [f64], mut out: [f64]) {
+    let (c, d) = others
+    let (an, bn, cn, dn) = (a.num.parabola(), b.num.parabola(), c.num.parabola(), d.num.parabola())
+    let (ad, bd, cd, dd) = (a.den.parabola(), b.den.parabola(), c.den.parabola(), d.den.parabola())
+    let least = std.simd.f64x2.splat(LEAST_POWER)
+    let zero = std.simd.f64x2.splat(0.0)
+    for pair in 0..phis.len() / 2 {
+        let phi = std.simd.f64x2.load_slice(phis, 2 * pair)
+        let num = std.simd.f64x2.max(an.at(phi), zero)
+            * std.simd.f64x2.max(bn.at(phi), zero)
+            * (std.simd.f64x2.max(cn.at(phi), zero) * std.simd.f64x2.max(dn.at(phi), zero))
+        let den = std.simd.f64x2.max(ad.at(phi) * bd.at(phi) * (cd.at(phi) * dd.at(phi)), least)
+        std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(out, 2 * pair) * num / den, mut out, 2 * pair)
+    }
+    if phis.len() % 2 == 1 {
+        let last = phis.len() - 1
+        out[last] *= a.at(phis[last]) * b.at(phis[last]) * (c.at(phis[last]) * d.at(phis[last]))
+    }
+}
+
+/// An analog second-order prototype with its frequency at 1: the `s^2`, `s` and constant terms of
+/// its numerator and denominator.
+@derive(Copy)
+struct Prototype {
+    n2: f64 = 0.0
+    n1: f64 = 0.0
+    n0: f64 = 0.0
+    d2: f64 = 1.0
+    d1: f64
+    d0: f64 = 1.0
+}
+
+/// Squared magnitude at `x` times the band's frequency.
+priv fn Prototype.power(p: Prototype, x: f64) -> f64 {
+    (square(p.n0 - p.n2 * x * x) + square(p.n1 * x)) / (square(p.d0 - p.d2 * x * x) + square(p.d1 * x))
+}
+
+/// Denominator of the digital section with the prototype's poles at `w` radians per sample.
+priv fn Prototype.poles(p: Prototype, w: f64) -> (f64, f64) {
+    let natural = (w * (p.d0 / p.d2).sqrt()).min(MAX_POLE)
+    let damping = p.d1 / (2.0 * (p.d0 * p.d2).sqrt())
+    let a1 = if damping <= 1.0 {
+        let turn = natural * (1.0 - damping * damping).sqrt()
+        -2.0 * (-damping * natural).exp() * dsp.sin_cos(turn).1
+    } else {
+        let spread = (damping * damping - 1.0).sqrt()
+        -((natural * (spread - damping)).exp() + (-natural * (spread + damping)).exp())
+    }
+    (a1, (-2.0 * damping * natural).exp())
+}
+
+/// The digital section, exact at DC, Nyquist and `w`.
+priv fn Prototype.matched(p: Prototype, w: f64) -> Section {
+    let (a1, a2) = p.poles(w)
+    let den = squares(1.0, a1, a2)
+    let dc = den.dc * p.power(0.0)
+    let nyquist = den.nyquist * p.power(std.f64.PI / w)
+    let pin = w.min(MAX_PIN)
+    let phi = square(dsp.sin(pin / 2.0))
+    let middle = p.power(pin / w) * den.at(phi)
+    let cross = (middle - dc * (1.0 - phi) - nyquist * phi) / (4.0 * phi * (1.0 - phi))
+    let sum = (dc.sqrt() + nyquist.sqrt()) / 2.0
+    let held = cross.max(-ZERO_MARGIN * sum * sum)
+    let b0 = (sum + (sum * sum + held).sqrt()) / 2.0
+    let b1 = (dc.sqrt() - nyquist.sqrt()) / 2.0
+    Section { b0, b1, b2: -held / (4.0 * b0), a1, a2 }
+}
+
+fn Section.power(s: Section) -> Power {
+    Power { num: squares(s.b0, s.b1, s.b2), den: squares(1.0, s.a1, s.a2) }
+}
+
+/// `gain / self`. The zeros of `matched` are inside the unit circle, so the result is stable.
+priv fn Section.inverse(s: Section, gain: f64) -> Section {
+    let scale = gain / s.b0
+    Section { b0: scale, b1: scale * s.a1, b2: scale * s.a2, a1: s.b1 / s.b0, a2: s.b2 / s.b0 }
+}
+
+priv fn Section.scaled(s: Section, gain: f64) -> Section {
+    Section { b0: s.b0 * gain, b1: s.b1 * gain, b2: s.b2 * gain, ..s }
+}
+
+/// The square root of the linear gain, whichever way the band goes.
+priv fn amp_of(gain_db: f64) -> f64 { dsp.pow(10.0, gain_db.abs() / 40.0) }
+
+/// A boosting bell or its exact mirror image.
+priv fn Section.bell(w: f64, q: f64, gain_db: f64) -> Section {
+    let amp = amp_of(gain_db)
+    let boost = (Prototype { n2: 1.0, n1: amp / q, n0: 1.0, d1: 1.0 / (amp * q) }).matched(w)
+    if gain_db < 0.0 { boost.inverse(1.0) } else { boost }
+}
+
+/// Every shelf is built from the boosting low shelf, the one whose poles stay below its frequency: a
+/// cut is its inverse, and a high shelf is the opposite low shelf moved up or down.
+priv fn Section.shelf(w: f64, q: f64, gain_db: f64, high: bool) -> Section {
+    let amp = amp_of(gain_db)
+    let slope = amp.sqrt() / q
+    let full = amp * amp
+    let boost = (Prototype { n2: amp, n1: amp * slope, n0: full, d2: amp, d1: slope }).matched(w)
+    match (high, gain_db < 0.0) {
+        (false, false) => boost,
+        (false, true) => boost.inverse(1.0),
+        (true, false) => boost.inverse(full),
+        (true, true) => boost.scaled(1.0 / full),
+    }
+}
+
+priv fn Section.high_cut(w: f64, q: f64) -> Section { (Prototype { n0: 1.0, d1: 1.0 / q }).matched(w) }
+
+/// Both zeros at DC, and the magnitude exact at `w`.
+priv fn Section.low_cut(w: f64, q: f64) -> Section {
+    let prototype = Prototype { n2: 1.0, d1: 1.0 / q }
+    let (a1, a2) = prototype.poles(w)
+    let phi = square(dsp.sin(w / 2.0))
+    let level = prototype.power(1.0) * squares(1.0, a1, a2).at(phi)
+    let b0 = level.sqrt() / (4.0 * phi)
+    Section { b0, b1: -2.0 * b0, b2: b0, a1, a2 }
+}
+
+/// Zeros on the unit circle at `w`, unity at DC.
+priv fn Section.notch(w: f64, q: f64) -> Section {
+    let (a1, a2) = (Prototype { n2: 1.0, n0: 1.0, d1: 1.0 / q }).poles(w)
+    let cosine = dsp.sin_cos(w).1
+    let b0 = (1.0 + a1 + a2) / (2.0 - 2.0 * cosine)
+    Section { b0, b1: -2.0 * b0 * cosine, b2: b0, a1, a2 }
+}
+
+/// Everything that decides a band's filter.
+@derive(Copy)
+struct Curve {
+    shape: Shape
+    freq: f64
+    q: f64
+    /// Static plus dynamic gain in dB.
+    gain: f64
+    /// Index into `SLOPE_LABELS`.
+    slope: u64
+}
+
+fn Curve.same(a: Curve, b: Curve) -> bool {
+    a.gain == b.gain && a.freq == b.freq && a.q == b.q && a.shape == b.shape && a.slope == b.slope
+}
+
+/// The 2-pole stages the band runs.
+fn Curve.stages(curve: Curve) -> u64 {
+    if curve.shape.has_slope() { std.num.min(curve.slope + 1, MAX_STAGES) } else { 1 }
+}
+
+/// Section `index` of the band, below `stages()`. A steeper cut is a Butterworth cascade with its Qs
+/// scaled by the band's.
+fn Curve.section(curve: Curve, index: u64, rate: f64) -> Section {
+    let freq = curve.freq.clamp(FREQ_RANGE.0, rate * dsp.MAX_FREQ_RATIO)
+    let w = 2.0 * std.f64.PI * freq / rate
+    let q = curve.q.clamp(Q_RANGE.0, Q_RANGE.1)
+    match curve.shape {
+        .Bell => .bell(w, q, curve.gain),
+        .LowShelf => .shelf(w, q, curve.gain, false),
+        .HighShelf => .shelf(w, q, curve.gain, true),
+        .LowCut => .low_cut(w, curve.stage_q(index, q)),
+        .HighCut => .high_cut(w, curve.stage_q(index, q)),
+        .Notch => .notch(w, q),
+    }
+}
+
+/// The Q of stage `index` of a cut.
+priv fn Curve.stage_q(curve: Curve, index: u64, q: f64) -> f64 {
+    let angle = (2 * index + 1).to_f64() * std.f64.PI / (4 * curve.stages()).to_f64()
+    q / dsp.BUTTERWORTH_Q / (2.0 * dsp.sin(angle))
+}

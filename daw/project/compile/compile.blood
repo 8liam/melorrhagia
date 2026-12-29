@@ -1,0 +1,330 @@
+/// Turns a project into the snapshot the engine plays.
+namespace project.compile
+
+/// What the parts of one compile look up.
+struct Context {
+    /// Position of each channel in the rack.
+    channels: Map<core.ChannelId, u32>
+    /// Position of each pattern in the selector.
+    patterns: Map<core.PatternId, u32>
+    /// The channels that play the notes of each channel, in rack order.
+    players: Vec<Vec<u32>>
+    audible: Set<core.PlaylistTrackId>
+}
+
+priv fn Context.of(project: core.Project) -> Context {
+    let channels = channel_indices(project)
+    let patterns: Map<core.PatternId, u32> = Map.with_capacity(project.patterns.len())
+    for i in 0..project.patterns.len() { patterns.insert(project.patterns[i].id, i.to_u32()) }
+    let players = [note_players(project, i, channels) for i in 0..project.channels.len()]
+    Context { channels, patterns, players, audible: audible_tracks(project) }
+}
+
+priv fn channel_indices(project: core.Project) -> Map<core.ChannelId, u32> {
+    let channels: Map<core.ChannelId, u32> = Map.with_capacity(project.channels.len())
+    for i in 0..project.channels.len() { channels.insert(project.channels[i].id, i.to_u32()) }
+    channels
+}
+
+/// The channel indices that play the notes of a channel's lanes: the channel itself, or for a layer
+/// channel its children. A layer never plays another layer or itself, and ids of deleted children are
+/// skipped.
+priv fn note_players(project: core.Project, own: u64, channels: Map<core.ChannelId, u32>) -> Vec<u32> {
+    let channel = project.channels[own]
+    let .Layer { children } = channel.kind else { return [own.to_u32()] }
+    let players: Vec<u32> = []
+    for child in children {
+        if child == channel.id { continue }
+        if channels.lookup(child) is .Some(index) {
+            if !(project.channels[index.to_u64()].kind is .Layer { .. }) { players.push(index) }
+        }
+    }
+    players
+}
+
+/// The playlist tracks that are not muted.
+priv fn audible_tracks(project: core.Project) -> Set<core.PlaylistTrackId> {
+    let audible: Set<core.PlaylistTrackId> = Set.new()
+    for track in project.playlist.tracks { if !track.muted { audible.insert(track.id) } }
+    audible
+}
+
+/// Builds the render snapshot of a project. `slots` says which engine slot holds each instrument and
+/// effect; processors without one are silent. `sounds` says which holds each sample and stretched
+/// buffer; clips whose buffer it lacks play their sample as it is.
+pub fn compile_song(project: core.Project, sounds: Sounds, slots: ProcessorSlots) -> core.RenderSong
+    needs { std.Log } {
+    let context = Context.of(project)
+    let curves: Vec<core.RenderCurve> = []
+    let patterns: Vec<core.RenderPattern> = Vec.with_capacity(project.patterns.len())
+    for pattern in project.patterns { patterns.push(compile_pattern(project, pattern, context, mut curves)) }
+    sort_curves(mut curves, mut patterns)
+    let buffers = ClipBuffers {}
+    let clips = compile_clips(project, sounds, context, mut buffers)
+    let automation = compile_automation(project, context.channels, context.audible, slots)
+    let tempo_map = tempo_map_of(project, automation)
+    let song_length = core.Tick.ZERO
+    for clip in clips { song_length = std.num.max(song_length, clip.end) }
+    for lane in automation { song_length = std.num.max(song_length, lane.spans[lane.spans.len() - 1].end) }
+    let performance = compile_performance(project, sounds, context, patterns, mut buffers)
+    // The song's loop and marker actions belong to the arrangement.
+    let arranged = !performance.enabled
+    core.RenderSong {
+        tempo: project.tempo,
+        time_signature: project.time_signature,
+        channels: [compile_channel(project, i, sounds, slots, context) for i in 0..project.channels.len()],
+        patterns,
+        clips,
+        mixer: compile_mixer(project, slots),
+        song_length,
+        loop_region: if arranged { project.playlist.loop_region } else { .None },
+        markers: if arranged { compile_markers(project.playlist.markers) } else { [] },
+        automation,
+        tempo_map,
+        clip_buffers: buffers.slots,
+        controllers: compile_controllers(project, context.channels, slots),
+        performance,
+        curves,
+    }
+}
+
+priv fn compile_channel(project: core.Project, at: u64, sounds: Sounds, slots: ProcessorSlots, context: Context)
+    -> core.RenderChannel {
+    let channel = project.channels[at]
+    let sample: Option<core.SampleId> = .None
+    let root_key = core.DEFAULT_ROOT_KEY
+    let instrument: Option<u32> = .None
+    let children: Vec<u32> = []
+    match channel.kind {
+        .Sampler { sample: played, root_key: key } => {
+            sample = played
+            root_key = key
+        }
+        .AudioClip { sample: played } => sample = .Some(played),
+        .Instrument { .. } => instrument = slots.get(.Channel(channel.id)),
+        .Layer { .. } => children = context.players[at].clone(),
+    }
+    core.RenderChannel {
+        sample: match sample {
+            .Some(id) => sounds.sample(id),
+            .None => .None,
+        },
+        root_key,
+        volume: channel.volume,
+        pan: channel.pan,
+        muted: channel.muted,
+        pitch: 0.0,
+        mixer_track: channel.mixer_track.raw,
+        instrument,
+        voice: channel.voice.clamped(),
+        children,
+    }
+}
+
+priv fn compile_pattern(
+    project: core.Project,
+    pattern: core.Pattern,
+    context: Context,
+    mut curves: Vec<core.RenderCurve>,
+) -> core.RenderPattern {
+    let length = pattern.length_ticks(project.time_signature)
+    let count = 0u64
+    for lane in pattern.lanes { count += lane.notes.len() }
+    let notes: Vec<core.RenderNote> = Vec.with_capacity(count)
+    for lane in pattern.lanes {
+        let .Some(own) = context.channels.lookup(lane.channel) else { continue }
+        let every = core.channel_loop(project.channels[own.to_u64()], length)
+        for i in 0..lane.notes.len() {
+            let note = lane.notes[i]
+            if note.muted { continue }
+            let curve: Option<u32> = .None
+            if note.expr.curves is .Some(shared) {
+                curve = .Some(curves.len().to_u32())
+                let key = core.CurveKey { pattern: pattern.id, channel: lane.channel, note: note.id }
+                curves.push(core.RenderCurve { key, curves: shared.view().to_owned() })
+            }
+            // A channel shorter than the pattern repeats its first steps; notes past its loop stay
+            // silent.
+            if every.is_none() {
+                push_players(project, note, note.start, curve, length, context.players[own.to_u64()], mut notes)
+                continue
+            }
+            for start in core.loop_starts(note.start, every, length) {
+                push_players(project, note, start, curve, length, context.players[own.to_u64()], mut notes)
+            }
+        }
+    }
+    sort_notes(mut notes)
+    core.RenderPattern { length, notes }
+}
+
+/// Adds a note for each channel in `players`.
+priv fn push_players(
+    project: core.Project,
+    note: core.Note,
+    start: core.Tick,
+    curve: Option<u32>,
+    length: core.Tick,
+    players: [u32],
+    mut notes: Vec<core.RenderNote>,
+) {
+    let velocity = if note.expr.accent {
+        (note.velocity + core.ACCENT_VELOCITY_BOOST).min(1.0)
+    } else {
+        note.velocity
+    }
+    for channel in players {
+        notes.push(core.RenderNote {
+            // Each player follows its own share of the swing and its own time shift.
+            start: core.played_start(start, project.swing, project.channels[channel.to_u64()].voice, length),
+            length: note.length,
+            channel,
+            key: note.key,
+            velocity,
+            release: note.expr.release,
+            pan: note.pan,
+            glide: note.expr.glide,
+            fine_pitch: note.expr.fine_pitch,
+            curve,
+        })
+    }
+}
+
+/// Sorts by start. Notes that start together keep their order. Most lists come sorted already.
+priv fn sort_notes(mut notes: Vec<core.RenderNote>) {
+    for i in 1..notes.len() {
+        if notes[i].start < notes[i - 1].start {
+            notes.sort_by_key({ note => note.start })
+            return
+        }
+    }
+}
+
+/// Puts `curves` in key order, for lookups on the audio thread, and points the notes at their new
+/// places.
+priv fn sort_curves(mut curves: Vec<core.RenderCurve>, mut patterns: Vec<core.RenderPattern>) {
+    if curves.is_empty() { return }
+    let order: Vec<(core.CurveKey, u64)> = [(curves[i].key, i) for i in 0..curves.len()]
+    order.sort_by_key({ entry => entry.0 })
+    let places: Vec<u32> = Vec.filled(curves.len(), 0u32)
+    for place in 0..order.len() { places[order[place].1] = place.to_u32() }
+    curves.sort_by_key({ curve => curve.key })
+    for pattern in mut patterns {
+        for i in 0..pattern.notes.len() {
+            if pattern.notes[i].curve is .Some(old) { pattern.notes[i].curve = .Some(places[old.to_u64()]) }
+        }
+    }
+}
+
+/// Stretched or reversed clip audio of one snapshot, one buffer per sample, ratio and direction.
+struct ClipBuffers {
+    slots: Vec<core.SampleSlot> = []
+    indices: Map<(core.SampleId, u32, bool), u32> = Map.new()
+}
+
+/// The buffer index for an audio clip of `channel`, or `.None` when it plays the sample as it is or
+/// the sample is not loaded.
+priv fn ClipBuffers.prepare(
+    mut buffers: ClipBuffers,
+    project: core.Project,
+    sounds: Sounds,
+    channel: core.ChannelId,
+    audio: core.AudioClipParams,
+) -> Option<u32> needs { std.Log } {
+    let (sample, ratio_ppm) = stretched_sample(project, channel, audio)?
+    let key = (sample, ratio_ppm, audio.reverse)
+    if buffers.indices.lookup(key) is .Some(index) { return .Some(index) }
+    let facts = sounds.facts(sample)?
+    let .Some(slot) = sounds.stretched(StretchKey { source: facts, ratio_ppm, reverse: audio.reverse }) else {
+        std.Log.warn("a stretched clip buffer was not loaded before the song was compiled")
+        return .None
+    }
+    let index = buffers.slots.len().to_u32()
+    buffers.slots.push(slot)
+    buffers.indices.insert(key, index)
+    .Some(index)
+}
+
+/// The audible clips that play a pattern or audio, sorted by start.
+priv fn compile_clips(project: core.Project, sounds: Sounds, context: Context, mut buffers: ClipBuffers)
+    -> Vec<core.RenderClip> needs { std.Log } {
+    let neighbors = core.ClipNeighbors.new(project.playlist.clips)
+    let clips: Vec<core.RenderClip> = Vec.with_capacity(project.playlist.clips.len())
+    for clip in project.playlist.clips {
+        if clip.muted || !context.audible.contains(clip.track) { continue }
+        let fades = neighbors.fades(clip)
+        if resolve_source(project, sounds, context, clip.source, fades, mut buffers) is .Some(kind) {
+            clips.push(core.RenderClip { start: clip.start, end: clip.start.saturating_add(clip.length), kind })
+        }
+    }
+    clips.sort_by_key({ clip => clip.start })
+    clips
+}
+
+/// What a pattern or audio source plays, `.None` when it is gone or automation. `fades` are the clip's
+/// own unless its neighbors change them.
+priv fn resolve_source(
+    project: core.Project,
+    sounds: Sounds,
+    context: Context,
+    source: core.ClipSource,
+    fades: Option<core.ClipFades>,
+    mut buffers: ClipBuffers,
+) -> Option<core.RenderClipKind> needs { std.Log } {
+    match source {
+        .Pattern { pattern, offset } => .Some(.Pattern { pattern: context.patterns.lookup(pattern)?, offset }),
+        .Audio { channel, offset_frames, audio } => .Some(.Audio {
+            channel: context.channels.lookup(channel)?,
+            offset_frames,
+            audio: core.RenderClipAudio {
+                buffer: buffers.prepare(project, sounds, channel, audio),
+                fades: fades ?? core.ClipFades {
+                    fade_in: audio.fade_in,
+                    fade_out: audio.fade_out,
+                    fade_in_curve: audio.fade_in_curve,
+                    fade_out_curve: audio.fade_out_curve,
+                },
+                buffer_ppm: buffer_ppm(audio, project.tempo),
+                speed_ppm: speed_ppm(audio, project.tempo),
+                gain_millibels: audio.gain_millibels,
+                reverse: audio.reverse,
+            },
+        }),
+        .Automation { .. } => .None,
+    }
+}
+
+/// Song seconds for each tick, following the project's tempo automation as the engine plays it in song
+/// mode. For the toolbar, ruler and exports.
+pub fn tempo_map(project: core.Project) -> core.TempoMap needs { std.Log } {
+    if !project.automation.view_of().any({ automation => automation.target is .Tempo }) {
+        return core.TempoMap.constant(project.tempo)
+    }
+    let automation = compile_automation(project, Map.new(), audible_tracks(project), ProcessorSlots {})
+    tempo_map_of(project, automation)
+}
+
+priv fn tempo_map_of(project: core.Project, automation: [core.RenderAutomation]) -> core.TempoMap {
+    for lane in automation { if lane.target is .Tempo { return core.TempoMap.new(project.tempo, .Some(lane.clone())) } }
+    core.TempoMap.constant(project.tempo)
+}
+
+/// Markers with an action, as playback meets them. A skip marker jumps to the next marker after it;
+/// with none after it, it does nothing.
+priv fn compile_markers(markers: [core.TimeMarker]) -> Vec<core.RenderMarker> {
+    let compiled: Vec<core.RenderMarker> = []
+    for marker in markers {
+        match marker.action {
+            .None => {}
+            .Pause => compiled.push(core.RenderMarker { at: marker.at, action: .Pause }),
+            .Skip => {
+                for next in markers {
+                    if next.at <= marker.at { continue }
+                    compiled.push(core.RenderMarker { at: marker.at, action: .Skip { to: next.at } })
+                    break
+                }
+            }
+        }
+    }
+    compiled
+}

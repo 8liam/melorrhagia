@@ -1,0 +1,341 @@
+/// The graph the audio thread runs: nodes in an order where each comes after
+/// what feeds it, with a delay on every cable that lines parallel paths up.
+namespace plugin.weave
+
+/// A macro's hold on one parameter.
+struct Link {
+    link: plugin.MacroLink
+    stage: u64
+    param: plugin.ParamDescriptor
+}
+
+/// The whole schedule. Built on the UI thread.
+struct Graph<P> {
+    stages: Vec<Stage<P>> = []
+    /// What each stage hands on, in the same order.
+    sent: Vec<Sent> = []
+    /// Audio cables into the output.
+    out: Vec<Feed> = []
+    /// Note cables into the output.
+    out_notes: Vec<Source> = []
+    links: Vec<Link> = []
+    /// The note wiring changed, so held notes end when this graph takes over.
+    release: bool = false
+    /// Lines the chain's dry signal up with its output.
+    dry: Align
+    latency: u64 = 0
+}
+
+fn Graph.empty<P>() -> Graph<P> { Graph { dry: Align.new() } }
+
+/// Adds up the cables into one input.
+priv fn gather(
+    mut feeds: Vec<Feed>,
+    context: Context,
+    sent: [Sent],
+    mut late_left: Vec<f32>,
+    mut late_right: Vec<f32>,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let frames = context.frames
+    clear(mut left)
+    clear(mut right)
+    for index in 0..feeds.len() {
+        let from = match feeds[index].from {
+            .Input => context.input,
+            .Key => if context.key is .Some(key) { key } else { continue },
+            .Stage(at) => plugin.Stereo { left: sent[at].left[0..frames], right: sent[at].right[0..frames] },
+        }
+        if feeds[index].align.is_idle() {
+            add(from, mut feeds[index].gain, mut left, mut right)
+            continue
+        }
+        let _ = std.slice.copy_from(mut late_left[0..frames], from.left)
+        let _ = std.slice.copy_from(mut late_right[0..frames], from.right)
+        feeds[index].align.run(mut late_left[0..frames], mut late_right[0..frames])
+        let late = plugin.Stereo { left: late_left[0..frames], right: late_right[0..frames] }
+        add(late, mut feeds[index].gain, mut left, mut right)
+    }
+}
+
+/// Frames the signal of `source` runs behind the chain's input.
+priv fn lateness(sent: [Sent], source: Source) -> u64 {
+    match source {
+        .Input | .Key => 0,
+        .Stage(at) => sent[at].arrival + sent[at].latency,
+    }
+}
+
+/// Prepares every processor. Not for the audio thread.
+fn Graph.prepare<P: plugin.Processor>(mut graph: Graph<P>, setup: plugin.ProcessSetup) {
+    for index in 0..graph.stages.len() {
+        if !graph.stages[index].unit.processor.is_empty() {
+            P.prepare(mut graph.stages[index].unit.processor[0], setup)
+        }
+        graph.stages[index].stale = true
+    }
+}
+
+/// Allocates the buffers of every node. Not for the audio thread.
+fn Graph.allocate<P>(mut graph: Graph<P>, setup: plugin.ProcessSetup) {
+    for sent in mut graph.sent {
+        sent.left = Vec.filled(setup.max_block_frames, 0.0)
+        sent.right = Vec.filled(setup.max_block_frames, 0.0)
+    }
+    for index in 0..graph.stages.len() {
+        start_ramp(mut graph.stages[index].unit.wet, setup.sample_rate)
+        for feed in mut graph.stages[index].audio { start_ramp(mut feed.gain, setup.sample_rate) }
+        for feed in mut graph.stages[index].key { start_ramp(mut feed.gain, setup.sample_rate) }
+    }
+    for feed in mut graph.out { start_ramp(mut feed.gain, setup.sample_rate) }
+}
+
+/// Starts a gain at its target.
+fn start_ramp(mut ramp: Ramp, sample_rate: u32) {
+    ramp.set_rate(sample_rate)
+    ramp.snap()
+}
+
+/// Takes over from the running graph: nodes in both keep their
+/// processor, held-back events and delays, so the sound carries on.
+fn Graph.take_over<P: std.Storable>(mut graph: Graph<P>, mut old: Graph<P>) {
+    for index in 0..graph.stages.len() {
+        let id = graph.stages[index].id
+        let found = old.stages.find_index({ stage => stage.id == id })
+        let .Some(before) = found else { continue }
+        let both = graph.stages[index].keys is .None && old.stages[before].keys is .None
+        if !both || !graph.stages[index].unit.processor.is_empty() { continue }
+        std.mem.swap(mut graph.stages[index].unit.processor, mut old.stages[before].unit.processor)
+        graph.stages[index].unit.wet.now = old.stages[before].unit.wet.now
+        graph.stages[index].unit.resting = old.stages[before].unit.resting
+        std.mem.swap(mut graph.stages[index].unit.dry, mut old.stages[before].unit.dry)
+        std.mem.swap(mut graph.stages[index].queue, mut old.stages[before].queue)
+        graph.stages[index].flush = old.stages[before].flush
+    }
+    for index in 0..graph.stages.len() {
+        for feed in mut graph.stages[index].audio { old.give_feed(mut feed) }
+        for feed in mut graph.stages[index].key { old.give_feed(mut feed) }
+    }
+    for feed in mut graph.out { old.give_feed(mut feed) }
+    std.mem.swap(mut graph.dry, mut old.dry)
+}
+
+/// Lets `feed` carry on from the same cable in this graph. A new one fades in from silence.
+priv fn Graph.give_feed<P>(mut old: Graph<P>, mut feed: Feed) {
+    for index in 0..old.stages.len() {
+        if hand_over(mut old.stages[index].audio, mut feed) { return }
+        if hand_over(mut old.stages[index].key, mut feed) { return }
+    }
+    if !hand_over(mut old.out, mut feed) { feed.gain.now = 0.0 }
+}
+
+priv fn hand_over(mut feeds: Vec<Feed>, mut feed: Feed) -> bool {
+    for was in mut feeds {
+        if was.ends != feed.ends { continue }
+        feed.gain.now = was.gain.now
+        std.mem.swap(mut feed.align, mut was.align)
+        return true
+    }
+    false
+}
+
+/// Reads the latency of nodes whose parameters changed. Returns whether
+/// the chain's own latency moved.
+fn Graph.refresh<P: plugin.Processor>(mut graph: Graph<P>) -> bool {
+    let changed = false
+    for index in 0..graph.stages.len() {
+        if !graph.stages[index].stale { continue }
+        graph.stages[index].stale = false
+        if graph.stages[index].keys is .Some(_) { continue }
+        let latency = if graph.stages[index].unit.processor.is_empty() { 0 } else {
+            std.num.min(P.latency(graph.stages[index].unit.processor[0]).to_u64(), MAX_ALIGN_FRAMES)
+        }
+        if latency != graph.sent[index].latency { changed = true }
+        graph.sent[index].latency = latency
+    }
+    changed && graph.align()
+}
+
+/// Works out when the signal reaches every node and delays each cable by
+/// what its path is ahead of the slowest one into the same node. Returns
+/// whether the chain's latency changed.
+fn Graph.align<P>(mut graph: Graph<P>) -> bool {
+    for index in 0..graph.stages.len() {
+        let slowest: u64 = 0
+        for feed in graph.stages[index].audio { slowest = std.num.max(slowest, lateness(graph.sent, feed.from)) }
+        for feed in graph.stages[index].key { slowest = std.num.max(slowest, lateness(graph.sent, feed.from)) }
+        for source in graph.stages[index].notes { slowest = std.num.max(slowest, lateness(graph.sent, source)) }
+        let arrival = std.num.min(slowest, MAX_ALIGN_FRAMES)
+        graph.sent[index].arrival = arrival
+        for feed in mut graph.stages[index].audio {
+            feed.align.set(arrival.saturating_sub(lateness(graph.sent, feed.from)))
+        }
+        for feed in mut graph.stages[index].key {
+            feed.align.set(arrival.saturating_sub(lateness(graph.sent, feed.from)))
+        }
+        graph.stages[index].unit.dry.set(graph.sent[index].latency)
+    }
+    let slowest: u64 = 0
+    for feed in graph.out { slowest = std.num.max(slowest, lateness(graph.sent, feed.from)) }
+    let latency = std.num.min(slowest, MAX_ALIGN_FRAMES)
+    for feed in mut graph.out { feed.align.set(latency.saturating_sub(lateness(graph.sent, feed.from))) }
+    graph.dry.set(latency)
+    let changed = latency != graph.latency
+    graph.latency = latency
+    changed
+}
+
+/// Runs every node. Returns whether one ran out of time.
+fn Graph.run<P: plugin.Processor>(mut graph: Graph<P>, context: Context, mut scratch: Scratch) -> bool {
+    let missed = false
+    for index in 0..graph.stages.len() {
+        if !graph.stages[index].heard {
+            graph.stages[index].settle()
+        } else if graph.run_stage(index, context, mut scratch) {
+            missed = true
+        }
+    }
+    missed
+}
+
+priv fn Graph.run_stage<P: plugin.Processor>(
+    mut graph: Graph<P>,
+    index: u64,
+    context: Context,
+    mut scratch: Scratch,
+) -> bool {
+    let frames = context.frames
+    let arrival = graph.sent[index].arrival
+    for note in 0..graph.stages[index].notes.len() {
+        let source = graph.stages[index].notes[note]
+        let late = arrival.saturating_sub(lateness(graph.sent, source))
+        match source {
+            .Stage(from) => graph.stages[index].receive(graph.sent[from].events.view_of(), late),
+            .Input | .Key => graph.stages[index].receive(context.notes, late),
+        }
+    }
+    graph.stages[index].collect_events(frames, mut graph.sent[index].events)
+    if graph.stages[index].keys is .Some(_) { return false }
+    gather(
+        mut graph.stages[index].audio,
+        context,
+        graph.sent,
+        mut scratch.late_left,
+        mut scratch.late_right,
+        mut scratch.in_left[0..frames],
+        mut scratch.in_right[0..frames],
+    )
+    let keyed = !graph.stages[index].key.is_empty()
+    if keyed {
+        gather(
+            mut graph.stages[index].key,
+            context,
+            graph.sent,
+            mut scratch.late_left,
+            mut scratch.late_right,
+            mut scratch.key_left[0..frames],
+            mut scratch.key_right[0..frames],
+        )
+    }
+    graph.stages[index].render(context, keyed, mut scratch, mut graph.sent[index])
+}
+
+/// Adds up what reaches the output.
+fn Graph.mix_down<P>(
+    mut graph: Graph<P>,
+    context: Context,
+    mut scratch: Scratch,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    gather(mut graph.out, context, graph.sent, mut scratch.late_left, mut scratch.late_right, mut left, mut right)
+}
+
+/// Moves every parameter macro `knob` holds, on frame `offset`.
+fn Graph.turn<P: plugin.Processor>(mut graph: Graph<P>, knob: u32, position: f64, offset: u32) {
+    for held in graph.links {
+        if held.link.knob.to_u32() != knob { continue }
+        graph.stages[held.stage].push(plugin.Event {
+            offset: offset.saturating_add(graph.sent[held.stage].arrival.to_u32()),
+            kind: .Param { id: held.param.id, value: held.link.value(held.param, position) },
+        })
+    }
+}
+
+/// Puts the parameters linked to one macro, or to any, where the macros
+/// stand, now.
+fn Graph.apply_macros<P: plugin.Processor>(mut graph: Graph<P>, macros: [f64], only: Option<u32>) {
+    for held in graph.links {
+        if only is .Some(knob) && knob != held.link.knob.to_u32() { continue }
+        let value = held.link.value(held.param, macros[held.link.knob.to_u64()])
+        graph.stages[held.stage].set_param(held.param.id, value)
+    }
+}
+
+/// Prepares the nodes a macro moves again, so they start at the values
+/// it set instead of gliding there. Not for the audio thread.
+fn Graph.start_held<P: plugin.Processor>(mut graph: Graph<P>, setup: plugin.ProcessSetup) {
+    for index in 0..graph.stages.len() {
+        if graph.links.any({ held => held.stage == index }) && !graph.stages[index].unit.processor.is_empty() {
+            P.prepare(mut graph.stages[index].unit.processor[0], setup)
+        }
+    }
+}
+
+fn Graph.stage_of<P>(graph: Graph<P>, id: plugin.NodeId) -> Option<u64> {
+    graph.stages.find_index { stage => stage.id == id }
+}
+
+fn Graph.set_gain<P>(mut graph: Graph<P>, ends: plugin.CableEnds, gain: f32) {
+    for index in 0..graph.stages.len() {
+        if aim(mut graph.stages[index].audio, ends, gain) || aim(mut graph.stages[index].key, ends, gain) { return }
+    }
+    let _ = aim(mut graph.out, ends, gain)
+}
+
+/// Sets the gain of the cable `ends`, if it is one of `feeds`.
+priv fn aim(mut feeds: Vec<Feed>, ends: plugin.CableEnds, gain: f32) -> bool {
+    for feed in mut feeds {
+        if feed.ends != ends { continue }
+        feed.gain.target = gain
+        return true
+    }
+    false
+}
+
+/// Ends every note, also the ones still held back.
+fn Graph.release_notes<P>(mut graph: Graph<P>) {
+    for index in 0..graph.stages.len() {
+        graph.stages[index].queue.retain { event => !is_note(event.kind) }
+        graph.stages[index].flush = true
+    }
+}
+
+/// Clears the sound of every node and delay.
+fn Graph.reset<P: plugin.Processor>(mut graph: Graph<P>) {
+    for index in 0..graph.stages.len() {
+        graph.stages[index].settle()
+        if !graph.stages[index].unit.processor.is_empty() { P.reset(mut graph.stages[index].unit.processor[0]) }
+        graph.stages[index].unit.dry.clear()
+        graph.stages[index].unit.wet.snap()
+        clear_feeds(mut graph.stages[index].audio)
+        clear_feeds(mut graph.stages[index].key)
+    }
+    clear_feeds(mut graph.out)
+    graph.dry.clear()
+}
+
+priv fn clear_feeds(mut feeds: Vec<Feed>) {
+    for feed in mut feeds {
+        feed.align.clear()
+        feed.gain.snap()
+    }
+}
+
+/// Calls `f` on every processor.
+fn Graph.each<P>(mut graph: Graph<P>, f: |mut P| -> () from {}) {
+    for index in 0..graph.stages.len() {
+        if !graph.stages[index].unit.processor.is_empty() { f(mut graph.stages[index].unit.processor[0]) }
+    }
+}

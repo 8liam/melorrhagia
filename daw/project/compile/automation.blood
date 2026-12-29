@@ -1,0 +1,345 @@
+/// Turns automation envelopes and their clips into engine lanes.
+namespace project.compile
+
+/// How envelope values map to a target's plain value. Processor targets need the parameter's
+/// descriptor; other targets have fixed ranges.
+pub fn automation_scale(target: core.AutomationTarget, param: Option<plugin.ParamDescriptor>)
+    -> Option<core.AutomationScale> {
+    let (min, max): (f64, f64) = match target {
+        .Channel { param: setting, .. } => match setting {
+            .Volume => (0.0, core.CHANNEL_VOLUME_MAX.to_f64()),
+            .Pan => (-1.0, 1.0),
+            .Pitch => (-core.CHANNEL_PITCH_RANGE, core.CHANNEL_PITCH_RANGE),
+        },
+        .MixerTrack { param: setting, .. } => match setting {
+            .Volume => (0.0, MIXER_VOLUME_MAX.to_f64()),
+            .Pan => (-1.0, 1.0),
+        },
+        .SendLevel { .. } => (0.0, core.MIXER_SEND_LEVEL_MAX.to_f64()),
+        .EffectSlot { .. } => (0.0, 1.0),
+        .Processor { .. } => return match param {
+            .Some(descriptor) => .Some(.Param(descriptor.clone())),
+            .None => .None,
+        },
+        .Tempo => (core.TEMPO_AUTOMATION_MIN, core.TEMPO_AUTOMATION_MAX),
+    }
+    .Some(.Linear { min, max })
+}
+
+/// A target's own setting as a knob position, 0 to 1, as "init from current value" starts an envelope.
+/// A processor target needs its parameter's descriptor. `.None` when the target is gone.
+pub fn automation_current(
+    project: core.Project,
+    target: core.AutomationTarget,
+    param: Option<plugin.ParamDescriptor>,
+) -> Option<f32> {
+    let plain = match target {
+        .Channel { channel: id, param: setting } => {
+            let channel = project.channel(id)?
+            match setting {
+                .Volume => channel.volume.to_f64(),
+                .Pan => channel.pan.to_f64(),
+                .Pitch => 0.0,
+            }
+        }
+        .MixerTrack { track, param: setting } => {
+            let strip = project.mixer_track(track)?
+            match setting {
+                .Volume => strip.volume.to_f64(),
+                .Pan => strip.pan.to_f64(),
+            }
+        }
+        .SendLevel { track, to } => send_level(project, track, to)?.to_f64(),
+        .EffectSlot { slot, param: setting } => {
+            let effect = project.effect(slot)?
+            match setting {
+                .Mix => effect.mix.to_f64(),
+                .Enabled => if effect.enabled { 1.0 } else { 0.0 },
+            }
+        }
+        .Processor { owner, param: id } => {
+            let .Some(descriptor) = param else { return .None }
+            project.processor(owner)?.state.param(id) ?? descriptor.default
+        }
+        .Tempo => project.tempo.raw,
+    }
+    .Some(automation_scale(target, param)?.to_normalized(plain).to_f32())
+}
+
+/// The level of the send from `track` to `to`, if there is one.
+priv fn send_level(project: core.Project, track: core.MixerTrackIndex, to: core.MixerTrackIndex) -> Option<f32> {
+    for send in project.mixer_track(track)?.sends { if send.to == to { return .Some(send.level) } }
+    .None
+}
+
+/// The knob position, 0 to 1, the song's automation gives `target` at song position `tick`, as the
+/// engine plays it: the latest audible clip that starts at or before `tick` wins, and holds its last
+/// value after it ends. `.None` before the first clip, or when no clip automates `target`.
+pub fn automation_position(project: core.Project, target: core.AutomationTarget, tick: f64) -> Option<f64> {
+    let tracks = audible_tracks(project)
+    // The winning clip and its envelope, by place.
+    let best: Option<(u64, u64, core.Tick)> = .None
+    let clips = project.playlist.clips.view_of()
+    for i in 0..clips.len() {
+        let clip = clips[i]
+        let sounding = !clip.muted && clip.length.raw > 0 && tracks.contains(clip.track)
+        if !sounding || clip.start.raw.to_f64() > tick { continue }
+        let .Automation { automation, offset } = clip.source else { continue }
+        let .Some(lane) = project.automation_index(automation) else { continue }
+        if project.automation[lane].target != target { continue }
+        let later = match best {
+            .Some((other, _, _)) => (clip.start, clip.id) >= (clips[other].start, clips[other].id),
+            .None => true,
+        }
+        if later { best = .Some((i, lane, offset)) }
+    }
+    let (at, lane, offset) = best?
+    let clip = clips[at]
+    let end = clip.start.saturating_add(clip.length).raw.to_f64()
+    let inner = tick.min(end) - clip.start.raw.to_f64() + offset.raw.to_f64()
+    .Some(core.value_at(project.automation[lane].points, inner)?.to_f64())
+}
+
+/// The engine target of an automation target and its scale, if it still exists.
+priv fn resolve_target(
+    project: core.Project,
+    target: core.AutomationTarget,
+    channels: Map<core.ChannelId, u32>,
+    slots: ProcessorSlots,
+) -> Option<(core.RenderAutomationTarget, core.AutomationScale)> {
+    let descriptor: Option<plugin.ParamDescriptor> = .None
+    let engine: core.RenderAutomationTarget = match target {
+        .Channel { channel, param } => {
+            let index = channels.lookup(channel)?
+            match param {
+                .Volume => .ChannelVolume(index),
+                .Pan => .ChannelPan(index),
+                .Pitch => .ChannelPitch(index),
+            }
+        }
+        .MixerTrack { track, param } => {
+            let _ = project.mixer_track(track)?
+            match param {
+                .Volume => .MixerVolume(track.raw),
+                .Pan => .MixerPan(track.raw),
+            }
+        }
+        .SendLevel { track, to } => {
+            let _ = send_level(project, track, to)?
+            .MixerSend { track: track.raw, to: to.raw }
+        }
+        .EffectSlot { slot, param } => {
+            let (track, index) = effect_position(project, slot, slots)?
+            match param {
+                .Mix => .EffectMix { track, index },
+                .Enabled => .EffectEnabled { track, index },
+            }
+        }
+        .Processor { owner, param } => {
+            let slot = slots.get(owner)?
+            descriptor = slots.param(owner, param).cloned()
+            .Processor { slot, param }
+        }
+        .Tempo => .Tempo,
+    }
+    .Some((engine, automation_scale(target, descriptor)?))
+}
+
+/// The engine form of a controller kind, with channels resolved to indices. A formula that no longer
+/// parses outputs 0.0.
+priv fn render_kind(kind: core.ControllerKind, channels: Map<core.ChannelId, u32>) -> core.RenderControllerKind {
+    match kind {
+        .Peak(peak) => .Peak {
+            source: peak.source.raw,
+            base: peak.base,
+            volume: peak.volume,
+            tension: peak.tension,
+            attack_ms: peak.attack_ms,
+            release_ms: peak.release_ms,
+        },
+        .Envelope(envelope) => .Envelope {
+            channel: channels.lookup(envelope.channel),
+            points: envelope.points.clone(),
+            sustain: match envelope.sustain {
+                .Some(at) => .Some(at.to_u64()),
+                .None => .None,
+            },
+        },
+        .Keyboard(keyboard) => .Keyboard {
+            channel: channels.lookup(keyboard.channel),
+            key_low: keyboard.key_low,
+            key_high: keyboard.key_high,
+        },
+        .Formula(formula) => .Formula {
+            ops: formula_ops(formula.expression),
+            inputs: [formula.a, formula.b, formula.c],
+        },
+        .Xy(xy) => .Xy { x: xy.x, y: xy.y },
+    }
+}
+
+priv fn formula_ops(expression: str) -> Vec<core.FormulaOp> {
+    match try core.parse_formula(expression) {
+        .Ok(formula) => formula.ops().to_vec(),
+        .Err(_) => [],
+    }
+}
+
+/// The internal controllers with their targets resolved to engine targets. Targets that no longer exist
+/// are skipped, as for automation.
+priv fn compile_controllers(project: core.Project, channels: Map<core.ChannelId, u32>, slots: ProcessorSlots)
+    -> Vec<core.RenderController> {
+    let compiled: Vec<core.RenderController> = []
+    for i in 0..std.num.min(project.controllers.len(), core.MAX_PEAK_CONTROLLERS) {
+        let controller = project.controllers[i]
+        let targets: Vec<core.RenderControllerTarget> = []
+        for at in 0..std.num.min(controller.targets.len(), core.MAX_PEAK_CONTROLLER_TARGETS) {
+            let link = controller.targets[at]
+            if resolve_target(project, link.target, channels, slots) is .Some((target, scale)) {
+                targets.push(core.RenderControllerTarget {
+                    output: link.output,
+                    target,
+                    scale,
+                    min: link.min,
+                    max: link.max,
+                    curve: link.curve,
+                })
+            }
+        }
+        compiled.push(core.RenderController {
+            kind: render_kind(controller.kind, channels),
+            lfo: controller.kind.lfo() ?? core.Lfo { amount: 0.0, ..core.Lfo.default() },
+            targets,
+        })
+    }
+    compiled
+}
+
+/// A stretch of the song that an envelope drives.
+@derive(Copy)
+struct Driven {
+    /// Place in the list of resolved envelopes.
+    envelope: u64
+    start: core.Tick
+    end: core.Tick
+    clip: core.ClipId
+    /// Envelope ticks skipped at the start.
+    skip: core.Tick
+}
+
+/// An envelope with its target resolved.
+struct Resolved {
+    /// Place in `Project.automation`.
+    automation: u64
+    target: core.RenderAutomationTarget
+    scale: core.AutomationScale
+    /// The lane of `target`, once one of its clips has made it.
+    lane: Option<u64> = .None
+}
+
+/// One lane per target that has audible automation clips or pattern envelopes under audible pattern
+/// clips. Spans of the same target are cut where the next one starts, so the later one wins.
+priv fn compile_automation(
+    project: core.Project,
+    channels: Map<core.ChannelId, u32>,
+    audible: Set<core.PlaylistTrackId>,
+    slots: ProcessorSlots,
+) -> Vec<core.RenderAutomation> needs { std.Log } {
+    // Every target is resolved once, however many clips drive it.
+    let resolved: Vec<Resolved> = []
+    let by_id: Map<core.AutomationId, u64> = Map.new()
+    let by_pattern: Map<core.PatternId, Vec<u64>> = Map.new()
+    for i in 0..project.automation.len() {
+        let automation = project.automation[i]
+        if automation.points.is_empty() { continue }
+        let .Some((target, scale)) = resolve_target(project, automation.target, channels, slots) else { continue }
+        by_id.insert(automation.id, resolved.len())
+        if automation.pattern is .Some(pattern) { by_pattern.push_entry(pattern, resolved.len()) }
+        resolved.push(Resolved { automation: i, target, scale })
+    }
+    if resolved.is_empty() { return [] }
+    let driven = driven_stretches(project, audible, by_id, by_pattern)
+    driven.sort_by { a, b => (a.start, a.clip).cmp((b.start, b.clip)) }
+    let lanes: Vec<core.RenderAutomation> = []
+    for each in driven {
+        let points = project.automation[resolved[each.envelope].automation].points.clone()
+        let span = core.RenderAutomationSpan { start: each.start, end: each.end, offset: each.skip, points }
+        add_span(mut lanes, mut resolved[each.envelope], move span)
+    }
+    for lane in mut lanes { lane.spans.retain { span => span.end > span.start } }
+    lanes.retain { lane => !lane.spans.is_empty() }
+    lanes
+}
+
+priv fn add_span(
+    mut lanes: Vec<core.RenderAutomation>,
+    mut envelope: Resolved,
+    move span: core.RenderAutomationSpan,
+) needs { std.Log } {
+    if envelope.lane.is_none() { envelope.lane = lanes.find_index({ lane => lane.target == envelope.target }) }
+    let .Some(at) = envelope.lane else {
+        if lanes.len() >= core.MAX_AUTOMATION_LANES {
+            std.Log.warn("too many automated targets; the rest are skipped")
+            return
+        }
+        envelope.lane = .Some(lanes.len())
+        lanes.push(core.RenderAutomation { target: envelope.target, scale: envelope.scale.clone(), spans: [span] })
+        return
+    }
+    // Only the last span can reach past this start or be empty: the ones before it were cut when it was
+    // added.
+    let count = lanes[at].spans.len()
+    if count > 0 {
+        let end = std.num.min(lanes[at].spans[count - 1].end, span.start)
+        lanes[at].spans[count - 1].end = end
+        if end <= lanes[at].spans[count - 1].start { lanes[at].spans.truncate(count - 1) }
+    }
+    lanes[at].spans.push(span)
+}
+
+/// What each audible clip drives: its envelope, or those of the pattern it plays.
+priv fn driven_stretches(
+    project: core.Project,
+    audible: Set<core.PlaylistTrackId>,
+    by_id: Map<core.AutomationId, u64>,
+    by_pattern: Map<core.PatternId, Vec<u64>>,
+) -> Vec<Driven> {
+    let driven: Vec<Driven> = []
+    for clip in project.playlist.clips {
+        if clip.muted || !audible.contains(clip.track) { continue }
+        match clip.source {
+            .Automation { automation, offset } => {
+                if by_id.lookup(automation) is .Some(envelope) {
+                    let end = clip.start.saturating_add(clip.length)
+                    driven.push(Driven { envelope, start: clip.start, end, clip: clip.id, skip: offset })
+                }
+            }
+            .Pattern { pattern, offset } => {
+                if by_pattern.get_view(pattern) is .Some(owned) && project.pattern(pattern) is .Some(found) {
+                    push_loops(clip, offset, found.length_ticks(project.time_signature), owned.view_of(), mut driven)
+                }
+            }
+            .Audio { .. } => {}
+        }
+    }
+    driven
+}
+
+/// The stretches the envelopes of a pattern play under one pattern clip: one per loop of the pattern
+/// inside the clip, each from the envelope start but the first, which skips the clip's pattern offset.
+priv fn push_loops(clip: core.Clip, offset: core.Tick, loop_length: core.Tick, owned: [u64], mut driven: Vec<Driven>) {
+    let length = std.num.max(loop_length.raw, 1)
+    let end = clip.start.saturating_add(clip.length)
+    let start = clip.start
+    let skip = offset.raw % length
+    let loops = 0u64
+    while start < end && loops < MAX_PATTERN_ENVELOPE_LOOPS {
+        let until = std.num.min(core.Tick { raw: start.raw.saturating_add(length - skip) }, end)
+        for envelope in owned {
+            driven.push(Driven { envelope, start, end: until, clip: clip.id, skip: core.Tick { raw: skip } })
+        }
+        start = until
+        skip = 0
+        loops += 1
+    }
+}

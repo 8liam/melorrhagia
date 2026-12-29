@@ -1,0 +1,391 @@
+/// Tests of Tideline. Rust also has an ignored test of the processor time, `eight dynamic bands fit
+/// the cpu budget`. `daw/parity.sh speed openstudio.tideline@busy` measures eight dynamic bands.
+namespace plugin.tideline
+
+const FRAMES: u64 = 36_000
+/// Frames skipped while filters, dynamics and the linear-phase delay settle.
+const SETTLE: u64 = 18_000
+/// Accuracy the EQ promises, in dB.
+const TOLERANCE: f64 = 0.1
+
+priv fn rig(settings: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Tideline>> {
+    testkit.Rig.with_state(new(), params(), settings)
+}
+
+/// Gain of `output` against `input` once everything has settled, in dB.
+priv fn settled_gain(input: [f32], output: [f32]) -> f64 {
+    testkit.gain_db(input[SETTLE..], output[SETTLE..]).to_f64()
+}
+
+/// Steady level of a sine through the rig, in dB against its input.
+priv fn gain_at(mut rig: testkit.Rig<kit.EffectProcessor<Tideline>>, freq: f64, amp: f32) -> f64 {
+    rig.reset()
+    let input = testkit.sine(freq.to_f32(), amp, FRAMES)
+    let output = rig.mono(input)
+    assert testkit.is_finite(output)
+    settled_gain(input, output)
+}
+
+/// The same with a rig of its own.
+priv fn gain_of_settings(settings: [(u32, f64)], freq: f64, amp: f32) -> f64 {
+    let rig = rig(settings)
+    gain_at(mut rig, freq, amp)
+}
+
+/// The bands of the editor's graph for `settings`.
+priv fn drawn(settings: [(u32, f64)]) -> Vec<BandView> {
+    let all = params()
+    let values: Vec<f64> = [param.default for param in all]
+    for (id, value) in settings {
+        for i in 0..all.len() { if all[i].id.raw == id { values[i] = value } }
+    }
+    bands(layout.Values { params: all, values })
+}
+
+/// Squared-off analog bell, the response every bell aims for.
+priv fn analog_bell_db(freq: f64, centre: f64, q: f64, gain_db: f64) -> f64 {
+    let amp = 10.0f64.pow(gain_db / 40.0)
+    let x = freq / centre
+    let real = square(1.0 - x * x)
+    10.0 * ((real + square(x * amp / q)) / (real + square(x / (amp * q)))).log10()
+}
+
+/// A static curve with every shape in it.
+priv fn mixed_curve() -> Vec<(u32, f64)> {
+    [
+        (band_id(0, SHAPE), 3.0),
+        (band_id(0, FREQ), 40.0),
+        (band_id(0, SLOPE), 2.0),
+        (band_id(1, SHAPE), 1.0),
+        (band_id(1, FREQ), 180.0),
+        (band_id(1, GAIN), 5.0),
+        (band_id(2, FREQ), 700.0),
+        (band_id(2, GAIN), -9.0),
+        (band_id(2, Q), 3.0),
+        (band_id(3, SHAPE), 5.0),
+        (band_id(3, FREQ), 1_600.0),
+        (band_id(3, Q), 4.0),
+        (band_id(5, FREQ), 6_000.0),
+        (band_id(5, GAIN), 7.5),
+        (band_id(5, Q), 1.5),
+        (band_id(6, SHAPE), 2.0),
+        (band_id(6, FREQ), 9_000.0),
+        (band_id(6, GAIN), -4.0),
+        (band_id(7, SHAPE), 4.0),
+        (band_id(7, FREQ), 17_000.0),
+    ]
+}
+
+const PROBES: [f64; 12] = [
+    45.0, 90.0, 180.0, 400.0, 700.0, 1_300.0, 2_500.0, 5_000.0, 6_000.0, 9_000.0, 13_000.0, 18_000.0,
+]
+
+test "defaults pass audio bit for bit" {
+    let rig = rig([])
+    let input = testkit.Audio { left: testkit.noise(0.5, FRAMES, 1), right: testkit.noise(0.5, FRAMES, 2) }
+    assert rig.run(input.view_of(), []) == input
+    assert rig.latency() == 0
+}
+
+test "the static response matches the drawn curve in both phase modes" {
+    let views = drawn(mixed_curve())
+    for phase in [0.0f64, 1.0] {
+        let settings = mixed_curve()
+        settings.push((PHASE, phase))
+        let rig = rig(settings)
+        for freq in PROBES {
+            let target = response_db(views, [], false, freq, 48_000.0)
+            assert (gain_at(mut rig, freq, 0.1) - target).abs() < TOLERANCE
+        }
+    }
+}
+
+test "a bell matches its analog prototype" {
+    for (centre, gain) in [(100.0f64, 12.0f64), (1_000.0, 12.0), (1_000.0, -12.0), (3_000.0, 6.0)] {
+        let rig = rig([(band_id(3, FREQ), centre), (band_id(3, GAIN), gain), (band_id(3, Q), 2.0)])
+        for ratio in [0.5f64, 0.8, 1.0, 1.25, 2.0, 4.0] {
+            let freq = centre * ratio
+            assert (gain_at(mut rig, freq, 0.1) - analog_bell_db(freq, centre, 2.0, gain)).abs() < TOLERANCE
+        }
+    }
+}
+
+test "a treble bell is not squeezed by nyquist" {
+    let views = drawn([(band_id(6, FREQ), 14_000.0), (band_id(6, GAIN), 12.0), (band_id(6, Q), 1.0)])
+    for freq in [2_000.0f64, 5_000.0, 9_000.0, 14_000.0, 18_000.0, 20_000.0] {
+        // A bilinear bell is 5.7 dB low at 20 kHz here.
+        let shown = response_db(views, [], false, freq, 48_000.0)
+        assert (shown - analog_bell_db(freq, 14_000.0, 1.0, 12.0)).abs() < 1.0
+    }
+}
+
+/// The response of one band with `gain` at 11 kHz.
+priv fn treble_db(shape: Shape, gain: f64, freq: f64) -> f64 {
+    let views = drawn([
+        (band_id(0, SHAPE), shape.index().to_f64()),
+        (band_id(0, FREQ), 11_000.0),
+        (band_id(0, GAIN), gain),
+    ])
+    response_db(views, [], false, freq, 44_100.0)
+}
+
+test "cuts mirror boosts at every shape" {
+    for shape in [Shape.Bell, .LowShelf, .HighShelf] {
+        for freq in [100.0f64, 5_000.0, 11_000.0, 20_000.0] {
+            assert (treble_db(shape, 15.0, freq) + treble_db(shape, -15.0, freq)).abs() < 1.0e-6
+        }
+    }
+}
+
+/// How a band of `moving` behaves.
+@derive(Copy)
+priv struct Motion {
+    mode: f64 = 1.0
+    ratio: f64 = 4.0
+    range: f64 = -24.0
+    threshold: f64 = -30.0
+    freq: f64 = 1_000.0
+    attack: f64 = 5.0
+    release: f64 = 50.0
+}
+
+/// A band at 1 kHz that moves above or below -30 dBFS.
+priv fn moving(motion: Motion) -> Vec<(u32, f64)> {
+    [
+        (band_id(3, FREQ), motion.freq),
+        (band_id(3, DYNAMICS), motion.mode),
+        (band_id(3, THRESHOLD), motion.threshold),
+        (band_id(3, RATIO), motion.ratio),
+        (band_id(3, RANGE), motion.range),
+        (band_id(3, ATTACK), motion.attack),
+        (band_id(3, RELEASE), motion.release),
+    ]
+}
+
+priv fn amp(level_db: f64) -> f32 { 10.0f64.pow(level_db / 20.0).to_f32() }
+
+test "the dynamic gain tracks the threshold" {
+    for phase in [0.0f64, 1.0] {
+        let settings = moving(Motion {})
+        settings.push((PHASE, phase))
+        let rig = rig(settings)
+        for (level, target) in [(-50.0f64, 0.0f64), (-34.0, 0.0), (-26.0, -3.0), (-18.0, -9.0), (-10.0, -15.0)] {
+            assert (gain_at(mut rig, 1_000.0, amp(level)) - target).abs() < TOLERANCE
+        }
+    }
+    // The threshold moves the result by as much as it moves itself.
+    let measured = gain_of_settings(moving(Motion { threshold: -22.0 }), 1_000.0, amp(-10.0))
+    assert (measured + 9.0).abs() < TOLERANCE
+}
+
+test "the range limits and steers the dynamics" {
+    for (range, target) in [(-6.0f64, -6.0f64), (6.0, 6.0), (0.0, 0.0)] {
+        let measured = gain_of_settings(moving(Motion { ratio: 10.0, range }), 1_000.0, amp(-6.0))
+        assert (measured - target).abs() < TOLERANCE
+    }
+}
+
+test "below mode acts on quiet input only" {
+    let rig = rig(moving(Motion { mode: 2.0, ratio: 2.0, range: 12.0 }))
+    assert gain_at(mut rig, 1_000.0, amp(-20.0)).abs() < TOLERANCE
+    assert (gain_at(mut rig, 1_000.0, amp(-40.0)) - 5.0).abs() < TOLERANCE
+}
+
+test "a band ignores loud notes outside its reach" {
+    let settings = moving(Motion { ratio: 10.0 })
+    settings.push((band_id(3, Q), 4.0))
+    assert gain_of_settings(settings, 60.0, amp(-6.0)).abs() < 0.01
+}
+
+test "attack and release take their time" {
+    let rig = rig(moving(Motion { ratio: 20.0, range: -12.0, attack: 20.0, release: 200.0 }))
+    let loud = testkit.sine(1_000.0, amp(0.0), FRAMES)
+    let output = rig.mono(loud)
+    // One time constant in, the gain is 63% there, or about -7.6 dB.
+    assert (testkit.gain_db(loud[912..1_008], output[912..1_008]) + 7.6).abs() < 1.0
+    let quiet = testkit.sine(1_000.0, amp(-50.0), FRAMES)
+    let released = rig.mono(quiet)
+    assert (testkit.gain_db(quiet[9_552..9_648], released[9_552..9_648]) + 12.0 * 0.37).abs() < 1.0
+}
+
+test "a steady low note is not modulated" {
+    // With 1 ms attack and 5 ms release a plain peak follower would ripple at twice the pitch and add
+    // a third harmonic.
+    let rig = rig(moving(Motion { freq: 60.0, attack: 1.0, release: 5.0 }))
+    let output = rig.mono(testkit.sine(60.0, amp(-10.0), 48_000 * 2))
+    let tail = output[48_000..]
+    let harmonic = testkit.tone_power(tail, 180.0) / testkit.tone_power(tail, 60.0)
+    assert 10.0 * harmonic.log10() < -80.0
+}
+
+test "an external key drives only the bands that ask for it" {
+    let settings = moving(Motion { ratio: 10.0, range: -12.0 })
+    settings.push((band_id(3, KEY), 1.0))
+    let rig = rig(settings)
+    assert plugin.Processor.sidechain_input(rig.processor)
+    let input = testkit.sine(1_000.0, amp(-10.0), FRAMES)
+    // Loud input, no key: at rest.
+    assert settled_gain(input, rig.mono(input)).abs() < TOLERANCE
+    assert settled_gain(input, rig.mono_keyed(input, testkit.silence(FRAMES))).abs() < TOLERANCE
+    let keyed = rig.mono_keyed(input, testkit.sine(1_000.0, 0.5, FRAMES))
+    assert (settled_gain(input, keyed) + 12.0).abs() < TOLERANCE
+    // The same key does nothing to a band on its own input.
+    let internal = testkit.Rig.with_state(
+        new(),
+        params(),
+        moving(Motion { ratio: 10.0, range: -12.0, threshold: -5.0 }),
+    )
+    let kept = internal.mono_keyed(input, testkit.sine(1_000.0, 1.0, FRAMES))
+    assert settled_gain(input, kept).abs() < TOLERANCE
+}
+
+test "a missing key never opens a below band" {
+    let settings = moving(Motion { mode: 2.0, ratio: 10.0, range: 12.0 })
+    settings.push((band_id(3, KEY), 1.0))
+    assert gain_of_settings(settings, 1_000.0, 0.1).abs() < TOLERANCE
+}
+
+priv fn flipped(samples: [f32]) -> Vec<f32> { [-sample for sample in samples] }
+
+test "mid and side bands leave the other part alone" {
+    let tone = testkit.sine(1_000.0, 0.2, FRAMES)
+    let opposite = flipped(tone)
+    for phase in [0.0f64, 1.0] {
+        for (channel, mid_gain, side_gain) in [(1.0f64, 9.0f64, 0.0f64), (2.0, 0.0, 9.0), (0.0, 9.0, 9.0)] {
+            let rig = rig([
+                (PHASE, phase),
+                (band_id(3, FREQ), 1_000.0),
+                (band_id(3, GAIN), 9.0),
+                (band_id(3, CHANNEL), channel),
+            ])
+            let mid = rig.run(plugin.Stereo { left: tone, right: tone }, [])
+            rig.reset()
+            let side = rig.run(plugin.Stereo { left: tone, right: opposite }, [])
+            assert (settled_gain(tone, mid.left) - mid_gain).abs() < TOLERANCE
+            assert (settled_gain(tone, side.left) - side_gain).abs() < TOLERANCE
+        }
+    }
+}
+
+test "a side band is triggered by the side alone" {
+    let settings = moving(Motion { ratio: 10.0, range: -12.0 })
+    settings.push((band_id(3, CHANNEL), 2.0))
+    let rig = rig(settings)
+    let tone = testkit.sine(1_000.0, 0.5, FRAMES)
+    assert settled_gain(tone, rig.mono(tone)).abs() < 0.01
+    let side = rig.run(plugin.Stereo { left: tone, right: flipped(tone) }, [])
+    assert (settled_gain(tone, side.left) + 12.0).abs() < 0.1
+}
+
+test "the linear phase path is symmetric and reports its latency" {
+    let settings = mixed_curve()
+    settings.push((PHASE, 1.0))
+    let rig = rig(settings)
+    let latency = rig.latency().to_u64()
+    assert latency == LINEAR_TAPS / 2 + LINEAR_HOP
+    let output = rig.mono(testkit.impulse(100, 100 + latency * 2))
+    let centre = 100 + latency
+    assert testkit.loudest_frame(output) == centre
+    for offset in 1..LINEAR_TAPS / 2 { assert (output[centre - offset] - output[centre + offset]).abs() < 1.0e-5 }
+}
+
+test "the linear phase path is transparent at rest" {
+    let rig = rig([(PHASE, 1.0)])
+    let input = testkit.noise(0.5, FRAMES, 5)
+    let output = rig.mono(input)
+    let latency = rig.latency().to_u64()
+    for n in 0..FRAMES - latency { assert (input[n] - output[latency + n]).abs() < 1.0e-5 }
+}
+
+/// Every band dynamic, at an extreme.
+priv fn everything(phase: f64) -> Vec<(u32, f64)> {
+    let settings: Vec<(u32, f64)> = [(PHASE, phase)]
+    for band in 0..BANDS {
+        settings.push((band_id(band, GAIN), 6.0))
+        settings.push((band_id(band, Q), 20.0))
+        settings.push((band_id(band, DYNAMICS), 1.0))
+        settings.push((band_id(band, THRESHOLD), -80.0))
+        settings.push((band_id(band, ATTACK), 0.1))
+        settings.push((band_id(band, RELEASE), 5.0))
+        settings.push((band_id(band, RANGE), -24.0))
+    }
+    settings
+}
+
+test "output is finite and never denormal while it decays" {
+    let input = testkit.noise(1.0, 4_800, 7)
+    input.append_move(testkit.silence(48_000 * 4 - 4_800))
+    let faint: Vec<f32> = Vec.filled(4_800, std.f32.MIN_POSITIVE / 4.0)
+    input.append_move(move faint)
+    for phase in [0.0f64, 1.0] {
+        let rig = rig(everything(phase))
+        let output = rig.mono(input)
+        assert testkit.is_finite(output) && testkit.has_no_subnormals(output)
+    }
+}
+
+test "moving every control live stays bounded" {
+    let rig = rig(everything(0.0))
+    let input = testkit.noise(0.5, 128, 3)
+    for step in 0..400u32 {
+        let band = step.to_u64() % BANDS
+        let share = (step * 37 % 101).to_f64() / 100.0
+        rig.change(band_id(band, FREQ), 20.0 * 1_000.0f64.pow(share))
+        rig.change(band_id(band, GAIN), -24.0 + 48.0 * share)
+        rig.change(band_id(band, Q), 0.1 + 5.0 * share)
+        rig.change(band_id(band, SHAPE), (step % 6).to_f64())
+        rig.change(band_id(band, CHANNEL), (step % 3).to_f64())
+        rig.change(band_id(band, ON), if step % 5 != 0 { 1.0 } else { 0.0 })
+        if step % 100 == 99 { rig.change(PHASE, (step / 100 % 2).to_f64()) }
+        let output = rig.mono(input)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) < 1.0e4
+    }
+}
+
+priv fn steepest(samples: [f32]) -> f32 {
+    let most = 0.0f32
+    for n in 1..samples.len() { most = most.max((samples[n] - samples[n - 1]).abs()) }
+    most
+}
+
+test "a gain change glides without a click" {
+    let rig = rig([(band_id(3, FREQ), 200.0)])
+    let input = testkit.sine(200.0, 0.25, 9_600)
+    let before = rig.mono(input)
+    rig.change(band_id(3, GAIN), 12.0)
+    // 12 dB louder is four times as steep; a jump would be far steeper.
+    assert steepest(rig.mono(input)) < steepest(before) * 4.3
+}
+
+priv fn top(points: [[f32; 2]]) -> f32 {
+    let most = 0.0f32
+    for point in points { most = most.max(point[1]) }
+    most
+}
+
+test "the editor sees both spectra and every band move" {
+    let rig = rig(moving(Motion { ratio: 10.0, range: -12.0 }))
+    let _ = rig.mono(testkit.sine(1_000.0, 0.5, FRAMES))
+    let shown = rig.live()
+    assert shown.output.rate == testkit.SAMPLE_RATE.to_f64()
+    assert shown.band_gains.len() == BANDS
+    assert (shown.band_gains[3] + 12.0).abs() < 0.1
+    assert shown.band_gains[2] == 0.0
+    // The graph spans 90 dB, so 12 dB is 0.133 of it.
+    let fall = top(shown.input.points()) - top(shown.output.points())
+    assert (fall - 12.0 / 90.0).abs() < 0.01
+}
+
+test "graph positions round trip" {
+    for freq in [20.0f64, 440.0, 20_000.0] { assert (x_to_freq(freq_to_x(freq)) / freq - 1.0).abs() < 1.0e-9 }
+    for gain in [-24.0f64, 0.0, 13.5] { assert (y_to_gain(gain_to_y(gain)) - gain).abs() < 1.0e-9 }
+}
+
+/// Ids are saved in projects, so the app may ask for them by what they do.
+test "the graph moves the parameters it names" {
+    for (field, name) in [(Field.On, "On"), (.Frequency, "Frequency"), (.Gain, "Gain"), (.Q, "Q")] {
+        let id = param_id(2, field)
+        assert params().any({ param => param.id == id && param.name == "Band 3 $name" })
+    }
+}

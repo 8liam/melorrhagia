@@ -3,6 +3,7 @@
 //! audio and its processors, next to what Rust made of it as raw little-endian `f32`.
 
 mod actions;
+mod exports;
 mod songs;
 mod words;
 
@@ -27,18 +28,22 @@ use words::Words;
 
 use crate::audio::bytes;
 
+pub use exports::write as write_exports;
+
 const SAMPLE_RATE: u32 = 48_000;
 /// Longer than one block of the engine, so a callback is split.
 const CALLBACK: usize = 700;
 const SPEED_CALLBACK: usize = 64;
 const SPEED_RUNS: usize = 3;
+/// Places of each song whose time in seconds is compared.
+const TEMPO_STEPS: u64 = 16;
 const PERCENT: usize = 100;
 const DEMOS: [&str; 2] = ["night-drive", "black-ice"];
 /// Global swing of the demo that is compiled a second time with it.
 const SWING: f32 = 0.6;
 /// The built-ins that `daw/plugin/builtins` has. Add each one that is ported, and the demos sound
 /// more like themselves. Other instruments become the synth, other effects are left out.
-const PORTED: [&str; 39] = [
+const PORTED: [&str; 55] = [
     builtin::SYNTH_ID,
     builtin::DELAY_ID,
     builtin::COMPRESSOR_ID,
@@ -66,7 +71,23 @@ const PORTED: [&str; 39] = [
     builtin::TRANSIENT_ID,
     builtin::TREMOLO_ID,
     builtin::TRISQUASH_ID,
+    builtin::TIDELINE_ID,
     builtin::WAVESHAPER_ID,
+    builtin::DRUMS_ID,
+    builtin::FM_ID,
+    builtin::GRAIN_ID,
+    builtin::GRAINHAZE_ID,
+    builtin::HEXFM_ID,
+    builtin::KICK_ID,
+    builtin::PADS_ID,
+    builtin::SAMPLER_ID,
+    builtin::SLICER_ID,
+    builtin::STEPBASS_ID,
+    builtin::STRAND_ID,
+    builtin::THUMP_ID,
+    builtin::TRIOSC_ID,
+    builtin::WEAVE_ID,
+    builtin::WEAVE_SYNTH_ID,
     builtin::EQ_ID,
     builtin::FILTER_ID,
     builtin::FILAMENT_ID,
@@ -97,7 +118,7 @@ struct Installed<'a> {
     config: &'a ProcessorConfig,
 }
 
-fn setup() -> ProcessSetup {
+pub fn setup() -> ProcessSetup {
     ProcessSetup {
         sample_rate: SAMPLE_RATE,
         max_block_frames: MAX_BLOCK_FRAMES,
@@ -105,7 +126,7 @@ fn setup() -> ProcessSetup {
 }
 
 /// `project` with nothing but ported processors.
-fn reduced(mut project: Project) -> Project {
+pub fn reduced(mut project: Project) -> Project {
     let ported = |config: &ProcessorConfig| PORTED.contains(&config.processor.as_str());
     for channel in &mut project.channels {
         if let ChannelKind::Instrument { processor } = &mut channel.kind
@@ -141,20 +162,33 @@ fn demo(name: &str, swing: Option<f32>) -> Result<Case, Box<dyn Error>> {
     if let Some(swing) = swing {
         project.swing = swing;
     }
+    let name = swing.map_or_else(|| name.to_owned(), |_| format!("{name}-swing"));
+    Ok(played(name, &project, &decoded(&project), f64::INFINITY))
+}
+
+/// The samples of `project`, without those that are not there.
+pub fn decoded(project: &Project) -> SamplePool {
     let mut pool = SamplePool::new();
     for sample in &project.samples {
-        pool.insert(sample.id, Arc::new(decode_file(&sample.path, SAMPLE_RATE)?));
+        if let Ok(buffer) = decode_file(&sample.path, SAMPLE_RATE) {
+            pool.insert(sample.id, Arc::new(buffer));
+        }
     }
+    pool
+}
+
+/// The song of `project` played from its start to a second after its end, or for `most` seconds.
+pub fn played(name: String, project: &Project, pool: &SamplePool, most: f64) -> Case {
     let registry = Arc::new(Registry::with_builtins());
-    let (song, _) = compile_offline(&project, &pool, registry, setup());
+    let (song, _) = compile_offline(project, pool, registry, setup());
     let seconds = song.tempo_map.seconds_at(song.song_length.0 as f64) + 1.0;
-    Ok(Case {
-        name: swing.map_or_else(|| name.to_owned(), |_| format!("{name}-swing")),
-        processors: processors_of(&project, &song),
+    Case {
+        name,
+        processors: processors_of(project, &song),
         song,
-        frames: (seconds * f64::from(SAMPLE_RATE)) as usize,
+        frames: (seconds.min(most) * f64::from(SAMPLE_RATE)) as usize,
         script: vec![(0, Action::Song(true)), (0, Action::Play)],
-    })
+    }
 }
 
 fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
@@ -166,60 +200,86 @@ fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
     Ok(cases)
 }
 
-/// Writes every case into `folder`.
+/// Writes the cases of the engine into `folder`.
 pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(folder)?;
-    for case in cases()? {
-        let mut words = Words::default();
-        words.count(case.frames);
-        words.count(CALLBACK);
-        words.song(&case.song);
-        words.list(&case.script, |words, (at, action)| {
-            words.count(*at);
-            action.write(words);
-        });
-        let samples = words.samples.clone();
-        words.list(&samples, |words, sample| {
-            words.int(sample.sample_rate);
-            words.int(sample.channels);
-            words.count(sample.frames);
-        });
-        let song: Vec<u8> = words
-            .words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
-        let audio: Vec<u8> = samples
-            .iter()
-            .flat_map(|sample| sample.data.iter().flat_map(|value| value.to_le_bytes()))
-            .collect();
-        let installed: Vec<Installed<'_>> = case
-            .processors
-            .iter()
-            .map(|(slot, config)| Installed {
-                slot: *slot,
-                config,
-            })
-            .collect();
-        let file = |suffix: &str| folder.join(format!("{}.{suffix}", case.name));
-        fs::write(file("song"), song)?;
-        fs::write(file("samples"), audio)?;
-        fs::write(file("json"), serde_json::to_vec_pretty(&installed)?)?;
-        fs::write(file("f32"), bytes(&render(&case)?))?;
-    }
+    write_cases(folder, &cases()?)?;
     println!("engine cases in {}", folder.display());
     Ok(())
 }
 
-fn start(case: &Case) -> Result<(Renderer, EngineHandle), Box<dyn Error>> {
-    let (renderer, mut handle) = Renderer::new(SAMPLE_RATE, MAX_BLOCK_FRAMES);
+pub fn write_cases(folder: &Path, cases: &[Case]) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(folder)?;
+    for case in cases {
+        write_song(folder, case)?;
+        let file = folder.join(format!("{}.f32", case.name));
+        fs::write(file, bytes(&render(case)?))?;
+    }
+    Ok(())
+}
+
+/// Writes what `case` plays: the song, its audio and its processors.
+fn write_song(folder: &Path, case: &Case) -> Result<(), Box<dyn Error>> {
+    let mut words = Words::default();
+    words.count(case.frames);
+    words.count(CALLBACK);
+    words.song(&case.song);
+    words.list(&case.script, |words, (at, action)| {
+        words.count(*at);
+        action.write(words);
+    });
+    let samples = words.samples.clone();
+    words.list(&samples, |words, sample| {
+        words.int(sample.sample_rate);
+        words.int(sample.channels);
+        words.count(sample.frames);
+    });
+    // The tempo map, which the reader makes anew from the tempo lane.
+    for step in 0..=TEMPO_STEPS {
+        let tick = case.song.song_length.0 * step / TEMPO_STEPS;
+        words.double(case.song.tempo_map.seconds_at(tick as f64));
+    }
+    let song: Vec<u8> = words
+        .words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let audio: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.data.iter().flat_map(|value| value.to_le_bytes()))
+        .collect();
+    let installed: Vec<Installed<'_>> = case
+        .processors
+        .iter()
+        .map(|(slot, config)| Installed {
+            slot: *slot,
+            config,
+        })
+        .collect();
+    let file = |suffix: &str| folder.join(format!("{}.{suffix}", case.name));
+    fs::write(file("song"), song)?;
+    fs::write(file("samples"), audio)?;
+    fs::write(file("json"), serde_json::to_vec_pretty(&installed)?)?;
+    Ok(())
+}
+
+/// The commands that install the processors of `case`.
+fn processors(case: &Case) -> Result<Vec<EngineCommand>, Box<dyn Error>> {
     let registry = Registry::with_builtins();
+    let mut commands = Vec::new();
     for (slot, config) in &case.processors {
         let made = registry.instantiate(config, &setup())?;
-        handle.send(EngineCommand::InstallProcessor {
+        commands.push(EngineCommand::InstallProcessor {
             slot: *slot,
             processor: ProcessorBox(made.processor),
-        })?;
+        });
+    }
+    Ok(commands)
+}
+
+fn start(case: &Case) -> Result<(Renderer, EngineHandle), Box<dyn Error>> {
+    let (renderer, mut handle) = Renderer::new(SAMPLE_RATE, MAX_BLOCK_FRAMES);
+    for command in processors(case)? {
+        handle.send(command)?;
     }
     handle.send(EngineCommand::SwapSong(Box::new(case.song.clone())))?;
     Ok((renderer, handle))

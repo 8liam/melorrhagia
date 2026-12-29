@@ -1,0 +1,231 @@
+/// The audio-thread half: takes changes from the controller and runs the graph.
+namespace plugin.weave
+
+/// Plays a chain of processors of type `P`.
+pub struct Weave<P> {
+    priv graph: Graph<P>
+    /// The box it shares with its controller. 0 for a chain nobody edits.
+    priv mail: u64
+    priv meter: visual.Meter = visual.Meter.new()
+    priv instrument: bool
+    priv prepared: bool = false
+    priv sample_rate: u32 = 0
+    priv macros: [f64; 8] = [0.0; 8]
+    priv output: Ramp = Ramp.new(1.0)
+    priv mix: Ramp = Ramp.new(1.0)
+    priv notes: plugin.EventList
+    priv sent_notes: plugin.EventList
+    /// Whether the chain has note cables into its output.
+    priv sends_notes: bool
+    priv scratch: Scratch = Scratch {}
+    priv deadline: Option<u64> = .None
+    priv missed: bool = false
+    priv latency_changed: bool = false
+}
+
+/// Plays `graph`, whose nodes are prepared.
+fn Weave.over<P>(move graph: Graph<P>, mail: u64, instrument: bool) -> Weave<P> {
+    let sends_notes = !graph.out_notes.is_empty()
+    Weave { graph, mail, instrument, notes: plugin.EventList.new(), sent_notes: plugin.EventList.new(), sends_notes }
+}
+
+/// Tells the controller that nothing plays its chain any more. UI thread, before the processor is
+/// dropped. Without it the controller finds out when its messages pile up.
+pub fn Weave.close<P: std.Portable + std.Storable>(move weave: Weave<P>) { leave<P>(weave.mail, true) }
+
+/// Allocates for `setup`. The nodes are prepared already.
+fn Weave.allocate<P: plugin.Processor>(mut weave: Weave<P>, setup: plugin.ProcessSetup) {
+    weave.graph.allocate(setup)
+    weave.scratch = Scratch.new(setup.max_block_frames)
+    start_ramp(mut weave.output, setup.sample_rate)
+    start_ramp(mut weave.mix, setup.sample_rate)
+    weave.meter.set_sample_rate(setup.sample_rate.to_f64())
+    let _ = weave.graph.refresh()
+    weave.sample_rate = setup.sample_rate
+    weave.prepared = true
+}
+
+/// Takes the controller's changes, in order. When the controller holds the box this very moment,
+/// they wait for the next block.
+priv fn Weave.receive<P: plugin.Processor + std.Portable + std.Storable>(mut weave: Weave<P>) {
+    match std.hot.try_box_claim<Mail<P>>(weave.mail) {
+        .Claimed { value } => {
+            let mail = value
+            weave.open(mut mail)
+            std.hot.box_put(weave.mail, mail)
+        }
+        .Invalid | .Busy => {},
+    }
+}
+
+priv fn Weave.open<P: plugin.Processor + std.Storable>(mut weave: Weave<P>, mut mail: Mail<P>) {
+    while mail.messages.front() is .Some(next) {
+        // The old graph goes back to the UI thread to be dropped there.
+        if next is .Graph(_) && mail.garbage.len() >= GARBAGE_CAPACITY { return }
+        let taken = mail.messages.pop_front()
+        let .Some(message) = move taken else { return }
+        match move message {
+            .Graph(graph) => mail.garbage.push(weave.adopt(graph)),
+            .Param { node, id, value } => {
+                if weave.graph.stage_of(node) is .Some(at) { weave.graph.stages[at].set_param(id, value) }
+            }
+            .Gain { ends, gain } => weave.graph.set_gain(ends, gain),
+            .Wet { node, mix, enabled } => {
+                let .Some(at) = weave.graph.stage_of(node) else { continue }
+                weave.graph.stages[at].unit.enabled = enabled
+                weave.graph.stages[at].unit.wet.target = if enabled { mix } else { 0.0 }
+            }
+        }
+    }
+}
+
+/// Runs `graph` from now on and returns the one it replaces.
+priv fn Weave.adopt<P: plugin.Processor + std.Storable>(mut weave: Weave<P>, move graph: Graph<P>) -> Graph<P> {
+    let next = graph
+    next.take_over(mut weave.graph)
+    if next.release {
+        next.release_notes()
+        let _ = weave.sent_notes.push(plugin.Event { offset: 0, kind: .AllNotesOff })
+    }
+    next.apply_macros(weave.macros, .None)
+    let _ = next.refresh()
+    let _ = next.align()
+    if next.latency != weave.graph.latency { weave.latency_changed = true }
+    // Notes the old wiring sent out still need their end.
+    if !next.out_notes.is_empty() { weave.sends_notes = true }
+    std.mem.replace(mut weave.graph, next)
+}
+
+/// Notes the graph wires to its output, for the channel's note target.
+priv fn Weave.collect_sent_notes<P>(mut weave: Weave<P>) {
+    for source in weave.graph.out_notes {
+        match source {
+            .Stage(at) => {
+                for event in weave.graph.sent[at].events.view_of() { let _ = weave.sent_notes.push(event) }
+            }
+            .Input | .Key => { for event in weave.notes.view_of() { let _ = weave.sent_notes.push(event) } }
+        }
+    }
+}
+
+/// Sorts the events of a block into macro moves, own parameters and notes.
+priv fn Weave.take_events<P: plugin.Processor>(mut weave: Weave<P>, events: [plugin.Event]) {
+    weave.notes.clear()
+    for event in events {
+        let .Param { id, value } = event.kind else {
+            let _ = weave.notes.push(event)
+            continue
+        }
+        if id.raw.to_u64() >= plugin.MACRO_COUNT {
+            weave.set_own(id, value)
+        } else if !value.is_nan() {
+            let position = value.clamp(0.0, 1.0)
+            weave.macros[id.raw.to_u64()] = position
+            weave.graph.turn(id.raw, position, event.offset)
+        }
+    }
+}
+
+/// Sets the output or the mix.
+priv fn Weave.set_own<P>(mut weave: Weave<P>, id: plugin.ParamId, value: f64) {
+    if value.is_nan() { return }
+    match id.raw {
+        OUTPUT => weave.output.target = gain_of(value.min(OUTPUT_RANGE_DB.1)),
+        MIX => weave.mix.target = value.clamp(0.0, 1.0).to_f32(),
+        _ => {},
+    }
+}
+
+impl<P: plugin.Processor + std.Portable + std.Storable> plugin.Processor for Weave<P> {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) {
+        p.graph.prepare(setup)
+        p.allocate(setup)
+    }
+
+    fn reset(mut p: Self) {
+        p.graph.reset()
+        p.output.snap()
+        p.mix.snap()
+    }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        if !p.prepared {
+            kit.pass_through(block.input, mut left, mut right)
+            return
+        }
+        p.sends_notes = !p.graph.out_notes.is_empty()
+        p.sent_notes.clear()
+        p.receive()
+        p.take_events(block.events)
+        let context = Context {
+            frames: block.frames,
+            input: block.input,
+            key: block.sidechain,
+            notes: p.notes.view_of(),
+            transport: block.transport,
+            sample_rate: p.sample_rate,
+            deadline: p.deadline,
+        }
+        p.missed = p.graph.run(context, mut p.scratch)
+        p.graph.mix_down(context, mut p.scratch, mut left, mut right)
+        p.collect_sent_notes()
+        scale(mut left, mut right, mut p.output)
+        if !p.instrument {
+            let frames = block.frames
+            let _ = std.slice.copy_from(mut p.scratch.in_left[0..frames], block.input.left)
+            let _ = std.slice.copy_from(mut p.scratch.in_right[0..frames], block.input.right)
+            p.graph.dry.run(mut p.scratch.in_left[0..frames], mut p.scratch.in_right[0..frames])
+            let dry = plugin.Stereo { left: p.scratch.in_left[0..frames], right: p.scratch.in_right[0..frames] }
+            blend(dry, mut p.mix, mut left, mut right)
+        }
+        if p.graph.refresh() { p.latency_changed = true }
+        p.meter.record(visual.MeterBlock {
+            input_left: block.input.left,
+            input_right: block.input.right,
+            output_left: left,
+            output_right: right,
+            reduction_db: 0.0,
+        })
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        if value.is_nan() { return }
+        if id.raw.to_u64() >= plugin.MACRO_COUNT {
+            p.set_own(id, value)
+            return
+        }
+        p.macros[id.raw.to_u64()] = value.clamp(0.0, 1.0)
+        p.graph.apply_macros(p.macros, .Some(id.raw))
+    }
+
+    fn latency(p: Self) -> u32 { p.graph.latency.to_u32() }
+
+    fn take_latency_change(mut p: Self) -> bool {
+        let changed = p.latency_changed
+        p.latency_changed = false
+        changed
+    }
+
+    /// Wiring changes while it plays, and the host asks only once.
+    fn sidechain_input(p: Self) -> bool { !p.instrument }
+
+    fn accepts_notes(_p: Self) -> bool { true }
+
+    fn note_output(p: Self, mut notes: plugin.EventList) -> bool {
+        if !p.instrument || !p.sends_notes { return false }
+        for event in p.sent_notes.view_of() { let _ = notes.push(event) }
+        true
+    }
+
+    fn set_deadline(mut p: Self, deadline: u64) { p.deadline = .Some(deadline) }
+
+    fn missed_deadline(p: Self) -> bool { p.missed }
+
+    fn set_offline(mut p: Self) { p.graph.each { mut processor => plugin.Processor.set_offline(mut processor) } }
+
+    fn realtime_safe(p: Self) -> bool {
+        p.graph.stages.all { stage => stage.unit.processor.all { processor => plugin.Processor.realtime_safe(processor) } }
+    }
+
+    fn report(p: Self, mut live: plugin.Live) { live.meters = .Some(p.meter.reading()) }
+}

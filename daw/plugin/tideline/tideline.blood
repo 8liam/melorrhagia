@@ -1,0 +1,181 @@
+/// The Tideline processor.
+namespace plugin.tideline
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.TIDELINE_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    let list: Vec<plugin.ParamDescriptor> = [
+        kit.db_param(OUTPUT, OUTPUT_NAME, OUTPUT_RANGE, 0.0),
+        .choice(PHASE, PHASE_NAME, PHASE_LABELS, 0),
+    ]
+    for band in 0..BANDS { list.append_move(band_params(band)) }
+    list
+}
+
+/// Every parameter of band `band`.
+priv fn band_params(band: u64) -> Vec<plugin.ParamDescriptor> {
+    let (shape, freq) = band_default(band)
+    [
+        plugin.ParamDescriptor.toggle(band_id(band, ON), band_name(band, ON), true),
+        plugin.ParamDescriptor.choice(band_id(band, SHAPE), band_name(band, SHAPE), SHAPE_LABELS, shape.index()),
+        kit.hz_param(band_id(band, FREQ), band_name(band, FREQ), FREQ_RANGE, freq),
+        kit.db_param(band_id(band, GAIN), band_name(band, GAIN), GAIN_RANGE, 0.0),
+        kit.number_param(band_id(band, Q), band_name(band, Q), Q_RANGE, shape.default_q()),
+        plugin.ParamDescriptor.choice(band_id(band, SLOPE), band_name(band, SLOPE), SLOPE_LABELS, SLOPE_DEFAULT),
+        plugin.ParamDescriptor.choice(band_id(band, CHANNEL), band_name(band, CHANNEL), CHANNEL_LABELS, 0),
+        plugin.ParamDescriptor.choice(band_id(band, DYNAMICS), band_name(band, DYNAMICS), DYNAMICS_LABELS, 0),
+        kit.db_param(band_id(band, THRESHOLD), band_name(band, THRESHOLD), THRESHOLD_RANGE, THRESHOLD_DEFAULT),
+        kit.number_param(band_id(band, RATIO), band_name(band, RATIO), RATIO_RANGE, RATIO_DEFAULT),
+        kit.ms_param(band_id(band, ATTACK), band_name(band, ATTACK), ATTACK_RANGE, ATTACK_DEFAULT),
+        kit.ms_param(band_id(band, RELEASE), band_name(band, RELEASE), RELEASE_RANGE, RELEASE_DEFAULT),
+        kit.db_param(band_id(band, RANGE), band_name(band, RANGE), RANGE_RANGE, RANGE_DEFAULT),
+        plugin.ParamDescriptor.choice(band_id(band, KEY), band_name(band, KEY), KEY_LABELS, 0),
+    ]
+}
+
+/// The equaliser as a processor.
+pub fn new() -> kit.EffectProcessor<Tideline> { kit.EffectProcessor.new(Tideline.new()) }
+
+pub struct Tideline {
+    /// `BANDS` of them.
+    priv bands: Vec<Band>
+    priv output: dsp.SmoothedParam
+    priv linear_phase: bool = false
+    /// The linear-phase path, none before `prepare`. Ready in either mode, since the switch may be
+    /// automated.
+    priv linear: Vec<LinearPhase> = []
+    /// Mid and side of the frames being rendered, in turn, and as much room for a cascade of filters.
+    priv planes: Vec<f64>
+    priv wet: Vec<f64>
+    /// The signal before and after the bands, for the editor.
+    priv before: dsp.SpectrumTap
+    priv after: dsp.SpectrumTap
+}
+
+priv fn Tideline.new() -> Tideline {
+    Tideline {
+        bands: [Band.new(index, kit.DEFAULT_SAMPLE_RATE) for index in 0..BANDS],
+        output: .new(1.0),
+        planes: Vec.filled(2 * CHUNK, 0.0),
+        wet: Vec.filled(2 * CHUNK, 0.0),
+        before: .new(),
+        after: .new(),
+    }
+}
+
+/// Whether the linear-phase path plays.
+priv fn Tideline.is_linear(e: Tideline) -> bool { e.linear_phase && !e.linear.is_empty() }
+
+/// Renders `input` into `left` and `right`, at most `CHUNK` frames.
+priv fn Tideline.chunk(mut e: Tideline, input: Sides, sidechain: Option<Sides>, mut left: [f32], mut right: [f32]) {
+    let frames = input.left.len()
+    take_mid_side(input, mut e.planes[..2 * frames])
+    if e.is_linear() {
+        for index in 0..BANDS {
+            // Without planes the band only moves on: the kernel does the filtering.
+            let _ = e.bands[index].run(input, sidechain, mut e.planes[..0], mut e.wet[..0])
+        }
+        if e.linear[0].push(mut e.planes[..2 * frames]) { e.linear[0].render(e.bands) }
+        put_left_right(e.planes[..2 * frames], mut left, mut right)
+        return
+    }
+    let changed: u64 = 0
+    for index in 0..BANDS {
+        let run = e.bands[index].run(input, sidechain, mut e.planes[..2 * frames], mut e.wet)
+        changed = std.num.max(changed, run)
+    }
+    put_left_right(e.planes[..2 * changed], mut left[..changed], mut right[..changed])
+    // What no band touched stays as it was, bit for bit.
+    let _ = std.slice.copy_from(mut left[changed..], input.left[changed..])
+    let _ = std.slice.copy_from(mut right[changed..], input.right[changed..])
+}
+
+priv fn take_mid_side(input: Sides, mut planes: [f64]) {
+    let (left, right) = (input.left, input.right)
+    for n in 0..planes.len() / 2 {
+        let (l, r) = (left[n].to_f64(), right[n].to_f64())
+        planes[2 * n] = (l + r) / 2.0
+        planes[2 * n + 1] = (l - r) / 2.0
+    }
+}
+
+priv fn put_left_right(planes: [f64], mut left: [f32], mut right: [f32]) {
+    for n in 0..planes.len() / 2 {
+        let (mid, side) = (planes[2 * n], planes[2 * n + 1])
+        left[n] = dsp.flush_denormal((mid + side).to_f32())
+        right[n] = dsp.flush_denormal((mid - side).to_f32())
+    }
+}
+
+/// Applies the ramp of `gain` from frame 0 on.
+priv fn scale(gain: dsp.SmoothedParam, mut samples: [f32]) {
+    for n in 0..samples.len() { samples[n] *= gain.peek(n) }
+}
+
+impl kit.Effect for Tideline {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.output.set_rate(sample_rate)
+        e.output.snap()
+        e.before.set_rate(sample_rate)
+        e.after.set_rate(sample_rate)
+        for index in 0..BANDS { e.bands[index].set_rate(sample_rate) }
+        if e.linear.is_empty() || e.linear[0].rate != sample_rate { e.linear = [LinearPhase.new(sample_rate)] }
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        for index in 0..BANDS { e.bands[index].reset() }
+        if !e.linear.is_empty() { e.linear[0].reset() }
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        if id == OUTPUT {
+            e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32()))
+        } else if id == PHASE {
+            let linear_phase = kit.choice_of(value, PHASE_LABELS.len()) == PHASE_LINEAR
+            if linear_phase == e.linear_phase { return }
+            e.linear_phase = linear_phase
+            if !e.linear.is_empty() { e.linear[0].reset() }
+        } else if id >= BAND_BASE {
+            let offset = id - BAND_BASE
+            let band = (offset / BAND_STRIDE).to_u64()
+            if band < BANDS { e.bands[band].set(offset % BAND_STRIDE, value) }
+        }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let total = block.frames
+        let start: u64 = 0
+        while start < total {
+            // A linear-phase hop must end where a chunk does.
+            let room = if e.is_linear() { std.num.min(e.linear[0].room(), CHUNK) } else { CHUNK }
+            let end = std.num.min(start + room, total)
+            let input = Sides { left: block.input.left[start..end], right: block.input.right[start..end] }
+            let key: Option<Sides> = .None
+            if block.sidechain is .Some(sides) {
+                key = .Some(Sides { left: sides.left[start..end], right: sides.right[start..end] })
+            }
+            e.chunk(input, key, mut left[start..end], mut right[start..end])
+            start = end
+        }
+        e.before.push(block.input.left[..total], block.input.right[..total])
+        if e.output.is_ramping() || e.output.current() != 1.0 {
+            scale(e.output, mut left[..total])
+            scale(e.output, mut right[..total])
+        }
+        e.output.advance(total)
+        e.after.push(left[..total], right[..total])
+    }
+
+    fn sidechain_input(_e: Self) -> bool { true }
+
+    fn latency(e: Self) -> u32 { if e.is_linear() { e.linear[0].latency().to_u32() } else { 0 } }
+
+    /// The spectra before and after the bands, and how far the dynamics move each of them.
+    fn report(e: Self, mut live: plugin.Live) {
+        live.input.fill(e.before)
+        live.output.fill(e.after)
+        for index in 0..BANDS { live.band_gains.push(e.bands[index].dynamic) }
+    }
+}

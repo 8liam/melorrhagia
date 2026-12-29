@@ -1,0 +1,251 @@
+/// Hosted plugins as guests of the engine.
+///
+/// The UI thread puts each `hosting.Processor` in a [[GuestList]] and gives the engine the handle it
+/// gets. The engine calls it through the layer [[HostedGuests]], from the audio thread or from the
+/// threads that render files. It closes a guest wherever it happens to be, and a plugin may only be
+/// closed on the main thread. So closing marks it, and [[GuestList.collect]] does it.
+namespace engine.hosted
+
+/// What the hot box of a handle holds: the plugin, and the block it plays.
+///
+/// The layer is there for every thread that renders, and Blood gives neither `std.Unsafe` nor the
+/// functions of a window to such a layer. So the calls into the plugin are exported functions with one
+/// handle each, like a device callback, and they bring that authority themselves. What does not fit in
+/// a handle waits here.
+linear struct Guest {
+    processor: hosting.Processor
+    /// The engine has no more use for it.
+    done: bool = false
+    frames: u64 = 0
+    input: Channels
+    /// The sidechain, when `keyed`.
+    key: Channels
+    keyed: bool = false
+    output: Channels
+    events: plugin.EventList
+    transport: plugin.TransportInfo = plugin.TransportInfo {}
+    latency: u32 = 0
+}
+
+/// Room for the largest block of the engine.
+struct Channels {
+    left: Vec<f32>
+    right: Vec<f32>
+}
+
+priv fn Channels.new() -> Channels {
+    Channels { left: Vec.filled(engine.MAX_BLOCK_FRAMES, 0.0f32), right: Vec.filled(engine.MAX_BLOCK_FRAMES, 0.0f32) }
+}
+
+priv fn copy(from: [f32], mut to: [f32]) {
+    let count = std.num.min(from.len(), to.len())
+    for i in 0..count { to[i] = from[i] }
+    for i in count..to.len() { to[i] = 0.0 }
+}
+
+priv fn Channels.take(mut channels: Channels, from: plugin.Stereo, frames: u64) {
+    copy(from.left, mut channels.left[0..frames])
+    copy(from.right, mut channels.right[0..frames])
+}
+
+/// The calls that reach into a plugin.
+pub shareable extern service Calls {
+    fn play(handle: u64) -> u32 = "engine_hosted_play"
+    fn set(handle: u64, id: u32, value: f64) -> u32 = "engine_hosted_set"
+    fn look(handle: u64) -> u32 = "engine_hosted_look"
+}
+
+/// Plays the block that waits in the box. Answers whether it came too late.
+@c_fn("engine_hosted_play")
+priv fn play_guest(handle: u64) -> u32 {
+    let .Claimed { value } = std.hot.try_box_claim<Guest>(handle) else { return 0 }
+    let guest = move value
+    provide { std.Unsafe } { provide { hosting.Native } { guest.play() } }
+    let late = guest.processor.missed_deadline()
+    std.hot.box_put<Guest>(handle, move guest)
+    if late { 1 } else { 0 }
+}
+
+priv fn Guest.play(mut guest: Guest) needs { hosting.Native, std.Unsafe } {
+    let frames = guest.frames
+    let key = plugin.Stereo { left: guest.key.left[0..frames], right: guest.key.right[0..frames] }
+    let block = plugin.Block {
+        frames,
+        input: plugin.Stereo { left: guest.input.left[0..frames], right: guest.input.right[0..frames] },
+        sidechain: if guest.keyed { .Some(key) } else { .None },
+        events: guest.events.view_of(),
+        transport: guest.transport,
+    }
+    guest.processor.process(block, mut guest.output.left[0..frames], mut guest.output.right[0..frames])
+}
+
+@c_fn("engine_hosted_set")
+priv fn set_guest_param(handle: u64, id: u32, value: f64) -> u32 {
+    let .Claimed { value: content } = std.hot.try_box_claim<Guest>(handle) else { return 0 }
+    let guest = move content
+    provide { std.Unsafe } { provide { hosting.Native } {
+        guest.processor.set_param(plugin.ParamId { raw: id }, value)
+    } }
+    std.hot.box_put<Guest>(handle, move guest)
+    1
+}
+
+/// Writes down what the plugin says about its latency.
+@c_fn("engine_hosted_look")
+priv fn look_at_guest(handle: u64) -> u32 {
+    let .Claimed { value } = std.hot.try_box_claim<Guest>(handle) else { return 0 }
+    let guest = move value
+    provide { std.Unsafe } { provide { hosting.Native } { guest.latency = guest.processor.latency() } }
+    std.hot.box_put<Guest>(handle, move guest)
+    1
+}
+
+/// Runs the plugins of a [[GuestList]]. Takes no memory and no lock itself: a plugin in this process
+/// may do so, one in a helper cannot. A plugin that is late, crashed or gone plays silence, and one in
+/// a helper never keeps the engine past its deadline.
+pub layer HostedGuests: engine.Guests needs { Calls } {
+    fn process(handle: u64, block: plugin.Block, mut left: [f32], mut right: [f32]) -> bool {
+        with_guest(handle, { mut guest => guest.post(block) })
+        let late = Calls.play(handle) != 0
+        let played = false
+        with_guest(handle, { mut guest =>
+            copy(guest.output.left[0..guest.frames], mut left)
+            copy(guest.output.right[0..guest.frames], mut right)
+            played = true
+        })
+        if !played {
+            copy([], mut left)
+            copy([], mut right)
+        }
+        late
+    }
+    fn set_param(handle: u64, id: plugin.ParamId, value: f64) { let _ = Calls.set(handle, id.raw, value) }
+    fn facts(handle: u64) -> engine.GuestFacts {
+        let _ = Calls.look(handle)
+        let facts = engine.GuestFacts {}
+        // No host reads notes for an effect yet, so `accepts_notes` stays false, as in Rust.
+        with_guest(handle, { mut guest =>
+            facts = engine.GuestFacts {
+                latency: guest.latency,
+                sidechain_input: guest.processor.sidechain_input(),
+            }
+        })
+        facts
+    }
+    /// A plugin tells its controller about a new latency, and the app installs it again then.
+    fn take_latency_change(_handle: u64) -> bool { false }
+    fn set_deadline(handle: u64, deadline: u64) {
+        with_guest(handle, { mut guest => guest.processor.set_deadline(deadline) })
+    }
+    fn note_output(_handle: u64, mut _notes: plugin.EventList) -> bool { false }
+    /// A plugin has its own window and shows nothing in ours.
+    fn report(_handle: u64, mut _live: plugin.Live) {}
+    fn close(handle: u64) { with_guest(handle, { mut guest => guest.done = true }) }
+}
+
+/// Copies the engine's block into the box.
+priv fn Guest.post(mut guest: Guest, block: plugin.Block) {
+    guest.frames = std.num.min(block.frames, engine.MAX_BLOCK_FRAMES)
+    guest.input.take(block.input, guest.frames)
+    guest.keyed = block.sidechain is .Some(_)
+    if block.sidechain is .Some(key) { guest.key.take(key, guest.frames) }
+    guest.events.clear()
+    for event in block.events { let _ = guest.events.push(event) }
+    guest.transport = block.transport
+}
+
+/// Lets `act` change the guest of `handle`. Without effect when there is none.
+priv fn with_guest(handle: u64, act: |mut Guest| -> ()) {
+    match std.hot.try_box_claim<Guest>(handle) {
+        .Claimed { value } => {
+            let guest = move value
+            act(mut guest)
+            std.hot.box_put<Guest>(handle, move guest)
+        }
+        .Invalid | .Busy => {}
+    }
+}
+
+/// The plugins the engine may play. For the main thread.
+pub linear struct GuestList { priv handles: Vec<u64> }
+
+pub fn GuestList.new() -> GuestList { GuestList { handles: [] } }
+
+/// Keeps `processor` and returns the handle for `engine.EngineProcessor.Guest`. For a render to a file
+/// pass `offline`, so that a block may take as long as it needs. `.None` when the process has no hot box
+/// left, and the plugin is closed then.
+pub fn GuestList.add(mut list: GuestList, move processor: hosting.Processor, offline: bool) -> Option<u64>
+    needs { hosting.Native, std.Unsafe } {
+    if offline { processor.set_offline() }
+    match std.hot.try_box_new_shared<Guest>(Guest.new(move processor)) {
+        .Ok(handle) => {
+            list.handles.push(handle)
+            .Some(handle)
+        }
+        .Err(back) => {
+            close_guest(move back)
+            .None
+        }
+    }
+}
+
+priv fn Guest.new(move processor: hosting.Processor) -> Guest {
+    Guest {
+        processor,
+        input: Channels.new(),
+        key: Channels.new(),
+        output: Channels.new(),
+        events: plugin.EventList.new(),
+    }
+}
+
+priv fn close_guest(move guest: Guest) needs { hosting.Native, std.Unsafe } {
+    let Guest { processor, .. } = move guest
+    processor.close()
+}
+
+/// Closes the plugins the engine has let go of. Call it after `EngineHandle.collect_garbage`, and after
+/// closing an engine or finishing an export. Returns how many it closed.
+pub fn GuestList.collect(mut list: GuestList) -> u64 needs { hosting.Native, std.Unsafe } {
+    let kept: Vec<u64> = []
+    let closed: u64 = 0
+    for handle in list.handles {
+        let done = false
+        with_guest(handle, { mut guest => done = guest.done })
+        if done {
+            drop_guest(handle)
+            closed += 1
+        } else {
+            kept.push(handle)
+        }
+    }
+    list.handles = kept
+    closed
+}
+
+priv fn drop_guest(handle: u64) needs { hosting.Native, std.Unsafe } {
+    match std.hot.try_box_into_inner<Guest>(handle) {
+        .Some(guest) => close_guest(move guest),
+        .None => {},
+    }
+}
+
+/// Plugins that are still open.
+pub fn GuestList.count(list: GuestList) -> u64 { list.handles.len() }
+
+/// Closes every plugin. Close the engines that play them first.
+pub fn GuestList.close(move list: GuestList) needs { hosting.Native, std.Unsafe } {
+    let GuestList { handles } = move list
+    for handle in handles { drop_guest(handle) }
+}
+
+/// The device callback of an engine with hosted plugins, for `engine.driver.start`.
+pub extern service HostedCallbacks {
+    @c_symbol("engine_hosted_render")
+    fn render() -> std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>
+}
+
+@c_fn("engine_hosted_render")
+priv fn render_hosted(state: u64, mut out: [f32], info: audio_io.BlockInfo) -> u32 {
+    provide { Calls } { provide { HostedGuests } { engine.driver.fill(state, mut out, info) } }
+}

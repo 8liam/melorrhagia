@@ -1,0 +1,173 @@
+/// Bringing a running chain in line with the project.
+namespace plugin.weave
+
+/// Every node with its range if it is a key filter, and every cable: what needs a new graph when it
+/// changes.
+priv fn same_wiring(a: plugin.Chain, b: plugin.Chain) -> bool {
+    if a.nodes.len() != b.nodes.len() || a.cables.len() != b.cables.len() { return false }
+    for n in 0..a.nodes.len() {
+        if a.nodes[n].id != b.nodes[n].id || keys_of(a.nodes[n]) != keys_of(b.nodes[n]) { return false }
+    }
+    for n in 0..a.cables.len() { if a.cables[n].ends != b.cables[n].ends { return false } }
+    true
+}
+
+priv fn keys_of(node: plugin.ChainNode) -> Option<plugin.KeyRange> {
+    if node.kind is .Keys(keys) { .Some(keys) } else { .None }
+}
+
+/// Every key filter with its range, in order.
+priv fn filters(chain: plugin.Chain) -> Vec<(plugin.NodeId, plugin.KeyRange)> {
+    let all: Vec<(plugin.NodeId, plugin.KeyRange)> = []
+    for node in chain.nodes { if node.kind is .Keys(keys) { all.push((node.id, keys)) } }
+    all
+}
+
+/// Whether the same notes go to the same places.
+priv fn same_note_wiring(a: plugin.Chain, b: plugin.Chain) -> bool {
+    filters(a) == filters(b) && note_cables(a) == note_cables(b)
+}
+
+priv fn note_cables(chain: plugin.Chain) -> Vec<plugin.CableEnds> {
+    [cable.ends for cable in chain.cables if cable.ends.to_port == .Notes]
+}
+
+/// Whether a node keeps its instance in `next`.
+priv fn ChainController.keeps<P, W: Workshop<P>>(
+    x: ChainController<P>,
+    workshop: W,
+    next: plugin.Chain,
+    id: plugin.NodeId,
+) -> bool {
+    if x.reload.contains(id) || !x.nodes.any({ node => node.id == id }) { return false }
+    let .Some(old) = x.chain.processor(id) else { return false }
+    let .Some(new) = next.processor(id) else { return false }
+    old.processor == new.processor
+        && old.state.blob == new.state.blob
+        && x.sandboxed(id) == workshop.sandboxes(new)
+}
+
+/// The configuration to create a node with again: `config`, with the last state of the running node
+/// unless the project replaced it.
+priv fn ChainController.latest<P, W: Workshop<P>>(
+    x: ChainController<P>,
+    mut workshop: W,
+    id: plugin.NodeId,
+    config: plugin.ProcessorConfig,
+) -> plugin.ProcessorConfig {
+    let latest = config.clone()
+    let .Some(old) = x.chain.processor(id) else { return latest }
+    if old.processor != config.processor || old.state.blob != config.state.blob { return latest }
+    if workshop.saved(id) is .Some(blob) { latest.state.blob = blob.clone() }
+    latest
+}
+
+/// Brings the running graph in line with `state`. Nodes that stay keep
+/// their instance, so their sound and a plugin's unsaved state carry on.
+/// Returns false when it cannot, and the whole chain has to be created
+/// again: nothing runs the graph, too much is waiting, or the first
+/// plugin that may allocate comes in.
+pub fn ChainController.update<P: plugin.Processor + std.Portable + std.Storable, W: Workshop<P>>(
+    mut x: ChainController<P>,
+    mut workshop: W,
+    state: plugin.ProcessorState,
+) -> bool {
+    let played = x.free_garbage()
+    let .Some(next) = plugin.chain_of(x.id, state) else { return false }
+    if !played { return false }
+    let processors: Vec<Fresh<P>> = []
+    let instances: Vec<NodeInstance> = []
+    for node in next.nodes {
+        let .Plugin(saved) = node.kind else { continue }
+        if x.keeps(workshop, next, node.id) { continue }
+        let config = x.latest(mut workshop, node.id, saved.config)
+        instances.push(part(node.id, workshop.make(node.id, config, x.setup), mut processors))
+    }
+    if x.realtime_safe && processors.any({ fresh => !plugin.Processor.realtime_safe(fresh.processor) }) { return false }
+    let rewire = !instances.is_empty() || !same_wiring(x.chain, next) || x.chain.links != next.links
+    let changes: Vec<Message<P>> = []
+    x.value_changes(next, instances, rewire, mut changes)
+    if !x.has_room(changes.len()) { return false }
+    x.nodes.retain { node =>
+        next.processor(node.id) is .Some(_) && !instances.any({ fresh => fresh.id == node.id })
+    }
+    x.nodes.append_move(instances)
+    x.nodes.sort_by { a, b => a.id.cmp(b.id) }
+    let messages: Vec<Message<P>> = []
+    if rewire {
+        let graph = graph_of(next, x.nodes, processors)
+        graph.release = !same_note_wiring(x.chain, next)
+        graph.allocate(x.setup)
+        messages.push(.Graph(graph))
+    }
+    messages.append_move(changes)
+    x.send(messages)
+    x.reload.clear()
+    x.params = params_of(x.id, next)
+    x.chain = next
+    true
+}
+
+/// Whether `count` messages and a graph fit.
+priv fn ChainController.has_room<P: std.Portable + std.Storable>(x: ChainController<P>, count: u64) -> bool {
+    with_mail(x.mail, { (mut mail: Mail<P>) -> bool => MESSAGE_CAPACITY - mail.messages.len() > count })
+}
+
+/// The parameter, mix and gain changes of nodes and cables that stay.
+priv fn ChainController.value_changes<P>(
+    x: ChainController<P>,
+    next: plugin.Chain,
+    fresh: [NodeInstance],
+    rewire: bool,
+    mut messages: Vec<Message<P>>,
+) {
+    for node in next.nodes {
+        let .Plugin(new) = node.kind else { continue }
+        let .Some(before) = x.chain.node(node.id) else { continue }
+        let .Plugin(old) = before.kind else { continue }
+        if fresh.any({ made => made.id == node.id }) { continue }
+        // A new graph carries the wet share itself.
+        if !rewire && (new.enabled != old.enabled || new.mix != old.mix) {
+            messages.push(.Wet { node: node.id, mix: new.mix, enabled: new.enabled })
+        }
+        for id in x.touched(node.id, new.config.state, old.config.state) {
+            if next.link(node.id, id) is .Some(_) { continue }
+            let default = x.default_of(node.id, id)
+            let .Some(wanted) = or_else(new.config.state.param(id), default) else { continue }
+            let freed = x.chain.link(node.id, id) is .Some(_)
+            if freed || or_else(old.config.state.param(id), default) != .Some(wanted) {
+                messages.push(.Param { node: node.id, id, value: wanted })
+            }
+        }
+    }
+    if rewire { return }
+    for cable in next.cables {
+        let old = x.chain.cables.find { known => known.ends == cable.ends }
+        if old is .Some(known) && known.gain_db == cable.gain_db { continue }
+        messages.push(.Gain { ends: cable.ends, gain: gain_of(cable.gain_db.to_f64()) })
+    }
+}
+
+priv fn or_else(first: Option<f64>, second: Option<f64>) -> Option<f64> { if first is .Some(_) { first } else { second } }
+
+/// The parameters of a node that may have moved, sorted: those set before or now, and those a macro
+/// held.
+priv fn ChainController.touched<P>(
+    x: ChainController<P>,
+    node: plugin.NodeId,
+    new: plugin.ProcessorState,
+    old: plugin.ProcessorState,
+) -> Vec<plugin.ParamId> {
+    let ids = [param.id for param in new.params]
+    for param in old.params { ids.push(param.id) }
+    for link in x.chain.links { if link.node == node { ids.push(link.param) } }
+    ids.sort()
+    ids.dedup()
+    ids
+}
+
+priv fn ChainController.default_of<P>(x: ChainController<P>, node: plugin.NodeId, id: plugin.ParamId) -> Option<f64> {
+    let .Some(instance) = x.node(node) else { return .None }
+    let at = instance.params.find_index({ param => param.id == id })?
+    .Some(instance.params[at].default)
+}
