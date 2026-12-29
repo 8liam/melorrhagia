@@ -1,0 +1,120 @@
+/// One song to memory or to a file.
+namespace engine.export
+
+/// Renders `song` into memory, with the tail, the range and the level that `options` ask for. The
+/// format is not used. `progress` gets the finished share from 0 to 1; when it returns false the
+/// render stops and `.None` comes back.
+pub fn render_song(
+    song: core.RenderSong,
+    move setup: Setup,
+    options: ExportOptions,
+    progress: f32 -> bool,
+) -> Option<RenderedAudio> needs { engine.Guests } fails { ExportError } {
+    if !progress(0.0) {
+        setup.close()
+        return .None
+    }
+    let render = OfflineRender.new(song, setup, options)?
+    defer render.close()
+    let samples: Vec<f32> = []
+    let block = Vec.filled(engine.MAX_BLOCK_FRAMES * engine.OUTPUT_CHANNELS, 0.0f32)
+    while !render.finished() {
+        let (from, to) = render.next(mut block)
+        append(mut samples, block[from * engine.OUTPUT_CHANNELS..to * engine.OUTPUT_CHANNELS])
+        if !progress(render.progress()) { return .None }
+    }
+    if options.tail is .Wrap { wrap_tail(mut samples, render.frames, std.num.min(render.tail, render.frames)) }
+    let audio = RenderedAudio {
+        report: ExportReport {
+            frames: samples.len() / engine.OUTPUT_CHANNELS,
+            peak: peak_of(samples, 0.0),
+            loudness: measure_loudness(samples, options.sample_rate),
+        },
+        samples,
+        sample_rate: options.sample_rate,
+    }
+    audio.apply_level(options.level)
+    .Some(audio)
+}
+
+/// Mixes the last `tail` of `frames` frames onto the start and drops them. A tail longer than the
+/// body goes around more than once.
+priv fn wrap_tail(mut samples: Vec<f32>, frames: u64, tail: u64) {
+    let body = frames.saturating_sub(tail) * engine.OUTPUT_CHANNELS
+    if body == 0 { return }
+    for at in body..frames * engine.OUTPUT_CHANNELS { samples[(at - body) % body] += samples[at] }
+    samples.truncate(body)
+}
+
+fn peak_of(samples: [f32], start: f32) -> f32 {
+    let peak = start
+    for sample in samples { peak = peak.max(sample.abs()) }
+    peak
+}
+
+/// Renders `song` to `path`, whose extension has to match the format. `progress` is as for
+/// [[render_song]]. A render that stops or fails leaves no file.
+pub fn export_song(
+    song: core.RenderSong,
+    move setup: Setup,
+    options: ExportOptions,
+    path: str,
+    progress: f32 -> bool,
+) -> Option<ExportReport> needs { engine.Guests, std.sys.Fs } fails { ExportError } {
+    let allowed = try check_all(options, path)
+    if allowed is .Err(error) {
+        setup.close()
+        fail error
+    }
+    // A wrapped tail changes the start and a level needs the whole render measured, so only a plain
+    // WAV file can be written as it renders.
+    if options.format is .Wav { depth, dither } && !(options.tail is .Wrap) && options.level is .Off {
+        let created = try WavFile.create(path, options.sample_rate, depth, dither)
+        return match move created {
+            .Ok(file) => stream_wav(song, setup, options, file, progress)?,
+            .Err(error) => {
+                setup.close()
+                fail error
+            }
+        }
+    }
+    let .Some(audio) = render_song(song, setup, options, progress)? else { return .None }
+    let report = audio.report
+    write_audio(audio, options.format, path)?
+    .Some(report)
+}
+
+priv fn check_all(options: ExportOptions, path: str) fails { ExportError } {
+    options.check()?
+    check_path(path, options.format)?
+}
+
+/// Writes a render to `path`.
+pub fn write_audio(move audio: RenderedAudio, format: FileFormat, path: str)
+    needs { std.sys.Fs } fails { ExportError } {
+    let RenderedAudio { samples, sample_rate, .. } = move audio
+    let encoded: media.EncodeFormat = match format {
+        .Wav { depth, dither } => {
+            let file = WavFile.create(path, sample_rate, depth, dither)?
+            let written = try file.push(samples)
+            if written is .Err(error) {
+                file.abandon()
+                fail error
+            }
+            file.finish()?
+            return
+        }
+        .Flac { bits, dither } => {
+            let scale = if bits is .Sixteen { FULL_SCALE_16 } else { FULL_SCALE_24 }
+            if dither {
+                let noise = Dither {}
+                noise.add(mut samples, scale)
+            }
+            .Flac { bits }
+        }
+        .Mp3 { kbps } => .Mp3 { kbps },
+        .Ogg { quality } => .Ogg { quality: quality.to_f32() },
+    }
+    let channels = engine.OUTPUT_CHANNELS.to_u16()
+    media.encode_file(path, samples, channels, sample_rate, encoded) catch { e => fail .Encode(e) }
+}

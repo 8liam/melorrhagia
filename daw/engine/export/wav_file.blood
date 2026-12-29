@@ -1,0 +1,123 @@
+/// A WAV file that grows while its song renders.
+namespace engine.export
+
+linear struct WavFile {
+    priv fd: std.os.Fd
+    priv path: str
+    priv format: wav.Format
+    priv dither: Option<Dither>
+    /// Samples with the dither added.
+    priv noisy: Vec<f32> = []
+    /// Bytes that wait to be written, so that a block does not cost a call each.
+    priv pending: Vec<u8> = []
+    priv data_bytes: u64 = 0
+}
+
+/// Creates the file, or empties the one that is there.
+fn WavFile.create(path: str, sample_rate: u32, depth: wav.Depth, dither: bool) -> WavFile
+    needs { std.sys.Fs } fails { ExportError } {
+    let format = wav.Format { sample_rate, channels: engine.OUTPUT_CHANNELS.to_u16(), depth }
+    // The sizes in it are written again at the end.
+    let head = wav.header(format, 0) catch { _ => fail .SampleRate(sample_rate) }
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail .Io(e) }
+    WavFile { fd, path: path.clone(), format, dither: if dither { .Some(Dither {}) } else { .None }, pending: head }
+}
+
+/// Appends interleaved samples.
+fn WavFile.push(mut file: WavFile, samples: [f32]) needs { std.sys.Fs } fails { ExportError } {
+    let before = file.pending.len()
+    match (full_scale(file.format.depth), file.dither) {
+        (.Some(scale), .Some(resting)) => {
+            let noise = resting
+            file.noisy.clear()
+            append(mut file.noisy, samples)
+            noise.add(mut file.noisy, scale)
+            file.dither = .Some(noise)
+            wav.pack(file.noisy, file.format.depth, mut file.pending)
+        }
+        _ => wav.pack(samples, file.format.depth, mut file.pending),
+    }
+    file.data_bytes += file.pending.len() - before
+    if file.pending.len() >= WRITE_BYTES { file.flush()? }
+}
+
+priv fn WavFile.flush(mut file: WavFile) needs { std.sys.Fs } fails { ExportError } {
+    std.sys.Fs.write_all(file.fd, file.pending) catch { e => fail .Io(e) }
+    file.pending.clear()
+}
+
+priv fn WavFile.complete(mut file: WavFile) needs { std.sys.Fs } fails { ExportError } {
+    file.flush()?
+    let head = wav.header(file.format, file.data_bytes) catch { _ => fail .TooLong }
+    let at: u64 = 0
+    while at < head.len() {
+        at += std.sys.Fs.write_at(file.fd, at, head[at..]) catch { e => fail .Io(e) }
+    }
+}
+
+/// Writes what is left and the sizes. Removes the file when that fails.
+fn WavFile.finish(move file: WavFile) needs { std.sys.Fs } fails { ExportError } {
+    let done = try file.complete()
+    if done is .Err(error) {
+        file.abandon()
+        fail error
+    }
+    let WavFile { fd, .. } = move file
+    std.sys.Fs.close(fd) catch { e => fail .Io(e) }
+}
+
+/// Closes and removes the file.
+fn WavFile.abandon(move file: WavFile) needs { std.sys.Fs } {
+    let WavFile { fd, path, .. } = move file
+    std.sys.Fs.close_quiet(fd)
+    // There is nothing better to do with a file that cannot be removed than to leave it.
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Renders `song` straight into `file`.
+fn stream_wav(
+    song: core.RenderSong,
+    move setup: Setup,
+    options: ExportOptions,
+    move file: WavFile,
+    progress: f32 -> bool,
+) -> Option<ExportReport> needs { engine.Guests, std.sys.Fs } fails { ExportError } {
+    let outcome = try stream_blocks(song, setup, options, mut file, progress)
+    match outcome {
+        .Ok(report) => {
+            if report is .Some(_) { file.finish()? } else { file.abandon() }
+            report
+        }
+        .Err(error) => {
+            file.abandon()
+            fail error
+        }
+    }
+}
+
+priv fn stream_blocks(
+    song: core.RenderSong,
+    move setup: Setup,
+    options: ExportOptions,
+    mut file: WavFile,
+    progress: f32 -> bool,
+) -> Option<ExportReport> needs { engine.Guests, std.sys.Fs } fails { ExportError } {
+    if !progress(0.0) {
+        setup.close()
+        return .None
+    }
+    let render = OfflineRender.new(song, setup, options)?
+    defer render.close()
+    let peak: f32 = 0.0
+    let meter = LoudnessMeter.new(options.sample_rate)
+    let block = Vec.filled(engine.MAX_BLOCK_FRAMES * engine.OUTPUT_CHANNELS, 0.0f32)
+    while !render.finished() {
+        let (from, to) = render.next(mut block)
+        let samples = block[from * engine.OUTPUT_CHANNELS..to * engine.OUTPUT_CHANNELS]
+        peak = peak_of(samples, peak)
+        meter.push(samples)
+        file.push(samples)?
+        if !progress(render.progress()) { return .None }
+    }
+    .Some(ExportReport { frames: render.frames, peak, loudness: meter.reading() })
+}
