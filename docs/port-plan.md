@@ -43,6 +43,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `apply` of `crates/control`, with the cutting of slices that `chop` shares | `daw/control/apply` | Done. The tests compare whole projects where Rust compared snapshots, which are D4 |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
+| `crates/panels/src/{channel_rack,mixer}` | `daw/panels/{channel_rack,mixer}`, shared parts in `daw/panels/parts` | Done. Dropping samples on them waits for the browser |
 | `crates/editors/src/shared`, `playlist`, `piano_roll` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits). `pitch_editor`, `audio_editor` and `automation` are open |
 | `crates/hosting` | `daw/hosting` | Done. `daw/engine/hosted` plays its processors in the engine. `tests/export_render.rs` is `daw/project/hosted/real_plugin_tests.blood` |
 | `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. |
@@ -271,7 +272,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 | E1, done | `editors/shared` | 11,542 | 70 | B17, D1 |
 | E2, playlist and piano_roll done | `editors`: playlist, pitch_editor, piano_roll, audio_editor, automation | 11,200 | 81 | E1 |
 | E3, done | `panels/param_editor` | 12,255 | 42 | B17, D1, A4 |
-| E4 | `panels/channel_rack`, `mixer` | 10,528 | 60 | B17, D1 |
+| E4, done | `panels/channel_rack`, `mixer` | 10,528 | 60 | B17, D1 |
 | E5 | `panels`: browser, toolbar, controllers, performance, presets, dialogs | 9,600 | 36 | B17, D1 |
 | E6 | `mixassist`, `reference` | 7,791 | 33 | D3, D4 |
 | E7 | `mcp`: backend, config, server, paths and `tools` | 10,439 | 32 | D3, D4, E6 |
