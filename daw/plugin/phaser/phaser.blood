@@ -1,0 +1,141 @@
+/// The phaser: first-order all-pass stages swept by an LFO.
+namespace plugin.phaser
+
+pub fn info() -> plugin.ProcessorInfo { plugin.ProcessorInfo.builtin(plugin.PHASER_ID, NAME, .Effect) }
+
+/// Every parameter, in editor order.
+pub fn params() -> Vec<plugin.ParamDescriptor> {
+    [
+        kit.hz_param(RATE, RATE_NAME, RATE_RANGE, RATE_DEFAULT),
+        kit.percent_param(DEPTH, DEPTH_NAME, DEPTH_RANGE, DEPTH_DEFAULT),
+        kit.hz_param(CENTRE, CENTRE_NAME, CENTRE_RANGE, CENTRE_DEFAULT),
+        kit.percent_param(FEEDBACK, FEEDBACK_NAME, FEEDBACK_RANGE, FEEDBACK_DEFAULT),
+        .choice(STAGES, STAGES_NAME, STAGE_LABELS, STAGES_DEFAULT),
+        kit.percent_param(SPREAD, SPREAD_NAME, SPREAD_RANGE, SPREAD_DEFAULT),
+        kit.percent_param(MIX, MIX_NAME, MIX_RANGE, MIX_DEFAULT),
+    ]
+}
+
+/// The phaser as a processor.
+pub fn new() -> kit.EffectProcessor<Phaser> { kit.EffectProcessor.metered(Phaser.new()) }
+
+/// The all-pass stages of one channel.
+@derive(Copy)
+struct Chain {
+    /// `MAX_STAGES` of them.
+    states: [f32; 12] = [0.0; 12]
+    last: f32 = 0.0
+}
+
+/// Turns the phase of `dry` in the first `stages` stages.
+@inline(always)
+priv fn Chain.process(mut chain: Chain, dry: f32, coefficient: f32, feedback: f32, stages: u64) -> f32 {
+    let signal = dry + chain.last * feedback
+    for stage in 0..stages {
+        let output = coefficient * signal + chain.states[stage]
+        chain.states[stage] = dsp.flush_denormal(signal - coefficient * output)
+        signal = output
+    }
+    chain.last = dsp.flush_denormal(signal)
+    signal
+}
+
+pub struct Phaser {
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv lfo_hz: f64 = RATE_DEFAULT
+    priv depth: f32
+    priv centre: f64 = CENTRE_DEFAULT
+    priv feedback: f32
+    priv stages: u64
+    priv spread: f32
+    priv mix: dsp.SmoothedParam
+    priv increment: f32 = 0.0
+    priv lfo: dsp.Lfo
+    priv left: Chain = Chain {}
+    priv right: Chain = Chain {}
+}
+
+priv fn Phaser.new() -> Phaser {
+    Phaser {
+        depth: DEPTH_DEFAULT.to_f32(),
+        feedback: FEEDBACK_DEFAULT.to_f32(),
+        stages: STAGE_COUNTS[STAGES_DEFAULT],
+        spread: SPREAD_DEFAULT.to_f32(),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        lfo: dsp.Lfo.default(),
+    }
+}
+
+priv fn Phaser.update(mut e: Phaser) { e.increment = (e.lfo_hz / e.rate).to_f32() }
+
+/// All-pass coefficient for the swept frequency.
+@inline(always)
+priv fn Phaser.coefficient(e: Phaser, sweep: f32) -> f32 {
+    let octaves = sweep * e.depth * MAX_SWEEP_OCTAVES
+    let freq = (e.centre * dsp.exp2(octaves.to_f64())).clamp(20.0, e.rate * 0.45)
+    let t = dsp.tan(std.f64.PI * freq / e.rate).to_f32()
+    (t - 1.0) / (t + 1.0)
+}
+
+impl kit.Effect for Phaser {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        e.rate = sample_rate
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.lfo.reset()
+        e.left = Chain {}
+        e.right = Chain {}
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            RATE => e.lfo_hz = kit.within(value, RATE_RANGE),
+            DEPTH => e.depth = kit.within(value, DEPTH_RANGE).to_f32(),
+            CENTRE => e.centre = kit.within(value, CENTRE_RANGE),
+            FEEDBACK => e.feedback = kit.within(value, FEEDBACK_RANGE).to_f32(),
+            STAGES => e.stages = STAGE_COUNTS[kit.choice_of(value, STAGE_COUNTS.len())],
+            SPREAD => e.spread = kit.within(value, SPREAD_RANGE).to_f32(),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => return,
+        }
+        e.update()
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let frames = block.frames
+        let (feedback, stages, increment, lfo, mix) = (e.feedback, e.stages, e.increment, e.lfo, e.mix)
+        let (chain_left, chain_right) = (e.left, e.right)
+        let offset = e.spread * SPREAD_CYCLES
+        let (in_left, in_right) = (block.input.left[0..frames], block.input.right[0..frames])
+        // The coefficients come first, a chunk at a time. The stages wait for each other, the
+        // coefficients do not: apart, the processor works on many of them at once.
+        let turns: [(f32, f32); 32] = [(0.0, 0.0); 32]
+        let start: u64 = 0
+        while start < frames {
+            let count = std.num.min(frames - start, COEFFICIENT_CHUNK)
+            for i in 0..count {
+                turns[i] = (e.coefficient(lfo.sine(0.0)), e.coefficient(lfo.sine(offset)))
+                lfo.advance(increment)
+            }
+            for i in 0..count {
+                let frame = start + i
+                let (dry_left, dry_right) = (in_left[frame], in_right[frame])
+                let wet_left = chain_left.process(dry_left, turns[i].0, feedback, stages)
+                let wet_right = chain_right.process(dry_right, turns[i].1, feedback, stages)
+                let wet = mix.peek(frame)
+                left[frame] = dry_left * (1.0 - wet) + wet_left * wet
+                right[frame] = dry_right * (1.0 - wet) + wet_right * wet
+            }
+            start += count
+        }
+        e.lfo = lfo
+        e.left = chain_left
+        e.right = chain_right
+        e.mix.advance(frames)
+    }
+}

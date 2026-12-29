@@ -49,14 +49,14 @@ pub const BandSettings.NEUTRAL: BandSettings = BandSettings {
 /// its threshold, falling or rising by `slope` per dB beyond the knee.
 @inline(always)
 priv fn soft_change(over: f32, slope: f32, knee: f32) -> f32 {
-    if 2.0 * over < -knee {
-        0.0
-    } else if knee > 0.0 && 2.0 * over.abs() <= knee {
-        let edge = over + knee / 2.0
-        slope * edge * edge / (2.0 * knee)
-    } else {
-        slope * over
-    }
+    // All three parts are worked out and one is picked: the level crosses the knee so often that a
+    // jump would mostly be guessed wrong.
+    let edge = over + knee / 2.0
+    let inside = slope * edge * edge / (2.0 * knee)
+    // No level is inside a knee of no width.
+    let width: f32 = if knee > 0.0 { knee } else { -1.0 }
+    let bent = if 2.0 * over.abs() <= width { inside } else { slope * over }
+    if 2.0 * over < -knee { 0.0 } else { bent }
 }
 
 /// An upward stage's `lift` in dB for a detector `level` in dBFS, held to the
@@ -71,7 +71,18 @@ pub fn limit_lift(lift: f32, level: f32) -> f32 {
 /// threshold and a lift below the upward one, without the band's gain.
 @inline(always)
 pub fn BandSettings.gain_db(band: BandSettings, level: f32) -> f32 {
-    let slope = if band.limit { -1.0 } else { 1.0 / band.ratio.max(1.0) - 1.0 }
+    band.gain_at(level, band.slope())
+}
+
+/// How the output falls behind for each dB above the threshold.
+@inline(always)
+priv fn BandSettings.slope(band: BandSettings) -> f32 {
+    if band.limit { -1.0 } else { 1.0 / dsp.larger(1.0, band.ratio) - 1.0 }
+}
+
+/// `gain_db` with the `slope` worked out before.
+@inline(always)
+priv fn BandSettings.gain_at(band: BandSettings, level: f32, slope: f32) -> f32 {
     let cut = soft_change(level - band.threshold_db, slope, band.knee_db)
     if band.upward <= 0.0 { return cut }
     // An upward threshold above the downward one would contradict it.
@@ -92,6 +103,10 @@ pub struct BandSums {
 /// One band: its settings, ramps and memory.
 struct Band {
     settings: BandSettings = BandSettings.NEUTRAL
+    /// `settings.slope()`, which takes a division.
+    slope: f32 = 0.0
+    /// Under this envelope the band changes nothing, 0 with an upward stage.
+    quiet: f32 = 0.0
     makeup: dsp.SmoothedParam = dsp.SmoothedParam.new(1.0)
     /// 1 while the band is heard, 0 while another one is soloed.
     audible: dsp.SmoothedParam = dsp.SmoothedParam.new(1.0)
@@ -165,6 +180,10 @@ pub fn BandEngine.configure(mut engine: BandEngine, bands: u64, crossovers: [f64
 pub fn BandEngine.set_band(mut engine: BandEngine, index: u64, settings: BandSettings) {
     if index >= MAX_BANDS { return }
     engine.bands[index].settings = settings
+    engine.bands[index].slope = settings.slope()
+    engine.bands[index].quiet = if settings.upward > 0.0 { 0.0 } else {
+        dsp.quiet_below(settings.threshold_db, settings.knee_db)
+    }
     engine.bands[index].makeup.set(settings.gain)
     engine.bands[index].audible.set(if settings.audible { 1.0 } else { 0.0 })
     engine.bands[index].engaged.set(if settings.bypass { 0.0 } else { 1.0 })
@@ -215,6 +234,7 @@ pub fn BandEngine.bands(engine: BandEngine) -> u64 { engine.left.bands() }
 pub fn BandEngine.change_db(engine: BandEngine, band: u64) -> f32 { engine.bands[band].change_db }
 
 /// Processes one stereo frame.
+@inline(always)
 pub fn BandEngine.process(mut engine: BandEngine, left: f32, right: f32) -> (f32, f32) {
     engine.process_keyed(left, right, .None, 1.0).wet
 }
@@ -244,23 +264,38 @@ pub fn BandEngine.process_keyed(
         engine.key_right.split(sides.1, mut heard_right)
     }
     let (dry_left, dry_right, wet_left, wet_right) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (lookahead, deepest_db) = (engine.lookahead, engine.deepest_db)
     for i in 0..count {
         let level = if keyed {
             dsp.louder(heard_left[i], heard_right[i])
         } else {
             dsp.louder(split_left[i], split_right[i])
         }
-        let gains = engine.bands[i].follow(level, depth)
-        engine.deepest_db = dsp.larger(engine.deepest_db, -engine.bands[i].change_db)
-        let (delayed_left, delayed_right) = engine.bands[i].delay(split_left[i], split_right[i], engine.lookahead)
-        let audible_left = delayed_left * gains.1
-        let audible_right = delayed_right * gains.1
-        dry_left += audible_left
-        dry_right += audible_right
-        wet_left += audible_left * gains.0
-        wet_right += audible_right * gains.0
+        let frame = engine.bands[i].process(level, depth, split_left[i], split_right[i], lookahead)
+        deepest_db = dsp.larger(deepest_db, -frame.change_db)
+        dry_left += frame.dry.0
+        dry_right += frame.dry.1
+        wet_left += frame.dry.0 * frame.gain
+        wet_right += frame.dry.1 * frame.gain
     }
+    engine.deepest_db = deepest_db
     BandSums { dry: (dry_left, dry_right), wet: (wet_left, wet_right) }
+}
+
+/// What a band did to one frame.
+@derive(Copy)
+struct BandFrame {
+    /// The delayed, audible samples before the gain.
+    dry: (f32, f32)
+    gain: f32
+    change_db: f32
+}
+
+@inline(always)
+priv fn Band.process(mut band: Band, level: f32, depth: f32, left: f32, right: f32, lookahead: u64) -> BandFrame {
+    let (gain, audible) = band.follow(level, depth)
+    let (delayed_left, delayed_right) = band.delay(left, right, lookahead)
+    BandFrame { dry: (delayed_left * audible, delayed_right * audible), gain, change_db: band.change_db }
 }
 
 /// Moves the detector of a band by one frame. Returns the gain of the band and how much of it is
@@ -273,9 +308,13 @@ priv fn Band.follow(mut band: Band, level: f32, depth: f32) -> (f32, f32) {
         band.settings.release
     }
     band.envelope = dsp.flush_denormal(level + (band.envelope - level) * coef)
-    let change_db = depth * band.settings.gain_db(dsp.lin_to_db(band.envelope))
-    let gain = dsp.db_to_lin(change_db) * band.makeup.peek(0)
-    band.makeup.advance(1)
+    let change_db: f32 = 0.0
+    let gain = band.makeup.peek(0)
+    if band.envelope >= band.quiet {
+        change_db = depth * band.settings.gain_at(dsp.lin_to_db(band.envelope), band.slope)
+        gain *= dsp.db_to_lin(change_db)
+    }
+    if band.makeup.is_ramping() { band.makeup.advance(1) }
     let audible: f32 = 1.0
     if band.gated {
         audible = band.audible.peek(0)
@@ -293,7 +332,5 @@ priv fn Band.follow(mut band: Band, level: f32, depth: f32) -> (f32, f32) {
 @inline(always)
 priv fn Band.delay(mut band: Band, left: f32, right: f32, frames: u64) -> (f32, f32) {
     if frames == 0 { return (left, right) }
-    band.left.push(left)
-    band.right.push(right)
-    (band.left.read(frames + 1), band.right.read(frames + 1))
+    (band.left.delayed(left, frames), band.right.delayed(right, frames))
 }
