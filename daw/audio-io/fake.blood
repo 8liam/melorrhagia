@@ -1,0 +1,268 @@
+/// Made-up devices, for the tests of packages that open streams. Nothing runs by itself: `pump` and
+/// `feed` play the part of the audio thread, on the thread that calls them.
+namespace audio_io
+
+@derive(Copy)
+pub struct FakeHost {
+    /// The hot box with the devices and streams.
+    priv devices: u64
+}
+
+priv struct FakeDevice {
+    name: str
+    /// The rate it runs at.
+    rate: f64
+    outputs: u32
+    inputs: u32
+}
+
+/// An open stream. `caller` is the hot box with its [[Caller]].
+@derive(Copy)
+priv struct FakeStream {
+    id: u64
+    caller: u64
+    input: bool
+    channels: u32
+}
+
+/// A stream the host was asked to open.
+@derive(Eq, Show)
+pub struct FakeOpened {
+    pub device: str
+    pub rate: f64
+    pub buffer_frames: u32
+}
+
+priv struct FakeState {
+    /// The first with outputs is the default output, the first with inputs the default input.
+    devices: Vec<FakeDevice> = []
+    streams: Vec<FakeStream> = []
+    /// The device of each stream.
+    playing: Vec<str> = []
+    opened: Vec<FakeOpened> = []
+    changed: bool = false
+    next_id: u64 = 1
+    /// Frames each `pump` moves the clock by are added here.
+    sample_time: f64 = 0.0
+}
+
+/// What happens to a stream besides asking for audio.
+@derive(Copy, Eq, Show)
+pub enum FakeEvent { DeviceLost, FormatChanged, DefaultChanged, Overload, RealtimeDenied }
+
+pub fn FakeHost.new() -> FakeHost { FakeHost { devices: std.hot.box_new<FakeState>(FakeState {}) } }
+
+/// Frees the host. Close its streams first.
+pub fn FakeHost.free(host: FakeHost) { std.hot.box_drop<FakeState>(host.devices) }
+
+/// Adds a device.
+pub fn FakeHost.plug(host: FakeHost, name: str, rate: f64, outputs: u32, inputs: u32) {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    state.devices.push(FakeDevice { name: name.clone(), rate, outputs, inputs })
+    state.changed = true
+    std.hot.box_put(host.devices, state)
+}
+
+/// Takes a device away. Streams on it report the loss.
+pub fn FakeHost.unplug(host: FakeHost, name: str) {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    state.devices.retain { device => device.name != name }
+    state.changed = true
+    std.hot.box_put(host.devices, state)
+    host.report(name, .DeviceLost)
+}
+
+/// Changes the rate a device runs at, as another app or the system's settings would.
+pub fn FakeHost.set_rate(host: FakeHost, name: str, rate: f64) {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    for i in 0..state.devices.len() { if state.devices[i].name == name { state.devices[i].rate = rate } }
+    std.hot.box_put(host.devices, state)
+    host.report(name, .FormatChanged)
+}
+
+/// Makes a device the default. Streams keep their device and hear about it.
+pub fn FakeHost.make_default(host: FakeHost, name: str) {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    for i in 1..state.devices.len() { if state.devices[i].name == name { state.devices.swap(0, i) } }
+    state.changed = true
+    let playing = state.playing.clone()
+    std.hot.box_put(host.devices, state)
+    for device in playing { host.report(device, .DefaultChanged) }
+}
+
+/// Sends `event` to every stream on a device.
+pub fn FakeHost.report(host: FakeHost, name: str, event: FakeEvent) {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    for i in 0..state.streams.len() {
+        if state.playing[i] != name { continue }
+        let caller = std.hot.box_take<Caller>(state.streams[i].caller)
+        match event {
+            .DeviceLost => caller.raise(DEVICE_LOST)
+            .FormatChanged => caller.raise(FORMAT_CHANGED)
+            .DefaultChanged => caller.raise(DEFAULT_CHANGED)
+            .Overload => caller.overload()
+            .RealtimeDenied => caller.raise(REALTIME_DENIED)
+        }
+        std.hot.box_put(state.streams[i].caller, move caller)
+    }
+    std.hot.box_put(host.devices, state)
+}
+
+/// Runs one callback of `frames` frames on every output stream. Returns what the last one played.
+/// The buffer starts silent, as [[AudioHost.open_output]] promises.
+pub fn FakeHost.pump(host: FakeHost, frames: u64) -> Vec<f32> needs { AppCallback, std.Unsafe } {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    let streams = state.streams.clone()
+    let at = state.sample_time
+    state.sample_time += frames.to_f64()
+    std.hot.box_put(host.devices, state)
+    let out: Vec<f32> = []
+    for stream in streams {
+        if stream.input { continue }
+        out = Vec.filled(frames * stream.channels.to_u64(), 0.0f32)
+        let caller = std.hot.box_take<Caller>(stream.caller)
+        caller.run_slice(mut out, at, std.perf.now_ns())
+        std.hot.box_put(stream.caller, move caller)
+    }
+    out
+}
+
+/// Hands `samples`, captured at `time_ns`, to every input stream. They are interleaved for a device
+/// with as many channels as the stream has.
+pub fn FakeHost.feed(host: FakeHost, samples: [f32], time_ns: u64) needs { AppCallback, std.Unsafe } {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    let streams = state.streams.clone()
+    std.hot.box_put(host.devices, state)
+    for stream in streams {
+        if !stream.input { continue }
+        let block = samples.to_vec()
+        let caller = std.hot.box_take<Caller>(stream.caller)
+        let at = caller.next_sample
+        caller.run_slice(mut block, at, time_ns)
+        std.hot.box_put(stream.caller, move caller)
+    }
+}
+
+/// The device of every open stream.
+pub fn FakeHost.playing_on(host: FakeHost) -> Vec<str> {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    let playing = state.playing.clone()
+    std.hot.box_put(host.devices, state)
+    playing
+}
+
+/// Every stream opened so far, oldest first.
+pub fn FakeHost.opened(host: FakeHost) -> Vec<FakeOpened> {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    let opened = state.opened.clone()
+    std.hot.box_put(host.devices, state)
+    opened
+}
+
+priv fn FakeDevice.channels(device: FakeDevice, input: bool) -> u32 { if input { device.inputs } else { device.outputs } }
+
+/// The index of the device a config names, or of the default.
+priv fn FakeState.pick(state: FakeState, wanted: Option<str>, input: bool) -> Option<u64> {
+    for i in 0..state.devices.len() {
+        let fits = match wanted {
+            .Some(name) => state.devices[i].name == name
+            .None => state.devices[i].channels(input) > 0
+        }
+        if fits { return .Some(i) }
+    }
+    .None
+}
+
+priv fn FakeState.open(mut state: FakeState, config: StreamConfig, input: bool, callback: u64, app: u64) -> Stream
+    fails { AudioError } {
+    let .Some(index) = state.pick(config.device, input) else { fail AudioError.NoDevice }
+    let available = state.devices[index].channels(input)
+    if available == 0 { fail AudioError.WrongDirection }
+    let name = state.devices[index].name.clone()
+    // An output converts another rate and an input does not, as on a Mac.
+    let own = state.devices[index].rate
+    let rate = if input { own } else { config.rate ?? own }
+    let channels = std.num.min(config.channels ?? available, available)
+    let status = std.sync.Shared.new(new_status())
+    let caller = match std.hot.try_box_new_shared<Caller>(Caller.new(callback, app, rate, channels, status)) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            Caller.drop(move back)
+            status.release()
+            fail system_error("too many boxes", 0)
+        }
+    }
+    let id = state.next_id
+    state.next_id += 1
+    state.streams.push(FakeStream { id, caller, input, channels })
+    state.playing.push(name.clone())
+    state.opened.push(FakeOpened { device: name.clone(), rate, buffer_frames: config.buffer_frames })
+    Stream {
+        native: id, device: 0, context: caller, listeners: [0, 0], direction: if input { .Input } else { .Output }, status
+        info: StreamInfo { device: name, rate, channels, buffer_frames: config.buffer_frames, latency_frames: 0 }
+    }
+}
+
+priv fn FakeHost.open(host: FakeHost, config: StreamConfig, input: bool, callback: u64, app: u64) -> Stream
+    fails { AudioError } {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    let opened = try state.open(config, input, callback, app)
+    std.hot.box_put(host.devices, state)
+    match move opened {
+        .Ok(stream) => stream
+        .Err(e) => fail e
+    }
+}
+
+priv fn FakeHost.close(host: FakeHost, move stream: Stream) {
+    let state = std.hot.box_take<FakeState>(host.devices)
+    for i in 0..state.streams.len() {
+        if state.streams[i].id == stream.native {
+            state.streams.swap_remove(i) ?? break
+            state.playing.swap_remove(i) ?? break
+            break
+        }
+    }
+    std.hot.box_put(host.devices, state)
+    Caller.drop(std.hot.box_into_inner<Caller>(stream.context))
+    forget_stream(move stream)
+}
+
+/// The devices of `host` as the system's.
+pub layer FakeAudio(host: FakeHost): AudioHost {
+    fn devices() -> Vec<Device> fails { AudioError } {
+        let state = std.hot.box_take<FakeState>(host.devices)
+        let out: Vec<Device> = []
+        let output = state.pick(.None, false)
+        let input = state.pick(.None, true)
+        for i in 0..state.devices.len() {
+            let name = state.devices[i].name.clone()
+            let rate = state.devices[i].rate
+            out.push(Device {
+                id: name.clone(), name, output_channels: state.devices[i].outputs, input_channels: state.devices[i].inputs
+                rate, rates: [rate], min_buffer_frames: 16, max_buffer_frames: 4096
+                default_output: output == Option<u64>.Some(i), default_input: input == Option<u64>.Some(i)
+            })
+        }
+        std.hot.box_put(host.devices, state)
+        out
+    }
+    fn open_output(config: StreamConfig, callback: std.ffi.CFn<fn(u64, mut [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        host.open(config, false, callback.raw(), state)?
+    }
+    fn open_input(config: StreamConfig, callback: std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
+        host.open(config, true, callback.raw(), state)?
+    }
+    fn close(move stream: Stream) { host.close(move stream) }
+    fn watch() -> DeviceWatch fails { AudioError } {
+        DeviceWatch { native: 0, stop: 0, listener: 0, status: std.sync.Shared.new(new_status()) }
+    }
+    fn changed(_watch: DeviceWatch) -> bool {
+        let state = std.hot.box_take<FakeState>(host.devices)
+        let changed = state.changed
+        state.changed = false
+        std.hot.box_put(host.devices, state)
+        changed
+    }
+    fn unwatch(move watch: DeviceWatch) { forget_watch(move watch) }
+}
