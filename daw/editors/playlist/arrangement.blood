@@ -1,0 +1,140 @@
+/// Tracks, time markers and the time selection of the playlist.
+namespace editors
+
+/// Carries out a command of the playlist.
+fn Editor.run_playlist(mut e: Editor, command: PlaylistCommand, mut s: state.Studio) {
+    match command {
+        .MakeUnique => e.make_unique(mut s, e.selected_clips())
+        .AddMarker => add_marker(mut s, e.playhead(s) ?? core.Tick.ZERO)
+        .TogglePicker => e.picker_open = !e.picker_open
+        .EditPatternsIn(target) => s.set_mode() { mut w => w.edit_patterns_in = target }
+        .ScrollToPosition => s.set_mode() { mut w => w.scroll_to_position = !w.scroll_to_position }
+        .InsertTrack => insert_track(mut s, e.selected_row)
+    }
+}
+
+/// Ids of the selected clips.
+fn Editor.selected_clips(e: Editor) -> Vec<core.ClipId> { [core.ClipId { raw: item.id() } for item in e.selected()] }
+
+/// The selected clips when `clip` is one of them, else `clip` alone.
+fn Editor.clips_with(e: Editor, clip: core.ClipId) -> Vec<core.ClipId> {
+    let selected = e.selected_clips()
+    if selected.contains(clip) { selected } else { [clip] }
+}
+
+/// Puts a numbered time marker at `at`.
+fn add_marker(mut s: state.Studio, at: core.Tick) {
+    let _ = apply_planned(mut s, ADD_MARKER) { mut model =>
+        let (_, edit) = core.new_marker(mut model, at, .None)
+        .Ok([edit])
+    }
+}
+
+/// Sets or clears the time selection.
+fn set_loop_region(mut s: state.Studio, selection: Option<core.LoopRegion>) {
+    if s.project().playlist.loop_region == selection { return }
+    let _ = apply_edits(mut s, TIME_SELECTION, [.SetLoopRegion { r#region: selection }])
+}
+
+fn insert_track(mut s: state.Studio, row: u64) {
+    let _ = apply_planned(mut s, INSERT_TRACK) { mut model =>
+        let (_, edit) = core.insert_playlist_track(mut model, row, .None) catch { refused => return .Err(refused) }
+        .Ok([edit])
+    }
+}
+
+/// Puts a copy of a track with copies of its clips below it.
+fn clone_track(mut s: state.Studio, id: core.PlaylistTrackId) {
+    let _ = apply_planned(mut s, CLONE_TRACK) { mut model =>
+        let (_, edits) = core.clone_playlist_track(mut model, id) catch { refused => return .Err(refused) }
+        .Ok(edits)
+    }
+}
+
+/// Changes one setting of a track.
+fn set_track(mut s: state.Studio, label: str, id: core.PlaylistTrackId, move field: core.PlaylistTrackField) {
+    let _ = apply_edits(mut s, label, [.SetPlaylistTrack { id, field }])
+}
+
+/// Names and colors a track after its first clip.
+fn auto_name_track(mut s: state.Studio, id: core.PlaylistTrackId) {
+    let _ = apply_planned(mut s, AUTO_NAME_TRACK) { mut model =>
+        .Ok(core.auto_name_playlist_track(model, id) catch { refused => return .Err(refused) })
+    }
+}
+
+/// Carries out an item of the menu of a track. `at` is where the menu was.
+fn Editor.on_track(mut e: Editor, id: core.PlaylistTrackId, act: TrackAct, mut s: state.Studio) {
+    let row = s.project().track_index(id) ?? return
+    match act {
+        .Rename => e.open_target(.Track(id), e.menu_at, s)
+        .Mode(mode) => set_track(mut s, TRACK_MODE, id, .Mode(mode))
+        .Icon(icon) => set_track(mut s, TRACK_ICON, id, .Icon(icon))
+        .AutoName => auto_name_track(mut s, id)
+        .Group => {
+            let grouped = !s.project().playlist.tracks[row].grouped
+            set_track(mut s, GROUP_TRACK, id, .Grouped(grouped))
+        }
+        .Insert => insert_track(mut s, row)
+        .Clone => clone_track(mut s, id)
+        .Delete => { let _ = apply_edits(mut s, DELETE_TRACK, [.RemovePlaylistTrack { id }]) }
+    }
+}
+
+/// Carries out an item of the menu of a time marker.
+fn Editor.on_marker(mut e: Editor, id: core.MarkerId, act: MarkerAct, mut s: state.Studio) {
+    match act {
+        .Rename => e.open_target(.Marker(id), e.menu_at, s)
+        .LoopToNext => if marker_region(s.project(), id) is .Some(found) { set_loop_region(mut s, .Some(found)) }
+        .Action(action) => { let _ = apply_edits(mut s, MARKER_ACTION, [.SetMarker { id, field: .Action(action) }]) }
+        .Signature(signature) => {
+            let _ = apply_edits(mut s, MARKER_SIGNATURE, [.SetMarker { id, field: .Signature(signature) }])
+        }
+        .Delete => { let _ = apply_edits(mut s, DELETE_MARKER, [.RemoveMarker { id }]) }
+    }
+}
+
+/// The time from a marker to the next one, or to the end of the song after the last.
+fn marker_region(project: core.Project, id: core.MarkerId) -> Option<core.LoopRegion> {
+    let markers = project.playlist.markers
+    let place = markers.find_index { marker => marker.id == id }?
+    let start = markers[place].at
+    for i in place + 1..markers.len() {
+        if markers[i].at > start { return core.LoopRegion.between(start, markers[i].at) }
+    }
+    let end = core.Tick.ZERO
+    for clip in project.playlist.clips { end = std.num.max(end, clip.start.saturating_add(clip.length)) }
+    if end > start { core.LoopRegion.between(start, end) } else { .None }
+}
+
+/// The tracks a press on the header of `row` is for: that one, or all of its group.
+priv fn header_tracks(project: core.Project, row: u64, group: bool) -> Vec<core.PlaylistTrackId> {
+    if row >= project.playlist.tracks.len() { return [] }
+    let (first, end) = if group { core.playlist_track_group(project, row) } else { (row, row + 1) }
+    [project.playlist.tracks[i].id for i in first..end]
+}
+
+/// FL's solo on a track or its group: the other tracks mute unless they are locked, or all unmute
+/// when it is solo already.
+fn solo_track(mut s: state.Studio, row: u64, group: bool) {
+    let ids = header_tracks(s.project(), row, group)
+    if ids.is_empty() { return }
+    let _ = apply_planned(mut s, SOLO) { mut model =>
+        .Ok(core.solo_playlist_tracks(model, ids) catch { refused => return .Err(refused) })
+    }
+}
+
+/// A press on the mute switch of a track. Command solos, Shift locks the switch, Alt takes the group.
+fn press_mute(mut s: state.Studio, row: u64, mods: ui.Mods) {
+    if mods.cmd { return solo_track(mut s, row, false) }
+    if row >= s.project().playlist.tracks.len() { return }
+    let id = s.project().playlist.tracks[row].id
+    if mods.shift {
+        let locked = !s.project().playlist.tracks[row].mute_locked
+        return set_track(mut s, LOCK_MUTE, id, .MuteLocked(locked))
+    }
+    let muted = !s.project().playlist.tracks[row].muted
+    let ids = header_tracks(s.project(), row, mods.opt)
+    let edits: Vec<core.Edit> = [.SetPlaylistTrack { id: own, field: .Muted(muted) } for own in ids]
+    let _ = apply_edits(mut s, MUTE, move edits)
+}

@@ -1,0 +1,255 @@
+/// One editor, the playlist or the piano roll: what it keeps, and how it follows the project, the
+/// workspace and the playhead.
+namespace editors
+
+pub struct Editor {
+    pub kind: Kind
+    pub settings: Settings = Settings {}
+    pub model: Model = Model {}
+    pub viewport: Viewport = Viewport {}
+    /// Where the canvas was in the window when it was drawn last.
+    canvas: std.cell.Cell<ui.Rect>
+    /// Ids of the selected items.
+    pub selection: Set<u64> = Set.new()
+    clipboard: Vec<Item> = []
+    gesture: Option<Gesture> = .None
+    preview: Preview = Preview {}
+    /// Shape of the pointer over the canvas.
+    cursor: ui.PointerCursor = .Default
+    /// Whether the event lane shows, and its height before the limit of a low panel.
+    pub velocity: bool = false
+    pub lane_height: f32 = VELOCITY_LANE_HEIGHT
+    pub piano: PianoView = PianoView {}
+    /// Whether the ruler of the playlist counts minutes and seconds instead of bars.
+    pub time_ruler: bool = false
+    /// Length of the next drawn note.
+    last_length: core.Tick = core.Tick { raw: 0 }
+    /// The track the arrow keys go from.
+    pub selected_row: u64 = 0
+    /// The key held on the keyboard, with the place of its channel.
+    audition: Option<(u32, u8)> = .None
+    /// What Draw and Paint place in the playlist, and whether the clip picker shows.
+    pub place: PlaceSource = .Pattern
+    pub picker_open: bool = true
+    /// What the picker lists, and how far it is scrolled.
+    pub picker_tab: PickerTab = .Patterns
+    picker_scroll: [f32; 2] = [0.0, 0.0]
+    /// Where the thumb of its scrollbar was pressed, inside the thumb.
+    picker_grab: Option<f32> = .None
+    /// Where the list was in the window when it was drawn last.
+    picker_list: std.cell.Cell<ui.Rect>
+    /// A pattern held in the picker.
+    carry: Option<Carry> = .None
+    /// Audio that was dropped on the playlist and is still read.
+    dropped: Vec<Drop> = []
+    /// What the clips of each pattern show.
+    previews: Previews = Previews {}
+    /// The popover with the properties of a note, a clip, a track or a marker.
+    properties: Option<Properties> = .None
+    /// Its first field, once it was drawn, and whether that still has to get the focus.
+    first_field: std.cell.Cell<ui.Id>
+    wants_focus: bool = false
+    /// What the open menu belongs to, and where on the canvas it opened.
+    opened: Opened = .Header
+    menu_at: [f32; 2] = [0.0, 0.0]
+    asks: Vec<Ask> = []
+    /// The counts of the project that the model was read at.
+    priv seen: Option<state.Revs> = .None
+    /// Where the canvas and the list of the picker were at the last `follow`.
+    priv laid_out: [ui.Rect; 2] = [ui.Rect.zero(), ui.Rect.zero()]
+    priv hidden_ghosts: Vec<core.ChannelId> = []
+    /// Goes up with everything that changes the picture and has no count of its own.
+    shown: u64 = 1
+}
+
+/// An editor with its first zoom. The piano roll starts with middle C in the middle.
+pub fn Editor.new(kind: Kind) -> Editor {
+    let editor = Editor {
+        kind, canvas: std.cell.Cell.new(ui.Rect.zero()), first_field: std.cell.Cell.new(ui.Id.none())
+        picker_list: std.cell.Cell.new(ui.Rect.zero()), last_length: core.ticks_per_step()
+    }
+    match kind {
+        .Playlist => editor.viewport.scale = PLAYLIST_INITIAL_SCALE
+        .PianoRoll => {
+            editor.viewport.scale = PIANO_INITIAL_SCALE
+            editor.viewport.scroll_y = (
+                (MAX_KEY - core.DEFAULT_ROOT_KEY).to_f32() - FIRST_ROWS_ABOVE
+            ) * PIANO_ROW_HEIGHT
+            editor.velocity = true
+        }
+    }
+    move editor
+}
+
+/// Where the parts of the canvas are.
+pub fn Editor.layout(e: Editor) -> Layout {
+    let size = e.canvas.get()
+    Layout.new(e.kind, ui.Rect.new(0.0, 0.0, size.w, size.h), if e.velocity { .Some(e.lane_height) } else { .None })
+}
+
+/// The snap of the toolbar, with a snap to lines worked out for the zoom.
+pub fn Editor.snap(e: Editor) -> core.Snap { resolved(e.settings.snap, e.viewport.scale, e.model.signature) }
+
+/// Marks that the picture changed.
+fn Editor.redraw(mut e: Editor) { e.shown += 1 }
+
+/// Whether the project changed in a way that the model shows.
+priv fn Editor.is_stale(e: Editor, s: state.Studio) -> bool {
+    let .Some(seen) = e.seen else { return true }
+    let now = s.revs
+    if now.patterns != seen.patterns || now.tempo != seen.tempo || now.notes != seen.notes { return true }
+    match e.kind {
+        .Playlist => now.playlist != seen.playlist || now.samples != seen.samples || now.channels != seen.channels
+        // Automation is part of the playlist. The channels only matter for how long the lane is.
+        .PianoRoll => {
+            (now.playlist != seen.playlist && e.piano.lane.automation() is .Some(_))
+                || (now.channels != seen.channels && lane_loop(e.settings, s.project()) != e.model.lane_loop)
+        }
+    }
+}
+
+/// Takes over what changed in the `Studio` since the last call, and keeps the playhead in view. Call
+/// it once in each turn, after the rig. True means that the view has to be made again.
+pub fn Editor.follow(mut e: Editor, mut s: state.Studio) -> bool needs { std.Log } {
+    let before = e.shown
+    let settings = Settings.read(s)
+    let ghosts = e.kind is .PianoRoll
+        && (settings.ghosts != e.settings.ghosts || s.workspace.ghost_notes.hidden != e.hidden_ghosts)
+    if settings != e.settings {
+        let target = settings.pattern != e.settings.pattern || settings.channel != e.settings.channel
+        if e.kind is .PianoRoll && target {
+            e.selection.clear()
+            e.properties = .None
+            e.stop_audition(mut s)
+            e.seen = .None
+        }
+        e.settings = settings
+        e.redraw()
+    }
+    if ghosts {
+        e.hidden_ghosts = s.workspace.ghost_notes.hidden.clone()
+        e.seen = .None
+    }
+    if e.kind is .Playlist { e.previews.follow(s) }
+    if e.is_stale(s) { e.refresh(s) }
+    // A waveform came. The model does not hold it.
+    if e.kind is .Playlist && e.seen is .Some(seen) && seen.audio != s.revs.audio { e.redraw() }
+    let places: [ui.Rect; 2] = [e.canvas.get(), e.picker_list.get()]
+    if places != e.laid_out {
+        // The canvas has another size, so the controls on it move and the rows may end earlier.
+        e.laid_out = places
+        e.viewport.scroll_y = std.f32.min(e.viewport.scroll_y, e.model.max_scroll(e.layout()))
+        if e.kind is .Playlist { e.scroll_picker(0.0, s) }
+        e.redraw()
+    }
+    e.seen = .Some(s.revs)
+    e.follow_playhead(s)
+    e.shown != before
+}
+
+/// Has the model read again at the next `follow`.
+fn Editor.reread(mut e: Editor) { e.seen = .None }
+
+/// Reads the model again. A drag ends, because its items may be gone. Notes of another pattern
+/// change nothing and leave it alone.
+fn Editor.refresh(mut e: Editor, s: state.Studio) needs { std.Log } {
+    let model = Model.read(e.kind, e.settings, s)
+    let same = e.kind is .PianoRoll && e.seen is .Some(_) && model.shows_same(e.model)
+    e.model = model
+    if same { return }
+    let valid: Set<u64> = Set.with_capacity<u64>(e.model.items.len())
+    for item in e.model.items { let _ = valid.insert(item.id()) }
+    e.selection.retain { id => valid.contains(id) }
+    e.selected_row = std.num.min(e.selected_row, e.model.row_count().saturating_sub(1))
+    e.drop_gesture()
+    e.viewport.scroll_y = std.f32.min(e.viewport.scroll_y, e.model.max_scroll(e.layout()))
+    e.redraw()
+}
+
+/// Ends a drag without an edit.
+fn Editor.drop_gesture(mut e: Editor) {
+    e.gesture = .None
+    e.preview = Preview {}
+    e.redraw()
+}
+
+/// News for the editor: another project, or a place that the piano roll should show.
+pub fn Editor.told(mut e: Editor, news: state.News, mut s: state.Studio) {
+    match news {
+        .Loaded => {
+            e.clipboard.clear()
+            e.selection.clear()
+            e.audition = .None
+            e.properties = .None
+            e.asks.clear()
+            e.place = .Pattern
+            e.dropped.clear()
+            e.carry = .None
+            e.seen = .None
+        }
+        .RevealPianoRoll { at, key } => if e.kind is .PianoRoll { e.reveal(at, key) }
+        .SampleReady { ticket, id } => e.place_drop(mut s, ticket, id)
+        .Finished { ticket, failure: .Some(why) } => e.fail_drop(mut s, ticket, "$why")
+        _ => {}
+    }
+}
+
+/// Scrolls so that `at` sits near the left edge and the row of `key` in the middle.
+pub fn Editor.reveal(mut e: Editor, at: core.Tick, key: Option<u8>) {
+    let grid = e.layout().grid()
+    e.show_from(at)
+    if key is .Some(wanted) {
+        let height = if grid.h > 0.0 { grid.h } else { REVEAL_FALLBACK_ROWS * PIANO_ROW_HEIGHT }
+        let row = (MAX_KEY - std.num.min(wanted, MAX_KEY)).to_f32() * PIANO_ROW_HEIGHT
+        let most = std.f32.max((MAX_KEY.to_f32() + 1.0) * PIANO_ROW_HEIGHT - height, 0.0)
+        e.viewport.scroll_y = std.f32.clamp(row + PIANO_ROW_HEIGHT / 2.0 - height / 2.0, 0.0, most)
+    }
+    e.redraw()
+}
+
+/// Puts `at` near the left edge.
+priv fn Editor.show_from(mut e: Editor, at: core.Tick) {
+    let inset = e.layout().grid().w.to_f64() * PLAYHEAD_FOLLOW_INSET / e.viewport.scale
+    e.viewport.left = std.f64.max(at.raw.to_f64() - inset, 0.0)
+}
+
+priv fn Editor.follow_playhead(mut e: Editor, s: state.Studio) {
+    if !s.engine.state.playing || e.gesture is .Some(_) { return }
+    let .Some(tick) = e.playhead(s) else { return }
+    let width = e.layout().grid().w.to_f64()
+    let x = e.viewport.x(tick).to_f64()
+    if width > 0.0 && (x < 0.0 || x >= width * PLAYHEAD_FOLLOW_EDGE) {
+        e.show_from(tick)
+        e.redraw()
+    }
+}
+
+/// The playhead, while the engine is in the mode of this editor.
+pub fn Editor.playhead(e: Editor, s: state.Studio) -> Option<core.Tick> {
+    let own = if e.kind is .PianoRoll { core.PlayMode.Pattern } else { core.PlayMode.Song }
+    if s.engine.state.mode == own { .Some(s.engine.state.playhead) } else { .None }
+}
+
+/// The column of points of the playhead, from the left edge of the grid, while it is in view.
+fn Editor.playhead_column(e: Editor, s: state.Studio) -> Option<f32> {
+    let x = e.viewport.x(e.playhead(s)?)
+    if x >= 0.0 && x < e.layout().grid().w { .Some(std.f32.floor(x)) } else { .None }
+}
+
+/// Lets go of the key held on the keyboard.
+pub fn Editor.stop_audition(mut e: Editor, mut s: state.Studio) {
+    if e.audition is .Some((channel, key)) { s.send(.NoteOff { channel, key }) }
+    e.audition = .None
+}
+
+/// The selected items.
+fn Editor.selected(e: Editor) -> Vec<Item> {
+    if e.selection.is_empty() { return [] }
+    [item.clone() for item in e.model.items if e.selection.contains(item.id())]
+}
+
+/// Selects one item and nothing else.
+fn Editor.select_only(mut e: Editor, id: u64) {
+    e.selection.clear()
+    let _ = e.selection.insert(id)
+}

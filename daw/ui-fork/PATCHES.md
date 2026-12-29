@@ -16,6 +16,7 @@ Left out of the copy: `android/`, `app/`, `examples/`, `terminal/`, `web/` and `
 | `ui.engine.RUN_OVERLAY` | `painting.blood` | Text over a menu needs a bit that had no name |
 | Eight more cursors | `host/abi.blood`, `ui_host_abi.h`, `mac/shell_mac.m`, `linux/{shell,x11,wayland}_linux.c`, `linux/shell_linux.h`, `win/shell_win.c`, `win/ui_win.h` | Cross, move, open and closed hand, diagonal, forbidden, pencil, scissors |
 | Focus of canvases | `routing/projection.blood`, `routing/routes.blood` | A canvas that hears the pointer and no keys was a stop of Tab, and a focused one got a ring over its own focus line |
+| Selected text in the color of the caret | `slab/field.blood` | It was always blue. A field that sets `Style.caret_ink` now selects in that color |
 | Menu bar, dropped files, plugin views | `native.blood`, `native.h`, `mac/native_mac.m`, `linux/native_linux.c`, `win/native_win.c`, `package.blood` | `ui` builds menus and encodes them, but no host shows them. The other two do not exist |
 
 | Four tests end early on Windows | `win_shell_tests.blood`, `gpu/rounded_clip_tests.blood` | The two smoke programs and the drawn part of the rounded clip fail on GitHub's machines, which have no display, with Blood's own files too. A Windows PC still runs them. The fourth checks a build script of the Mac |
