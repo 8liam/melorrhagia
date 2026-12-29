@@ -16,11 +16,13 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `builtin/dynamics_kit` | `daw/plugin/dynamics`, the oversampler in `daw/plugin/dsp` | Done |
 | `builtin/display` | `daw/plugin/display` | Done |
 | `crates/plugin/src/{layout,visual}` | `daw/plugin/{layout,visual}` | Done |
-| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players is in `daw/plugin/files`, without a filament yet (B2) |
+| `builtin/{probe,test_support}.rs`, shared tests in `builtin/*.rs` | `daw/testkit`, tests of `daw/plugin/builtins` | Done for what is in the catalog. Families add their rows. The test of file players is in `daw/plugin/files` |
 | `builtin/{synth,soft_clipper,delay,compressor}` | `daw/plugin/{synth,soft_clipper,delay,compressor}` | Done. Presets are B14 |
 | `builtin/{reverb,plate,spring,shimmer,convolver,undertow}` | `daw/plugin/{reverb,plate,spring,shimmer,convolver,undertow}` | Done. The host decodes the convolver's impulse file |
 | `builtin/{sampler,pads,slicer,drums,kick}` | `daw/plugin/{sampler,pads,slicer,drums,kick}`, `daw/plugin/files` | Done. `plugin.files` reads and decodes the files a saved processor names, no host calls it yet |
 | `builtin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | `daw/plugin/{thump,stepbass,strand,hexfm,fm,triosc,grain,grainhaze}` | Done. Presets are B14 |
+| `builtin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `builtin/shift/shape.rs` | `daw/plugin/{stutter,dustdeck,floorline,rotary,ducker,rider,visualizer}`, `daw/plugin/dsp/shape.blood` | Done. B11 uses the shape too |
+| `builtin/{eq,filter,filament}` | `daw/plugin/{eq,filter,filament}`, PNG pictures in `daw/codec-png` | Done. The host decodes Filament's file and caches its map |
 | `crates/core` | `daw/core` | Done, except the types that belong to the engine, see below |
 | `.osp` part of `crates/project`, `library/src/packs.rs` | `daw/project`, `daw/library/packs` | Done |
 | `crates/media` | `daw/media`, with `daw/media/{signal,edit,pitch}` below it, and `daw/codec-*` | Done. No Matroska or WebM |
@@ -81,6 +83,7 @@ A task is taken when its branch is on `origin` or it is listed here. Add a line 
 | The rest of B1, and B12 | `port/effects-a` |
 | B4 | `port/reverbs` |
 | B3, B10 | `port/instruments-a` |
+| B2, B13 | `port/effects-b` |
 | B16, C4 | `port/analysis` |
 | C1 | `port/engine` |
 
@@ -145,7 +148,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | Task | Families | Lines | Tests |
 |---|---|---:|---:|
 | B1, done | multiband, limiter, maximizer, compressor, deesser, gate, chorus, flanger, phaser, tremolo | 4,868 | 80 |
-| B2 | filter, eq, filament | 5,874 | 45 |
+| B2, done | filter, eq, filament | 5,874 | 45 |
 | B3 | sampler, pads, slicer, drums, kick (done) | 3,623 | 36 |
 | B4 | reverb, plate, spring, shimmer, convolver, undertow (done) | 5,560 | 69 |
 | B5 | prism | 6,532 | 49 |
@@ -156,7 +159,7 @@ Each family is a package of its own under `daw/plugin/<family>`, sound, paramete
 | B10 | thump, stepbass, strand, hexfm, fm, triosc, grain, grainhaze (done) | 4,991 | 42 |
 | B11 | vocoder, formant, pitch_corrector, pitch_shifter, shift, descant, tuner | 8,132 | 101 |
 | B12, done | distortion, waveshaper, grit, crusher, tape, transient, doubler, stereo, trisquash | 5,180 | 89 |
-| B13 | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
+| B13, done | stutter, dustdeck, floorline, rotary, ducker, rider, visualizer | 5,579 | 80 |
 | B14 | `preset`: the preset format, the browser index and the factory presets | 15,747 | 38 |
 
 B14 is mostly tables. Convert them with a script, and compare the count and a hash of every preset with the Rust code. It needs the parameters of all families, so it starts last.

@@ -1,0 +1,304 @@
+/// Tests of Reelcut's sound and its MIDI notes.
+///
+/// Left out: the CPU budget, which `daw/parity.sh speed` measures next to Rust.
+namespace plugin.stutter
+
+/// One 4/4 bar at the fallback 120 BPM.
+const BAR: u64 = 96_000
+/// Each sample names its frame, small enough to stay well inside 0 to 1.
+const RAMP_SCALE: f32 = 1.0e6
+
+/// The slot of the factory pattern called `name`.
+priv fn slot(name: str) -> f64 {
+    for i in 0..FACTORY_NAMES.len() { if FACTORY_NAMES[i] == name { return i.to_f64() } }
+    assert false
+    0.0
+}
+
+priv fn fresh() -> testkit.Rig<kit.EffectProcessor<Stutter>> {
+    testkit.Rig.new(new(StutterPatterns.factory()), params())
+}
+
+/// A rig playing `pattern` with no smoothing, so reads are exact.
+priv fn hard_rig(pattern: f64) -> testkit.Rig<kit.EffectProcessor<Stutter>> {
+    let rig = fresh()
+    rig.set(PATTERN, pattern)
+    rig.set(SMOOTH, 0.0)
+    rig
+}
+
+priv fn ramp(frames: u64) -> Vec<f32> { [n.to_f32() / RAMP_SCALE for n in 0..frames] }
+
+/// Largest step between neighbouring samples.
+priv fn max_step(samples: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for i in 1..samples.len() { most = most.max((samples[i] - samples[i - 1]).abs()) }
+    most
+}
+
+/// The first slot holding a unity pattern.
+priv fn unity_slot() -> f64 {
+    let bank = StutterPatterns.factory()
+    for i in 0..PATTERN_COUNT { if bank.patterns()[i] == StutterPattern.unity() { return i.to_f64() } }
+    assert false
+    0.0
+}
+
+/// A sine's own largest step at the frequency and level of the click tests: a quarter cycle off
+/// every beat, so a jump back lands on a peak.
+const CLICK_FREQ: f32 = 232.5
+const CLICK_LEVEL: f32 = 0.5
+priv fn natural_step() -> f32 {
+    2.0 * std.f32.PI * CLICK_FREQ / testkit.SAMPLE_RATE.to_f32() * CLICK_LEVEL
+}
+
+test "a unity pattern passes audio unchanged" {
+    let rig = fresh()
+    rig.set(PATTERN, unity_slot())
+    let input = testkit.noise(0.5, BAR * 2, 7)
+    let other = testkit.sine(330.0, 0.4, BAR * 2)
+    let out = rig.run(plugin.Stereo { left: input, right: other }, [])
+    for i in 0..input.len() {
+        assert (out.left[i] - input[i]).abs() <= 1.0e-6
+        assert (out.right[i] - other[i]).abs() <= 1.0e-6
+    }
+}
+
+test "half time plays the bar at half speed" {
+    let rig = hard_rig(slot("Half-time"))
+    let output = rig.mono(ramp(BAR * 2))
+    // In the second bar the read head starts at the bar start and moves half a frame per frame, so
+    // the ramp's slope halves.
+    let (from, to) = (BAR + BAR / 10, BAR + BAR * 9 / 10)
+    let slope = (output[to] - output[from]) / (to - from).to_f32() * RAMP_SCALE
+    assert (slope - 0.5).abs() < 0.01
+    let expected = BAR.to_f32() + (BAR / 10).to_f32() / 2.0
+    assert (output[from] * RAMP_SCALE - expected).abs() < 2.0
+}
+
+test "reverse tail plays backwards in the second half" {
+    let rig = hard_rig(slot("Reverse tail"))
+    let output = rig.mono(ramp(BAR * 2))
+    let (from, to) = (BAR + BAR * 6 / 10, BAR + BAR * 9 / 10)
+    // Volume falls too, so only the direction and rough speed are checked.
+    assert (output[to] - output[from]) / (to - from).to_f32() * RAMP_SCALE < -0.5
+}
+
+test "the gate silences its off steps" {
+    let rig = fresh()
+    rig.set(PATTERN, slot("Gate 1-16"))
+    let steady: Vec<f32> = Vec.filled(BAR, 1.0)
+    let output = rig.mono(steady)
+    let step = BAR / 16
+    let edge = step / 10
+    for index in 0..16 {
+        let middle = output[index * step + edge..(index + 1) * step - edge]
+        if index % 2 == 0 {
+            assert middle.all({ sample => sample > 0.99 })
+        } else {
+            assert testkit.peak(middle) < 1.0e-3
+        }
+    }
+}
+
+test "smoothing takes the click out of jumps" {
+    for name in ["Quarter repeat", "Triplet stutter", "Build roll", "Gate 1-16"] {
+        let input = testkit.sine(CLICK_FREQ, CLICK_LEVEL, BAR * 2)
+        let smooth = fresh()
+        smooth.set(PATTERN, slot(name))
+        let output = smooth.mono(input)
+        assert testkit.is_finite(output)
+        assert max_step(output) < natural_step() * 2.5
+        let hard = hard_rig(slot(name))
+        // There is a jump to smooth.
+        assert max_step(hard.mono(input)) > natural_step() * 5.0
+    }
+}
+
+test "tempo and meter changes mid stream stay safe" {
+    let rig = fresh()
+    rig.set(PATTERN, slot("Tape stop"))
+    let input = testkit.sine(440.0, 0.5, testkit.BLOCK)
+    let tempos: [f64; 9] = [120.0, 30.0, 522.0, 1.0e9, std.f64.NAN, 0.0, -5.0, 10.0, 200.0]
+    let position: f64 = 0.0
+    for block in 0..2000 {
+        rig.transport = plugin.TransportInfo {
+            playing: true,
+            tempo: tempos[block % tempos.len()],
+            position_beats: if block % 7 == 3 { std.f64.NAN } else { position },
+            beats_per_bar: (block % 9).to_u8(),
+        }
+        position += 0.05
+        let output = rig.mono(input)
+        assert testkit.is_finite(output)
+        assert testkit.peak(output) <= 0.5 + 1.0e-4
+    }
+}
+
+test "bad input and values do not poison the buffer" {
+    let rig = fresh()
+    rig.set(PATTERN, slot("Quarter repeat"))
+    for id in [MIX, PATTERN, LENGTH, TRIGGER, SMOOTH, BASE_NOTE, HOLD, LATCH, VELOCITY] {
+        rig.change(id, std.f64.NAN)
+        rig.change(id, std.f64.INFINITY)
+        rig.change(id, -1.0e9)
+    }
+    let input = testkit.sine(220.0, 0.5, BAR)
+    input[100] = std.f32.NAN
+    input[200] = std.f32.INFINITY
+    assert testkit.is_finite(rig.mono(input))
+}
+
+test "bar trigger follows the song and free starts at play" {
+    let cases: [(u64, f32); 2] = [(TRIGGER_BAR, 0.5), (TRIGGER_FREE, 0.0)]
+    for (trigger, expected) in cases {
+        let rig = testkit.Rig.with_state(new(StutterPatterns.factory()), params(), [(TRIGGER, trigger.to_f64())])
+        rig.transport = plugin.TransportInfo { playing: true, tempo: 120.0, position_beats: 2.0, beats_per_bar: 4 }
+        let _ = rig.mono(testkit.silence(testkit.BLOCK))
+        let live = rig.live()
+        let cycle: f32 = -1.0
+        if live.readout is .Some(.Gain(gain)) { cycle = gain.cycle ?? -1.0 }
+        let block = testkit.BLOCK.to_f32() / 24_000.0 / 4.0
+        assert (cycle - expected - block).abs() < 1.0e-4
+    }
+}
+
+test "the pattern parameter switches patterns live" {
+    let rig = hard_rig(unity_slot())
+    let input = ramp(BAR * 2)
+    let straight = rig.mono(input[..BAR])
+    rig.change(PATTERN, slot("Half-time"))
+    let slowed = rig.mono(input[BAR..])
+    assert (straight[BAR / 2] * RAMP_SCALE - (BAR / 2).to_f32()).abs() < 1.0
+    let slope = (slowed[BAR * 9 / 10] - slowed[BAR / 10]) / (BAR * 8 / 10).to_f32() * RAMP_SCALE
+    assert (slope - 0.5).abs() < 0.01
+}
+
+/// The slot a test silences, and the key that plays it from the default base note.
+const SILENT: u64 = 15
+const SILENT_KEY: u8 = 75
+/// Where notes land: inside a block, never on its edge.
+const NOTE_AT: u64 = 1000
+const RELEASE_AT: u64 = 30_000
+/// Frames after a switch by which its crossfade has finished.
+const SETTLED: u64 = 200
+
+/// The key that plays the factory pattern called `name`.
+priv fn key_of(name: str) -> u8 { (BASE_NOTE_DEFAULT + slot(name)).to_u8() }
+
+/// A rig on the default unity slot whose last slot is silent, with `saved` loaded.
+priv fn silent_rig(saved: [(u32, f64)]) -> testkit.Rig<kit.EffectProcessor<Stutter>> {
+    let bank = StutterPatterns.factory()
+    assert bank.set(SILENT, .Some([[0.0, 0.0], [1.0, 0.0]]), .None)
+    testkit.Rig.with_state(new(bank), params(), saved)
+}
+
+priv fn all_near(samples: [f32], level: f32) -> bool {
+    for sample in samples { if (sample - level).abs() >= 1.0e-6 { return false } }
+    true
+}
+
+priv fn steady_half(count: u64) -> Vec<f32> { Vec.filled(count, 0.5) }
+
+test "the silent key plays the last slot" {
+    assert SILENT == PATTERN_COUNT - 1
+    assert SILENT_KEY.to_u64() == BASE_NOTE_DEFAULT.to_u64() + SILENT
+}
+
+test "a note switches on its exact frame and its release returns" {
+    let level: f32 = 0.5
+    let rig = silent_rig([(SMOOTH, 0.0)])
+    let events = [testkit.on(SILENT_KEY, NOTE_AT), testkit.off(SILENT_KEY, RELEASE_AT)]
+    let output = rig.mono_events(steady_half(RELEASE_AT * 2), events)
+    assert all_near(output[..NOTE_AT], level)
+    // The fade starts on the note's frame.
+    assert output[NOTE_AT] < level - 1.0e-4
+    for i in NOTE_AT + 1..NOTE_AT + SETTLED { assert output[i] <= output[i - 1] }
+    assert all_near(output[NOTE_AT + SETTLED..RELEASE_AT], 0.0)
+    assert output[RELEASE_AT] > 1.0e-4
+    assert all_near(output[RELEASE_AT + SETTLED..], level)
+}
+
+test "switching patterns by note does not click" {
+    // Smooth at 0 leaves only the switch crossfade.
+    let input = testkit.sine(CLICK_FREQ, CLICK_LEVEL, BAR * 2)
+    for name in ["Quarter repeat", "Reverse tail", "Tape stop", "Gate 1-16"] {
+        for smooth in [0.0f64, SMOOTH_DEFAULT] {
+            let rig = silent_rig([(SMOOTH, smooth)])
+            let key = key_of(name)
+            // Peaks of the sine, so a hard cut would jump by the full level.
+            let (at, back) = (BAR / 2 + 51, BAR + BAR / 3 + 51)
+            let output = rig.mono_events(input, [testkit.on(key, at), testkit.off(key, back)])
+            assert testkit.is_finite(output)
+            for from in [at, back] { assert max_step(output[from - 2..from + SETTLED]) < natural_step() * 2.5 }
+        }
+    }
+}
+
+test "with no notes in range the pattern parameter plays" {
+    let input = ramp(BAR * 2)
+    let plain = hard_rig(slot("Half-time"))
+    let noted = hard_rig(slot("Half-time"))
+    let below = BASE_NOTE_DEFAULT.to_u8() - 1
+    let above = BASE_NOTE_DEFAULT.to_u8() + PATTERN_COUNT.to_u8()
+    let events = [testkit.on(below, NOTE_AT), testkit.on(above, NOTE_AT), testkit.off(below, BAR)]
+    assert noted.mono_events(input, events) == plain.mono(input)
+}
+
+test "the base note moves the keys and the newest note wins" {
+    let base: u8 = 36
+    let rig = silent_rig([(SMOOTH, 0.0), (BASE_NOTE, base.to_f64())])
+    let silent = base + SILENT.to_u8()
+    let unity = base + PATTERN_DEFAULT.to_u8()
+    // The silent key, then a unity key over it, then the unity key lets go.
+    let events = [
+        testkit.on(silent, NOTE_AT),
+        testkit.on(unity, RELEASE_AT / 2),
+        testkit.off(unity, RELEASE_AT),
+    ]
+    let output = rig.mono_events(steady_half(RELEASE_AT * 2), events)
+    assert all_near(output[NOTE_AT + SETTLED..RELEASE_AT / 2], 0.0)
+    assert all_near(output[RELEASE_AT / 2 + SETTLED..RELEASE_AT], 0.5)
+    assert all_near(output[RELEASE_AT + SETTLED..], 0.0)
+}
+
+test "latch keeps the slot until all notes off" {
+    let rig = silent_rig([(SMOOTH, 0.0), (LATCH, 1.0)])
+    let events = [
+        testkit.on(SILENT_KEY, NOTE_AT),
+        testkit.off(SILENT_KEY, NOTE_AT + SETTLED),
+        plugin.Event { offset: RELEASE_AT.to_u32(), kind: .AllNotesOff },
+    ]
+    let output = rig.mono_events(steady_half(RELEASE_AT * 2), events)
+    assert all_near(output[NOTE_AT + SETTLED..RELEASE_AT], 0.0)
+    assert all_near(output[RELEASE_AT + SETTLED..], 0.5)
+}
+
+test "velocity sets the mix when asked" {
+    let cases: [(f64, f32); 2] = [(0.0, 0.0), (1.0, 0.375)]
+    for (velocity_mix, expected) in cases {
+        let rig = silent_rig([(SMOOTH, 0.0), (VELOCITY, velocity_mix)])
+        let soft = plugin.NoteEvent { key: SILENT_KEY, velocity: 0.25 }
+        let event = plugin.Event { offset: NOTE_AT.to_u32(), kind: .NoteOn(soft) }
+        let output = rig.mono_events(steady_half(RELEASE_AT), [event])
+        assert all_near(output[NOTE_AT + SETTLED..], expected)
+    }
+}
+
+test "restart starts the pattern on the note" {
+    let input = ramp(BAR * 2)
+    let at = BAR / 3 + 17
+    let late = at + SETTLED * 5
+    let cases: [(u64, f32); 2] = [
+        // Restarted, the read head sits on the note and moves at half speed.
+        (HOLD_RESTART, at.to_f32() + (SETTLED * 5).to_f32() / 2.0),
+        // Following the bar, it reads half way between the bar start and now.
+        (HOLD_FOLLOW, late.to_f32() / 2.0),
+    ]
+    for (hold, expected) in cases {
+        let rig = hard_rig(unity_slot())
+        rig.set(HOLD, hold.to_f64())
+        let output = rig.mono_events(input, [testkit.on(key_of("Half-time"), at)])
+        assert (output[late] * RAMP_SCALE - expected).abs() < 2.0
+    }
+}
