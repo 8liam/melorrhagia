@@ -1,133 +1,116 @@
-/// The event lists and byte streams CLAP reads and writes through callbacks.
-namespace plughost.clap
+/// The input events of one block, in memory a plugin reads through callbacks. The list has a fixed
+/// limit, so nothing grows on the audio thread.
+namespace host.clap
 
 /// Large enough for every event this host sends.
 const EVENT_SLOT: u64 = 64
 
 /// What `clap_input_events.ctx` points to.
 @repr(C) @derive(Copy)
-priv struct EventHead { count: u32, capacity: u32, first: u64 }
+struct EventHead { count: u32, capacity: u32, first: u64 }
 
 @derive(Copy)
-pub struct EventQueue { list: u64, head: u64, first: u64 }
+struct EventQueue { list: u64, head: u64 }
 
-pub fn EventQueue.new(mut pool: native.Pool, capacity: u64) -> EventQueue needs { native.Libc, Callbacks, std.Unsafe } {
-    let first = pool.zeroed(capacity * EVENT_SLOT)
-    let head = pool.place(EventHead { count: 0, capacity: capacity.to_u32(), first })
-    let list = pool.place(plugabi.clap.InputEvents { ctx: head, size: Callbacks.events_size(), get: Callbacks.events_get() })
-    EventQueue { list, head, first }
-}
-
-/// Replaces what is queued with `events`. Events past the capacity are dropped.
-pub fn EventQueue.fill(q: EventQueue, events: [plughost.Event]) needs { std.Unsafe } {
-    let count = std.num.min(events.len(), plughost.EVENT_CAPACITY)
-    for i in 0..count { write_event(q.first + i * EVENT_SLOT, events[i]) }
-    native.write(q.head, EventHead { count: count.to_u32(), capacity: plughost.EVENT_CAPACITY.to_u32(), first: q.first })
-}
-
-priv fn write_event(at: u64, event: plughost.Event) needs { std.Unsafe } {
-    match event.kind {
-        .NoteOn { key, velocity } => native.write(at, note(event.offset, plugabi.clap.EVENT_NOTE_ON, key, velocity.to_f64()))
-        .NoteOff { key } => native.write(at, note(event.offset, plugabi.clap.EVENT_NOTE_OFF, key, 0.0))
-        .Param { id, value } => native.write(at, plugabi.clap.ParamEvent {
-            header: header(std.mem.size_of<plugabi.clap.ParamEvent>(), event.offset, plugabi.clap.EVENT_PARAM_VALUE)
-            id
-            cookie: 0
-            note_id: -1
-            port: -1
-            channel: -1
-            key: -1
-            value
-        })
+fn EventQueue.new(pool: native.Pool, capacity: u32) -> EventQueue needs { Native, std.Unsafe } {
+    let first = pool.zeroed(capacity.to_u64() * EVENT_SLOT)
+    let head = pool.place(EventHead { count: 0, capacity, first })
+    EventQueue {
+        list: pool.place(
+            plugabi.clap.InputEvents { ctx: head, size: Callbacks.events_size(), get: Callbacks.events_get() }
+        ), head
     }
 }
 
-priv fn note(offset: u32, kind: u16, key: u8, velocity: f64) -> plugabi.clap.NoteEvent {
-    plugabi.clap.NoteEvent {
-        header: header(std.mem.size_of<plugabi.clap.NoteEvent>(), offset, kind)
-        note_id: -1
-        port: 0
-        channel: 0
-        key: key.to_i16()
-        velocity
+fn EventQueue.clear(q: EventQueue) needs { std.Unsafe } {
+    native.write(q.head, EventHead { count: 0, ..native.read<EventHead>(q.head) })
+}
+
+fn EventQueue.len(q: EventQueue) -> u32 needs { std.Unsafe } { native.read<EventHead>(q.head).count }
+
+/// Adds an event. One past the limit is dropped.
+fn EventQueue.push<T: std.Copy>(q: EventQueue, move event: T) needs { std.Unsafe } {
+    let head = native.read<EventHead>(q.head)
+    if head.count >= head.capacity { return }
+    native.write(head.first + head.count.to_u64() * EVENT_SLOT, move event)
+    native.write(q.head, EventHead { count: head.count + 1, ..head })
+}
+
+/// Event `index`, for the tests.
+fn EventQueue.at<T: std.Copy>(q: EventQueue, index: u32) -> T needs { std.Unsafe } {
+    native.read<T>(native.read<EventHead>(q.head).first + index.to_u64() * EVENT_SLOT)
+}
+
+priv fn header<T>(time: u32, kind: u16) -> plugabi.clap.EventHeader {
+    plugabi.clap.EventHeader { size: std.mem.size_of<T>().to_u32(), time, space: 0, kind, flags: 0 }
+}
+
+priv fn param_event(time: u32, id: u32, value: f64) -> plugabi.clap.ParamEvent {
+    let any = plugabi.clap.ANY
+    plugabi.clap.ParamEvent {
+        header: header<plugabi.clap.ParamEvent>(time, plugabi.clap.EVENT_PARAM_VALUE)
+        id, cookie: 0, note_id: -1, port: any, channel: any, key: any, value
     }
 }
 
-priv fn header(size: u64, time: u32, kind: u16) -> plugabi.clap.EventHeader {
-    plugabi.clap.EventHeader { size: size.to_u32(), time, space: 0, kind, flags: 0 }
+@c_fn("host_clap_events_size")
+priv fn on_events_size(list: u64) -> u32 {
+    if list == 0 { return 0 }
+    provide { std.Unsafe } { native.read<EventHead>(native.read<plugabi.clap.InputEvents>(list).ctx).count }
 }
 
-@c_fn("plughost_clap_events_size")
-priv fn on_events_size(list: std.ffi.Ptr<plugabi.clap.InputEvents>) -> u32 {
-    provide { std.Unsafe } { native.read<EventHead>(list.read().ctx).count }
-}
-
-@c_fn("plughost_clap_events_get")
-priv fn on_events_get(list: std.ffi.Ptr<plugabi.clap.InputEvents>, index: u32) -> u64 {
+@c_fn("host_clap_events_get")
+priv fn on_events_get(list: u64, index: u32) -> u64 {
+    if list == 0 { return 0 }
     provide { std.Unsafe } {
-        let head = native.read<EventHead>(list.read().ctx)
+        let head = native.read<EventHead>(native.read<plugabi.clap.InputEvents>(list).ctx)
         if index < head.count { head.first + index.to_u64() * EVENT_SLOT } else { 0 }
     }
 }
 
-/// `ctx` is the change ring.
-@c_fn("plughost_clap_events_push")
-priv fn on_events_push(list: std.ffi.Ptr<plugabi.clap.OutputEvents>, event: std.ffi.Ptr<plugabi.clap.EventHeader>) -> bool {
+/// Parameter changes go to the queue `ctx` points to. When it is full the plugin is told so. Other
+/// events are taken and ignored.
+@c_fn("host_clap_events_push")
+priv fn on_events_push(list: u64, event: u64) -> bool {
+    if list == 0 || event == 0 { return false }
     provide { std.Unsafe } {
-        provide { native.Libc } {
-            let ring = plughost.Ring.from_at(list.read().ctx)
-            let head = event.read()
+        provide { native.System } {
+            let head = native.read<plugabi.clap.EventHeader>(event)
             if head.space != 0 { return true }
+            let after = event + std.mem.size_of<plugabi.clap.EventHeader>()
             let change = match head.kind {
-                plugabi.clap.EVENT_PARAM_VALUE => {
-                    let e = native.read<plugabi.clap.ParamEvent>(event.raw())
-                    plughost.Change { id: e.id, kind: .Value, value: e.value }
-                }
-                plugabi.clap.EVENT_GESTURE_BEGIN => plughost.Change { id: gesture_id(event.raw()), kind: .Begin, value: 0.0 }
-                plugabi.clap.EVENT_GESTURE_END => plughost.Change { id: gesture_id(event.raw()), kind: .End, value: 0.0 }
+                plugabi.clap.EVENT_PARAM_VALUE => host.Change.value(
+                    native.read<u32>(after), native.read<plugabi.clap.ParamEvent>(event).value
+                )
+                plugabi.clap.EVENT_GESTURE_BEGIN => host.Change.begin(native.read<u32>(after))
+                plugabi.clap.EVENT_GESTURE_END => host.Change.end(native.read<u32>(after))
                 _ => return true
             }
-            ring.push(change)
+            native.Ring.at<host.Change>(native.read<plugabi.clap.OutputEvents>(list).ctx).push(change)
         }
     }
 }
 
-priv fn gesture_id(at: u64) -> u32 needs { std.Unsafe } {
-    native.read<u32>(at + std.mem.size_of<plugabi.clap.EventHeader>())
-}
-
-/// What a stream's `ctx` points to: an area from `malloc`, how much of it holds data, and how far
-/// it was read.
-@repr(C) @derive(Copy)
-pub struct StreamArea { first: u64, length: u64, position: u64, capacity: u64 }
-
-@c_fn("plughost_clap_stream_write")
-priv fn on_stream_write(stream: std.ffi.Ptr<plugabi.clap.Stream>, from: u64, size: u64) -> i64 {
+/// The stream callbacks: `ctx` is a stream of `native`.
+@c_fn("host_clap_stream_write")
+priv fn on_stream_write(stream: u64, from: u64, size: u64) -> i64 {
+    if stream == 0 { return -1 }
     provide { std.Unsafe } {
-        provide { native.Libc } {
-            let at = stream.read().ctx
-            let area = native.read<StreamArea>(at)
-            let length = area.length + size
-            let capacity = if length > area.capacity { length * 2 } else { area.capacity }
-            let first = if length > area.capacity { native.grow(area.first, capacity) } else { area.first }
-            native.copy_raw(first + area.length, from, size)
-            native.write(at, StreamArea { first, length, capacity, ..area })
-            size.to_i64()
+        provide { native.System } {
+            match native.stream_write(native.read<plugabi.clap.Stream>(stream).ctx, from, size) {
+                .Some(count) => count.to_i64()
+                .None => -1
+            }
         }
     }
 }
 
-/// Hands out what is left, at most `size` bytes, and 0 at the end.
-@c_fn("plughost_clap_stream_read")
-priv fn on_stream_read(stream: std.ffi.Ptr<plugabi.clap.Stream>, to: u64, size: u64) -> i64 {
+@c_fn("host_clap_stream_read")
+priv fn on_stream_read(stream: u64, to: u64, size: u64) -> i64 {
+    if stream == 0 { return -1 }
     provide { std.Unsafe } {
-        provide { native.Libc } {
-            let at = stream.read().ctx
-            let area = native.read<StreamArea>(at)
-            let count = std.num.min(size, area.length - area.position)
-            native.copy_raw(to, area.first + area.position, count)
-            native.write(at, StreamArea { position: area.position + count, ..area })
-            count.to_i64()
+        provide { native.System } {
+            native.stream_read(native.read<plugabi.clap.Stream>(stream).ctx, to, size).to_i64()
         }
     }
 }

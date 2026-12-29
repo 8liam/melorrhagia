@@ -1,0 +1,138 @@
+/// Hosting the plugin of `fixtures/clap-tone`. It is part of the test program, so this runs on every
+/// system without a plugin file. `daw/hosting/run.sh` hosts real files.
+namespace host.clap
+
+const FRAMES: u64 = 256
+const TEST_SETUP: plugin.ProcessSetup = plugin.ProcessSetup { sample_rate: 48_000, max_block_frames: 256 }
+
+priv fn about() -> host.PluginDescriptor {
+    host.PluginDescriptor {
+        format: .Clap, format_id: "net.melorrhagia.clap-tone", name: "Blood Tone", vendor: "Melorrhagia",
+        version: "0.1.0", kind: .Instrument
+        category: "Synthesizer", path: "/built/in.clap"
+    }
+}
+
+/// A list that takes the fixture for a loaded file. Library 0 is nothing to unload.
+priv fn with_fixture() -> host.Modules needs { Native, clap_tone.Lib, std.Unsafe } {
+    let modules = host.Modules.new()
+    let _ = modules.keep("/built/in.clap", native.Library.from_raw(0), 0, clap_tone.factory())
+    modules
+}
+
+priv fn note_on() -> plugin.Event {
+    plugin.Event { offset: 0, kind: .NoteOn(plugin.NoteEvent { key: 69, velocity: 0.5 }) }
+}
+
+priv fn set(id: u32, value: f64) -> plugin.Event {
+    plugin.Event { offset: 0, kind: .Param { id: plugin.ParamId { raw: id }, value } }
+}
+
+priv fn play(mut p: Processor, events: [plugin.Event], input: [f32], sidechain: Option<plugin.Stereo>) -> Vec<f32>
+needs { Native, std.Unsafe } {
+    let left: Vec<f32> = Vec.filled(FRAMES, 9.0)
+    let right: Vec<f32> = Vec.filled(FRAMES, 9.0)
+    let transport = plugin.TransportInfo { playing: true, tempo: 120.0, position_beats: 4.0, beats_per_bar: 4 }
+    let before = std.perf.heap_allocs()
+    p.process(
+        plugin.Block {
+            frames: FRAMES, input: plugin.Stereo { left: input, right: input }, sidechain, events, transport
+        }, mut left, mut right
+    )
+    // The host allocates nothing in a block.
+    assert std.perf.heap_allocs() == before
+    assert left == right
+    left
+}
+
+test "a file is scanned" {
+    provide { std.Unsafe } {
+        provide { Native, clap_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            assert scan_file(mut modules, "/built/in.clap")? == [about()]
+        }
+    }
+}
+
+test "a missing file is an error" {
+    provide { std.Unsafe } {
+        provide { Native, std.sys.MemFs } {
+            let modules = host.Modules.new()
+            defer modules.close()
+            match (try scan_file(mut modules, "/none.clap")) {
+                .Ok(_) => assert false
+                .Err(error) => assert error.path == "/none.clap" && !error.reason.is_empty()
+            }
+        }
+    }
+}
+
+test "notes, values, sidechain and reports reach the other side" {
+    provide { std.Unsafe } {
+        provide { Native, clap_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            let (p, c) = create(mut modules, about(), plugin.ProcessorState {}, TEST_SETUP)?
+            assert p.latency() == tone.LATENCY && p.tail() == tone.TAIL && p.sidechain_input()
+            assert [param.name.clone() for param in c.params()] == ["Gain", "Pitch", "Command"]
+            assert c.format_value(plugin.ParamId { raw: 0 }, 0.5) == "50 %"
+            let quiet: Vec<f32> = Vec.filled(FRAMES, 0.0)
+            assert play(mut p, [note_on()], quiet, .None)[0] == 0.5
+            p.set_param(plugin.ParamId { raw: tone.PARAM_GAIN }, 0.0)
+            assert play(mut p, [], quiet, .None) == quiet
+            let off = plugin.Event { offset: 0, kind: .NoteOff(plugin.NoteEvent { key: 69, velocity: 0.0 }) }
+            let quarter: Vec<f32> = Vec.filled(FRAMES, 0.25)
+            let half: Vec<f32> = Vec.filled(FRAMES, 0.5)
+            let mixed = play(
+                mut p, [off, set(tone.PARAM_GAIN, 1.0)], quarter, .Some(plugin.Stereo { left: half, right: half })
+            )
+            assert mixed[FRAMES - 1] == 0.75
+            let _ = play(mut p, [set(tone.PARAM_COMMAND, tone.COMMAND_TURN)], quiet, .None)
+            let changes: Vec<host.ParamChange> = []
+            c.drain_param_changes(mut changes)
+            let id = plugin.ParamId { raw: tone.PARAM_GAIN }
+            assert changes == [.Begin { id }, .Value { id, value: tone.TURNED_GAIN }, .End { id }]
+            c.idle()
+            p.reset()
+            p.close()
+            c.close()
+        }
+    }
+}
+
+test "state survives save and restore" {
+    provide { std.Unsafe } {
+        provide { Native, clap_tone.Lib, std.sys.MemFs } {
+            let modules = with_fixture()
+            defer modules.close()
+            let first = plugin.ProcessorState {}
+            let _ = first.set_param(plugin.ParamId { raw: tone.PARAM_PITCH }, .Some(5.0))
+            let (p, c) = create(mut modules, about(), first, TEST_SETUP)?
+            let saved = c.save_blob() ?? plugin.StateBlob {}
+            assert saved.bytes.len() == 16
+            c.close()
+            p.close()
+            let (again, control) = create(
+                mut modules, about(), plugin.ProcessorState { blob: saved.clone() }, TEST_SETUP
+            )?
+            assert control.save_blob() == .Some(saved)
+            again.close()
+            control.close()
+            match move (
+                try create(
+                    mut modules, about(), plugin.ProcessorState { blob: plugin.StateBlob { bytes: [1, 2] } },
+                    TEST_SETUP
+                )
+            ) {
+                .Ok(accepted) => {
+                    let (left, right) = move accepted
+                    left.close()
+                    right.close()
+                    assert false
+                }
+                .Err(error) => assert "$error".contains("rejected its saved state")
+            }
+        }
+    }
+}

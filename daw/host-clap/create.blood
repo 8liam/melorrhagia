@@ -1,0 +1,140 @@
+/// Making a running plugin from a file and saved state.
+namespace host.clap
+
+/// Extensions the controller uses, looked up once.
+struct Extensions {
+    params: Option<plugabi.clap.PluginParams>
+    state: Option<plugabi.clap.PluginState>
+    gui: Option<plugabi.clap.PluginGui>
+    timer: Option<plugabi.clap.PluginTimer>
+    fds: Option<plugabi.clap.PluginPosixFd>
+}
+
+/// Loads the plugin, restores `state`, activates it for `setup` and splits it into a processor and a
+/// controller. Call it on the main thread.
+pub fn create(
+    mut modules: host.Modules, about: host.PluginDescriptor, state: plugin.ProcessorState, setup: plugin.ProcessSetup
+)
+    -> (Processor, Controller) needs { Native, std.sys.Fs, std.Unsafe } fails { plugin.PluginError } {
+    let id = about.processor_id()
+    let module = load(mut modules, about.path) catch {
+        native.HostError { reason } => fail .CreateFailed { id, reason }
+    }
+    let pool = native.Pool.new()
+    let it = Instance.new(pool, module, about.format_id) catch {
+        native.HostError { reason } => {
+            module.release()
+            let _ = pool.free()
+            fail .CreateFailed { id, reason }
+        }
+    }
+    match (try prepare(pool, it, id, state, setup)) {
+        .Ok(ready) => {
+            let Ready { extensions, params, initial, layout } = move ready
+            let changes = host.change_queue(pool)
+            let processor = Processor.new(
+                pool.share(), it.clone(), move layout, initial, native.Ring.at<host.Change>(changes.address())
+            )
+            (processor, Controller.new(move pool, move it, move extensions, move params, move changes))
+        }
+        .Err(error) => {
+            it.leave(move pool, false)
+            fail error
+        }
+    }
+}
+
+struct Ready { extensions: Extensions, params: Vec<plugin.ParamDescriptor>, initial: Vec<host.Edit>, layout: Layout }
+
+priv fn prepare(
+    pool: native.Pool, it: Instance, id: plugin.ProcessorId, state: plugin.ProcessorState, setup: plugin.ProcessSetup
+) -> Ready
+needs { Native, std.Unsafe }
+fails { plugin.PluginError } {
+    let extensions = Extensions {
+        params: extension<plugabi.clap.PluginParams>(it, c"clap.params")
+        state: extension<plugabi.clap.PluginState>(it, c"clap.state")
+        gui: extension<plugabi.clap.PluginGui>(it, c"clap.gui")
+        timer: extension<plugabi.clap.PluginTimer>(it, c"clap.timer-support")
+        fds: extension<plugabi.clap.PluginPosixFd>(it, c"clap.posix-fd-support")
+    }
+    if !state.blob.is_empty() {
+        let .Some(table) = extensions.state else {
+            fail .InvalidState { id: id.clone(), reason: "the plugin cannot load saved state" }
+        }
+        if !load_state(it, table, state.blob.bytes) {
+            fail .InvalidState { id: id.clone(), reason: "the plugin rejected its saved state" }
+        }
+    }
+    let params = if extensions.params is .Some(table) { descriptors(it, table) } else { [] }
+    let (inputs, outputs) = audio_ports(it)
+    // Saved values go in before activation and again with the first block.
+    let initial = [
+        host.Edit { id: saved.id.raw, value: saved.value } for saved in state.params if has_param(params, saved.id)
+    ]
+    if extensions.params is .Some(table) && !initial.is_empty() { flush(pool, it, table, initial) }
+    let max_frames = std.num.min(setup.max_block_frames, std.u32.MAX.to_u64())
+    if !Calls.activate(it.table.activate.raw(), it.plugin, setup.sample_rate.to_f64(), 1, max_frames.to_u32()) {
+        fail .CreateFailed { id: id.clone(), reason: "the plugin refused to activate" }
+    }
+    let latency = match extension<plugabi.clap.PluginLatency>(it, c"clap.latency") {
+        .Some(table) => Calls.number(table.get.raw(), it.plugin)
+        .None => 0
+    }
+    let layout = Layout { inputs, outputs, notes: dialect(it), latency, max_frames, sample_rate: setup.sample_rate }
+    Ready { extensions, params, initial, layout }
+}
+
+priv fn has_param(params: [plugin.ParamDescriptor], id: plugin.ParamId) -> bool {
+    params.any { param => param.id == id }
+}
+
+priv fn load_state(it: Instance, table: plugabi.clap.PluginState, bytes: [u8]) -> bool needs { Native, std.Unsafe } {
+    let pool = native.Pool.new()
+    let area = native.stream_of(pool, bytes)
+    let stream = pool.place(plugabi.clap.Stream { ctx: area, move_bytes: Callbacks.stream_read() })
+    let loaded = Calls.move_state(table.load.raw(), it.plugin, stream)
+    native.stream_free(area)
+    let _ = pool.free()
+    loaded
+}
+
+/// Hands values to a plugin that is not active yet.
+priv fn flush(pool: native.Pool, it: Instance, table: plugabi.clap.PluginParams, values: [host.Edit])
+needs { Native, std.Unsafe } {
+    let events = EventQueue.new(pool, values.len().to_u32())
+    for edit in values { events.push(param_event(0, edit.id, edit.value)) }
+    // Whatever the plugin answers is already in the values.
+    let ignored = host.change_queue(pool)
+    let out = pool.place(plugabi.clap.OutputEvents { ctx: ignored.address(), try_push: Callbacks.events_push() })
+    Calls.param_flush(table.flush.raw(), it.plugin, events.list, out)
+}
+
+/// Channels of every input and output port.
+priv fn audio_ports(it: Instance) -> (Vec<u32>, Vec<u32>) needs { Native, std.Unsafe } {
+    let .Some(table) = extension<plugabi.clap.AudioPorts>(it, c"clap.audio-ports") else { return ([], []) }
+    (port_channels(it, table, true), port_channels(it, table, false))
+}
+
+priv fn port_channels(it: Instance, table: plugabi.clap.AudioPorts, input: bool) -> Vec<u32>
+needs { Native, std.Unsafe } {
+    let info = plugabi.clap.AudioPortInfo {
+        id: 0, name: [0; 256], flags: 0, channels: 0, port_type: 0, in_place_pair: 0
+    }
+    let channels: Vec<u32> = []
+    for i in 0..std.num.min(Calls.port_count(table.count.raw(), it.plugin, input), MAX_PORTS) {
+        let known = Calls.audio_port(table.get.raw(), it.plugin, i, input, mut info)
+        channels.push(if known { std.num.min(info.channels, MAX_CHANNELS) } else { 0 })
+    }
+    channels
+}
+
+/// The dialect of the first note input: the plugin's own events if it takes them, else MIDI.
+priv fn dialect(it: Instance) -> NoteDialect needs { Native, std.Unsafe } {
+    let .Some(table) = extension<plugabi.clap.NotePorts>(it, c"clap.note-ports") else { return .None }
+    let info = plugabi.clap.NotePortInfo { id: 0, supported: 0, preferred: 0, name: [0; 256] }
+    if Calls.port_count(table.count.raw(), it.plugin, true) == 0 { return .None }
+    if !Calls.note_port(table.get.raw(), it.plugin, 0, true, mut info) { return .None }
+    if info.supported & plugabi.clap.DIALECT_CLAP != 0 { return .Clap }
+    if info.supported & plugabi.clap.DIALECT_MIDI != 0 { .Midi } else { .None }
+}
