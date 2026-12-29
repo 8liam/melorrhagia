@@ -1,0 +1,184 @@
+/// The Drum Pads processor. Files are read and decoded before it is made, never on the audio thread.
+namespace plugin.pads
+
+@derive(Copy, Default)
+struct PadVoice {
+    head: kit.Playhead
+    pad: u64 = 0
+    /// Index of the sample it plays.
+    sample: u64 = 0
+    left: f64 = 0.0
+    right: f64 = 0.0
+}
+
+pub struct Pads {
+    /// Every file once, however many pads play it.
+    priv samples: Vec<kit.Sample>
+    /// The samples of each pad's layers, softest first. A file that failed to load is left out.
+    priv layers: Vec<Vec<u64>>
+    priv params: Vec<f64>
+    priv limits: Vec<plugin.ParamDescriptor>
+    priv rate: f64 = kit.DEFAULT_RATE
+    priv voices: kit.Voices<PadVoice>
+}
+
+/// Pads whose layers play `samples` by index. A pad without an entry in `layers` is silent.
+pub fn new(move samples: Vec<kit.Sample>, move layers: Vec<Vec<u64>>) -> Pads {
+    let limits = params()
+    let defaults = [param.default for param in limits]
+    Pads { samples, layers, params: defaults, limits, voices: kit.Voices.new() }
+}
+
+/// The files of the kit saved in `blob`, each once.
+pub fn files_of(blob: plugin.StateBlob) -> Vec<str> fails { plugin.PluginError } {
+    let names: Vec<str> = []
+    for pad in kit_of(blob)?.pads {
+        for layer in pad.layers { if !names.contains(layer) { names.push(layer.clone()) } }
+    }
+    names
+}
+
+/// The pads a project saved in `blob`, with their samples taken from `files`. A file that could not be
+/// read leaves its layer out and the rest of the kit playing. One the host never looked for is an
+/// error: the project would play without it, and nobody would know why.
+pub fn restored(blob: plugin.StateBlob, mut files: Vec<kit.SampleFile>) -> Pads fails { plugin.PluginError } {
+    let samples: Vec<kit.Sample> = []
+    // Where the sample of each name is, `.None` for a file that could not be read.
+    let known: std.Map<str, Option<u64>> = .new()
+    for name in files_of(blob)? {
+        let .Some(file) = kit.take_file(mut files, name) else {
+            fail plugin.PluginError.CreateFailed {
+                id: plugin.ProcessorId.new(plugin.PADS_ID),
+                reason: "$name: the sample file is not loaded",
+            }
+        }
+        let place: Option<u64> = .None
+        if move file.sample is .Ok(sample) {
+            place = .Some(samples.len())
+            samples.push(sample)
+        }
+        known.insert(name.clone(), place)
+    }
+    let layers: Vec<Vec<u64>> = []
+    for pad in kit_of(blob)?.pads {
+        let places: Vec<u64> = []
+        for layer in pad.layers { if (known.lookup(layer) ?? .None) is .Some(at) { places.push(at) } }
+        layers.push(places)
+    }
+    new(samples, layers)
+}
+
+priv fn kit_of(blob: plugin.StateBlob) -> PadKit fails { plugin.PluginError } {
+    PadKit.from_blob(blob) ?? fail plugin.PluginError.InvalidState {
+        id: plugin.ProcessorId.new(plugin.PADS_ID),
+        reason: "expected a drum pads JSON blob",
+    }
+}
+
+priv fn Pads.field(p: Pads, pad: u64, field: u64) -> f64 { p.params[place_of(pad, field)] }
+
+priv fn Pads.note_on(mut p: Pads, note: plugin.NoteEvent) {
+    let velocity = note.velocity.clamp(0.0, 1.0).to_f64()
+    let detune = kit.cents_ratio(note.fine_pitch)
+    for pad in 0..std.num.min(p.layers.len(), PAD_COUNT) {
+        let count = p.layers[pad].len()
+        if count == 0 || p.field(pad, KEY).to_u8() != note.key { continue }
+        let group = p.field(pad, CHOKE)
+        if group > 0.0 { p.choke(group) }
+        let layer = std.num.min((velocity * count.to_f64()).to_u64(), count - 1)
+        let sample = p.layers[pad][layer]
+        let step = p.samples[sample].rate / p.rate * kit.ratio(p.field(pad, TUNE)) * detune
+        let gain = p.field(pad, GAIN) * velocity
+        let (left, right) = kit.balance(p.field(pad, PAN))
+        let slot = p.voices.start(note, VOICES)
+        p.voices.slots[slot].data = PadVoice {
+            head: kit.Playhead.start(0, p.samples[sample].len(), step),
+            pad,
+            sample,
+            left: left * gain,
+            right: right * gain,
+        }
+    }
+}
+
+/// Cuts every sounding pad of `group`.
+priv fn Pads.choke(mut p: Pads, group: f64) {
+    let fade = kit.CUT_FADE_MS * 0.001 * p.rate
+    for i in 0..p.voices.slots.len() {
+        if !p.voices.slots[i].amp.active() { continue }
+        if p.field(p.voices.slots[i].data.pad, CHOKE) == group { p.voices.slots[i].data.head.cut(fade) }
+    }
+}
+
+impl kit.Segmented for Pads {
+    fn event(mut p: Self, kind: plugin.EventKind) {
+        match kind {
+            .NoteOn(note) => p.note_on(note),
+            .NoteOff(note) => if p.params[ONE_SHOT] == 0.0 { p.voices.release(note) },
+            .AllNotesOff => p.voices.release_all(),
+            .Param { id, value } => plugin.Processor.set_param(mut p, id, value),
+            .PitchBend { .. } | .NoteExpression(_) => {}
+        }
+    }
+
+    fn render(mut p: Self, _block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        std.slice.fill(mut left, 0.0)
+        std.slice.fill(mut right, 0.0)
+        for i in 0..p.voices.slots.len() {
+            if !p.voices.slots[i].amp.active() { continue }
+            let voice = p.voices.slots[i].data
+            let first = place_of(voice.pad, ATTACK)
+            let amp = kit.Adsr.new(
+                p.params[first],
+                p.params[first + 1],
+                p.params[first + 2],
+                p.params[first + 3],
+                p.rate,
+            )
+            let sample = p.samples[voice.sample].view_of()
+            add_voice(mut p.voices.slots[i], sample, amp, p.params[LEVEL], mut left, mut right)
+        }
+        for n in 0..left.len() {
+            left[n] = kit.output(left[n].to_f64())
+            right[n] = kit.output(right[n].to_f64())
+        }
+    }
+}
+
+priv fn add_voice(
+    mut slot: kit.Slot<PadVoice>,
+    sample: plugin.Stereo,
+    adsr: kit.Adsr,
+    level: f64,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let voice = slot.data
+    let amp = slot.amp
+    for n in 0..left.len() {
+        if !amp.active() { break }
+        let .Some(frame) = voice.head.read(sample) else {
+            amp = kit.Envelope.new()
+            break
+        }
+        let gain = amp.next(adsr) * level
+        left[n] += (frame.0 * voice.left * gain).to_f32()
+        right[n] += (frame.1 * voice.right * gain).to_f32()
+    }
+    slot.data = voice
+    slot.amp = amp
+}
+
+impl plugin.Processor for Pads {
+    fn prepare(mut p: Self, setup: plugin.ProcessSetup) { p.rate = std.num.max(setup.sample_rate, 1).to_f64() }
+    fn reset(mut p: Self) { p.voices.reset() }
+
+    fn process(mut p: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        kit.run(mut p, block, mut left, mut right)
+    }
+
+    fn set_param(mut p: Self, id: plugin.ParamId, value: f64) {
+        let at = id.raw.to_u64()
+        if at < p.params.len() { p.params[at] = p.limits[at].clamp(value) }
+    }
+}

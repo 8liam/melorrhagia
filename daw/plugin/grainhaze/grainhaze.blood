@@ -1,0 +1,219 @@
+/// The Grain Haze processor.
+///
+/// The input is written into a circular stereo buffer. A scheduler starts windowed grains at `Density` per
+/// second with a little timing jitter. Each grain reads the buffer some way behind the write head, at a
+/// rate set by `Pitch` plus a random offset that `Scale Lock` can snap to a scale, maybe backwards, panned
+/// at random. `Freeze` stops the writes, so grains keep reading the same audio. `Feedback` writes the
+/// low-passed, soft-clipped wet signal back into the buffer. Every buffer is allocated in `prepare`.
+namespace plugin.grainhaze
+
+@derive(Copy)
+struct Grain {
+    active: bool = false
+    /// Frames behind the newest written frame.
+    delay: f64 = 0.0
+    /// Buffer frames per output frame; negative plays backwards.
+    step: f64 = 0.0
+    age: f64 = 0.0
+    length: f64 = 0.0
+    left_gain: f64 = 0.0
+    right_gain: f64 = 0.0
+}
+
+pub struct GrainHaze {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    /// By parameter id.
+    priv values: Vec<f64>
+    /// The lowest and highest value of each parameter, by id.
+    priv limits: Vec<(f64, f64)>
+    priv left: Vec<f32> = []
+    priv right: Vec<f32> = []
+    /// Index the next input frame is written to.
+    priv write: u64 = 0
+    /// Always `GRAINS` long.
+    grains: Vec<Grain>
+    /// Grains from here on are all idle.
+    priv used: u64 = 0
+    priv noise: kit.Noise
+    /// Frames until the next grain.
+    priv timer: f64 = 0.0
+    priv mix: dsp.SmoothedParam
+    priv left_state: f32 = 0.0
+    priv right_state: f32 = 0.0
+    priv feedback_coef: f32 = 1.0
+}
+
+/// Grain Haze as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<GrainHaze> { kit.EffectProcessor.metered(GrainHaze.new()) }
+
+fn GrainHaze.new() -> GrainHaze {
+    let params = params()
+    GrainHaze {
+        values: [param.default for param in params],
+        limits: [(param.min, param.max) for param in params],
+        grains: Vec.filled(GRAINS, Grain {}),
+        noise: kit.Noise.seeded(SEED),
+        mix: .new(MIX_DEFAULT.to_f32()),
+    }
+}
+
+priv fn GrainHaze.value(e: GrainHaze, id: u32) -> f64 { e.values[id.to_u64()] }
+
+/// Frames of the buffer in use, at most its capacity.
+priv fn GrainHaze.length(e: GrainHaze) -> f64 {
+    (e.value(BUFFER) * 0.001 * e.rate).min(e.left.len().to_f64() - GUARD_FRAMES)
+}
+
+/// The first idle grain. The slots below `used` are the only ones that can be busy.
+priv fn GrainHaze.free_grain(e: GrainHaze) -> Option<u64> {
+    for i in 0..e.used {
+        if !e.grains[i].active { return .Some(i) }
+    }
+    if e.used < GRAINS { .Some(e.used) } else { .None }
+}
+
+/// Starts a grain, unless every grain is busy.
+priv fn GrainHaze.spawn(mut e: GrainHaze) {
+    let .Some(slot) = e.free_grain() else { return }
+    let scale = e.value(SCALE).round().to_u64()
+    let step = kit.ratio(snap(scale, e.value(PITCH) + e.noise.next() * e.value(RANDOM_PITCH)))
+    if 0.5 + 0.5 * e.noise.next() < e.value(REVERSE) { step = -step }
+    let span = e.length()
+    let length = (e.value(SIZE) * 0.001 * e.rate).max(2.0)
+    let spread = (0.5 + 0.5 * e.noise.next()) * e.value(SPREAD) * 0.001 * e.rate
+    let delay = 0.0f64
+    if kit.is_on(e.value(FREEZE)) {
+        // The head stands still: a forward grain must end behind it, and the read wraps inside the frozen
+        // window.
+        delay = (GUARD_FRAMES + (step * length).max(0.0) + spread).rem_euclid(span)
+    } else {
+        // The head moves one frame per frame, so the read drifts by `1 - step` per frame. The whole span
+        // must stay in the window.
+        let drift = 1.0 - step
+        let room = span - 2.0 * GUARD_FRAMES
+        if drift.abs() * length > room { length = (room / drift.abs()).max(2.0) }
+        let earliest = GUARD_FRAMES + (-drift * length).max(0.0)
+        let latest = span - GUARD_FRAMES - (drift * length).max(0.0)
+        delay = (earliest + spread).min(latest).max(earliest)
+    }
+    let (left_gain, right_gain) = plugin.grain.pan_gains(e.noise.next() * e.value(STEREO))
+    e.grains[slot] = Grain { active: true, delay, step, length, left_gain, right_gain }
+    e.used = std.num.max(e.used, slot + 1)
+}
+
+/// What the grains of one segment share.
+@derive(Copy)
+struct Cloud {
+    shape: u64
+    gain: f64
+    frozen: bool
+    /// Frames of the buffer in use.
+    span: f64
+}
+
+/// The next frame of every grain together, with the next input frame due at `write`.
+@inline
+priv fn mixed(mut grains: [Grain], buffer: plugin.Stereo, write: u64, cloud: Cloud) -> (f64, f64) {
+    let (left, right) = (0.0f64, 0.0f64)
+    let capacity = buffer.left.len()
+    let length = capacity.to_f64()
+    let limit = length - GUARD_FRAMES
+    let newest = write.to_f64() - 1.0
+    for i in 0..grains.len() {
+        let grain = grains[i]
+        if !grain.active { continue }
+        let level = plugin.grain.window(cloud.shape, grain.age / grain.length) * cloud.gain
+        let position = plugin.grain.wrapped(newest - grain.delay, length)
+        let index = std.num.min(position.to_u64(), capacity - 1)
+        let next = if index + 1 < capacity { index + 1 } else { 0 }
+        let fraction = position - index.to_f64()
+        let (near, far) = (buffer.left[index].to_f64(), buffer.right[index].to_f64())
+        left += (near + (buffer.left[next].to_f64() - near) * fraction) * level * grain.left_gain
+        right += (far + (buffer.right[next].to_f64() - far) * fraction) * level * grain.right_gain
+        let age = grain.age + 1.0
+        let delay = if cloud.frozen {
+            plugin.grain.wrapped(grain.delay - grain.step, cloud.span)
+        } else {
+            grain.delay + (1.0 - grain.step)
+        }
+        grains[i].age = age
+        grains[i].delay = delay
+        if age >= grain.length || delay < 0.0 || delay > limit { grains[i].active = false }
+    }
+    (left, right)
+}
+
+impl kit.Effect for GrainHaze {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.rate = sample_rate
+        let capacity = (MAX_BUFFER_SECONDS * sample_rate).ceil().to_u64() + 2 * GUARD_FRAMES.to_u64()
+        e.left = Vec.filled(capacity, 0.0)
+        e.right = Vec.filled(capacity, 0.0)
+        // The step toward the input per frame: one minus the pole.
+        e.feedback_coef = 1.0 - dsp.one_pole_coef(FEEDBACK_CUTOFF_HZ, sample_rate)
+        e.mix.set_rate(sample_rate)
+        e.mix.snap()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        dsp.zero(mut e.left)
+        dsp.zero(mut e.right)
+        e.write = 0
+        for i in 0..GRAINS { e.grains[i] = Grain {} }
+        e.used = 0
+        e.noise = kit.Noise.seeded(SEED)
+        e.timer = 0.0
+        e.left_state = 0.0
+        e.right_state = 0.0
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        let at = id.to_u64()
+        if at >= e.values.len() { return }
+        e.values[at] = kit.within(value, e.limits[at])
+        if id == MIX { e.mix.set(e.values[at].to_f32()) }
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let capacity = e.left.len()
+        if capacity == 0 {
+            kit.pass_through(block.input, mut left, mut right)
+            return
+        }
+        let density = e.value(DENSITY)
+        let cloud = Cloud {
+            shape: e.value(WINDOW).round().to_u64(),
+            gain: 1.0 / (density * e.value(SIZE) * 0.001).max(1.0).sqrt(),
+            frozen: kit.is_on(e.value(FREEZE)),
+            span: e.length(),
+        }
+        let interval = e.rate / density
+        let feedback = e.value(FEEDBACK).to_f32()
+        let coef = e.feedback_coef
+        for n in 0..block.frames {
+            e.timer -= 1.0
+            if e.timer <= 0.0 {
+                e.timer += interval * (1.0 + TIMING_JITTER * e.noise.next()).max(MIN_INTERVAL)
+                e.spawn()
+            }
+            while e.used > 0 && !e.grains[e.used - 1].active { e.used -= 1 }
+            let buffer = plugin.Stereo { left: e.left, right: e.right }
+            let (near, far) = mixed(mut e.grains[..e.used], buffer, e.write, cloud)
+            let wet_left = dsp.flush_denormal(near.to_f32())
+            let wet_right = dsp.flush_denormal(far.to_f32())
+            let (in_left, in_right) = (block.input.left[n], block.input.right[n])
+            if !cloud.frozen {
+                e.left_state = dsp.flush_denormal(e.left_state + coef * (wet_left - e.left_state))
+                e.right_state = dsp.flush_denormal(e.right_state + coef * (wet_right - e.right_state))
+                e.left[e.write] = dsp.flush_denormal(in_left + (e.left_state * feedback).tanh())
+                e.right[e.write] = dsp.flush_denormal(in_right + (e.right_state * feedback).tanh())
+                e.write = if e.write + 1 < capacity { e.write + 1 } else { 0 }
+            }
+            let mix = e.mix.peek(n)
+            left[n] = in_left * (1.0 - mix) + wet_left * mix
+            right[n] = in_right * (1.0 - mix) + wet_right * mix
+        }
+        e.mix.advance(block.frames)
+    }
+}

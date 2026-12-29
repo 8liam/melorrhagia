@@ -48,6 +48,7 @@ daw/plugin/layout     editor layouts and their pictures (package layout)
 daw/plugin/display    curves the effect pictures share (package display)
 daw/plugin/<family>   one processor (package plugin.<family>)
 daw/plugin/builtins   every processor in one enum, and the catalog
+daw/plugin/files      reads the audio files processors play and makes them (package plugin.files)
 daw/core              the project model, every edit with its inverse, musical time
 daw/compose           chords, melodies, bass lines, grooves, song plans, and what reads them back
 daw/analysis          tempo, key and class of audio files, the cache of results, folder batches
@@ -244,6 +245,7 @@ The numbers are nanoseconds per frame on an Apple M6, before and after that chan
 | Mark small helpers `@inline(always)`, and keep the chain of them short | allpass | 6.8 | 6.1 |
 | Build with `--lto thin` | allpass | 5.4 | 4.0 |
 | Do not read a small array as a whole right after writing its elements | band engine | 73.5 | 63.5 |
+| Keep a list of the routes in use, and write each new value into its place at once. Hex FM looked at 36 routes per frame and copied two arrays right after writing them | Hex FM | 138.4 | 58.4 |
 | Do not make one frame wait for the one before it | oversampler | 71.5 | 39.0 |
 | Give loops slices, not a `Vec` inside a `mut` struct | pitch detector | 102.7 | 84.8 |
 | Write wide sums with `std.simd` | oversampler | 39.5 | 31.8 |
@@ -270,6 +272,13 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | An all-pass stage | `Allpass.run` |
 
 A feedback path can run in chunks too, as long as a chunk is no longer than the shortest delay in it. `Delay.render` does that.
+
+[The kick](../daw/plugin/kick/voice.blood) is a short example of an instrument in chunks: one loop for the envelopes and the noise, one for the pitch, one for the phase, and one for the sine and `tanh`. That took it from 22.0 to 6.0 ns. Four things to know about voices:
+
+- A voice can end within a chunk. Let the envelope loop count the frames that sound and the other loops stop there, or the phase and the noise run on where Rust's stand still.
+- Keep the order within a frame. Where Rust lets an envelope fall and then reads it, a loop that stores it before it falls is one frame late. That put the drums at -72 dBFS, and no unit test noticed.
+- `kit.fill_wave` writes a band-limited wave for an array of phases. Noise is not in it, because copies that share one generator have to draw from it frame by frame.
+- A sequencer that starts notes between frames cuts the chunk: render up to the frame of the move, then make the move.
 
 **Steps that can be off.** Run such a stage over the whole block and ask once whether it is on, as `stereo` does. A level under `dsp.quiet_below(threshold, knee)` needs no decibels at all, which took 48 % off the maximizer at rest. A slow path in a loop over frames makes it give up its registers, even when it never runs. If it cannot leave the loop, make it a call with `@inline(never)`.
 
@@ -313,6 +322,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 
 | Processor | Rust, ns per frame | Blood | Blood / Rust | Slowest other settings |
 |---|---:|---:|---:|---|
+| Bass Drum, struck | 9.2 | 6.0 | 0.65 | 0.94, low |
 | Chorus | 12.4 | 11.3 | 0.91 | 1.00, low |
 | Compressor | 5.4 | 6.0 | 1.11 | 1.12, low |
 | Convolver | 48.9 | 52.3 | 1.07 | 1.26, low |
@@ -321,24 +331,36 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Delay | 5.2 | 2.8 | 0.54 | 1.04, low |
 | Distortion | 28.0 | 24.5 | 0.87 | 1.08, mixed |
 | Doubler | 11.3 | 10.5 | 0.94 | 0.93, low |
+| Drum Pads, four struck | 13.1 | 10.7 | 0.82 | 0.54, low |
+| Drum Synth, four struck | 22.9 | 21.0 | 0.92 | 0.93, low |
 | Flanger | 7.2 | 7.3 | 1.02 | 1.13, low |
+| FM, four notes | 25.0 | 19.9 | 0.80 | 0.79, mixed |
 | Gate | 3.1 | 2.9 | 0.92 | 0.87, low |
+| Grain Cloud, four notes | 85.7 | 45.2 | 0.53 | 1.05, mixed |
+| Grain Haze, four notes | 24.9 | 12.8 | 0.52 | 0.91, high |
 | Grit | 22.1 | 20.2 | 0.91 | 0.87, mixed |
+| Hex FM, four notes | 117.1 | 58.4 | 0.50 | 0.75, high |
 | Limiter | 5.8 | 5.7 | 0.98 | 1.02, mixed |
+| Loop Slicer, four slices | 13.3 | 11.4 | 0.86 | 1.12, mixed |
 | Maximizer | 46.8 | 42.7 | 0.91 | 0.99, high |
 | Multiband | 47.0 | 41.8 | 0.89 | 1.08, mixed |
 | Phaser | 23.2 | 21.2 | 0.91 | 1.10, low |
 | Plate | 31.6 | 26.1 | 0.83 | 0.86, high |
 | Reverb | 25.7 | 20.6 | 0.80 | 1.11, mixed |
+| Sampler, four struck | 12.1 | 13.2 | 1.09 | 1.00, high |
 | Shimmer | 66.8 | 66.4 | 0.99 | 0.92, high |
 | Soft Clipper | 18.8 | 16.2 | 0.86 | 1.15, mixed |
 | Spring | 154.4 | 155.4 | 1.01 | 1.01, low |
+| Step Bass | 27.6 | 24.6 | 0.89 | 0.91, mixed |
 | Stereo | 1.7 | 0.9 | 0.51 | 0.75, high |
+| Strand, four struck | 36.5 | 23.1 | 0.63 | 0.80, low |
 | Synth, four notes | 12.5 | 11.9 | 0.96 | 0.96, low |
 | Tape | 35.0 | 23.9 | 0.68 | 0.70, low |
+| Thump, struck | 12.7 | 10.2 | 0.80 | 1.14, low |
 | Tideline | 10.9 | 2.1 | 0.19 | 0.62, eight bands that all move |
 | Transient | 10.0 | 9.1 | 0.91 | 0.90, low |
 | Tremolo | 7.3 | 5.2 | 0.70 | 0.88, low |
+| Tri Osc, four notes | 57.2 | 60.8 | 1.06 | 0.88, low |
 | Trisquash | 32.1 | 32.6 | 1.02 | 1.00, low |
 | Undertow | 36.5 | 33.8 | 0.92 | 1.07, mixed |
 | Waveshaper | 23.8 | 23.8 | 1.00 | 1.02, low |
@@ -477,17 +499,30 @@ Results so far:
 | Maximizer | -135.0 dBFS, from `pow(10, x)` |
 | Multiband | -138.5 dBFS, from `pow(10, x)` |
 | Phaser | -102.5 dBFS, from `sinf`, repeated by the feedback |
+| Drum Pads | bit equal |
+| Drum Synth | bit equal |
+| Bass Drum | bit equal |
+| FM | -150.5 dBFS, from `dsp.sin` |
+| Grain Cloud | bit equal |
+| Grain Haze | bit equal |
+| Hex FM | bit equal or at -174.6 dBFS, except with everything moving: -18.4 dBFS, see below |
+| Loop Slicer | bit equal, except where a slice goes through the formant warp: -102.0 dBFS |
 | Plate | bit equal |
 | Reverb | -134.3 dBFS, from `sin_cos` and `tanh` |
+| Sampler | bit equal |
 | Shimmer | -124.8 dBFS, from `tanh` |
 | Soft Clipper | -126.4 dBFS, from `tanh` |
 | Spring | bit equal |
 | Stereo | -114.4 dBFS at a peak of 24.3, one step of an `f32` there, from `sinf` and `pow(10, x)` |
+| Step Bass | bit equal |
+| Strand | bit equal, except the quiet notes at the highest settings: -119.8 dBFS |
 | Synth | bit equal |
 | Tape | -102.4 dBFS at a peak of 25.2, from `tanh` and `sinf` |
+| Thump | bit equal |
 | Tideline | bit equal in natural phase, -162.6 dBFS while it moves, from `sin_cos` and `pow(10, x)`; in linear phase -79.5 dBFS at a peak of 48.8, from the `f32` transform of `realfft` |
 | Transient | -126.4 dBFS, from `pow(10, x)` |
 | Tremolo | bit equal |
+| Tri Osc | bit equal |
 | Trisquash | -72.2 dBFS at a peak of 3266, one step of an `f32` there, from `log10` and `pow(10, x)` |
 | Undertow | bit equal at rest, -105.3 dBFS with everything moving, from `sin` and `tanh` |
 | Waveshaper | bit equal |
@@ -501,7 +536,7 @@ Aim for bit equality. When a case is not equal, find the first frame that differ
 
 The kit is bit equal in 11 of its 18 pieces. The follower, the spectrum and the band engine stay below -130 dBFS.
 
-Twenty-seven cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
+Thirty-two cases miss the limit and are listed as exceptions with a limit of their own, in `EXCEPTIONS` of `audio_report.blood` and `KIT_EXCEPTIONS` of `kit_report.blood`. An exception needs proof that the Rust code is as sensitive as the difference: move an input of the Rust function by one ULP and measure how far its output moves, or give the Rust code Blood's function and show that the difference is gone.
 
 - The delay with every parameter set reads its line at an `f32` position. Apple's `sinf` is 0.51 ULP off at one frame, which moves the position by one step for one sample.
 - Ten cases of the chorus, the flanger and the phaser follow the sine of `dsp.Lfo`. Apple's `sinf` does not return the nearest `f32` for one input in 75, and is up to 0.56 ULP off. Blood's stays within 0.51. The sine moves the read position or the notches by a step, and feedback repeats it. With Blood's sine written into Rust's `Lfo::sine`, all 15 cases of the three are bit equal.
@@ -509,6 +544,9 @@ Twenty-seven cases miss the limit and are listed as exceptions with a limit of t
 - The undertow with everything high (-116.0 dBFS) and moving (-105.3 dBFS) reads its line at an `f32` position too, and its drive and gain lift the difference. In a scratch copy, a table with Apple's `sinf` and `tanhf` answers replaced the 2 % of calls that differ. The first case is then bit equal and the second at -144.5 dBFS. Such a table is proof as well. Use Apple's joined `__sincosf_stret` for `sin_cos`: optimised Rust calls it, and it does not always agree with `sinf` and `cosf`.
 - Tideline in linear phase reaches -108.1 dBFS with everything high and -79.5 dBFS with mixed settings, where the output peaks at 12.8 and 48.8. Rust's transform counts in `f32`. With `RealFftPlanner<f64>` in the Rust code, Rust's own output moves by -108.4 and -79.3 dBFS. The Blood output is nearer to that one: -114.4 and -100.0 dBFS.
 - The three formant pieces reach -68.6, -49.7 and -64.5 dBFS. One ULP on their input moves Rust's own output by -67.9, -37.6 and -69.9 dBFS. Expect the same from the processors built on `dsp.FormantWarp`.
+- Three slicer cases go through that warp and reach -115.4, -102.0 and -118.2 dBFS. One step on every sample of the loop moves Rust's own output by -109.2, -100.0 and -114.9 dBFS.
+- Hex FM with everything moving reaches -18.4 dBFS. Six operators modulate each other and themselves, which is chaotic: a step in the last bit grows until the two renderings only share their character. With the functions of `std.f64`, 27,025 of 595,372 calls of `exp2`, `sin` and `tan` differ from Apple's. With Apple's answers fed in from a table the case is bit equal, so the code is the same and only the maths library differs.
+- Strand with faint notes at the highest settings reaches -119.8 dBFS through its feedback. The same table, for 17 calls of `exp2` and 63 of `hypot`, makes it bit equal.
 
 The songs of the `engine` part:
 
@@ -616,9 +654,31 @@ Several families are ported at once, and all of them touch the three files of st
 
 Not there yet:
 
-- Reading sample files. `reference`, `load` and `BlobController` of `sample_kit` need the decoder (B15), and the first family that plays files ports them. Playback itself is `kit.Playhead`.
-- Handing decoded files to a processor in general. The convolver takes its impulse through `plugin.builtins.instantiate_with_file`, and `instantiate` fails when its blob names a file. The sample players may need a wider form.
 - Presets, task B14. Leave out the tests that count them and say so in the test file.
+
+### Processors that play files
+
+A processor never opens a file. It says which files its state names, and whoever may read files hands them over decoded. [The sampler](../daw/plugin/sampler/sampler.blood) is the short example, [the pads](../daw/plugin/pads/pads.blood) the one with many files.
+
+1. `new(..)` takes `kit.Sample` values, one or two channels at the rate of the file. `sample.view_of()` gives both sides as a `plugin.Stereo`, `sample.overview(columns)` the peaks for the editor. `kit.Playhead` plays one through once.
+2. `file_of(blob)`, or `files_of(blob)`, returns the references in the state: `pack:/` or an absolute path.
+3. `restored(blob, mut files)` takes each with `kit.take_file(mut files, reference)`. A file that could not be read arrives with its reason. Rust decides what happens then: the sampler cannot be made, a pad stays silent. A file that the host never looked for is always an error.
+4. In `daw/plugin/builtins/catalog.blood` the family gets an arm in `files_of` and one in `built`, besides its `Entry`.
+5. Tests with made-up samples stay in the family. Those with real files go to `daw/plugin/files`, which may read them.
+6. If the defaults play nothing, give the golden cases a state in `crates/project/examples/goldens/players.rs`. A case takes a `blob` as text. Settings at their lowest and highest are often silent too, so look at the last column of the report, the golden peak. `FAINT` in the same file adds `heard` cases, which bring such settings back to where they sound.
+
+A host makes every processor through `plugin.files`, which does the whole job:
+
+```blood
+let packs = library.packs.root(std.sys.Process.self_path()?)
+let instance = plugin.files.instantiate(config, packs, setup)?
+```
+
+It asks `plugin.builtins.files_of(config)` for the references, decodes each with `plugin.files.load`, and calls `plugin.builtins.instantiate_with_files`. The convolver's impulse goes the same way. A host that decodes on several threads, or keeps files between two calls, does those three steps itself. No host calls it yet: the engine (C1, C2) and the app will, on the UI thread or a worker. To save a file that the user picked, turn its path into `plugin.files.reference(path, packs)`. `Instance.blob` is the state to save and `Instance.overview` what the sample display draws.
+
+Grain Cloud starts with the sound of the sampler and takes it with `plugin.sampler.loaded`.
+
+Two things differ from Rust. The sampler's default sound is compiled into the Rust program. Blood has no way to embed a file, so an empty state names `pack:/Instruments/Synth/Lead - Soft [A3].wav`, and the sampler cannot be made without the packs. And pads that play the same file share one copy, where Rust decodes it for every layer. Two processors with the same file each hold a copy, as in Rust: `std.sync.Shared` is linear and would make every type around a processor linear too.
 
 ## Build time
 

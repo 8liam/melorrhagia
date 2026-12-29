@@ -1,0 +1,109 @@
+/// From a reference in a saved state to audio in memory. `packs` is the folder of the installed packs,
+/// `library.packs.root`, everywhere here.
+namespace plugin.files
+
+/// Why a file cannot be played, for the user.
+@derive(Eq)
+pub struct FileError { pub reason: str }
+
+impl std.Show for FileError {
+    fn show(x: Self, mut s: str) { s.push(x.reason) }
+}
+
+/// The reference to save for the file at the absolute `path`: a `pack:/` reference for a file inside
+/// the packs folder, so the project survives a move of the app, otherwise the path as it is.
+pub fn reference(path: str, packs: Option<str>) -> str needs { std.sys.Fs } {
+    if packs is .Some(root) {
+        if library.packs.reference_for(root, path) is .Some(portable) { return portable }
+    }
+    path.clone()
+}
+
+/// The path that `reference` stands for. Fails with a text for the user when a pack file is missing.
+priv fn path_of(reference: str, packs: Option<str>) -> str needs { std.sys.Fs } fails { FileError } {
+    let .Some(relative) = library.packs.relative_reference(reference) else { return reference.clone() }
+    if packs is .Some(root) {
+        if library.packs.resolve_reference(root, relative) is .Some(path) { return path }
+    }
+    fail FileError { reason: "$reference: the sample pack file is missing" }
+}
+
+/// Decodes the file a saved reference names, at its own rate, or says why it cannot. Call on the UI
+/// thread or a worker, never on the audio thread.
+pub fn load(reference: str, packs: Option<str>) -> kit.Sample needs { std.sys.Fs } fails { FileError } {
+    let audio = decoded(reference, packs)?
+    kit.Sample.of_planes(audio.sample_rate, audio.channels.to_u64(), audio.data) ?? fail FileError {
+        reason: "$reference: no audio frames",
+    }
+}
+
+priv fn decoded(reference: str, packs: Option<str>) -> core.SampleBuffer needs { std.sys.Fs } fails { FileError } {
+    if reference.is_empty() { fail FileError { reason: "no sample file" } }
+    let path = path_of(reference, packs)?
+    media.decode_file(path, 0) catch { error => fail FileError { reason: "$path: $error" } }
+}
+
+/// `load` for an impulse, which keeps the level of its first two channels.
+priv fn load_impulse(reference: str, packs: Option<str>) -> plugin.convolver.FileImpulse
+    needs { std.sys.Fs } fails { FileError, plugin.PluginError } {
+    let audio = decoded(reference, packs)?
+    let channels = audio.channels.to_u64()
+    let frames = audio.data.len() / std.num.max(channels, 1)
+    let samples: Vec<f32> = Vec.with_capacity(frames * channels)
+    for frame in 0..frames {
+        for channel in 0..channels { samples.push(audio.data[channel * frames + frame]) }
+    }
+    plugin.convolver.FileImpulse.of_samples(audio.sample_rate, channels, samples)?
+}
+
+priv fn loaded(reference: str, packs: Option<str>) -> Result<kit.Sample, str> needs { std.sys.Fs } {
+    let sample = load(reference, packs) catch { FileError { reason } => return .Err(reason.clone()) }
+    .Ok(sample)
+}
+
+/// Creates and prepares a processor from its saved configuration, with the files it plays read and
+/// decoded. Call on the UI thread.
+pub fn instantiate(
+    config: plugin.ProcessorConfig,
+    packs: Option<str>,
+    setup: plugin.ProcessSetup,
+) -> plugin.builtins.Instance needs { std.sys.Fs } fails { plugin.PluginError } {
+    if plugin.is_chain_host(config.processor) {
+        let nodes = chain_nodes(config, packs)
+        return plugin.builtins.instantiate_chain(config, mut nodes, setup)?
+    }
+    plugin.builtins.instantiate_with_files(config, read_all(config, packs)?, setup)?
+}
+
+/// The files of every node of the chain in `config`, for `plugin.builtins.instantiate_chain` and for
+/// the update of a chain that plays.
+pub fn chain_nodes(config: plugin.ProcessorConfig, packs: Option<str>) -> plugin.builtins.ChainNodes
+    needs { std.sys.Fs } {
+    let all = plugin.builtins.ChainNodes {}
+    let .Some(chain) = plugin.chain_of(config.processor, config.state) else { return all }
+    for node in chain.nodes {
+        let .Plugin(saved) = node.kind else { continue }
+        all.files.push(plugin.builtins.NodeFiles { node: node.id, files: try read_all(saved.config, packs) })
+    }
+    all
+}
+
+/// The files the state in `config` names, decoded.
+priv fn read_all(config: plugin.ProcessorConfig, packs: Option<str>) -> plugin.builtins.Files
+    needs { std.sys.Fs } fails { plugin.PluginError } {
+    let files = plugin.builtins.Files {}
+    for name in plugin.builtins.files_of(config)? {
+        if config.processor.text == plugin.CONVOLVER_ID {
+            files.impulse = .Some(load_impulse(name, packs) catch {
+                FileError { reason } => fail plugin.PluginError.CreateFailed {
+                    id: config.processor.clone(),
+                    reason: reason.clone(),
+                }
+                _ => ?
+            })
+        } else {
+            files.samples.push(kit.SampleFile { reference: name.clone(), sample: loaded(name, packs) })
+        }
+    }
+    files
+}

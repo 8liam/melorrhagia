@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crate::chains;
 use crate::extra;
-use crate::legacy;
+use crate::{legacy, players};
 use serde::Serialize;
 use studio_plugin::builtin::kit_goldens::PIECES;
 use studio_plugin::chain::Chain;
@@ -53,6 +53,9 @@ struct Case {
     /// What a chain processor plays, unless it is what a new one starts with.
     #[serde(skip_serializing_if = "Option::is_none")]
     chain: Option<Chain>,
+    /// The saved state besides the parameters, as text.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    blob: String,
     events: Vec<Timed>,
 }
 
@@ -165,11 +168,28 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
         if listens {
             cases.extend(keyed(&params));
         }
-        let chain = chains::wired(info.id.as_str())?;
-        let cases = cases.into_iter().map(|case| (case, None));
-        let cases =
-            cases.chain(chain.map(|chain| ((WIRED, Vec::new(), chains::moves()), Some(chain))));
-        for ((name, settings, moves), chain) in cases {
+        let id = info.id.as_str();
+        let usual = players::blob(id)?;
+        let mut cases: Vec<(Variation, String)> = cases
+            .into_iter()
+            .map(|case| (case, usual.clone()))
+            .collect();
+        for (name, values, blob) in players::cases(id, &params)? {
+            let settings = values
+                .into_iter()
+                .map(|(id, value)| Setting { id, value })
+                .collect();
+            cases.push(((name, settings, Vec::new()), blob));
+        }
+        let mut cases: Vec<_> = cases
+            .into_iter()
+            .map(|(case, blob)| (case, None, blob))
+            .collect();
+        if let Some(chain) = chains::wired(id)? {
+            let case = (WIRED, Vec::new(), chains::moves());
+            cases.push((case, Some(chain), String::new()));
+        }
+        for ((name, settings, moves), chain, blob) in cases {
             let case = Case {
                 processor: info.id.as_str().to_owned(),
                 sample_rate: SAMPLE_RATE,
@@ -180,6 +200,7 @@ pub fn write(folder: &Path) -> Result<(), Box<dyn Error>> {
                 has_sidechain: name.starts_with(KEYED),
                 params: settings,
                 chain,
+                blob,
                 events: merged(performance(), moves),
             };
             let output = render(&registry, &case, &input)?;
@@ -215,7 +236,7 @@ pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
         }
         let (name, case) = id.split_once('@').unwrap_or((id, DEFAULT_CASE));
         let (params, _) = facts_of(&registry, &ProcessorId::new(name))?;
-        let config = if case == WIRED {
+        let mut config = if case == WIRED {
             let mut config = config_of(name, &[]);
             config.state.chain = chains::wired(name)?.map(Box::new);
             config
@@ -227,8 +248,12 @@ pub fn print_speed(ids: &[String]) -> Result<(), Box<dyn Error>> {
                 .ok_or("no such case")?;
             config_of(name, &settings)
         };
+        config.state.blob.0 = players::blob(name)?.into_bytes();
+        if case == DEFAULT_CASE {
+            config.state = players::speed_state(name, &params)?;
+        }
         let mut processor = registry.instantiate(&config, &setup(128))?.processor;
-        let events: Vec<Event> = chord().iter().map(|timed| event(timed, 0)).collect();
+        let events: Vec<Event> = strikes(name).iter().map(|timed| event(timed, 0)).collect();
         print_fastest(id, || {
             processor.reset();
             black_box(play(processor.as_mut(), &input, false, 128, &events, 0.0));
@@ -415,18 +440,27 @@ fn performance() -> Vec<Timed> {
     ]
 }
 
-/// What the speed runs hold for their whole length.
-fn chord() -> Vec<Timed> {
-    [48, 55, 60, 64]
-        .map(|key| Timed {
-            at: 0,
+/// The notes of a speed run: four that are held, or four that are let go and struck again.
+fn strikes(id: &str) -> Vec<Timed> {
+    let players::Strikes { keys, every } = players::strikes(id);
+    let mut notes = Vec::new();
+    for at in (0..SPEED_FRAMES).step_by(every.unwrap_or(SPEED_FRAMES)) {
+        if at > 0 {
+            notes.extend(keys.map(|key| Timed {
+                at,
+                play: Play::Off { key },
+            }));
+        }
+        notes.extend(keys.map(|key| Timed {
+            at,
             play: Play::On {
                 key,
                 velocity: 0.8,
                 fine_pitch: 0.0,
             },
-        })
-        .into()
+        }));
+    }
+    notes
 }
 
 fn merged(mut events: Vec<Timed>, moves: Vec<Timed>) -> Vec<Timed> {
@@ -457,6 +491,7 @@ fn render(registry: &Registry, case: &Case, input: &Audio) -> Result<Audio, Box<
     if let Some(chain) = &case.chain {
         config.state.chain = Some(Box::new(chain.clone()));
     }
+    config.state.blob.0 = case.blob.clone().into_bytes();
     let mut instance = registry.instantiate(&config, &setup(case.block_frames))?;
     let silence = [vec![0.0; case.frames], vec![0.0; case.frames]];
     let input = if case.has_input { input } else { &silence };

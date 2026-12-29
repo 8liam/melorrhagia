@@ -1,0 +1,233 @@
+/// One voice of the Tri Osc and what it plays.
+namespace plugin.triosc
+
+/// One copy of an oscillator.
+@derive(Copy)
+struct Oscillator {
+    wave: u64 = 0
+    phase: f64 = 0.0
+    /// Frequency against the note, over the sample rate.
+    tuning: f64 = 0.0
+    left: f64 = 0.0
+    right: f64 = 0.0
+}
+
+/// The parameters as the voices need them, worked out once per block.
+struct Patch {
+    /// The copies in use come first.
+    oscillators: [[Oscillator; 7]; 3]
+    unison: u64
+    amp: kit.Adsr
+    filter_env: kit.Adsr
+    pitch_env: kit.PitchEnv
+    filter_mode: kit.FilterMode
+    filter_cutoff: f64
+    filter_damping: f64
+    filter_amount: f64
+    filter_tracking: f64
+    glide_step: f64
+    velocity: f64
+    gain: f64
+    rate: f64
+    /// Pitch bend as a frequency ratio.
+    bend: f64
+}
+
+/// The envelope whose four times start at parameter `first`.
+priv fn adsr_of(params: [f64], first: u64, rate: f64) -> kit.Adsr {
+    kit.Adsr.new(params[first], params[first + 1], params[first + 2], params[first + 3], rate)
+}
+
+fn Patch.new(params: [f64], rate: f64, bend: f64) -> Patch {
+    let unison = params[UNISON_VOICES].to_u64()
+    let oscillators: [[Oscillator; 7]; 3] = [[Oscillator {}; 7]; 3]
+    for osc in 0..OSCILLATORS {
+        for index in 0..std.num.min(unison, UNISON) {
+            oscillators[osc][index] = copy_of(params, osc, index, unison, rate)
+        }
+    }
+    Patch {
+        oscillators,
+        unison,
+        amp: adsr_of(params, AMP, rate),
+        filter_env: adsr_of(params, FILTER_ENV, rate),
+        pitch_env: kit.PitchEnv.new(params[PITCH_ENV], params[PITCH_ENV + 1], params[PITCH_ENV + 2], rate),
+        filter_mode: kit.FilterMode.of(params[FILTER_TYPE].to_u64()),
+        filter_cutoff: params[CUTOFF],
+        filter_damping: DAMPING - params[RESONANCE] * DAMPING_FALL,
+        filter_amount: params[FILTER_AMOUNT],
+        filter_tracking: params[FILTER_TRACKING],
+        glide_step: 1.0 / (params[GLIDE] * 0.001 * rate).max(1.0),
+        velocity: params[VELOCITY],
+        gain: params[LEVEL],
+        rate,
+        bend,
+    }
+}
+
+/// Copy `index` of `unison` of oscillator `osc`.
+priv fn copy_of(params: [f64], osc: u64, index: u64, unison: u64, rate: f64) -> Oscillator {
+    let own = params[osc * OSC_STRIDE..(osc + 1) * OSC_STRIDE]
+    let place = if unison > 1 { 2.0 * index.to_f64() / (unison - 1).to_f64() - 1.0 } else { 0.0 }
+    let pan = (own[OSC_PAN] + place * params[UNISON_WIDTH]).clamp(-1.0, 1.0)
+    let volume = own[OSC_LEVEL] / unison.to_f64()
+    let cents = own[OSC_FINE] + params[UNISON_SPREAD] * place
+    Oscillator {
+        wave: own[OSC_WAVE].to_u64(),
+        phase: own[OSC_PHASE],
+        tuning: kit.ratio(own[OSC_COARSE] + cents * 0.01) / rate,
+        left: volume * (1.0 - pan).sqrt(),
+        right: volume * (1.0 + pan).sqrt(),
+    }
+}
+
+@derive(Copy, Default)
+struct Voice {
+    phases: [[f64; 7]; 3] = [[0.0; 7]; 3]
+    noise: kit.Noise = kit.Noise.new()
+    filter_env: kit.Envelope = kit.Envelope.new()
+    left: kit.FilterState = kit.FilterState.new()
+    right: kit.FilterState = kit.FilterState.new()
+    /// The key it is at, on the way to `target`.
+    key: f64 = 0.0
+    target: f64 = 0.0
+    frequency: f64 = 0.0
+    glide_distance: f64 = 0.0
+    /// Frames since the pitch envelope last started.
+    pitch_clock: f64 = 0.0
+}
+
+/// Starts `note`, gliding there from the key `from`.
+fn Voice.start(mut voice: Voice, note: plugin.NoteEvent, from: f64) {
+    voice = Voice {
+        phases: [UNISON_PHASES; 3],
+        noise: kit.Noise.seeded(note.key.to_u32() + note.channel.to_u32() * KEYS),
+        key: from,
+        frequency: kit.hz(from),
+        target: note.pitch(),
+        glide_distance: (note.pitch() - from).abs(),
+    }
+    voice.filter_env.trigger()
+}
+
+/// Moves a sounding voice to `pitch`, at once unless it `glides`.
+fn Voice.retarget(mut voice: Voice, pitch: f64, glides: bool) {
+    voice.target = pitch
+    if !glides {
+        voice.key = pitch
+        voice.frequency = kit.hz(pitch)
+    }
+    voice.glide_distance = (voice.target - voice.key).abs()
+}
+
+/// Adds the next frames, at most `CHUNK`, to both sides. `levels` holds the level of each. Each
+/// piece of maths has a loop of its own, so that the pieces without memory run on several frames at
+/// once.
+fn Voice.render(mut voice: Voice, patch: Patch, levels: [f64], mut left: [f32], mut right: [f32]) {
+    let count = std.num.min(levels.len(), CHUNK)
+    let (keys, frequencies): ([f64; 32], [f64; 32]) = ([voice.key; 32], [voice.frequency; 32])
+    if voice.key != voice.target { voice.glide(patch, mut keys[..count], mut frequencies[..count]) }
+    if patch.pitch_env.sweeping(voice.pitch_clock) { voice.sweep(patch, mut frequencies[..count]) }
+
+    let (near, far): ([f64; 32], [f64; 32]) = ([0.0; 32], [0.0; 32])
+    let has_noise = false
+    for osc in 0..OSCILLATORS {
+        if patch.oscillators[osc][0].wave >= kit.WAVE_NOISE {
+            has_noise = true
+            continue
+        }
+        for index in 0..patch.unison {
+            let waves: [f64; 32] = [0.0; 32]
+            let own = patch.oscillators[osc][index]
+            play(own, patch.bend, frequencies[..count], mut voice.phases[osc][index], mut waves[..count])
+            for n in 0..count {
+                near[n] += waves[n] * own.left
+                far[n] += waves[n] * own.right
+            }
+        }
+    }
+    if has_noise { voice.add_noise(patch, mut near[..count], mut far[..count]) }
+    voice.filter(patch, keys[..count], mut near, mut far)
+    for n in 0..count {
+        left[n] += (near[n] * levels[n]).to_f32()
+        right[n] += (far[n] * levels[n]).to_f32()
+    }
+}
+
+/// Moves the key towards its target and writes it and its frequency for each frame.
+@inline(never)
+priv fn Voice.glide(mut voice: Voice, patch: Patch, mut keys: [f64], mut frequencies: [f64]) {
+    for n in 0..keys.len() {
+        if voice.key != voice.target {
+            let step = voice.glide_distance * patch.glide_step
+            voice.key += (voice.target - voice.key).clamp(-step, step)
+            voice.frequency = kit.hz(voice.key)
+        }
+        keys[n] = voice.key
+        frequencies[n] = voice.frequency
+    }
+}
+
+/// Applies the pitch envelope to the frequencies.
+@inline(never)
+priv fn Voice.sweep(mut voice: Voice, patch: Patch, mut frequencies: [f64]) {
+    for n in 0..frequencies.len() {
+        if !patch.pitch_env.sweeping(voice.pitch_clock) { break }
+        frequencies[n] *= kit.ratio(patch.pitch_env.semitones(voice.pitch_clock))
+        voice.pitch_clock += 1.0
+    }
+}
+
+/// Moves `place`, the phase of a copy, on and writes its wave.
+priv fn play(own: Oscillator, bend: f64, frequencies: [f64], mut place: f64, mut waves: [f64]) {
+    let (phases, steps): ([f64; 32], [f64; 32]) = ([0.0; 32], [0.0; 32])
+    let count = std.num.min(waves.len(), CHUNK)
+    for n in 0..count {
+        let step = frequencies[n] * own.tuning * bend
+        steps[n] = if step > MAX_STEP { MAX_STEP } else { step }
+    }
+    let phase = place
+    for n in 0..count {
+        phases[n] = phase + own.phase
+        phase = (phase + steps[n]).fract()
+    }
+    place = phase
+    for n in 0..count { phases[n] = phases[n].fract() }
+    kit.fill_wave(own.wave, phases[..count], steps[..count], mut waves)
+}
+
+/// Adds the copies that play noise. They share one generator, which serves them frame by frame.
+@inline(never)
+priv fn Voice.add_noise(mut voice: Voice, patch: Patch, mut near: [f64], mut far: [f64]) {
+    for n in 0..near.len() {
+        for osc in 0..OSCILLATORS {
+            if patch.oscillators[osc][0].wave < kit.WAVE_NOISE { continue }
+            for index in 0..patch.unison {
+                let sample = voice.noise.next()
+                near[n] += sample * patch.oscillators[osc][index].left
+                far[n] += sample * patch.oscillators[osc][index].right
+            }
+        }
+    }
+}
+
+/// Runs both sides through the filter, whose cutoff follows its envelope and the key.
+priv fn Voice.filter(mut voice: Voice, patch: Patch, keys: [f64], mut near: [f64; 32], mut far: [f64; 32]) {
+    let cutoffs: [f64; 32] = [0.0; 32]
+    let count = std.num.min(keys.len(), CHUNK)
+    let envelope = voice.filter_env
+    for n in 0..count {
+        let env = envelope.next(patch.filter_env)
+        cutoffs[n] = env * patch.filter_amount + (keys[n] - KEY_PIVOT) * patch.filter_tracking
+    }
+    voice.filter_env = envelope
+    for n in 0..count { cutoffs[n] = patch.filter_cutoff * kit.ratio(cutoffs[n]) }
+    let (left, right) = (voice.left, voice.right)
+    for n in 0..count {
+        let filter = kit.Filter.new(cutoffs[n], patch.filter_damping, patch.rate)
+        near[n] = left.next(near[n], filter, patch.filter_mode)
+        far[n] = right.next(far[n], filter, patch.filter_mode)
+    }
+    voice.left = left
+    voice.right = right
+}
