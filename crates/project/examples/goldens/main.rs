@@ -7,6 +7,7 @@
 //!     cargo run --release -p studio-project --example goldens -- --analysis-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --compile-speed target/goldens/speed
 //!     cargo run --release -p studio-project --example goldens -- --flp-speed target/goldens/speed
+//!     cargo run --release -p studio-project --example goldens -- --instances target/goldens/instances openstudio.prism
 
 mod analysis;
 mod audio;
@@ -20,6 +21,7 @@ mod extra;
 mod files;
 mod flp;
 mod flp_songs;
+mod instances;
 mod kit;
 mod legacy;
 mod maths;
@@ -49,6 +51,7 @@ const PARTS: [(&str, Part); 14] = [
     ("analysis", analysis::write),
     ("control", control::write),
     ("flp", flp::write),
+    ("instances", instances::write),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -60,6 +63,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         [flag, folder] if flag == "--media-speed" => media::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--compile-speed" => compile::print_speed(Path::new(folder)),
         [flag, folder] if flag == "--analysis-speed" => analysis::print_speed(Path::new(folder)),
+        [flag, folder, name] if flag == "--instances" => {
+            instances::print(Path::new(folder), name)
+        }
         [flag, folder] if flag == "--flp-speed" => flp::print_speed(Path::new(folder)),
         [folder, parts @ ..] => {
             let folder = Path::new(folder);
@@ -73,7 +79,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => Err(
             "usage: goldens FOLDER [PART...] | goldens --speed ID... | goldens --media-speed FOLDER | \
              goldens --analysis-speed FOLDER | goldens --compile-speed FOLDER | \
-             goldens --flp-speed FOLDER | goldens --engine-speed | goldens --read-packages FOLDER"
+             goldens --flp-speed FOLDER | goldens --engine-speed | goldens --instances FOLDER NAME | \
+             goldens --read-packages FOLDER"
                 .into(),
         ),
     }

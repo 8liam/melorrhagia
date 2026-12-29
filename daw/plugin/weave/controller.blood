@@ -3,7 +3,10 @@
 namespace plugin.weave
 
 /// The controller of a chain processor whose nodes are of type `P`.
-pub struct ChainController<P> {
+///
+/// It owns the box the two halves share, so it has to be closed: the compiler refuses a program that
+/// forgets one. The processor owns nothing beside its nodes.
+pub linear struct ChainController<P> {
     priv id: plugin.ProcessorId
     /// The parameters the outside sees. A new name of a macro changes them.
     pub params: Vec<plugin.ParamDescriptor>
@@ -16,6 +19,8 @@ pub struct ChainController<P> {
     priv mail: u64
     priv setup: plugin.ProcessSetup
     priv realtime_safe: bool
+    /// Processors the audio thread let go of, for the host to end.
+    priv retired: Vec<P> = []
 }
 
 /// Both halves of a chain processor.
@@ -25,29 +30,31 @@ pub struct Pair<P> {
 }
 
 /// Creates a chain processor with every node. Fails for an id that plays no chain.
-pub fn create<P: plugin.Processor + std.Portable + std.Storable, W: Workshop<P>>(
+pub fn create<P: plugin.Processor + std.Portable + std.Storable>(
     id: plugin.ProcessorId,
     state: plugin.ProcessorState,
     setup: plugin.ProcessSetup,
-    mut workshop: W,
+    make: |Order| -> Made<P>,
 ) -> Pair<P> fails { plugin.PluginError } {
     let .Some(chain) = plugin.chain_of(id, state) else { fail .UnknownProcessor(id.clone()) }
-    pair_of(id, chain, state, setup, mut workshop)
+    pair_of(id, chain, state, setup, make)
 }
 
 /// Creates the processor `id` that plays `chain`, a sanitized one, with the parameters in `state`.
-pub fn pair_of<P: plugin.Processor + std.Portable + std.Storable, W: Workshop<P>>(
+/// `make` creates and prepares each node.
+pub fn pair_of<P: plugin.Processor + std.Portable + std.Storable>(
     id: plugin.ProcessorId,
     move chain: plugin.Chain,
     state: plugin.ProcessorState,
     setup: plugin.ProcessSetup,
-    mut workshop: W,
+    make: |Order| -> Made<P>,
 ) -> Pair<P> {
     let nodes: Vec<NodeInstance> = []
     let processors: Vec<Fresh<P>> = []
     for node in chain.nodes {
         let .Plugin(saved) = node.kind else { continue }
-        nodes.push(part(node.id, workshop.make(node.id, saved.config, setup), mut processors))
+        let made = make(Order { node: node.id, config: saved.config.clone(), setup })
+        nodes.push(part(node.id, made, mut processors))
     }
     nodes.sort_by { a, b => a.id.cmp(b.id) }
     let graph = graph_of(chain, nodes, processors)
@@ -62,9 +69,14 @@ pub fn pair_of<P: plugin.Processor + std.Portable + std.Storable, W: Workshop<P>
     Pair { processor: weave, controller }
 }
 
-/// Ends the controller. Without it the box it shares with the processor stays for the rest of the
-/// process.
-pub fn ChainController.close<P: std.Portable + std.Storable>(move x: ChainController<P>) { leave<P>(x.mail, false) }
+/// Ends the controller and frees the box it shares with the processor, which may play on. Returns the
+/// processors nobody plays any more, to be ended. The `control` handles in `nodes` stay the host's.
+pub fn ChainController.close<P: std.Portable + std.Storable>(move x: ChainController<P>) -> Vec<P> {
+    let ChainController { mail, retired, .. } = move x
+    let left = retired
+    end_mail(mail, mut left)
+    left
+}
 
 /// The plugin node with this id.
 pub fn ChainController.node<P>(x: ChainController<P>, id: plugin.NodeId) -> Option<view NodeInstance> from { x } {
@@ -93,35 +105,50 @@ fn ChainController.sandboxed<P>(x: ChainController<P>, id: plugin.NodeId) -> boo
 }
 
 /// Whether `update` has something to do even for an unchanged chain: a
-/// node to create again, or one that belongs in another process now.
-pub fn ChainController.needs_update<P, W: Workshop<P>>(x: ChainController<P>, workshop: W) -> bool {
+/// node to create again, or one that belongs in another process now. `sandboxes` says whether a
+/// configuration belongs in a helper process.
+pub fn ChainController.needs_update<P>(
+    x: ChainController<P>,
+    sandboxes: |plugin.ProcessorConfig| -> bool,
+) -> bool {
     if !x.reload.is_empty() { return true }
     for node in x.chain.nodes {
-        if node.kind is .Plugin(saved) && x.sandboxed(node.id) != workshop.sandboxes(saved.config) { return true }
+        if node.kind is .Plugin(saved) && x.sandboxed(node.id) != sandboxes(saved.config) { return true }
     }
     false
 }
 
-/// Copies each node's own data into `chain`, for saving. With `keep` the
-/// chain is the project's, and later updates compare with it.
-pub fn ChainController.capture<P, W: Workshop<P>>(
+/// Copies each node's own data into `chain`, for saving. `saved` reads it from a `control` handle, and
+/// `.None` keeps what the project has. With `keep` the chain is the project's, and later updates
+/// compare with it.
+pub fn ChainController.capture<P>(
     mut x: ChainController<P>,
-    mut workshop: W,
     mut chain: plugin.Chain,
     keep: bool,
+    saved: |u64| -> Option<plugin.StateBlob>,
 ) {
     for index in 0..chain.nodes.len() {
         let id = chain.nodes[index].id
-        let .Plugin(saved) = chain.nodes[index].kind else { continue }
+        let .Plugin(node) = chain.nodes[index].kind else { continue }
         let .Some(own) = x.chain.processor(id) else { continue }
-        if own.processor != saved.config.processor || !x.nodes.any({ node => node.id == id }) { continue }
-        let .Some(blob) = workshop.saved(id) else { continue }
-        if blob == saved.config.state.blob { continue }
-        let changed = saved.config.clone()
+        if own.processor != node.config.processor { continue }
+        let .Some(blob) = x.own_data(id, saved) else { continue }
+        if blob == node.config.state.blob { continue }
+        let changed = node.config.clone()
         if keep { keep_blob(mut x.chain, id, blob) }
         changed.state.blob = blob
         chain.set_processor(id, changed) ?? ()
     }
+}
+
+/// The data a running node has right now. `.None` for a node that has none beside the project's.
+fn ChainController.own_data<P>(
+    x: ChainController<P>,
+    id: plugin.NodeId,
+    saved: |u64| -> Option<plugin.StateBlob>,
+) -> Option<plugin.StateBlob> {
+    let .Some(instance) = x.node(id) else { return .None }
+    if instance.control == 0 { .None } else { saved(instance.control) }
 }
 
 priv fn keep_blob(mut chain: plugin.Chain, id: plugin.NodeId, blob: plugin.StateBlob) {
@@ -166,17 +193,21 @@ pub fn ChainController.set_cable_gain<P: std.Portable + std.Storable>(
     x.send([.Gain { ends, gain: gain_of(gain_db.to_f64()) }])
 }
 
-/// Frees the graphs the audio thread let go of. Call it regularly.
-pub fn ChainController.idle<P: std.Portable + std.Storable>(x: ChainController<P>) {
+/// Frees the graphs the audio thread let go of, and returns the processors that went with them, to be
+/// ended. Call it regularly.
+pub fn ChainController.idle<P: std.Portable + std.Storable>(mut x: ChainController<P>) -> Vec<P> {
     let _ = x.free_garbage()
+    std.mem.replace(mut x.retired, [])
 }
 
 /// Returns whether something plays the chain.
-fn ChainController.free_garbage<P: std.Portable + std.Storable>(x: ChainController<P>) -> bool {
+fn ChainController.free_garbage<P: std.Portable + std.Storable>(mut x: ChainController<P>) -> bool {
     // The graphs are freed after the box is back, so the audio thread does not find it taken.
     let old: Vec<Graph<P>> = Vec.with_capacity(GARBAGE_CAPACITY)
-    with_mail(x.mail, { (mut mail: Mail<P>) -> bool =>
+    let played = with_mail(x.mail, { (mut mail: Mail<P>) -> bool =>
         std.mem.swap(mut old, mut mail.garbage)
         mail.played
     })
+    for graph in move old { graph.scrap(mut x.retired) }
+    played
 }
