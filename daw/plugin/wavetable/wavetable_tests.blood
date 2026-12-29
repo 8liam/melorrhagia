@@ -1,0 +1,567 @@
+/// Tests of the Wavetable. The one with a real imported file is in `plugin.files`. Rust's test of the factory
+/// presets waits for the presets (task B14).
+///
+/// Making the tables takes a while, so each test plays all its patches on one synth.
+namespace plugin.wavetable
+
+/// The keys the alias tests play.
+priv const ALIAS_KEYS: [u8; 5] = [48, 72, 84, 96, 108]
+
+priv fn synth() -> testkit.Rig<WavetableSynth> { testkit.Rig.new(new(), params()) }
+
+/// The defaults with `values`, by name, and all else as in a new synth.
+priv fn patch_up(mut rig: testkit.Rig<WavetableSynth>, values: [(str, f64)]) {
+    rig.reset()
+    rig.processor.noise = kit.Noise.new()
+    let all = params()
+    for param in all { rig.change(param.id.raw, param.default) }
+    for (name, value) in values {
+        let at = all.find_index({ param => param.name == name }) ?? all.len()
+        rig.change(all[at].id.raw, value)
+    }
+}
+
+/// `seconds` of the defaults with `values`.
+priv fn heard(
+    mut rig: testkit.Rig<WavetableSynth>,
+    values: [(str, f64)],
+    seconds: f64,
+    events: [plugin.Event],
+) -> testkit.Audio {
+    patch_up(mut rig, values)
+    let audio = rig.play(testkit.frames(seconds), events)
+    assert testkit.is_clean(audio.left) && testkit.is_clean(audio.right)
+    audio
+}
+
+priv fn is_tuned(samples: [f32], expected: f64, cents: f64) -> bool {
+    testkit.cents(testkit.pitch(samples, expected), expected).abs() <= cents
+}
+
+priv fn key_hz(key: u8) -> f64 { 440.0 * std.f64.pow(2.0, (key.to_f64() - 69.0) / 12.0) }
+
+/// Share of the energy that lies away from the harmonics of `fundamental`, in dB.
+priv fn alias_db(samples: [f32], fundamental: f64) -> f64 {
+    let len = samples.len()
+    let hann = [
+        samples[n].to_f64() * (0.5 - 0.5 * (std.f64.TAU * n.to_f64() / len.to_f64()).cos()) for n in 0..len
+    ]
+    let (re, im) = (Vec.filled(len / 2 + 1, 0.0f64), Vec.filled(len / 2 + 1, 0.0f64))
+    let plan = dsp.Fft.new(len)
+    plan.forward(hann, mut re, mut im)
+    let bin_hz = testkit.SAMPLE_RATE.to_f64() / len.to_f64()
+    // The window spreads each harmonic over a few bins either side.
+    let guard = 6.0 * bin_hz
+    let (harmonic, alias) = (0.0f64, 0.0f64)
+    for bin in 1..re.len() {
+        let freq = bin.to_f64() * bin_hz
+        let nearest = (freq / fundamental).round() * fundamental
+        let energy = re[bin] * re[bin] + im[bin] * im[bin]
+        if nearest > 0.0 && (freq - nearest).abs() <= guard { harmonic += energy } else { alias += energy }
+    }
+    10.0 * (alias / (harmonic + alias)).log10()
+}
+
+/// Off-harmonic energy, in dB, of unfiltered oscillators at `key`.
+priv fn key_alias_db(mut rig: testkit.Rig<WavetableSynth>, key: u8, values: [(str, f64)]) -> f64 {
+    let all: Vec<(str, f64)> = [
+        ("Filter Cutoff", 20_000.0),
+        ("Filter Resonance", 0.0),
+        // Quiet, so the soft limit of the output stays linear.
+        ("Level", 0.02),
+    ]
+    for (name, value) in values { all.push((name.clone(), value)) }
+    let audio = heard(mut rig, all, 1.0, [testkit.on(key, 0)])
+    let start = testkit.frames(0.2)
+    alias_db(audio.left[start..start + 32_768], key_hz(key))
+}
+
+/// The defaults with `values` on one A3, all phases starting at 0.
+priv fn a3(mut rig: testkit.Rig<WavetableSynth>, values: [(str, f64)]) -> testkit.Audio {
+    let all: Vec<(str, f64)> = [("Osc 1 Random Phase", 0.0), ("Osc 2 Random Phase", 0.0)]
+    for (name, value) in values { all.push((name.clone(), value)) }
+    heard(mut rig, all, 0.5, [testkit.on(57, 0)])
+}
+
+test "the default patch is tuned and clean" {
+    let rig = synth()
+    let audio = heard(mut rig, [], 0.5, [testkit.on(69, 0)])
+    assert testkit.peak(audio.left) > 0.1
+    assert is_tuned(audio.left[testkit.frames(0.1)..], 440.0, 5.0)
+}
+
+test "every table sounds clean across its positions and keys" {
+    let rig = synth()
+    let events = [testkit.on(24, 0), testkit.on(60, 0), testkit.on(108, 0), testkit.off(60, testkit.frames(0.2))]
+    for table in 0..TABLE_COUNT {
+        for position in [0.0f64, 0.37, 1.0] {
+            let audio = heard(
+                mut rig,
+                [("Osc 1 Table", table.to_f64()), ("Osc 1 Position", position), ("Osc 1 Unison", 4.0)],
+                0.3,
+                events,
+            )
+            assert testkit.rms(audio.left) > 0.01
+        }
+    }
+}
+
+test "position morphs the frame" {
+    let rig = synth()
+    let start = heard(mut rig, [("Osc 1 Random Phase", 0.0)], 0.2, [testkit.on(57, 0)])
+    let end = heard(mut rig, [("Osc 1 Random Phase", 0.0), ("Osc 1 Position", 1.0)], 0.2, [testkit.on(57, 0)])
+    let difference = 0.0f64
+    for n in 0..start.left.len() { difference += (start.left[n] - end.left[n]).abs().to_f64() }
+    assert difference > 100.0
+}
+
+test "every copy of every frame stays within its harmonics" {
+    let builder = Builder.new()
+    for table in 0..TABLE_COUNT {
+        let built = builder.table(table)
+        for frame in [0u64, TABLE_FRAMES / 2, TABLE_FRAMES - 1] {
+            for level in 0..MIP_LEVELS {
+                let samples = built.cycle(frame, 0.0, level).a
+                // Each frame is scaled by its widest copy. With harmonics gone a narrower one can peak a little
+                // higher.
+                assert samples.all({ s => s.is_finite() && s.abs() <= 1.5 })
+                let (re, im) = (Vec.filled(samples.len() / 2 + 1, 0.0f64), Vec.filled(samples.len() / 2 + 1, 0.0f64))
+                let plan = dsp.Fft.new(samples.len())
+                plan.forward([s.to_f64() for s in samples], mut re, mut im)
+                let (above, total) = (0.0f64, 0.0f64)
+                for bin in 0..re.len() {
+                    let energy = re[bin] * re[bin] + im[bin] * im[bin]
+                    total += energy
+                    if bin > harmonics(level) { above += energy }
+                }
+                assert above <= total * 1.0e-9
+            }
+        }
+    }
+}
+
+test "a bright saw at c8 does not alias" {
+    let rig = synth()
+    for (table, position) in [(1.0f64, 0.0f64), (6.0, 1.0), (2.0, 1.0)] {
+        let audio = heard(
+            mut rig,
+            [
+                ("Osc 1 Table", table),
+                ("Osc 1 Position", position),
+                ("Filter Cutoff", 20_000.0),
+                ("Filter Resonance", 0.0),
+                ("Level", 0.02),
+            ],
+            0.6,
+            [testkit.on(108, 0)],
+        )
+        let start = testkit.frames(0.2)
+        assert alias_db(audio.left[start..start + 16_384], key_hz(108)) < -30.0
+    }
+}
+
+/// Checks every table and amount of warp `mode` at each key.
+priv fn warp_stays_clean(mode: u64) {
+    // Only the bends still cut corners at the working rate.
+    let limit = if mode == WARP_BEND_UP || mode == WARP_BEND_DOWN { -44.0 } else { -50.0 }
+    let rig = synth()
+    for key in ALIAS_KEYS {
+        for (table, position) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (7.0, 0.5)] {
+            for warp in [0.3f64, 1.0] {
+                let db = key_alias_db(mut rig, key, [
+                    ("Osc 1 Table", table),
+                    ("Osc 1 Position", position),
+                    ("Osc 1 Warp Mode", mode.to_f64()),
+                    ("Osc 1 Warp", warp),
+                    // A silent sine for the FM mode to read.
+                    ("Osc 2 On", 1.0),
+                    ("Osc 2 Level", 0.0),
+                    ("Osc 2 Table", 0.0),
+                ])
+                assert db < limit
+            }
+        }
+    }
+}
+
+test "the bend up keeps aliases down" { warp_stays_clean(WARP_BEND_UP) }
+test "the bend down keeps aliases down" { warp_stays_clean(WARP_BEND_DOWN) }
+test "the sync warp keeps aliases down" { warp_stays_clean(WARP_SYNC) }
+test "the mirror warp keeps aliases down" { warp_stays_clean(WARP_MIRROR) }
+test "the fm warp keeps aliases down" { warp_stays_clean(WARP_FM) }
+
+test "fm from a bright oscillator keeps aliases down" {
+    let rig = synth()
+    for key in [48u8, 72, 96, 108] {
+        for (table, position) in [(1.0f64, 0.0f64), (1.0, 1.0), (2.0, 1.0), (6.0, 1.0), (7.0, 1.0)] {
+            for warp in [0.3f64, 1.0] {
+                let db = key_alias_db(mut rig, key, [
+                    ("Osc 1 Table", 1.0),
+                    ("Osc 1 Warp Mode", WARP_FM.to_f64()),
+                    ("Osc 1 Warp", warp),
+                    ("Osc 2 On", 1.0),
+                    ("Osc 2 Level", 0.0),
+                    ("Osc 2 Table", table),
+                    ("Osc 2 Position", position),
+                ])
+                assert db < -50.0
+            }
+        }
+    }
+}
+
+test "oscillators that fm each other stay on pitch" {
+    let rig = synth()
+    for key in ALIAS_KEYS {
+        for (table, position) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0), (7.0, 0.5)] {
+            for (warp, back) in [(0.3f64, 0.3f64), (0.3, 1.0), (1.0, 1.0)] {
+                let db = key_alias_db(mut rig, key, [
+                    ("Osc 1 Table", table),
+                    ("Osc 1 Position", position),
+                    ("Osc 1 Warp Mode", WARP_FM.to_f64()),
+                    ("Osc 1 Warp", warp),
+                    ("Osc 2 On", 1.0),
+                    ("Osc 2 Level", 0.5),
+                    ("Osc 2 Table", table),
+                    ("Osc 2 Position", position),
+                    ("Osc 2 Warp Mode", WARP_FM.to_f64()),
+                    ("Osc 2 Warp", back),
+                ])
+                assert db < -50.0
+            }
+        }
+    }
+}
+
+test "every warp changes the cycle and keeps its pitch without dc" {
+    let rig = synth()
+    let plain = a3(mut rig, [("Osc 2 On", 1.0), ("Osc 2 Level", 0.0)])
+    for mode in 1..WARP_MODES.len() {
+        let warped: (str, f64) = ("Osc 1 Warp Mode", mode.to_f64())
+        let audio = a3(mut rig, [("Osc 2 On", 1.0), ("Osc 2 Level", 0.0), warped.clone(), ("Osc 1 Warp", 0.6)])
+        assert testkit.difference_db(plain, audio) > -40.0
+        let steady = audio.left[testkit.frames(0.25)..]
+        assert is_tuned(steady, 220.0, 8.0)
+        // Whole cycles of A3: 12 000 frames hold 55.
+        let sum = 0.0f64
+        for sample in steady { sum += sample.to_f64() }
+        assert (sum / steady.len().to_f64()).abs() < 0.01
+        // At 0 only the DC filter is left, which turns A3 by a degree.
+        let off = a3(mut rig, [("Osc 2 On", 1.0), ("Osc 2 Level", 0.0), warped])
+        if mode == WARP_SYNC || mode == WARP_FM {
+            // The oversampling delays the oscillators by a third of a millisecond.
+            assert (testkit.db(testkit.rms(off.left)) - testkit.db(testkit.rms(plain.left))).abs() < 0.1
+        } else {
+            assert testkit.difference_db(plain, off) < -42.0
+        }
+    }
+}
+
+test "a silent oscillator drives fm only while it is on" {
+    let rig = synth()
+    let fm: (str, f64) = ("Osc 1 Warp Mode", WARP_FM.to_f64())
+    let quiet = a3(mut rig, [fm.clone(), ("Osc 1 Warp", 0.5), ("Osc 2 Level", 0.0)])
+    let driven = a3(mut rig, [fm, ("Osc 1 Warp", 0.5), ("Osc 2 Level", 0.0), ("Osc 2 On", 1.0)])
+    let plain = a3(mut rig, [])
+    assert plain == quiet
+    assert testkit.difference_db(plain, driven) > -40.0
+}
+
+/// Level of the difference between left and right against left, for seven copies at `blend`.
+priv fn width_at(mut rig: testkit.Rig<WavetableSynth>, blend: f64) -> f32 {
+    let audio = a3(mut rig, [
+        ("Osc 1 Unison", 7.0),
+        ("Osc 1 Detune (cents)", 60.0),
+        ("Osc 1 Spread", 1.0),
+        ("Osc 1 Blend", blend),
+    ])
+    let side = [audio.left[n] - audio.right[n] for n in testkit.frames(0.1)..audio.left.len()]
+    testkit.rms(side) / testkit.rms(audio.left[testkit.frames(0.1)..])
+}
+
+test "blend fades the outer unison copies" {
+    let rig = synth()
+    // Only the centred middle copy is left at 0.
+    assert width_at(mut rig, 0.0) < 1.0e-6
+    assert width_at(mut rig, 1.0) > 0.1
+}
+
+test "the second filter works in series and in parallel" {
+    let rig = synth()
+    let levels: Vec<f32> = []
+    for (second, routing) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0)] {
+        let audio = a3(mut rig, [
+            ("Osc 1 Table", 1.0),
+            ("Filter Cutoff", 200.0),
+            ("Filter 2 Mode", 1.0),
+            ("Filter 2 Cutoff", 4_000.0),
+            ("Filter 2 On", second),
+            ("Filter Routing", routing),
+        ])
+        levels.push(testkit.rms(audio.left[testkit.frames(0.1)..]))
+    }
+    // A high pass far above a low pass leaves almost nothing in series. Side by side the low pass is still
+    // heard.
+    assert levels[1] < levels[0] * 0.05
+    assert levels[2] > levels[0] * 0.3
+}
+
+test "env 3 reaches the matrix" {
+    let rig = synth()
+    // Env 3 falls to nothing and opens the amp only while it is up.
+    let audio = a3(mut rig, [
+        ("Env 3 Attack", 1.0),
+        ("Env 3 Decay", 100.0),
+        ("Env 3 Sustain", 0.0),
+        ("Osc 1 Level", 0.001),
+        ("Mod 1 Source", SOURCE_ENV_3.to_f64()),
+        ("Mod 1 Destination", DEST_OSC_LEVEL[0].to_f64()),
+        ("Mod 1 Amount", 1.0),
+    ])
+    let start = testkit.rms(audio.left[..testkit.frames(0.05)])
+    let end = testkit.rms(audio.left[testkit.frames(0.2)..])
+    assert start > 0.05 && end < start * 0.02
+}
+
+/// The level of `key` in `samples`, by their product with its sine and cosine.
+priv fn level_of(samples: [f32], key: u8) -> f64 {
+    let step = key_hz(key) / testkit.SAMPLE_RATE.to_f64()
+    let (sin, cos) = (0.0f64, 0.0f64)
+    for n in 0..samples.len() {
+        let angle = std.f64.TAU * step * n.to_f64()
+        sin += samples[n].to_f64() * angle.sin()
+        cos += samples[n].to_f64() * angle.cos()
+    }
+    2.0 * (sin * sin + cos * cos).sqrt() / samples.len().to_f64()
+}
+
+/// Which of the keys 48, 55, 64 and 71 sound after `events` on three voices.
+priv fn sounding(mut rig: testkit.Rig<WavetableSynth>, events: [plugin.Event]) -> Vec<bool> {
+    let audio = heard(mut rig, [("Polyphony", 3.0), ("Amp Release", 5_000.0), ("Level", 0.2)], 1.0, events)
+    [level_of(audio.left[testkit.frames(0.5)..], key) > 0.01 for key in [48u8, 55, 64, 71]]
+}
+
+test "a full synth steals the released then the oldest voice" {
+    let rig = synth()
+    let (a, b, c) = (testkit.on(48, 0), testkit.on(55, 10), testkit.on(64, 20))
+    let late = testkit.on(71, testkit.frames(0.2))
+    assert sounding(mut rig, [a, b, c]) == [true, true, true, false]
+    // Nothing released: the oldest goes.
+    assert sounding(mut rig, [a, b, c, late]) == [false, true, true, true]
+    // A releasing voice goes before an older held one.
+    let events = [a, b, c, testkit.off(55, testkit.frames(0.1)), late]
+    assert sounding(mut rig, events) == [true, false, true, true]
+}
+
+test "each channel bends its own notes and channel one bends them all" {
+    let rig = synth()
+    let up = 220.0 * std.f64.pow(2.0, 2.0 / 12.0)
+    let cases: Vec<(u8, u8, f64)> = [(0, 0, up), (3, 0, up), (3, 3, up), (3, 4, 220.0), (0, 3, 220.0)]
+    for (note_channel, bend_channel, expected) in cases {
+        let note = plugin.NoteEvent { key: 57, velocity: 0.8, channel: note_channel }
+        let audio = heard(mut rig, [], 0.4, [
+            plugin.Event { offset: 0, kind: .PitchBend { channel: bend_channel, value: 1.0 } },
+            plugin.Event { offset: 0, kind: .NoteOn(note) },
+        ])
+        assert is_tuned(audio.left[testkit.frames(0.1)..], expected, 5.0)
+    }
+}
+
+test "long tails never leave denormals" {
+    let rig = synth()
+    let events = [testkit.on(36, 0), testkit.on(96, 0), testkit.off(36, 2_000), testkit.off(96, 2_000)]
+    let audio = heard(
+        mut rig,
+        [
+            ("Osc 1 Table", 6.0),
+            ("Osc 1 Unison", 8.0),
+            ("Osc 1 Warp Mode", WARP_SYNC.to_f64()),
+            ("Osc 1 Warp", 0.7),
+            ("Osc 2 On", 1.0),
+            ("Osc 2 Warp Mode", WARP_FM.to_f64()),
+            ("Osc 2 Warp", 0.8),
+            ("Sub Level", 1.0),
+            ("Noise Level", 1.0),
+            ("Filter Slope", 1.0),
+            ("Filter Resonance", 1.0),
+            ("Filter 2 On", 1.0),
+            ("Filter 2 Mode", 1.0),
+            ("Filter 2 Slope", 1.0),
+            ("Filter 2 Resonance", 1.0),
+            ("Amp Release", 2_000.0),
+        ],
+        3.0,
+        events,
+    )
+    assert testkit.peak(audio.left[testkit.frames(2.5)..]) == 0.0
+}
+
+test "extreme settings stay finite and release to silence" {
+    let rig = synth()
+    rig.transport = plugin.TransportInfo { playing: true, tempo: 120.0, ..rig.transport }
+    let end = testkit.frames(0.3)
+    for high in [false, true] {
+        let values = [(param.name.clone(), if high { param.max } else { param.min }) for param in params()]
+        values.push(("Amp Release", 50.0))
+        values.push(("Amp Attack", 1.0))
+        let audio = heard(mut rig, values, 1.5, [
+            testkit.on(127, 0),
+            testkit.on(0, 0),
+            testkit.on(60, 10),
+            testkit.on(64, 20),
+            testkit.off(127, end),
+            testkit.off(0, end),
+            testkit.off(60, end),
+            testkit.off(64, end),
+        ])
+        assert testkit.peak(audio.left[testkit.frames(1.2)..]) == 0.0
+    }
+}
+
+test "hostile values are clamped" {
+    let rig = synth()
+    for param in params() {
+        for value in [std.f64.NAN, std.f64.INFINITY, -1.0e12, 1.0e12] { rig.change(param.id.raw, value) }
+    }
+    let audio = rig.play(testkit.frames(0.3), [testkit.on(60, 0)])
+    assert testkit.is_clean(audio.left) && testkit.is_clean(audio.right)
+}
+
+test "parameters have sane ranges and unique names" {
+    let all = params()
+    assert all.len() == PARAM_COUNT && SPECS.len() == PARAM_COUNT
+    let names: Vec<str> = []
+    for at in 0..all.len() {
+        let param = all[at]
+        assert param.id.raw.to_u64() == at
+        assert !names.contains(param.name)
+        assert param.min < param.max && param.default >= param.min && param.default <= param.max
+        if param.kind is .Choice(labels) { assert labels.len().to_f64() == param.max + 1.0 }
+        names.push(param.name.clone())
+    }
+    for name in [
+        "Osc 2 Position",
+        "Osc 1 Unison",
+        "Osc 2 Detune (cents)",
+        "Osc 1 Spread",
+        "Sub Level",
+        "Noise Level",
+        "Filter Mode",
+        "Filter Slope",
+        "Filter Drive",
+        "Env 2 Release",
+        "LFO 2 Sync",
+        "Mod 8 Amount",
+        "Voice Mode",
+        "Glide",
+        "Osc 2 Warp Mode",
+        "Osc 1 Blend",
+        "Osc 1 Imported",
+        "Filter 2 Cutoff",
+        "Filter Routing",
+        "Env 3 Attack",
+    ] {
+        assert names.contains(name)
+    }
+}
+
+test "legato glides to the new key without a second voice" {
+    let rig = synth()
+    let events = [testkit.on(57, 0), testkit.on(69, testkit.frames(0.2))]
+    let audio = heard(mut rig, [("Voice Mode", 2.0), ("Glide", 100.0), ("Osc 1 Table", 0.0)], 0.8, events)
+    assert is_tuned(audio.left[testkit.frames(0.05)..testkit.frames(0.19)], 220.0, 8.0)
+    assert is_tuned(audio.left[testkit.frames(0.45)..], 440.0, 8.0)
+}
+
+test "mono mode returns to the held key" {
+    let rig = synth()
+    let events = [testkit.on(57, 0), testkit.on(69, testkit.frames(0.2)), testkit.off(69, testkit.frames(0.4))]
+    let audio = heard(mut rig, [("Voice Mode", 1.0)], 0.8, events)
+    assert is_tuned(audio.left[testkit.frames(0.25)..testkit.frames(0.39)], 440.0, 8.0)
+    assert is_tuned(audio.left[testkit.frames(0.5)..], 220.0, 8.0)
+}
+
+test "a synced square lfo gates the amp on the beat" {
+    let rig = synth()
+    rig.transport = plugin.TransportInfo { playing: true, tempo: 120.0, ..rig.transport }
+    let audio = heard(
+        mut rig,
+        [
+            ("LFO 1 Shape", 3.0),
+            // 1/8 at 120 BPM: a quarter-second cycle.
+            ("LFO 1 Sync", 6.0),
+            ("Mod 1 Source", 3.0),
+            ("Mod 1 Destination", 15.0),
+            ("Mod 1 Amount", 1.0),
+        ],
+        1.0,
+        [testkit.on(60, 0)],
+    )
+    let cycle = testkit.frames(0.25)
+    let half = cycle / 2
+    for start in [cycle, 2 * cycle] {
+        let open = testkit.rms(audio.left[start + 200..start + half - 200])
+        let shut = testkit.rms(audio.left[start + half + 200..start + cycle - 200])
+        assert open > 0.05 && shut < open * 0.01
+    }
+}
+
+test "the filter modes and slopes shape the tone" {
+    let rig = synth()
+    let levels: Vec<f32> = []
+    for (mode, slope) in [(0.0f64, 0.0f64), (0.0, 1.0), (1.0, 0.0)] {
+        let audio = heard(
+            mut rig,
+            [("Osc 1 Table", 1.0), ("Filter Mode", mode), ("Filter Slope", slope), ("Filter Cutoff", 300.0)],
+            0.3,
+            [testkit.on(45, 0)],
+        )
+        levels.push(testkit.rms(audio.left[testkit.frames(0.1)..]))
+    }
+    assert levels.all({ level => level > 0.01 })
+    assert levels[1] < levels[0]
+}
+
+test "the editor draws frames shapes and the response" {
+    let all = params()
+    let (resolved, missing) = layout.resolve(editor(), all)
+    assert missing.is_empty()
+    let defaults = [param.default for param in all]
+    let values = layout.Values { params: all, values: defaults }
+    let (curves, stacks) = (0u64, 0u64)
+    for tab in resolved.tabs {
+        for section in tab.sections {
+            for row in section.rows {
+                for item in row {
+                    if item is .Display(.Curve(draw)) {
+                        curves += 1
+                        let points = draw(values)
+                        assert points.len() > 2
+                        assert points.all({ p => p[0] >= 0.0 && p[0] <= 1.0 && p[1] >= 0.0 && p[1] <= 1.0 })
+                    }
+                    if item is .Display(.Frames { draw, oscillator }) {
+                        assert oscillator == stacks
+                        stacks += 1
+                        let stack = draw(values, .None)
+                        assert stack.frames.len() == TABLE_FRAMES && stack.position == 0.0
+                        // The default frame is an unwarped sine, the first of its stack.
+                        if oscillator == 0 { assert testkit.peak(stack.current) > 0.95 }
+                    }
+                }
+            }
+        }
+    }
+    // Two filters and two LFOs.
+    assert curves == 4 && stacks == OSCILLATORS
+}
+
+test "a drawn table is the one that plays" {
+    let builder = Builder.new()
+    for table in [0u64, 1, 6] {
+        let (shown, played) = (builtin_overview(table), builder.table(table).overview())
+        assert shown.len() == played.len()
+        for frame in 0..shown.len() {
+            for n in 0..shown[frame].len() { assert (shown[frame][n] - played[frame][n]).abs() < 1.0e-5 }
+        }
+    }
+}

@@ -1,0 +1,192 @@
+/// Builds band-limited tables with Fourier transforms.
+namespace plugin.wavetable
+
+/// Shapes are sampled this many times finer than a frame before analysis, so their edges fold back far
+/// below the kept harmonics.
+priv const ANALYSIS_OVERSAMPLE: u64 = 8
+/// Samples of a cycle that is analysed.
+priv const ANALYSIS_SIZE: u64 = FRAME_SIZE * ANALYSIS_OVERSAMPLE
+
+/// Transforms and scratch, used only while building.
+struct Builder {
+    /// One of each size used so far.
+    priv plans: Vec<dsp.Fft>
+    /// Harmonics 0 to `TOP_HARMONIC` as unit-scaled complex amplitudes: a cycle is
+    /// `sum re cos(k t) - im sin(k t)`.
+    priv re: Vec<f64>
+    priv im: Vec<f64>
+    /// The spectrum and the signal of one transform.
+    priv bins_re: Vec<f64>
+    priv bins_im: Vec<f64>
+    priv time: Vec<f64>
+}
+
+fn Builder.new() -> Builder {
+    Builder {
+        plans: [],
+        re: Vec.filled(TOP_HARMONIC + 1, 0.0),
+        im: Vec.filled(TOP_HARMONIC + 1, 0.0),
+        bins_re: Vec.filled(ANALYSIS_SIZE / 2 + 1, 0.0),
+        bins_im: Vec.filled(ANALYSIS_SIZE / 2 + 1, 0.0),
+        time: Vec.filled(ANALYSIS_SIZE, 0.0),
+    }
+}
+
+/// The place in `plans` of the transform of `size` samples.
+priv fn Builder.plan(mut builder: Builder, size: u64) -> u64 {
+    for at in 0..builder.plans.len() {
+        if builder.plans[at].size() == size { return at }
+    }
+    builder.plans.push(dsp.Fft.new(size))
+    builder.plans.len() - 1
+}
+
+/// Built-in `table`.
+fn Builder.table(mut builder: Builder, table: u64) -> Wavetable {
+    let built = Wavetable.silent(TABLE_FRAMES)
+    for frame in 0..TABLE_FRAMES {
+        builder.spectrum(table, frame.to_f64() / (TABLE_FRAMES - 1).to_f64())
+        builder.fill(mut built, frame)
+    }
+    built
+}
+
+/// A table of single cycles of `FRAME_SIZE` samples each.
+fn Builder.imported(mut builder: Builder, cycles: plugin.wavetable_file.Cycles) -> Wavetable {
+    let built = Wavetable.silent(std.num.max(cycles.frames.len(), 1))
+    for frame in 0..cycles.frames.len() {
+        for n in 0..FRAME_SIZE { builder.time[n] = cycles.frames[frame][n] }
+        builder.analyze(FRAME_SIZE)
+        builder.fill(mut built, frame)
+    }
+    built
+}
+
+/// A table of `frames` silent frames. Allocates.
+priv fn Wavetable.silent(frames: u64) -> Wavetable {
+    Wavetable {
+        frames,
+        plain: Chains.new(PLAIN, frames),
+        dense: Chains.new(DENSE, frames),
+        folded: Chains.new(FOLDED, frames),
+        slopes: Vec.filled(frames, [0.0; 11]),
+    }
+}
+
+/// Writes every copy of frame `frame` from the harmonics, the loudest sample of the widest one at full
+/// scale.
+priv fn Builder.fill(mut builder: Builder, mut table: Wavetable, frame: u64) {
+    builder.synthesize(mut table.plain, frame)
+    builder.synthesize(mut table.dense, frame)
+    builder.fold()
+    builder.synthesize(mut table.folded, frame)
+    let peak = 0.0f32
+    for sample in table.plain.level(frame, 0) { peak = peak.max(sample.abs()) }
+    if peak > std.f32.EPSILON {
+        table.plain.divide(frame, peak)
+        table.dense.divide(frame, peak)
+        table.folded.divide(frame, peak)
+    }
+    for level in 0..MIP_LEVELS { table.slopes[frame][level] = steepest(table.plain.level(frame, level)) }
+}
+
+/// Copy `level` of `frame`.
+priv fn Chains.level(chains: Chains, frame: u64, level: u64) -> [f32] from { chains } {
+    let start = frame * chains.mips.stride + chains.mips.offsets[level]
+    chains.data[start..start + chains.mips.lens[level]]
+}
+
+/// Divides every sample of `frame` by `peak`.
+priv fn Chains.divide(mut chains: Chains, frame: u64, peak: f32) {
+    let stride = chains.mips.stride
+    for n in frame * stride..(frame + 1) * stride { chains.data[n] /= peak }
+}
+
+/// Steepest slope of `copy`, a plain one, over that of a full sine.
+priv fn steepest(copy: [f32]) -> f64 {
+    let rise = 0.0f32
+    for n in 0..copy.len() {
+        let next = if n + 1 < copy.len() { copy[n + 1] } else { copy[0] }
+        rise = rise.max((next - copy[n]).abs())
+    }
+    rise.to_f64() * copy.len().to_f64() / std.f64.TAU
+}
+
+/// Takes the harmonics of built-in `table` at `t`.
+fn Builder.spectrum(mut builder: Builder, table: u64, t: f64) {
+    if is_shape(table) {
+        let len = ANALYSIS_SIZE.to_f64()
+        for n in 0..ANALYSIS_SIZE { builder.time[n] = shape_at(table, t, n.to_f64() / len) }
+        builder.analyze(ANALYSIS_SIZE)
+        return
+    }
+    for k in 1..TOP_HARMONIC + 1 {
+        let (sin, cos) = harmonic_of(table, t, k)
+        builder.re[k] = cos
+        builder.im[k] = -sin
+    }
+}
+
+/// Takes the harmonics of the cycle in the first `len` samples of `time`, without its DC.
+priv fn Builder.analyze(mut builder: Builder, len: u64) {
+    let plan = builder.plan(len)
+    let bins = len / 2 + 1
+    builder.plans[plan].forward(
+        builder.time[..len],
+        mut builder.bins_re[..bins],
+        mut builder.bins_im[..bins],
+    )
+    let scale = 2.0 / len.to_f64()
+    for k in 1..TOP_HARMONIC + 1 {
+        builder.re[k] = builder.bins_re[k] * scale
+        builder.im[k] = builder.bins_im[k] * scale
+    }
+}
+
+/// Replaces the harmonics with those of their cycle read forwards then backwards at twice the speed.
+priv fn Builder.fold(mut builder: Builder) {
+    let half = ANALYSIS_SIZE / 2
+    builder.cycle(TOP_HARMONIC, half)
+    builder.time[half] = builder.time[0]
+    for n in 1..half { builder.time[half + n] = builder.time[half - n] }
+    builder.analyze(ANALYSIS_SIZE)
+}
+
+/// Writes every band-limited copy that `chains` holds of `frame`.
+priv fn Builder.synthesize(mut builder: Builder, mut chains: Chains, frame: u64) {
+    for level in 0..MIP_LEVELS {
+        let len = chains.mips.lens[level]
+        if len == 0 { continue }
+        builder.cycle(harmonics(level), len)
+        let start = frame * chains.mips.stride + chains.mips.offsets[level]
+        for n in 0..len { chains.data[start + n] = builder.time[n].to_f32() }
+    }
+}
+
+/// Writes one cycle of `len` samples with harmonics up to `top` to the start of `time`.
+priv fn Builder.cycle(mut builder: Builder, top: u64, len: u64) {
+    let last = std.num.min(top, len / 2 - 1)
+    builder.bins_re[0] = 0.0
+    builder.bins_im[0] = 0.0
+    for k in 1..last + 1 {
+        builder.bins_re[k] = builder.re[k] * 0.5
+        builder.bins_im[k] = builder.im[k] * 0.5
+    }
+    for k in last + 1..len / 2 + 1 {
+        builder.bins_re[k] = 0.0
+        builder.bins_im[k] = 0.0
+    }
+    let plan = builder.plan(len)
+    let bins = len / 2 + 1
+    builder.plans[plan].inverse(builder.bins_re[..bins], builder.bins_im[..bins], mut builder.time[..len])
+}
+
+/// The copy at `DRAW_LEVEL` alone, scaled as `fill` scales it.
+fn Builder.draw_copy(mut builder: Builder) -> Vec<f32> {
+    builder.cycle(harmonics(0), PLAIN.lens[0])
+    let peak = 0.0f32
+    for n in 0..PLAIN.lens[0] { peak = peak.max(builder.time[n].to_f32().abs()) }
+    builder.cycle(harmonics(DRAW_LEVEL), PLAIN.lens[DRAW_LEVEL])
+    let scale = if peak > std.f32.EPSILON { peak } else { 1.0 }
+    [builder.time[n].to_f32() / scale for n in 0..PLAIN.lens[DRAW_LEVEL]]
+}
