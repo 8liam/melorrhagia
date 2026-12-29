@@ -1,0 +1,307 @@
+/// Recording: takes of a live input or of a mixer track, written to a WAV file while they run.
+///
+/// The UI thread has an [[InputCapture]] or a [[PrintStop]]. Another thread gets the [[TakeWriter]]
+/// through `park` and calls `run`. Without such a thread, call `write` at least twice a second.
+namespace engine.driver
+
+/// What the input callback, the UI thread and the writer share.
+priv struct CaptureLinks {
+    queue: audio_io.CaptureQueue
+    /// The capture time of the take's first frame, or 0 until it is known.
+    origin: std.sync.Atomic<u64>
+    /// The stream is closed, and nothing more comes.
+    ended: std.sync.Atomic<bool>
+}
+
+priv const CAPTURE: std.hot.BoxKey<std.sync.Shared<CaptureLinks>> = std.hot.box_key<std.sync.Shared<CaptureLinks>>()
+
+@c_fn("engine_driver_capture")
+priv fn queue_capture(state: u64, input: [f32], info: audio_io.BlockInfo) -> u32 {
+    match std.hot.try_box_lease<std.sync.Shared<CaptureLinks>>(state, CAPTURE) {
+        .Claimed(pair) => {
+            let (lease, links) = move pair
+            links.with { it => it.queue.push(input, info) }
+            std.hot.box_restore(move lease, move links)
+            1
+        }
+        .Busy | .Invalid => 0,
+    }
+}
+
+/// A finished recording.
+@derive(Eq, Show)
+pub struct AudioTake {
+    pub path: str
+    pub rate: u32
+    pub channels: u32
+    pub frames: u64
+}
+
+/// A running input for a take.
+pub linear struct InputCapture {
+    priv stream: audio_io.Stream
+    priv state: u64
+    priv links: std.sync.Shared<CaptureLinks>
+    priv offset_us: i32
+    priv ended: bool = false
+}
+
+/// Starts capturing the stereo input `pair`, 0 for inputs 1 and 2, into a file at `path`. A pair the
+/// device does not have becomes the first. `offset_us` is the user's correction of the round trip:
+/// positive when takes land late.
+pub fn capture_input(config: InputConfig, pair: u32, offset_us: i32, path: str) -> (InputCapture, TakeWriter)
+    needs { audio_io.AudioHost, Callbacks } fails { InputError } {
+    let channels = input_channels(config)?
+    if channels == 0 { fail .Device(.WrongDirection) }
+    let links = std.sync.Shared.new(CaptureLinks {
+        queue: audio_io.CaptureQueue.new(channels, pair, CAPTURE_SAMPLES),
+        origin: std.sync.Atomic.new(0),
+        ended: std.sync.Atomic.new(false),
+    })
+    match std.hot.try_box_new_shared<std.sync.Shared<CaptureLinks>>(links.share()) {
+        .Ok(state) => match try open_input(config, channels, Callbacks.capture(), state) {
+            .Ok(stream) => {
+                let format = TakeFormat {
+                    rate: stream.info.rate.round().to_u32(),
+                    channels: links.with { it => it.queue.channels.to_u32() },
+                }
+                let writer = TakeWriter.new(path, format, .Input(links.share()))
+                (InputCapture { stream, state, links, offset_us }, writer)
+            }
+            .Err(e) => {
+                release_links(state)
+                links.release()
+                fail e
+            }
+        },
+        .Err(back) => {
+            back.release()
+            links.release()
+            fail .Device(no_box())
+        }
+    }
+}
+
+priv fn release_links(state: u64) {
+    if std.hot.try_box_into_inner<std.sync.Shared<CaptureLinks>>(state) is .Some(links) { links.release() }
+}
+
+/// Says when the first recorded frame of the transport was heard: `RecordingState.started_at`. The
+/// first call counts. Until then the last second of input waits.
+pub fn InputCapture.mark_start(capture: InputCapture, heard_ns: u64) {
+    let origin = std.num.max(audio_io.aligned_origin(heard_ns, capture.offset_us), 1)
+    capture.links.with { it => let _ = it.origin.compare_exchange(0, origin, .AcqRel, .Acquire) }
+}
+
+/// Whether the input went away. The take ends there: stop it.
+pub fn InputCapture.lost(mut capture: InputCapture) -> bool {
+    if input_ended(capture.stream) { capture.ended = true }
+    capture.ended
+}
+
+/// Closes the input and lets the writer finish.
+pub fn InputCapture.stop(move capture: InputCapture) needs { audio_io.AudioHost } {
+    let InputCapture { stream, state, links, .. } = move capture
+    audio_io.AudioHost.close(move stream)
+    release_links(state)
+    links.with { it => it.ended.store(true, .Release) }
+    links.release()
+}
+
+/// Ends a printed take.
+pub linear struct PrintStop { priv ended: std.sync.Shared<std.sync.Atomic<bool>> }
+
+/// Starts a take of a mixer track after its effects. Give the first part to
+/// `EngineHandle.set_print_capture`. The engine lines its first frame up with the start of the take.
+pub fn capture_track(track: u16, rate: u32, path: str) -> (engine.PrintCapture, PrintStop, TakeWriter) {
+    let samples = std.num.max(rate, 1).to_u64() * engine.OUTPUT_CHANNELS * PRINT_SECONDS
+    let ring = std.sync.Shared.new(realtime.SampleRing.new(ring_capacity(samples)))
+    let ended = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let format = TakeFormat { rate, channels: engine.OUTPUT_CHANNELS.to_u32() }
+    let writer = TakeWriter.new(path, format, .Print { ring: ring.share(), ended: ended.share() })
+    (engine.PrintCapture.new(track, ring), PrintStop { ended }, writer)
+}
+
+/// Lets the writer finish. Take the capture away from the engine first.
+pub fn PrintStop.stop(move stop: PrintStop) {
+    let PrintStop { ended } = move stop
+    ended.with { it => it.store(true, .Release) }
+    ended.release()
+}
+
+@derive(Copy)
+priv struct TakeFormat {
+    rate: u32
+    channels: u32
+}
+
+priv linear enum TakeSource {
+    Input(std.sync.Shared<CaptureLinks>),
+    Print {
+        ring: std.sync.Shared<realtime.SampleRing>
+        ended: std.sync.Shared<std.sync.Atomic<bool>>
+    },
+}
+
+/// The thread's side of a take.
+pub linear struct TakeWriter {
+    priv source: TakeSource
+    priv path: str
+    priv format: TakeFormat
+    priv take: audio_io.Take
+    /// The file, or none until there is something to write: a take without samples leaves no file. It
+    /// is a list because a method of a linear value inside an `Option` cannot change it.
+    priv file: Vec<engine.export.WavFile>
+    priv frames: u64 = 0
+}
+
+fn TakeWriter.new(path: str, format: TakeFormat, move source: TakeSource) -> TakeWriter {
+    TakeWriter { source, path: path.clone(), format, take: audio_io.Take.new(), file: [] }
+}
+
+/// Writes what has come in. Returns whether the recording has ended and everything of it is written.
+/// After an error call `abandon`.
+pub fn TakeWriter.write(mut writer: TakeWriter) -> bool needs { std.sys.Fs } fails { InputError } {
+    // Read before the queue: what came in before the end is in it by then.
+    let ended = writer.source.ended()
+    let origin = writer.source.origin()
+    if origin != 0 { writer.take.start_at(origin) }
+    let samples = pull(writer.source, mut writer.take)?
+    if samples.len() > 0 { writer.append(samples)? }
+    ended
+}
+
+/// The samples of the take that came in.
+priv fn pull(source: TakeSource, mut take: audio_io.Take) -> Vec<f32> fails { InputError } {
+    match source {
+        .Input(links) => {
+            let samples = links.with { it => take.drain(it.queue) }
+            let lost = links.with { it => it.queue.lost() }
+            if lost { fail .SamplesLost }
+            samples
+        }
+        .Print { ring, .. } => read_ring(ring),
+    }
+}
+
+priv fn TakeSource.ended(source: TakeSource) -> bool {
+    match source {
+        .Input(links) => links.with { it => it.ended.load(.Acquire) },
+        .Print { ended, .. } => ended.with { it => it.load(.Acquire) },
+    }
+}
+
+priv fn TakeSource.origin(source: TakeSource) -> u64 {
+    match source {
+        .Input(links) => links.with { it => it.origin.load(.Acquire) },
+        .Print { .. } => 0,
+    }
+}
+
+priv fn read_ring(ring: std.sync.Shared<realtime.SampleRing>) -> Vec<f32> {
+    let samples: Vec<f32> = Vec.filled(ring.with { it => it.ready() }, 0.0f32)
+    let _ = ring.with { it => it.read(mut samples) }
+    samples
+}
+
+priv fn TakeWriter.append(mut writer: TakeWriter, samples: [f32]) needs { std.sys.Fs } fails { InputError } {
+    let format = writer.format
+    if writer.file.len() == 0 {
+        let channels = format.channels.to_u16()
+        let file = try engine.export.WavFile.create(writer.path, format.rate, channels, .Float, false)
+        let created = match move file {
+            .Ok(file) => file,
+            .Err(e) => fail .File(e),
+        }
+        writer.file.push(move created)
+    }
+    writer.file[0].push(samples) catch { e => fail .File(e) }
+    writer.frames += samples.len() / std.num.max(format.channels, 1).to_u64()
+}
+
+/// Closes the file. `.None` when nothing was recorded.
+pub fn TakeWriter.finish(move writer: TakeWriter) -> Option<AudioTake> needs { std.sys.Fs } fails { InputError } {
+    let TakeWriter { source, path, format, file, frames, .. } = move writer
+    source.release()
+    let failed: Option<engine.export.ExportError> = .None
+    Vec.drain_with(move file, { move open => if (try open.finish()) is .Err(e) { failed = .Some(e) } })
+    if failed is .Some(e) { fail .File(e) }
+    if frames == 0 { return .None }
+    .Some(AudioTake { path, rate: format.rate, channels: format.channels, frames })
+}
+
+/// Gives the take up and removes its file.
+pub fn TakeWriter.abandon(move writer: TakeWriter) needs { std.sys.Fs } {
+    let TakeWriter { source, file, .. } = move writer
+    source.release()
+    Vec.drain_with(move file, { move open => open.abandon() })
+}
+
+priv fn TakeSource.release(move source: TakeSource) {
+    match move source {
+        .Input(links) => links.release(),
+        .Print { ring, ended } => {
+            ring.release()
+            ended.release()
+        }
+    }
+}
+
+/// Writes until the recording ends. For a thread of its own. The file of a take that fails is
+/// removed.
+pub fn TakeWriter.run(move writer: TakeWriter) -> Option<AudioTake>
+    needs { std.sys.Clock, std.sys.Fs } fails { InputError } {
+    let outcome = try writer.write_until_end()
+    if outcome is .Err(e) {
+        writer.abandon()
+        fail e
+    }
+    writer.finish()?
+}
+
+priv fn TakeWriter.write_until_end(mut writer: TakeWriter)
+    needs { std.sys.Clock, std.sys.Fs } fails { InputError } {
+    while !writer.write()? { std.sys.Clock.sleep(std.time.nanos(WRITER_IDLE_NS)) }
+}
+
+/// A writer on its way to its thread. A `fork` takes no linear value along, and this is a copyable
+/// handle.
+@derive(Copy)
+pub struct ParkedWriter { priv box: u64 }
+
+/// Lets `fork { parked.run() }` take the writer over.
+pub fn TakeWriter.park(move writer: TakeWriter) -> ParkedWriter needs { std.sys.Fs } {
+    match std.hot.try_box_new_shared<TakeWriter>(move writer) {
+        .Ok(box) => ParkedWriter { box },
+        .Err(back) => {
+            back.abandon()
+            ParkedWriter { box: 0 }
+        }
+    }
+}
+
+/// [[TakeWriter.run]]. Call it once: a second call fails, and so does the first when the process had no
+/// hot box left to park the writer in.
+pub fn ParkedWriter.run(parked: ParkedWriter) -> Option<AudioTake>
+    needs { std.sys.Clock, std.sys.Fs } fails { InputError } {
+    let .Some(writer) = std.hot.try_box_into_inner<TakeWriter>(parked.box) else { fail .Device(no_box()) }
+    writer.run()?
+}
+
+/// A new file for a take: in a folder beside the project, or in the config folder when the project was
+/// never saved.
+pub fn take_path(project: Option<str>) -> str
+    needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { InputError } {
+    let beside: Option<str> = .None
+    if project is .Some(file) { 
+        let dir = std.path.parent(file) ?? ""
+        if dir.len() > 0 { beside = .Some(dir) }
+    }
+    let folder = match beside {
+        .Some(dir) => dir,
+        .None => utils.paths.config_dir() catch { e => fail .Folder(e) },
+    }
+    let takes = std.path.join(folder, TAKES_FOLDER)
+    std.sys.Fs.make_dir_all(takes) catch { e => fail .File(.Io(e)) }
+    std.path.join(takes, "Take ${std.sys.Clock.wall().ns}.wav")
+}

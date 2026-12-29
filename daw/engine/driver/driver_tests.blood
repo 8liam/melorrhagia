@@ -1,0 +1,228 @@
+/// The engine on a made-up device: what happens to the stream when the device, its format or the
+/// renderer misbehaves.
+namespace engine.driver
+
+test "a missing device falls back to the default" {
+    let host = speakers()
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), TestCallbacks, Acting } {
+        let (running, handle, missing) = start_or_fall_back(named("Interface"), TestCallbacks.render())?.split()
+        assert running.device == "Speakers" && missing == Option<str>.Some("Interface")
+        running.close()
+        handle.close()
+
+        host.plug("Interface", RATE.to_f64(), 2, 0)
+        let (chosen, its_handle, nothing) = start_or_fall_back(named("Interface"), TestCallbacks.render())?.split()
+        assert chosen.device == "Interface" && nothing is .None
+        chosen.close()
+        its_handle.close()
+
+        host.unplug("Interface")
+        host.unplug("Speakers")
+        match try start_or_fall_back(named("Interface"), TestCallbacks.render()) {
+            .Ok(started) => {
+                let (running, handle, _) = started.split()
+                running.close()
+                handle.close()
+                assert false
+            }
+            .Err(e) => assert e == audio_io.AudioError.NoDevice,
+        }
+    } }
+    host.free()
+}
+
+test "stream events become faults and the worst wins" {
+    let host = speakers()
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), TestCallbacks, Acting } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.render())?
+        assert running.poll(mut handle, 1) == StreamNews {}
+        host.set_rate("Speakers", 44_100.0)
+        assert running.poll(mut handle, 2) == StreamNews { fault: .Some(.FormatChanged) }
+        assert running.poll(mut handle, 3) == StreamNews {}
+
+        host.plug("Headphones", 48_000.0, 2, 0)
+        host.make_default("Headphones")
+        host.report("Speakers", .RealtimeDenied)
+        assert running.poll(mut handle, 4) == StreamNews { default_moved: true, realtime_denied: true }
+
+        host.report("Speakers", .FormatChanged)
+        host.unplug("Speakers")
+        assert running.poll(mut handle, 5) == StreamNews { fault: .Some(.DeviceLost) }
+        running.close()
+        handle.close()
+        assert host.playing_on().len() == 0
+
+        // A stream on a device the user chose has no interest in the default.
+        host.plug("Speakers", 48_000.0, 2, 0)
+        let (chosen, its_handle) = start(named("Speakers"), TestCallbacks.render())?
+        host.make_default("Speakers")
+        assert chosen.poll(mut its_handle, 1) == StreamNews {}
+        chosen.close()
+        its_handle.close()
+    } }
+    host.free()
+}
+
+test "a device that stops asking for audio is reported once" {
+    let host = speakers()
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), audio_io.AppCallback, TestCallbacks, Acting } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.render())?
+        let now: u64 = 1_000
+        for _ in 0..2 {
+            let _ = host.pump(BLOCK)
+            assert running.poll(mut handle, now) == StreamNews {}
+            assert running.poll(mut handle, now + STALL_NS - 1) == StreamNews {}
+            assert running.poll(mut handle, now + STALL_NS) == StreamNews { fault: .Some(.Stalled) }
+            assert running.poll(mut handle, now + STALL_NS * 2) == StreamNews {}
+            now += STALL_NS * 3
+        }
+        running.close()
+        handle.close()
+    } }
+    host.free()
+}
+
+test "a reopened stream can keep the rate the device changed to" {
+    let host = speakers()
+    host.set_rate("Speakers", 44_100.0)
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), TestCallbacks, Acting } {
+        for (follow, rate) in [(true, 44_100u32), (false, RATE)] {
+            let config = EngineConfig { follow_device_rate: follow, buffer_frames: 64 }
+            let (running, handle) = start(config, TestCallbacks.render())?
+            assert running.rate == rate && running.buffer_frames == 64
+            running.close()
+            handle.close()
+        }
+        assert host.opened()[1] == audio_io.FakeOpened { device: "Speakers", rate: 48_000.0, buffer_frames: 64 }
+    } }
+    host.free()
+}
+
+test "any buffer size and channel count is filled" {
+    let host = audio_io.FakeHost.new()
+    host.plug("Surround", RATE.to_f64(), 6, 0)
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), audio_io.AppCallback, TestCallbacks, Acting } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.render())?
+        // The size changes under a running stream, past every buffer of the driver and the engine.
+        for playing in [false, true] {
+            if playing {
+                play_song(mut handle, PLAIN_GUEST)
+                assert handle.send(.SetPlayMode(.Song)) && handle.send(.Play)
+            }
+            for frames in [64u64, 1, 4_096, 0, 333, 20_000, engine.MAX_BLOCK_FRAMES] {
+                let out = host.pump(frames)
+                assert out.len() == frames * 6
+                if !playing { assert is_silent(out) }
+                for frame in 0..frames { assert is_silent(out[frame * 6 + 2..frame * 6 + 6]) }
+                if playing && frames == 20_000 { assert !is_silent(out[8_192 * 12..]) }
+            }
+        }
+        assert running.poll(mut handle, 1) == StreamNews {}
+        assert handle.latest_state().callbacks > 0
+        running.close()
+        handle.close()
+    } }
+    host.free()
+}
+
+test "extra channels are silent and mono averages" {
+    let stereo: [f32; 4] = [0.2, 0.4, 0.6, 0.8]
+    let four: [f32; 8] = [9.0; 8]
+    spread(stereo, 4, mut four)
+    assert four == [0.2, 0.4, 0.0, 0.0, 0.6, 0.8, 0.0, 0.0]
+    let mono: [f32; 2] = [9.0; 2]
+    spread(stereo, 1, mut mono)
+    assert (mono[0] - 0.3).abs() < 1e-6 && (mono[1] - 0.7).abs() < 1e-6
+}
+
+test "a callback that gives up is reported and the stream goes silent" {
+    let host = speakers()
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), audio_io.AppCallback, TestCallbacks, Acting } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.give_up())?
+        let _ = host.pump(BLOCK)
+        assert running.poll(mut handle, 1) == StreamNews { fault: .Some(.RendererFailed) }
+        let callbacks = handle.latest_state().callbacks
+        assert callbacks == 1 && handle.send(.SetMetronome(true)) && handle.send(.Play)
+        assert is_silent(host.pump(BLOCK))
+        assert handle.latest_state().callbacks == callbacks
+        assert running.poll(mut handle, 2) == StreamNews {}
+        running.close()
+        handle.close()
+    } }
+    host.free()
+}
+
+test "a slow callback counts one underrun, and the load meter shows it" {
+    let host = speakers()
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), audio_io.AppCallback, TestCallbacks, Acting } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.render())?
+        play_song(mut handle, SLOW_GUEST)
+        let _ = host.pump(BLOCK)
+        assert handle.latest_state().xruns == 1 && handle.latest_state().cpu_load > 0.5
+        // The next callback is late only because the last one was slow. It is long, so that a busy
+        // machine does not add an underrun.
+        assert handle.install_processor(0, .Guest(PLAIN_GUEST))
+        let _ = host.pump(RATE.to_u64())
+        assert handle.latest_state().xruns == 1
+        for _ in 0..40 { let _ = host.pump(RATE.to_u64() / 10) }
+        assert handle.latest_state().cpu_load < 0.5 && handle.latest_state().cpu_load > 0.0
+        running.close()
+        handle.close()
+    } }
+    host.free()
+}
+
+test "underruns the device reports are counted" {
+    let host = speakers()
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), audio_io.AppCallback, TestCallbacks, Acting } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.render())?
+        for _ in 0..3 { host.report("Speakers", .Overload) }
+        assert running.poll(mut handle, 1) == StreamNews {}
+        let _ = host.pump(RATE.to_u64())
+        assert handle.latest_state().xruns == 3
+        assert running.poll(mut handle, 2) == StreamNews {}
+        let _ = host.pump(RATE.to_u64())
+        assert handle.latest_state().xruns == 3
+        running.close()
+        handle.close()
+    } }
+    host.free()
+}
+
+test "playback goes on after a change of device, rate and buffer size" {
+    let host = speakers()
+    host.plug("Interface", 96_000.0, 2, 0)
+    provide { std.Unsafe } { provide { audio_io.FakeAudio(host), audio_io.AppCallback, TestCallbacks, Acting } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.render())?
+        play_song(mut handle, PLAIN_GUEST)
+        assert handle.send(.SetPlayMode(.Song)) && resume(mut handle, ResumePoint { playing: true })
+        for _ in 0..100 { let _ = host.pump(BLOCK) }
+        assert running.poll(mut handle, 1) == StreamNews {}
+        host.unplug("Speakers")
+        assert running.poll(mut handle, 2).fault == Option<StreamFault>.Some(.DeviceLost)
+        let point = resume_point(mut handle)
+        assert point.playing && point.position.raw > 0
+        running.close()
+        handle.close()
+
+        let config = EngineConfig { rate: 96_000, buffer_frames: 64 }
+        let (next, its_handle) = start(config, TestCallbacks.render())?
+        assert next.rate == 96_000 && next.device == "Interface"
+        play_song(mut its_handle, PLAIN_GUEST)
+        assert its_handle.send(.SetPlayMode(.Song)) && resume(mut its_handle, point)
+        let heard = host.pump(9_600)
+        assert !is_silent(heard) && host.playing_on() == ["Interface"]
+        let state = its_handle.latest_state()
+        assert state.playing && state.playhead.raw > point.position.raw
+        next.close()
+        its_handle.close()
+    } }
+    host.free()
+}
+
+test "restarts stop when they come too fast" {
+    let restarts = Restarts.new()
+    for _ in 0..MAX_RESTARTS { assert restarts.allow(5) }
+    assert !restarts.allow(5)
+    assert restarts.allow(5 + RESTART_WINDOW_NS)
+}

@@ -1,0 +1,154 @@
+/// The audio thread's part: a device asks for a buffer, the renderer fills it.
+namespace engine.driver
+
+/// What the state of a stream names. A stream wants its state before it opens, and its format is
+/// known only after that. So the renderer arrives a little later, and until then the stream is silent.
+priv struct Socket {
+    /// The shared hot box of the [[Playback]], or 0.
+    playback: std.sync.Atomic<u64>
+}
+
+/// Everything the output callback owns. Its box lets the thread that opened the stream take the
+/// renderer back and free it, whichever thread the system ran the callback on.
+priv linear struct Playback {
+    renderer: engine.Renderer
+    /// Stereo, for a device with another number of channels.
+    scratch: Vec<f32>
+}
+
+priv const SOCKET: std.hot.BoxKey<std.sync.Shared<Socket>> = std.hot.box_key<std.sync.Shared<Socket>>()
+priv const PLAYBACK: std.hot.BoxKey<Playback> = std.hot.box_key<Playback>()
+
+/// The callbacks of this package, for `audio_io`.
+pub extern service Callbacks {
+    /// Plays an engine without hosted plugins. A package that adds them has one of its own, which
+    /// calls [[fill]] too.
+    @c_symbol("engine_driver_render")
+    fn render() -> std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>
+    @c_symbol("engine_driver_monitor")
+    fn monitor() -> std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>
+    @c_symbol("engine_driver_capture")
+    fn capture() -> std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>
+}
+
+@c_fn("engine_driver_render")
+priv fn render_plain(state: u64, mut out: [f32], info: audio_io.BlockInfo) -> u32 {
+    provide { engine.NoGuests } { fill(state, mut out, info) }
+}
+
+/// Fills one buffer of a device. `state` is what [[start]] gave the stream. The answer is the one an
+/// output callback of `audio_io` gives. Takes no memory, no lock and never waits.
+pub fn fill(state: u64, mut out: [f32], info: audio_io.BlockInfo) -> u32 needs { engine.Guests } {
+    let box: u64 = 0
+    match std.hot.try_box_lease<std.sync.Shared<Socket>>(state, SOCKET) {
+        .Claimed(pair) => {
+            let (lease, socket) = move pair
+            box = socket.with { it => it.playback.load(.Acquire) }
+            std.hot.box_restore(move lease, move socket)
+        }
+        .Busy | .Invalid => return 0,
+    }
+    // `out` arrives silent.
+    if box == 0 { return 1 }
+    match std.hot.try_box_lease<Playback>(box, PLAYBACK) {
+        .Claimed(pair) => {
+            let (lease, playback) = move pair
+            let heard = if info.time_ns == 0 { std.perf.now_ns() } else { info.time_ns }
+            playback.fill(mut out, info.channels.to_u64(), info.rate, heard)
+            std.hot.box_restore(move lease, move playback)
+            1
+        }
+        .Busy | .Invalid => 0,
+    }
+}
+
+/// The UI thread's side of a [[Socket]].
+linear struct Plug {
+    priv socket: std.sync.Shared<Socket>
+    /// The box of the socket: the state for the stream.
+    state: u64
+}
+
+/// `.None` when the process has no hot box left.
+fn Plug.new() -> Option<Plug> {
+    let socket = std.sync.Shared.new(Socket { playback: std.sync.Atomic.new(0) })
+    match std.hot.try_box_new_shared<std.sync.Shared<Socket>>(socket.share()) {
+        .Ok(state) => .Some(Plug { socket, state })
+        .Err(back) => {
+            back.release()
+            socket.release()
+            .None
+        }
+    }
+}
+
+/// Hands the renderer to the callback. False when it was freed because no hot box was left.
+fn Plug.insert(plug: Plug, move playback: Playback) -> bool needs { engine.Guests } {
+    match std.hot.try_box_new_shared<Playback>(move playback) {
+        .Ok(box) => {
+            plug.socket.with { it => it.playback.store(box, .Release) }
+            true
+        }
+        .Err(back) => {
+            back.close()
+            false
+        }
+    }
+}
+
+/// Frees what the callback owned, on this thread. The stream has to be closed.
+fn Plug.close(move plug: Plug) needs { engine.Guests } {
+    let Plug { socket, state } = move plug
+    let box = socket.with { it => it.playback.load(.Acquire) }
+    if std.hot.try_box_into_inner<std.sync.Shared<Socket>>(state) is .Some(other) { other.release() }
+    socket.release()
+    if box == 0 { return }
+    if std.hot.try_box_into_inner<Playback>(box) is .Some(playback) { playback.close() }
+}
+
+fn Playback.new(move renderer: engine.Renderer, channels: u32) -> Playback {
+    let frames = if channels.to_u64() == engine.OUTPUT_CHANNELS { 0 } else { SCRATCH_FRAMES }
+    Playback { renderer, scratch: Vec.filled(frames * engine.OUTPUT_CHANNELS, 0.0f32) }
+}
+
+fn Playback.close(move playback: Playback) needs { engine.Guests } {
+    let Playback { renderer, .. } = move playback
+    renderer.close()
+}
+
+/// Fills a buffer of any length and channel count that is heard at `heard`.
+fn Playback.fill(mut playback: Playback, mut out: [f32], channels: u64, rate: f64, heard: u64)
+    needs { engine.Guests } {
+    if channels == engine.OUTPUT_CHANNELS {
+        playback.renderer.render_at(mut out, heard)
+        return
+    }
+    if channels == 0 { return }
+    let frames = out.len() / channels
+    let room = playback.scratch.len() / engine.OUTPUT_CHANNELS
+    let done: u64 = 0
+    while done < frames && room > 0 {
+        let count = std.num.min(frames - done, room)
+        let late = (done.to_f64() * 1e9 / rate).to_u64()
+        playback.renderer.render_at(mut playback.scratch[0..count * engine.OUTPUT_CHANNELS], heard + late)
+        let stereo = playback.scratch[0..count * engine.OUTPUT_CHANNELS]
+        spread(stereo, channels, mut out[done * channels..(done + count) * channels])
+        done += count
+    }
+}
+
+/// Copies stereo into the first two channels and silences the rest. One channel gets the average.
+fn spread(stereo: [f32], channels: u64, mut out: [f32]) {
+    for frame in 0..out.len() / std.num.max(channels, 1) {
+        let left = stereo[frame * 2]
+        let right = stereo[frame * 2 + 1]
+        let at = frame * channels
+        if channels == 1 {
+            out[at] = (left + right) * 0.5
+            continue
+        }
+        out[at] = left
+        out[at + 1] = right
+        for extra in 2..channels { out[at + extra] = 0.0 }
+    }
+}
