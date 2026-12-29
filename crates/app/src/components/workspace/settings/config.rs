@@ -1,6 +1,6 @@
 //! Settings window strings and sizes.
 
-use studio_core::{MpeMode, ThemeChoice};
+use studio_core::{Bleeding, MpeMode, ThemeChoice};
 
 pub(super) const TITLE: &str = "Settings";
 pub(super) const WIDTH: f32 = 620.0;
@@ -97,11 +97,24 @@ pub(super) const THEME_SELECTOR: &str = "settings-theme";
 /// The theme's name in the choice.
 pub(super) const fn theme_label(choice: ThemeChoice) -> &'static str {
     match choice {
-        ThemeChoice::Dark => "Dark",
-        ThemeChoice::Light => "Light",
-        ThemeChoice::Classic => "Classic",
-        ThemeChoice::Lagoon => "Lagoon",
+        ThemeChoice::Clot => "Clot",
+        ThemeChoice::Gauze => "Gauze",
+        ThemeChoice::Flesh => "Flesh",
+        ThemeChoice::Vein => "Vein",
         ThemeChoice::System => "System",
+    }
+}
+
+pub(super) const BLEEDING: &str = "Bleeding";
+/// Finds the bleeding choice in tests.
+pub(super) const BLEEDING_SELECTOR: &str = "settings-bleeding";
+
+/// The name of an amount of bleeding in the choice.
+pub(super) const fn bleeding_label(bleeding: Bleeding) -> &'static str {
+    match bleeding {
+        Bleeding::Dry => "Dry",
+        Bleeding::Seep => "Seep",
+        Bleeding::Hemorrhage => "Hemorrhage",
     }
 }
 
@@ -115,4 +128,5 @@ pub(super) const BAD_TEMPO_TO: &str = "to";
 pub(super) const SAVE_FAILED: &str = "Could not save settings.";
 pub(super) const AUTOSAVE_FAILED: &str = "Could not save the autosave interval.";
 pub(super) const THEME_FAILED: &str = "Could not save the theme.";
+pub(super) const BLEEDING_FAILED: &str = "Could not save the bleeding.";
 pub(super) const PROJECT_FAILED: &str = "Could not change the project.";

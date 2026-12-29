@@ -4,10 +4,9 @@ use gpui::component::theme::{Theme as ComponentTheme, ThemeMode};
 use gpui::{App, Hsla, WindowAppearance, px, rgb};
 use studio_core::{Rgb, ThemeChoice};
 
+use super::age::aged;
 use super::component::apply;
-use super::config::{
-    CLASSIC, DARK, LAGOON, LIGHT, SELECTION_ALPHA, TIMELINE_SELECTION_ALPHA, sizes,
-};
+use super::config::{CLOT, FLESH, GAUZE, SELECTION_ALPHA, TIMELINE_SELECTION_ALPHA, VEIN, sizes};
 use super::contrast::legible_on;
 use super::types::{
     AccentColors, AccentPalette, Palette, Theme, ThemeColors, ThemeSizes, ThemeStatus,
@@ -57,10 +56,10 @@ pub fn follow_appearance(appearance: WindowAppearance, cx: &mut App) {
 pub(super) fn resolve(choice: ThemeChoice, appearance: WindowAppearance) -> ThemeChoice {
     match (choice, appearance) {
         (ThemeChoice::System, WindowAppearance::Light | WindowAppearance::VibrantLight) => {
-            ThemeChoice::Light
+            ThemeChoice::Gauze
         }
         (ThemeChoice::System, WindowAppearance::Dark | WindowAppearance::VibrantDark) => {
-            ThemeChoice::Dark
+            ThemeChoice::Clot
         }
         (fixed, _) => fixed,
     }
@@ -85,10 +84,10 @@ fn show(choice: ThemeChoice, shown: ThemeChoice, cx: &mut App) {
 /// The colors of a shown theme. `System` is resolved before this.
 pub(super) fn palette(shown: ThemeChoice) -> &'static Palette {
     match shown {
-        ThemeChoice::Dark | ThemeChoice::System => &DARK,
-        ThemeChoice::Light => &LIGHT,
-        ThemeChoice::Classic => &CLASSIC,
-        ThemeChoice::Lagoon => &LAGOON,
+        ThemeChoice::Clot | ThemeChoice::System => &CLOT,
+        ThemeChoice::Gauze => &GAUZE,
+        ThemeChoice::Flesh => &FLESH,
+        ThemeChoice::Vein => &VEIN,
     }
 }
 
@@ -109,9 +108,11 @@ impl AccentColors {
 }
 
 impl Theme {
-    /// Converts a color stored in a project.
+    /// The blood a color stored in a project shows as. Its hue picks the age,
+    /// its lightness stays, and the stored value never changes. A color that
+    /// is blood already shows as it is.
     pub fn project_color(color: Rgb) -> Hsla {
-        hex(color.0)
+        aged(hex(color.0))
     }
 
     pub(super) fn new(palette: &Palette) -> Self {

@@ -159,9 +159,17 @@ const LIVE: &[VariantSpec] = &[
     (
         "set_theme",
         "set_theme",
-        "Switch the app's color theme at once, like Settings > Appearance: dark, light, classic, \
-         lagoon, or system (dark or light, following the operating system). Kept for the next \
-         launch. describe_ui reports it as theme: choice, and the theme shown now.",
+        "Switch the app's color theme at once, like Settings > Appearance: clot (dark), gauze \
+         (light), flesh, vein, or system (clot or gauze, following the operating system). Kept \
+         for the next launch. describe_ui reports it as theme: choice, and the theme shown now.",
+        Effect::Edit,
+    ),
+    (
+        "set_bleeding",
+        "set_bleeding",
+        "How much of the interface moves while a song plays, like Settings > Appearance: dry, \
+         seep or hemorrhage. Looks only, never sound. Kept for the next launch. describe_ui \
+         reports it as bleeding.",
         Effect::Edit,
     ),
 ];

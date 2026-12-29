@@ -294,10 +294,17 @@ fn about() -> impl IntoElement {
 }
 
 fn appearance(fields: &Fields) -> impl IntoElement {
-    column().child(row(
-        THEME,
-        div()
-            .debug_selector(|| THEME_SELECTOR.into())
-            .child(Select::new(&fields.theme.choice).w_full()),
-    ))
+    column()
+        .child(row(
+            THEME,
+            div()
+                .debug_selector(|| THEME_SELECTOR.into())
+                .child(Select::new(&fields.theme.choice).w_full()),
+        ))
+        .child(row(
+            BLEEDING,
+            div()
+                .debug_selector(|| BLEEDING_SELECTOR.into())
+                .child(Select::new(&fields.bleeding.choice).w_full()),
+        ))
 }

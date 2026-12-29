@@ -22,7 +22,7 @@ use serde_json::json;
 use studio_control::config::MAX_BATCH_COMMANDS;
 use studio_control::protocol_config::{PROTOCOL_VERSION, SOCKET_FILE_NAME};
 use studio_control::{
-    CrashedPluginView, EngineHealth, GainMeterView, GhostNotesView, LaunchAction,
+    BleedingSpec, CrashedPluginView, EngineHealth, GainMeterView, GhostNotesView, LaunchAction,
     LaunchQuantizeSpec, LaunchedTrackView, LaunchesView, Library, LiveCommand, PanelSpec,
     PlayModeSpec, PluginsView, ProcessorOwner, PunchModeSpec, PunchSpec, RecordFilterView,
     RequestPayload, Response, ResponseEnvelope, Session, SessionStatus, SpectrumBandView,
@@ -65,6 +65,7 @@ struct FakeUi {
     audio_file: Option<std::path::PathBuf>,
     pitch_file: Option<std::path::PathBuf>,
     theme: Option<ThemeSpec>,
+    bleeding: Option<BleedingSpec>,
     launched: Vec<LaunchedTrackView>,
     ghosts: GhostNotesView,
     plugins: PluginsView,
@@ -192,6 +193,7 @@ impl FakeUi {
                     .retain(|crashed| crashed.owner != owner);
             }
             LiveCommand::SetTheme { theme } => self.theme = Some(theme),
+            LiveCommand::SetBleeding { bleeding } => self.bleeding = Some(bleeding),
             LiveCommand::SetGhostNotes {
                 show,
                 hidden_channels,
@@ -204,7 +206,7 @@ impl FakeUi {
                 }
             }
             LiveCommand::DescribeUi => {
-                let theme = self.theme.unwrap_or(ThemeSpec::Dark);
+                let theme = self.theme.unwrap_or(ThemeSpec::Clot);
                 return Response::Ui(UiView {
                     current_pattern: PatternId(self.pattern),
                     current_pattern_name: None,
@@ -226,10 +228,11 @@ impl FakeUi {
                     theme: ThemeView {
                         choice: theme,
                         shown: match theme {
-                            ThemeSpec::System => ThemeSpec::Light,
+                            ThemeSpec::System => ThemeSpec::Gauze,
                             fixed => fixed,
                         },
                     },
+                    bleeding: self.bleeding.unwrap_or(BleedingSpec::Hemorrhage),
                     ghost_notes: self.ghosts.clone(),
                     plugins: self.plugins.clone(),
                 });
@@ -2443,13 +2446,14 @@ fn the_theme_is_read_and_set_in_the_app() {
 
     let mut client = Client::spawn(&sandbox);
     let ui = client.call("describe_ui", json!({}));
-    assert_eq!(ui["theme"], json!({"choice": "dark", "shown": "dark"}));
+    assert_eq!(ui["theme"], json!({"choice": "clot", "shown": "clot"}));
+    // The old name still works and reads back as the new one.
     let set = client.call("set_theme", json!({"theme": "lagoon"}));
-    assert_eq!(set["state"]["theme"]["choice"], "lagoon", "{set}");
+    assert_eq!(set["state"]["theme"]["choice"], "vein", "{set}");
     let set = client.call("set_theme", json!({"theme": "system"}));
     assert_eq!(
         set["state"]["theme"],
-        json!({"choice": "system", "shown": "light"}),
+        json!({"choice": "system", "shown": "gauze"}),
         "{set}"
     );
     assert!(
@@ -2463,6 +2467,27 @@ fn the_theme_is_read_and_set_in_the_app() {
     let log = seen.lock().unwrap().clone();
     let sets = log.iter().filter(|seen| *seen == "live:set_theme").count();
     assert_eq!(sets, 2, "{log:?}");
+}
+
+#[test]
+fn the_bleeding_is_read_and_set_in_the_app() {
+    let sandbox = Sandbox::new();
+    let socket = sandbox.config().join(SOCKET_FILE_NAME);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let app = fake_app(listener, socket.clone(), Seen::default());
+
+    let mut client = Client::spawn(&sandbox);
+    let ui = client.call("describe_ui", json!({}));
+    assert_eq!(ui["bleeding"], "hemorrhage");
+    let set = client.call("set_bleeding", json!({"bleeding": "seep"}));
+    assert_eq!(set["state"]["bleeding"], "seep", "{set}");
+    assert!(
+        client
+            .try_call("set_bleeding", json!({"bleeding": "gush"}))
+            .is_err()
+    );
+    client.call("stop", json!({}));
+    app.join().unwrap();
 }
 
 #[test]

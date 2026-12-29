@@ -48,8 +48,8 @@ pub(super) struct InfoFields {
     pub(super) text: Entity<TextareaState>,
 }
 
-/// Appearance tab field, with what keeps it and the shown theme in step.
-pub(super) struct ThemeField {
+/// Appearance tab field, with what keeps it and the shown look in step.
+pub(super) struct LookField {
     pub(super) choice: Choice,
     pub(super) _subscriptions: [Subscription; 2],
 }
@@ -62,7 +62,8 @@ pub(super) struct Fields {
     pub(super) info: std::rc::Rc<InfoFields>,
     pub(super) autosave: Choice,
     pub(super) count_in_bars: Choice,
-    pub(super) theme: std::rc::Rc<ThemeField>,
+    pub(super) theme: std::rc::Rc<LookField>,
+    pub(super) bleeding: std::rc::Rc<LookField>,
     /// MIDI port ids and names, with gone ports kept.
     pub(super) ports: std::rc::Rc<Vec<(String, String)>>,
 }

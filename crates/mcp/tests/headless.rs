@@ -555,7 +555,8 @@ fn builds_and_renders_a_drum_and_bass_song() {
         ("describe_ui", json!({})),
         ("set_edit_patterns_in", json!({"editor": "piano_roll"})),
         ("set_ghost_notes", json!({"show": false})),
-        ("set_theme", json!({"theme": "light"})),
+        ("set_theme", json!({"theme": "gauze"})),
+        ("set_bleeding", json!({"bleeding": "dry"})),
     ] {
         let live = client.try_call(tool, args);
         assert!(live.unwrap_err().contains("live_only"), "{tool}");

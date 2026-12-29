@@ -1061,7 +1061,7 @@ fn set_theme_switches_and_describe_ui_reports_it(cx: &mut TestAppContext) {
                 },
             ),
             live(2, LiveCommand::DescribeUi),
-            live(3, set(ThemeSpec::Lagoon)),
+            live(3, set(ThemeSpec::Vein)),
             live(4, LiveCommand::DescribeUi),
             live(5, set(ThemeSpec::System)),
             live(6, LiveCommand::DescribeUi),
@@ -1072,12 +1072,12 @@ fn set_theme_switches_and_describe_ui_reports_it(cx: &mut TestAppContext) {
         Response::Ui(ui) => (ui.theme.choice, ui.theme.shown),
         other => panic!("expected a ui view, got {other:?}"),
     };
-    assert_eq!(theme(1), (ThemeSpec::Dark, ThemeSpec::Dark));
+    assert_eq!(theme(1), (ThemeSpec::Clot, ThemeSpec::Clot));
     ok(&replies[2]);
-    assert_eq!(theme(3), (ThemeSpec::Lagoon, ThemeSpec::Lagoon));
+    assert_eq!(theme(3), (ThemeSpec::Vein, ThemeSpec::Vein));
     ok(&replies[4]);
     // The test platform reports a light system.
-    assert_eq!(theme(5), (ThemeSpec::System, ThemeSpec::Light));
+    assert_eq!(theme(5), (ThemeSpec::System, ThemeSpec::Gauze));
     cx.update(|cx| assert!(!AppState::global(cx).project.read(cx).is_dirty()));
 }
 

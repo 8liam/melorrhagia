@@ -6,21 +6,22 @@ use std::time::Instant;
 
 use gpui::App;
 use studio_control::{
-    Applied, AudioEditSpec, AudioProbes, AudioToMidiSpec, BouncePatternSpec, ChopAudioSpec,
-    ConsolidateSpec, ControlError, CrashedPluginView, EngineHealth, GhostNotesView, Invalid,
-    LaunchAction, LaunchedTrackView, LaunchesView, LiveCommand, PanelSpec, PatternEditorSpec,
-    PitchJob, PitchSpec, PlayModeSpec, PluginsView, ProcessorOwner, PunchModeSpec, PunchSpec,
-    QueuedLaunchView, RecordFilterView, RenderSettings, RequestPayload, ResampleSpec, Response,
-    SessionCommand, SessionStatus, StemSettings, ThemeSpec, ThemeView, UiView, WireError,
-    amplitude_db, analyze_audio, apply_batch_probed, apply_probed, check_processors,
-    check_sample_path, edit_audio_file, edit_preset, effect_meters_readout, explain, export_midi,
-    export_package, fill_current_points, hosted_plugin, import_flp, list_templates, new_project,
-    pending_resynthesis, plan_chop, query, query_catalog, query_library, render_wav, save_template,
-    save_user_preset, template_project, unpack_package, visualizer_readout,
+    Applied, AudioEditSpec, AudioProbes, AudioToMidiSpec, BleedingSpec, BouncePatternSpec,
+    ChopAudioSpec, ConsolidateSpec, ControlError, CrashedPluginView, EngineHealth, GhostNotesView,
+    Invalid, LaunchAction, LaunchedTrackView, LaunchesView, LiveCommand, PanelSpec,
+    PatternEditorSpec, PitchJob, PitchSpec, PlayModeSpec, PluginsView, ProcessorOwner,
+    PunchModeSpec, PunchSpec, QueuedLaunchView, RecordFilterView, RenderSettings, RequestPayload,
+    ResampleSpec, Response, SessionCommand, SessionStatus, StemSettings, ThemeSpec, ThemeView,
+    UiView, WireError, amplitude_db, analyze_audio, apply_batch_probed, apply_probed,
+    check_processors, check_sample_path, edit_audio_file, edit_preset, effect_meters_readout,
+    explain, export_midi, export_package, fill_current_points, hosted_plugin, import_flp,
+    list_templates, new_project, pending_resynthesis, plan_chop, query, query_catalog,
+    query_library, render_wav, save_template, save_user_preset, template_project, unpack_package,
+    visualizer_readout,
 };
 use studio_core::audio::LaunchTarget;
 use studio_core::{
-    EditError, EngineCommand, LaunchQuantize, MAX_LAUNCH_SCENES, PanelKind, PlayMode,
+    Bleeding, EditError, EngineCommand, LaunchQuantize, MAX_LAUNCH_SCENES, PanelKind, PlayMode,
     PlaylistTrackId, ProcessorKey, Project, ThemeChoice, Tick,
 };
 use studio_media::pitch::clip_voice;
@@ -39,7 +40,7 @@ use super::config::{
 use super::server::wire;
 use super::types::{Change, Handled, Reply};
 use crate::project_files::{open_untitled, synced_project};
-use crate::utils::{save_record_offset, save_theme};
+use crate::utils::{save_bleeding, save_record_offset, save_theme};
 
 /// Handles one request. Hello is answered by the connection thread.
 /// `probes` holds the audio files the payload places, read ahead.
@@ -646,6 +647,7 @@ fn describe_ui(cx: &mut App) -> Response {
             choice: ThemeSpec::from(theme.choice),
             shown: ThemeSpec::from(theme.shown),
         },
+        bleeding: BleedingSpec::from(studio_ui::blood::bleeding(cx)),
         performance: project
             .performance
             .enabled
@@ -989,6 +991,11 @@ fn live(command: LiveCommand, cx: &mut App) -> Reply {
             // Saved first: a failed request must change nothing.
             save_theme(choice).map_err(|error| wire(error.into()))?;
             studio_ui::set_theme(choice, cx);
+        }
+        LiveCommand::SetBleeding { bleeding } => {
+            let bleeding = Bleeding::from(bleeding);
+            save_bleeding(bleeding).map_err(|error| wire(error.into()))?;
+            studio_ui::blood::set_bleeding(bleeding, cx);
         }
     }
     Ok(Response::Done)

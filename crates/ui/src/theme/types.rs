@@ -44,13 +44,13 @@ pub struct ThemeColors {
     pub text: Hsla,
     /// Secondary text.
     pub text_muted: Hsla,
-    /// Orange accent.
+    /// Arterial accent.
     pub accent: Hsla,
     /// Hovered accent face.
     pub accent_hover: Hsla,
     /// Pressed accent face.
     pub accent_active: Hsla,
-    /// Dark glyph drawn on an orange face.
+    /// Dark glyph drawn on an accent face.
     pub accent_ink: Hsla,
     /// Tool button face.
     pub tool_face: Hsla,
@@ -133,7 +133,8 @@ pub struct ThemeColors {
     pub black_key: Hsla,
     /// Finished work and other good news.
     pub success: Hsla,
-    /// Aqua and navy, for an editor whose look they are part of.
+    /// A second pair, for an editor that must look apart from the rest. The
+    /// name is from FeatherDAW, where it was aqua and navy.
     pub aqua: AccentColors,
     /// Line around the control that holds the keyboard focus. The accent,
     /// made legible on every surface a control sits on.

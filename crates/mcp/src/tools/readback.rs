@@ -58,6 +58,7 @@ pub fn shows_ui(command: &LiveCommand) -> bool {
             | LiveCommand::OpenPianoRoll { .. }
             | LiveCommand::EditPattern { .. }
             | LiveCommand::SetTheme { .. }
+            | LiveCommand::SetBleeding { .. }
             | LiveCommand::ReloadPlugin { .. }
             | LiveCommand::SetSandboxDefault { .. }
     )

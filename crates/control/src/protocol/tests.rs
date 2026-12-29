@@ -96,7 +96,10 @@ fn every_payload_kind_round_trips() {
         RequestPayload::Live(LiveCommand::Play),
         RequestPayload::Live(LiveCommand::DescribeUi),
         RequestPayload::Live(LiveCommand::SetTheme {
-            theme: crate::model::ThemeSpec::Lagoon,
+            theme: crate::model::ThemeSpec::Vein,
+        }),
+        RequestPayload::Live(LiveCommand::SetBleeding {
+            bleeding: crate::model::BleedingSpec::Seep,
         }),
     ];
     for (id, payload) in payloads.into_iter().enumerate() {
@@ -216,8 +219,9 @@ fn ui_view_round_trips() {
         }),
         theme: crate::view::ThemeView {
             choice: crate::model::ThemeSpec::System,
-            shown: crate::model::ThemeSpec::Light,
+            shown: crate::model::ThemeSpec::Gauze,
         },
+        bleeding: crate::model::BleedingSpec::Dry,
         ghost_notes: crate::view::GhostNotesView {
             show: false,
             hidden_channels: vec![ChannelId(3)],
@@ -249,4 +253,25 @@ fn a_status_without_engine_health_still_decodes() {
         panic!("not a status");
     };
     assert_eq!(status.engine, None);
+}
+
+#[test]
+fn the_old_theme_names_still_work() {
+    use crate::model::ThemeSpec;
+    for (old, name, theme) in [
+        ("dark", "clot", ThemeSpec::Clot),
+        ("light", "gauze", ThemeSpec::Gauze),
+        ("classic", "flesh", ThemeSpec::Flesh),
+        ("lagoon", "vein", ThemeSpec::Vein),
+    ] {
+        let read = |name: &str| {
+            serde_json::from_value::<LiveCommand>(
+                serde_json::json!({"op": "set_theme", "theme": name}),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(old), LiveCommand::SetTheme { theme });
+        assert_eq!(read(name), LiveCommand::SetTheme { theme });
+        assert_eq!(serde_json::to_value(theme).unwrap(), name);
+    }
 }

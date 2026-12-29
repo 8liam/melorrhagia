@@ -196,16 +196,33 @@ pub enum PanelSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeSpec {
-    /// Neutral dark panels, the default.
-    Dark,
-    /// Light panels with dark text.
-    Light,
-    /// Slate panels.
-    Classic,
-    /// Deep teal panels.
-    Lagoon,
-    /// Dark or Light, following the operating system while the app runs.
+    /// A black room with bright wet marks, the default. Was `dark`.
+    #[serde(alias = "dark")]
+    Clot,
+    /// Dark red ink on warm off-white cloth. Was `light`.
+    #[serde(alias = "light")]
+    Gauze,
+    /// Raw meat red. Was `classic`.
+    #[serde(alias = "classic")]
+    Flesh,
+    /// Deep wine and purple black. Was `lagoon`.
+    #[serde(alias = "lagoon")]
+    Vein,
+    /// Clot or Gauze, following the operating system while the app runs.
     System,
+}
+
+/// How much of the blood in the app's interface moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BleedingSpec {
+    /// Nothing moves.
+    Dry,
+    /// Slow drips from the playhead and the meters.
+    Seep,
+    /// Pulses on the beat, runs down the panels and spatter when the master
+    /// clips, the default.
+    Hemorrhage,
 }
 
 /// Where the playlist opens patterns, as FL Studio's "Edit patterns in".

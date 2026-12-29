@@ -8,15 +8,16 @@ use gpui::{
 };
 use studio_core::{Rgb, ThemeChoice};
 
+use super::age::aged;
 use super::contrast::contrast;
 use super::theme::{palette, resolve};
 use super::{Theme, ThemeColors, follow_appearance, init, set_theme, theme, theme_status};
 
 const SHOWN: [ThemeChoice; 4] = [
-    ThemeChoice::Dark,
-    ThemeChoice::Light,
-    ThemeChoice::Classic,
-    ThemeChoice::Lagoon,
+    ThemeChoice::Clot,
+    ThemeChoice::Gauze,
+    ThemeChoice::Flesh,
+    ThemeChoice::Vein,
 ];
 /// WCAG AA for body text.
 const TEXT_CONTRAST: f32 = 4.5;
@@ -160,7 +161,7 @@ fn palettes_are_distinct_and_lit_as_named() {
         for other in &SHOWN[index + 1..] {
             assert_ne!(colors.background, self::colors(*other).background);
         }
-        assert_eq!(palette(choice).light, choice == ThemeChoice::Light);
+        assert_eq!(palette(choice).light, choice == ThemeChoice::Gauze);
         assert_eq!(colors.background.l > colors.text.l, palette(choice).light);
         // Only the two overlays are translucent.
         assert!(colors.selection.a < 1.0 && colors.timeline_selection.a < 1.0);
@@ -185,8 +186,8 @@ fn ink_reads_on_any_project_color() {
 fn only_system_follows_the_window_appearance() {
     let light = WindowAppearance::Light;
     let dark = WindowAppearance::VibrantDark;
-    assert_eq!(resolve(ThemeChoice::System, light), ThemeChoice::Light);
-    assert_eq!(resolve(ThemeChoice::System, dark), ThemeChoice::Dark);
+    assert_eq!(resolve(ThemeChoice::System, light), ThemeChoice::Gauze);
+    assert_eq!(resolve(ThemeChoice::System, dark), ThemeChoice::Clot);
     for choice in SHOWN {
         assert_eq!(resolve(choice, light), choice);
         assert_eq!(resolve(choice, dark), choice);
@@ -198,7 +199,7 @@ fn switching_updates_the_studio_and_component_themes(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui::init(cx);
         init(cx);
-        assert_eq!(theme_status(cx).choice, ThemeChoice::Dark);
+        assert_eq!(theme_status(cx).choice, ThemeChoice::Clot);
         for choice in SHOWN {
             set_theme(choice, cx);
             let wanted = colors(choice);
@@ -207,14 +208,14 @@ fn switching_updates_the_studio_and_component_themes(cx: &mut TestAppContext) {
             let component = ComponentTheme::global(cx);
             assert_eq!(component.colors.background, wanted.background);
             assert_eq!(component.colors.popover, wanted.panel);
-            assert_eq!(component.is_dark(), choice != ThemeChoice::Light);
+            assert_eq!(component.is_dark(), choice != ThemeChoice::Gauze);
         }
         follow_appearance(WindowAppearance::Light, cx);
-        assert_eq!(theme_status(cx).shown, ThemeChoice::Lagoon);
+        assert_eq!(theme_status(cx).shown, ThemeChoice::Vein);
         set_theme(ThemeChoice::System, cx);
         for (appearance, shown) in [
-            (WindowAppearance::Dark, ThemeChoice::Dark),
-            (WindowAppearance::Light, ThemeChoice::Light),
+            (WindowAppearance::Dark, ThemeChoice::Clot),
+            (WindowAppearance::Light, ThemeChoice::Gauze),
         ] {
             follow_appearance(appearance, cx);
             assert_eq!(theme_status(cx).shown, shown);
@@ -265,8 +266,8 @@ fn switching_repaints_cached_views_in_every_window(cx: &mut TestAppContext) {
         });
     }
     cx.run_until_parked();
-    // Dark to Lagoon keeps the component mode, so nothing else forces a frame.
-    for choice in [ThemeChoice::Lagoon, ThemeChoice::Dark, ThemeChoice::Light] {
+    // Clot to Vein keeps the component mode, so nothing else forces a frame.
+    for choice in [ThemeChoice::Vein, ThemeChoice::Clot, ThemeChoice::Gauze] {
         let before = windows.each_ref().map(|painted| painted.get().0);
         cx.update(|cx| set_theme(choice, cx));
         cx.run_until_parked();
@@ -315,5 +316,116 @@ fn an_accented_editor_reads_in_every_theme() {
             let ratio = contrast(colors.accent, face);
             assert!(ratio >= GRAPHIC_CONTRAST, "{choice:?} accent: {ratio:.2}");
         }
+    }
+}
+
+/// Whether a color is blood, or so close to gray that no hue shows. The edges
+/// of the band have room for rounding to 8 bits.
+fn is_blood(color: Hsla) -> bool {
+    let degrees = color.h * 360.0;
+    let chroma = color.s * (1.0 - (2.0 * color.l - 1.0).abs());
+    !(20.5..=339.5).contains(&degrees) || chroma < 0.012
+}
+
+#[test]
+fn every_palette_color_is_blood() {
+    let source = include_str!("config.rs");
+    let mut seen = 0;
+    for (at, _) in source.match_indices("0x") {
+        let digits = &source[at + 2..at + 8];
+        let color = u32::from_str_radix(digits, 16).unwrap();
+        let shown: Hsla = gpui::rgb(color).into();
+        assert!(is_blood(shown), "#{digits}: {shown:?}");
+        seen += 1;
+    }
+    assert!(seen > 200, "found {seen} colors");
+}
+
+#[gpui::test]
+fn every_component_color_is_blood(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui::init(cx);
+        init(cx);
+        for choice in SHOWN {
+            set_theme(choice, cx);
+            let all = serde_json::to_value(ComponentTheme::global(cx).colors).unwrap();
+            let all = all.as_object().unwrap();
+            assert!(all.len() > 100, "found {} colors", all.len());
+            for (name, color) in all {
+                let color: Hsla = serde_json::from_value(color.clone()).unwrap();
+                assert!(is_blood(color), "{choice:?} {name}: {color:?}");
+            }
+        }
+    });
+}
+
+/// CIE L*a*b* under D65, where a distance of about 2.3 is just visible.
+fn lab(color: Hsla) -> [f32; 3] {
+    let rgb: gpui::Rgba = color.into();
+    let [r, g, b] = [rgb.r, rgb.g, rgb.b].map(|channel| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let [x, y, z] = [
+        (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505,
+        0.2126 * r + 0.7152 * g + 0.0722 * b,
+        (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089,
+    ]
+    .map(|value| {
+        if value > 0.008_856 {
+            value.cbrt()
+        } else {
+            7.787 * value + 16.0 / 116.0
+        }
+    });
+    [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+}
+
+#[test]
+fn sixteen_hues_stay_sixteen_colors() {
+    const CLOSEST: f32 = 4.0;
+    for (saturation, lightness) in [(0.45, 0.35), (0.45, 0.5), (0.7, 0.5), (0.7, 0.65)] {
+        let shown: Vec<Hsla> = (0..16)
+            .map(|step| aged(gpui::hsla(step as f32 / 16.0, saturation, lightness, 1.0)))
+            .collect();
+        for (index, color) in shown.iter().enumerate() {
+            assert_eq!(color.l, lightness, "the lightness stays");
+            for (other, against) in shown.iter().enumerate().skip(index + 1) {
+                let (one, two) = (lab(*color), lab(*against));
+                let apart = (0..3)
+                    .map(|axis| (one[axis] - two[axis]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(
+                    apart >= CLOSEST,
+                    "{index} and {other} at {saturation}, {lightness}: {apart:.1}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_project_color_shows_as_blood() {
+    let levels = (0..=0xff_u32).step_by(15);
+    for red in levels.clone() {
+        for green in levels.clone() {
+            for blue in levels.clone() {
+                let color = red << 16 | green << 8 | blue;
+                let shown = Theme::project_color(Rgb(color));
+                assert!(is_blood(shown), "#{color:06x}: {shown:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_offered_swatches_show_as_themselves() {
+    for (name, color) in crate::blood::BLOOD_SWATCHES {
+        let own: Hsla = gpui::rgb(color.0).into();
+        assert_eq!(Theme::project_color(color), own, "{name}");
     }
 }

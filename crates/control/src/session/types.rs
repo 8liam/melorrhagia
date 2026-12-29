@@ -15,9 +15,9 @@ use crate::chop::{AnalyzeAudioSpec, AudioToMidiSpec, ChopAudioSpec};
 use crate::command::{PresetChange, PresetSpec, ScaleSpec};
 use crate::library::Library;
 use crate::model::{
-    AudioFormatSpec, BitDepthSpec, FadeCurveSpec, LaunchAction, LaunchQuantizeSpec, LevelSpec,
-    PanelSpec, PatternEditorSpec, PlayModeSpec, ProcessorOwner, RangeSpec, SampleTargetSpec,
-    TailSpec, TemplateSpec, ThemeSpec,
+    AudioFormatSpec, BitDepthSpec, BleedingSpec, FadeCurveSpec, LaunchAction, LaunchQuantizeSpec,
+    LevelSpec, PanelSpec, PatternEditorSpec, PlayModeSpec, ProcessorOwner, RangeSpec,
+    SampleTargetSpec, TailSpec, TemplateSpec, ThemeSpec,
 };
 
 /// File, render and history requests. Handled by the headless session and
@@ -826,8 +826,16 @@ pub enum LiveCommand {
     /// Switch the app's color theme, as Settings > Appearance does. Saved
     /// for the next launch; not part of the project or its undo history.
     SetTheme {
-        /// The theme to use.
+        /// The theme to use. The old names `dark`, `light`, `classic` and
+        /// `lagoon` still work.
         theme: ThemeSpec,
+    },
+    /// Choose how much of the blood in the interface moves, as Settings >
+    /// Appearance does. Saved for the next launch; not part of the project or
+    /// its undo history.
+    SetBleeding {
+        /// How much to move.
+        bleeding: BleedingSpec,
     },
     /// Start a hosted plugin again from its last state, after a crash.
     ReloadPlugin {

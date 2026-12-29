@@ -58,6 +58,7 @@ pub(crate) fn run(options: LaunchOptions, preload: Preload, started: Instant, cx
         audio: pending_audio,
     } = preload;
     studio_ui::set_theme(settings.theme, cx);
+    studio_ui::blood::set_bleeding(settings.bleeding, cx);
     let autosave = studio_utils::paths::config_dir()
         .map_err(anyhow::Error::from)
         .and_then(|config| Autosave::start(&config, cx))

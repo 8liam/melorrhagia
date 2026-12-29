@@ -127,6 +127,7 @@ fn fields(window: &mut Window, cx: &mut Context<Workspace>) -> Fields {
             cx,
         ),
         theme: Rc::new(appearance::theme_field(window, cx)),
+        bleeding: Rc::new(appearance::bleeding_field(window, cx)),
         project: Rc::new(ProjectFields {
             tempo: text(tempo, window, cx),
             numerator: devices::numeric_choice(
