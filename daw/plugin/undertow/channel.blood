@@ -1,0 +1,145 @@
+/// One channel of the tape.
+namespace plugin.undertow
+
+/// Settings of one control block, worked out from the parameters. The render loop reads its own copy,
+/// so writing a sample never makes it read them again.
+@derive(Copy)
+struct Settings {
+    wow_swing: f32 = 0.0
+    flutter_swing: f32 = 0.0
+    wow_increment: f32 = 0.0
+    flutter_increment: f32 = 0.0
+    saturation: f32 = 0.0
+    drive: f32 = 1.0
+    drive_norm: f32 = 1.0
+    bump: bool = false
+    /// Quantization steps per unit, or 0 when quantizing is off.
+    levels: f32 = 0.0
+    /// Crush clock step in held samples per frame, and whether it holds.
+    crush_step: f64 = 0.0
+    crush_hold: bool = false
+    hiss: f32 = 0.0
+    crackle_chance: f32 = 0.0
+    crackle_level: f32 = 0.0
+    low_pass: bool = false
+    /// The tone low-pass, two of these in series.
+    low: kit.Filter
+    smear: f32 = 0.0
+    gain: f32 = 1.0
+    mix: f32 = 1.0
+}
+
+/// What every channel reads in one frame.
+@derive(Copy)
+struct Moment {
+    base: u64
+    /// Where the wet signal is read, in frames.
+    delay: f32
+    /// Whether the crush clock takes a new sample.
+    take: bool
+    click: f32
+    hiss_coef: f32
+    bias_offset: f32
+}
+
+struct Channel {
+    line: dsp.DelayLine
+    dc: dsp.DcBlocker
+    bump: dsp.Biquad
+    low: [kit.FilterState; 2]
+    hiss: f32 = 0.0
+    crackle: dsp.Biquad
+    held: f32 = 0.0
+    smear: Vec<dsp.DelayLine>
+    smear_length: [u64; 4]
+}
+
+fn Channel.new() -> Channel {
+    Channel {
+        line: .new(),
+        dc: dsp.DcBlocker.default(),
+        bump: .new(),
+        low: [kit.FilterState.default(); 2],
+        crackle: .new(),
+        smear: [dsp.DelayLine.new() for _ in 0..SMEAR_MS.len()],
+        smear_length: [1; 4],
+    }
+}
+
+/// Sizes the lines for `rate`. `stretch` lengthens the smear. Allocates.
+fn Channel.allocate(mut channel: Channel, stretch: f64, rate: f64) {
+    channel.line.allocate(dsp.ms_to_frames(BASE_DELAY_MS + MAX_SWING_MS, rate) + 4)
+    channel.crackle.set(dsp.Coeffs.band_pass(CRACKLE_HZ, CRACKLE_Q, rate))
+    channel.dc.set_rate(rate)
+    for i in 0..SMEAR_MS.len() {
+        let length = std.num.max(dsp.ms_to_frames(SMEAR_MS[i] * stretch, rate), 1)
+        channel.smear_length[i] = length
+        channel.smear[i].allocate(length + 1)
+    }
+}
+
+fn Channel.clear(mut channel: Channel) {
+    channel.line.clear()
+    channel.dc.reset()
+    channel.bump.reset()
+    channel.low = [kit.FilterState.default(); 2]
+    channel.hiss = 0.0
+    channel.crackle.reset()
+    channel.held = 0.0
+    for i in 0..channel.smear.len() { channel.smear[i].clear() }
+}
+
+/// The all-pass chain, flat in magnitude.
+@inline(always)
+fn Channel.smeared(mut channel: Channel, input: f32) -> f32 {
+    let signal = input
+    let lines = channel.smear.view_of_mut()
+    for i in 0..lines.len() {
+        let delayed = lines[i].read(channel.smear_length[i])
+        let stored = signal + delayed * SMEAR_GAIN
+        lines[i].push(stored)
+        signal = delayed - stored * SMEAR_GAIN
+    }
+    signal
+}
+
+/// Reduces bits and rate.
+@inline(always)
+fn Channel.crush(mut channel: Channel, wet: f32, settings: Settings, take: bool) -> f32 {
+    if settings.levels > 0.0 {
+        if !settings.crush_hold || take { channel.held = (wet * settings.levels).round() / settings.levels }
+        channel.held
+    } else if settings.crush_hold {
+        if take { channel.held = wet }
+        channel.held
+    } else {
+        wet
+    }
+}
+
+/// One frame. `noise` is this channel's hiss before its low-pass.
+@inline(always)
+fn Channel.process(mut channel: Channel, input: f32, noise: f32, settings: Settings, now: Moment) -> f32 {
+    let dry = channel.line.read(now.base)
+    let wet = channel.line.read_frac(now.delay)
+    channel.line.push(input)
+
+    let shaped = ((settings.drive * wet + SATURATION_BIAS).tanh() - now.bias_offset) / settings.drive_norm
+    wet += settings.saturation * channel.dc.process(shaped - wet)
+
+    let bumped = channel.bump.process(wet)
+    if settings.bump { wet = bumped }
+    wet = channel.crush(wet, settings, now.take)
+
+    channel.hiss = noise + (channel.hiss - noise) * now.hiss_coef
+    wet += settings.hiss * channel.hiss + channel.crackle.process(now.click)
+
+    let first = channel.low[0].next(wet.to_f64(), settings.low, .Low)
+    let low = channel.low[1].next(first, settings.low, .Low).to_f32()
+    channel.low[0].flush(DENORMAL_FLOOR)
+    channel.low[1].flush(DENORMAL_FLOOR)
+    if settings.low_pass { wet = low }
+
+    wet += settings.smear * (channel.smeared(wet) - wet)
+    dry * (1.0 - settings.mix) + wet * settings.gain * settings.mix
+}
