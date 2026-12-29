@@ -1,0 +1,300 @@
+/// One struck tine: a tine and its tonebar ringing together, an
+/// electromagnetic pickup in front of the tine, a hammer strike and a
+/// damper on release.
+namespace plugin.tines
+
+/// Settings every voice reads, worked out once per segment.
+@derive(Copy)
+struct Shared {
+    rate: f64
+    tune: f64
+    bend: f64
+    tine: f64
+    bark: f64
+    bias: f64
+    bell: f64
+    bell_decay_ms: f64
+    hammer: f64
+    velocity: f64
+    decay_ms: f64
+    release: f64
+    release_noise: f64
+    hammer_decay: f64
+    damper_decay: f64
+    damper_lowpass: f64
+    attack_step: f64
+    dc_coef: f64
+}
+
+fn Shared.new(params: [f64], rate: f64, bend: f64) -> Shared {
+    Shared {
+        rate,
+        tune: params[TUNE],
+        bend,
+        tine: params[TINE],
+        bark: params[BARK],
+        bias: params[PICKUP] * PICKUP_BIAS,
+        bell: params[BELL],
+        bell_decay_ms: params[BELL_DECAY],
+        hammer: params[HAMMER],
+        velocity: params[VELOCITY],
+        decay_ms: params[DECAY],
+        release: kit.decay(params[RELEASE], rate),
+        release_noise: params[RELEASE_NOISE],
+        hammer_decay: kit.decay(HAMMER_MS, rate),
+        damper_decay: kit.decay(DAMPER_MS, rate),
+        damper_lowpass: lowpass(DAMPER_HZ, rate),
+        attack_step: 1.0 / (ATTACK_MS * 0.001 * rate).max(1.0),
+        dc_coef: (-std.f64.TAU * DC_HZ / rate).exp(),
+    }
+}
+
+/// The pickup's response to the tine's displacement `x`: a soft curve
+/// driven harder by `drive` and read off-centre by `bias`, so a hard
+/// strike barks and an off-centre pickup adds even harmonics. Unity gain
+/// for small swings at any setting.
+@derive(Copy)
+struct Pickup {
+    drive: f64 = 0.0
+    bias: f64 = 0.0
+    rest: f64 = 0.0
+    norm: f64 = 0.0
+}
+
+fn Pickup.new(bark: f64, bias: f64, velocity: f64) -> Pickup {
+    let drive = 1.0 + bark * BARK_GAIN * velocity.pow(BARK_CURVE)
+    let rest = bias.tanh()
+    let slope = 1.0 - rest * rest
+    Pickup { drive, bias, rest, norm: 1.0 / (slope * drive.tanh()) }
+}
+
+@inline(always)
+fn Pickup.read<M: kit.Maths>(pickup: Pickup, x: f64) -> f64 {
+    (M.tanh(pickup.drive * x + pickup.bias) - pickup.rest) * pickup.norm
+}
+
+/// The tine's struck waveform at `phase` cycles, before its envelopes: the
+/// pickup over the tine and bell, mixed with the tonebar. The editor draws
+/// one cycle of it.
+fn strike(pickup: Pickup, tine: f64, bell: f64, phase: f64, bell_phase: f64) -> f64 {
+    let picked = pickup.read<kit.Libm>(kit.Libm.sine(phase) + bell * kit.Libm.sine(bell_phase))
+    tine * picked + (1.0 - tine) * kit.Libm.sine(phase)
+}
+
+/// One-pole low-pass coefficient for `cutoff`.
+fn lowpass(cutoff: f64, rate: f64) -> f64 { 1.0 - (-std.f64.TAU * cutoff.min(MAX_TONE * rate) / rate).exp() }
+
+/// How much of a partial at `step` cycles per frame stays, fading out
+/// below the limit so nothing folds back.
+priv fn below_limit(step: f64) -> f64 { ((PARTIAL_LIMIT - step) / PARTIAL_FADE).clamp(0.0, 1.0) }
+
+/// Decay time at `key`: halving every `DECAY_HALVING_KEYS` above middle C.
+priv fn tracked(ms: f64, key: f64) -> f64 { ms * (-(key - MIDDLE_C) / DECAY_HALVING_KEYS).exp2() }
+
+/// The steps and decays of one voice, which cost several `exp2` and `pow`
+/// calls, so they are kept until a setting they follow changes.
+@derive(Copy)
+struct Rates {
+    /// Rate, tune and bend, decay, bell decay and bell they were worked out for.
+    from: [f64; 5]
+    step: f64
+    bar_step: f64
+    bell_step: f64
+    tine_keep: f64
+    bell_level: f64
+    tine_decay: f64
+    bar_decay: f64
+    bell_decay: f64
+    bar_rise: f64
+}
+
+priv fn Rates.inputs(shared: Shared) -> [f64; 5] {
+    [shared.rate, shared.tune + shared.bend, shared.decay_ms, shared.bell_decay_ms, shared.bell]
+}
+
+priv fn Rates.new(key: f64, shared: Shared) -> Rates {
+    let rate = shared.rate
+    let step = kit.hz(key + shared.tune + shared.bend) / rate
+    let bell_step = step * BELL_RATIO
+    let decay_ms = tracked(shared.decay_ms, key)
+    Rates {
+        from: Rates.inputs(shared),
+        step,
+        bar_step: step * kit.ratio(BAR_DETUNE_CENTS / 100.0),
+        bell_step,
+        tine_keep: below_limit(step),
+        bell_level: shared.bell * below_limit(bell_step),
+        tine_decay: kit.decay(decay_ms, rate),
+        bar_decay: kit.decay(decay_ms * BAR_DECAY_RATIO, rate),
+        bell_decay: kit.decay(tracked(shared.bell_decay_ms, key), rate),
+        bar_rise: 1.0 - kit.decay(BAR_RISE_MS, rate),
+    }
+}
+
+/// Below 100 bytes of it move with every frame, and the loops copy those out.
+struct Voice {
+    key: f64 = 0.0
+    rates: Option<Rates> = .None
+    gain: f64 = 0.0
+    pickup: Pickup = Pickup {}
+    phase: f64 = 0.0
+    bar_phase: f64 = 0.0
+    bell_phase: f64 = 0.0
+    tine_env: f64 = 0.0
+    bar_env: f64 = 0.0
+    bar_rise: f64 = 0.0
+    bell_env: f64 = 0.0
+    attack: f64 = 0.0
+    hammer_env: f64 = 0.0
+    hammer_state: f64 = 0.0
+    hammer_lowpass: f64 = 0.0
+    damper_env: f64 = 0.0
+    damper_state: f64 = 0.0
+    release_env: f64 = 0.0
+    released: bool = false
+    /// DC blocker over the pickup, whose offset leaves a DC level.
+    dc_in: f64 = 0.0
+    dc_out: f64 = 0.0
+    noise: kit.Noise = kit.Noise.new()
+}
+
+/// Strikes the tine at `pitch`, in fractional MIDI keys, at `velocity` (0 to 1).
+fn Voice.strike(mut voice: Voice, pitch: f64, velocity: f64, seed: u32, shared: Shared) {
+    let force = velocity.clamp(0.0, 1.0)
+    let curve = force.pow(VELOCITY_CURVE)
+    voice = Voice {
+        key: pitch,
+        gain: 1.0 - shared.velocity + shared.velocity * curve,
+        pickup: .new(shared.bark, shared.bias, force),
+        tine_env: 1.0,
+        bar_env: 1.0,
+        bell_env: force,
+        hammer_env: shared.hammer * HAMMER_LEVEL * curve,
+        hammer_lowpass: lowpass(HAMMER_LOW_HZ + shared.hammer * (HAMMER_HIGH_HZ - HAMMER_LOW_HZ), shared.rate),
+        release_env: 1.0,
+        noise: .seeded(seed),
+    }
+}
+
+/// Lifts the key: the damper lands with a soft thump.
+fn Voice.release(mut voice: Voice, shared: Shared) {
+    if voice.released { return }
+    voice.released = true
+    voice.damper_env = shared.release_noise * DAMPER_LEVEL * voice.gain
+}
+
+/// Whether anything is still sounding.
+fn Voice.sounding(voice: Voice) -> bool {
+    let ringing = (voice.tine_env + voice.bar_env) * voice.release_env > SILENT
+    ringing || voice.damper_env > SILENT || voice.hammer_env > SILENT
+}
+
+/// Adds this voice to `out`, at most `MIX_FRAMES` frames, with sines and the pickup curve from `M`.
+fn Voice.render<M: kit.Maths>(mut voice: Voice, shared: Shared, mut out: [f64]) {
+    let rates = voice.rates_for(shared)
+    let picked: [f64; 64] = [0.0; 64]
+    let bars: [f64; 64] = [0.0; 64]
+    let count = std.num.min(out.len(), MIX_FRAMES)
+    voice.ring<M>(rates, mut picked[..count], mut bars[..count])
+    voice.strike_noise(shared, rates.tine_keep, picked[..count], bars[..count], mut out[..count])
+    voice.flush()
+}
+
+priv fn Voice.rates_for(mut voice: Voice, shared: Shared) -> Rates {
+    if voice.rates is .Some(kept) && kept.from == Rates.inputs(shared) { return kept }
+    let rates = Rates.new(voice.key, shared)
+    voice.rates = .Some(rates)
+    rates
+}
+
+/// What the pickup hears of the tine and the bell, and the tonebar. The phases and envelopes move in a
+/// loop of their own, so that the sines and the curve run on several frames at once.
+priv fn Voice.ring<M: kit.Maths>(mut voice: Voice, rates: Rates, mut picked: [f64], mut bars: [f64]) {
+    let (phases, bells): ([f64; 64], [f64; 64]) = ([0.0; 64], [0.0; 64])
+    let (tines, bell_envs, bar_envs): ([f64; 64], [f64; 64], [f64; 64]) = ([0.0; 64], [0.0; 64], [0.0; 64])
+    let (phase, bar_phase, bell_phase) = (voice.phase, voice.bar_phase, voice.bell_phase)
+    let (tine_env, bar_env, bell_env, rise) = (voice.tine_env, voice.bar_env, voice.bell_env, voice.bar_rise)
+    let count = std.num.min(picked.len(), MIX_FRAMES)
+    for n in 0..count {
+        phases[n] = phase
+        bells[n] = bell_phase
+        bars[n] = bar_phase
+        phase = (phase + rates.step).fract()
+        bar_phase = (bar_phase + rates.bar_step).fract()
+        bell_phase = (bell_phase + rates.bell_step).fract()
+    }
+    for n in 0..count {
+        tines[n] = tine_env
+        bell_envs[n] = rates.bell_level * bell_env
+        bar_envs[n] = bar_env
+        tine_env *= rates.tine_decay
+        bar_env *= rates.bar_decay
+        bell_env *= rates.bell_decay
+    }
+    for n in 0..count { picked[n] = M.sine(phases[n]) * tines[n] + bell_envs[n] * M.sine(bells[n]) }
+    let pickup = voice.pickup
+    for n in 0..count { picked[n] = pickup.read<M>(picked[n]) }
+    for n in 0..count {
+        bars[n] = M.sine(bars[n]) * bar_envs[n] * rise
+        rise += (1.0 - rise) * rates.bar_rise
+    }
+    voice.phase = phase
+    voice.bar_phase = bar_phase
+    voice.bell_phase = bell_phase
+    voice.tine_env = tine_env
+    voice.bar_env = bar_env
+    voice.bell_env = bell_env
+    voice.bar_rise = rise
+}
+
+/// Mixes tine and tonebar with the hammer and the damper, and adds them to `out`.
+priv fn Voice.strike_noise(
+    mut voice: Voice,
+    shared: Shared,
+    keep: f64,
+    picked: [f64],
+    bars: [f64],
+    mut out: [f64],
+) {
+    let (noise, dc_in, dc_out) = (voice.noise, voice.dc_in, voice.dc_out)
+    let (hammer_state, damper_state) = (voice.hammer_state, voice.damper_state)
+    let (hammer_env, damper_env) = (voice.hammer_env, voice.damper_env)
+    let (attack, release_env) = (voice.attack, voice.release_env)
+    let (gain, hammer_lowpass, tine) = (voice.gain, voice.hammer_lowpass, shared.tine)
+    let release = if voice.released { shared.release } else { 1.0 }
+    for n in 0..std.num.min(out.len(), MIX_FRAMES) {
+        let blocked = picked[n] - dc_in + shared.dc_coef * dc_out
+        dc_in = picked[n]
+        dc_out = blocked
+        let body = (tine * blocked + (1.0 - tine) * bars[n]) * keep
+        let hiss = noise.next()
+        hammer_state += (hiss - hammer_state) * hammer_lowpass
+        damper_state += (hiss - damper_state) * shared.damper_lowpass
+        let closed = attack + shared.attack_step
+        attack = if closed > 1.0 { 1.0 } else { closed }
+        out[n] += (body + hammer_state * hammer_env) * gain * attack * release_env + damper_state * damper_env
+        hammer_env *= shared.hammer_decay
+        damper_env *= shared.damper_decay
+        release_env *= release
+    }
+    voice.noise = noise
+    voice.dc_in = dc_in
+    voice.dc_out = dc_out
+    voice.hammer_state = hammer_state
+    voice.damper_state = damper_state
+    voice.hammer_env = hammer_env
+    voice.damper_env = damper_env
+    voice.attack = attack
+    voice.release_env = release_env
+}
+
+priv fn flushed(value: f64) -> f64 { if value.abs() < FLUSH { 0.0 } else { value } }
+
+priv fn Voice.flush(mut voice: Voice) {
+    voice.hammer_state = flushed(voice.hammer_state)
+    voice.damper_state = flushed(voice.damper_state)
+    voice.hammer_env = flushed(voice.hammer_env)
+    voice.damper_env = flushed(voice.damper_env)
+    voice.bell_env = flushed(voice.bell_env)
+    voice.dc_out = flushed(voice.dc_out)
+}
