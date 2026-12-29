@@ -1,0 +1,255 @@
+/// Loop Slicer, Drum Pads and Grain Cloud commands: load and cut a loop, set a pad, grain or
+/// resynthesis sample and dump slices to the piano roll.
+namespace control.apply
+
+/// The processor on a channel, if it has one.
+priv fn channel_config(model: core.Project, id: core.ChannelId) -> Option<plugin.ProcessorConfig>
+    fails { core.EditError } {
+    let .Some(channel) = model.channel(id) else { fail .ChannelNotFound(id) }
+    if channel.kind is .Instrument { processor } { .Some(processor.clone()) } else { .None }
+}
+
+/// Decodes and slices the loop, then points the slicer at it. Without a sample it cuts the loop
+/// already loaded again. Decoding runs here, before the edit, so the edit itself does no file work.
+fn load_loop(
+    model: core.Project,
+    channel: core.ChannelId,
+    sample: Option<str>,
+    slicing: control.SliceSpec,
+    files: Files,
+) -> Built needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    let found = channel_config(model, channel)?.filter { config => config.processor.text == plugin.SLICER_ID }
+    let .Some(config) = found else { fail .WrongInstrument(channel, plugin.SLICER_ID.clone()) }
+    if sample is .Some(path) { control.outside.check_sample_path(path)? }
+    let loaded = plugin.slicer.SlicerLoop.from_blob(config.state.blob)
+    if slicing is .Markers { starts_secs } && sample.is_none() {
+        // Moving markers needs no decoding, and settings follow the slices.
+        let .Some(old) = loaded else { fail .NoSlices(channel) }
+        let starts = marker_frames(starts_secs, old.sample_rate, old.frames)?
+        let edit = core.set_slice_starts(model, channel, starts)?
+        return loop_sliced(edit, channel, old.with_starts(starts), .None)
+    }
+    let path = if sample is .Some(given) {
+        given.clone()
+    } else {
+        let .Some(old) = loaded else { fail .NoSlices(channel) }
+        loop_file(old.path, files)?
+    }
+    let cut = cut_file(model, path, slicing)?
+    // The saved path is kept as is, so a pack reference stays one.
+    let reference = if sample is .None && loaded is .Some(old) { old.path.clone() } else { files.reference(path) }
+    let layout = plugin.slicer.SlicerLoop.new(reference, cut.sample_rate, cut.frames, [])
+        .with_spans([(span.start, span.end) for span in cut.spans])
+    let edit = core.load_slicer_loop(model, channel, layout)?
+    loop_sliced(edit, channel, layout, cut.bpm)
+}
+
+priv fn loop_sliced(
+    move edit: core.Edit,
+    channel: core.ChannelId,
+    layout: plugin.slicer.SlicerLoop,
+    bpm: Option<f64>,
+) -> Built {
+    let rate = layout.sample_rate.to_f64()
+    Built {
+        edits: [move edit],
+        response: .LoopSliced { channel, starts_secs: [start.to_f64() / rate for start in layout.starts], bpm },
+    }
+}
+
+/// The file that the saved path of a loop stands for.
+priv fn loop_file(saved: str, files: Files) -> str needs { std.sys.Fs } fails { control.Invalid } {
+    if saved.is_empty() { fail .SamplePath("") }
+    let .Some(relative) = library.packs.relative_reference(saved) else { return saved.clone() }
+    if files.packs is .Some(root) {
+        if library.packs.resolve_reference(root, relative) is .Some(path) { return path }
+    }
+    fail .SamplePath(saved.clone())
+}
+
+/// Fields of `load_drum_pad`.
+struct NewPad {
+    pad: u8
+    layer: Option<u8>
+    sample: str
+}
+
+fn load_pad(model: core.Project, channel: core.ChannelId, new: NewPad, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, core.EditError } {
+    check_channel(model, channel)?
+    control.outside.check_sample_path(new.sample)?
+    let layer: Option<u64> = if new.layer is .Some(index) { .Some(index.to_u64()) } else { .None }
+    Built.one(core.load_pad_sample(model, channel, new.pad.to_u64(), layer, files.reference(new.sample))?)
+}
+
+/// Points the Grain Cloud or Filament on `channel` at a sample, keeping its parameters. Filament also
+/// takes a PNG and switches its source to the file. The engine decodes the file when it rebuilds the
+/// processor. Filament's is analyzed here too, unless `files` says it was, so a bad file is refused.
+fn load_grain(model: core.Project, channel: core.ChannelId, sample: str, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    let .Some(config) = channel_config(model, channel)? else { fail .WrongInstrument(channel, SAMPLE_READERS.clone()) }
+    let kind = config.processor.text.clone()
+    if kind == plugin.GRAIN_ID {
+        control.outside.check_sample_path(sample)?
+        config.state.blob = files.blob(sample)
+    } else if kind == plugin.FILAMENT_ID {
+        let is_file = is_absolute(sample) && control.outside.is_file(sample)
+        if !(plugin.filament.is_picture(sample) && is_file) { control.outside.check_sample_path(sample)? }
+        check_resynthesis(sample, files)?
+        plugin.filament.set_resynthesis(mut config.state, files.reference(sample))
+    } else {
+        fail .WrongInstrument(channel, SAMPLE_READERS.clone())
+    }
+    Built.one(.SetProcessor { target: .Channel(channel), config })
+}
+
+/// Checks that a Filament can read `sample`.
+priv fn check_resynthesis(sample: str, files: Files) needs { std.sys.Fs } fails { control.Invalid } {
+    if files.analyzed.contains(sample) { return }
+    let _ = plugin.files.load_resynthesis(sample, files.packs, { _ => }) catch {
+        plugin.files.FileError { reason } => {
+            let failed = plugin.PluginError.CreateFailed {
+                id: plugin.ProcessorId.new(plugin.FILAMENT_ID),
+                reason: reason.clone(),
+            }
+            fail .Resynthesis("$failed")
+        }
+        error => fail .Resynthesis("$error")
+    }
+}
+
+/// The files `commands` give to a Filament that `files` does not hold as analyzed, so the app can do
+/// that off its main thread before it applies them. A channel the project lacks may be one an earlier
+/// command adds, so it counts.
+pub fn pending_resynthesis(model: core.Project, commands: [control.Command], files: Files) -> Vec<str>
+    needs { std.sys.Fs } {
+    let pending: Vec<str> = []
+    for command in commands {
+        let .LoadGrainSample { channel, sample } = command else { continue }
+        let plays = if model.channel(channel) is .Some(found) {
+            found.kind is .Instrument { processor } && processor.processor.text == plugin.FILAMENT_ID
+        } else {
+            true
+        }
+        if !plays || files.analyzed.contains(sample) { continue }
+        if std.sys.Fs.exists(sample) ?? false { pending.push(sample.clone()) }
+    }
+    pending
+}
+
+fn dump_loop(
+    mut model: core.Project,
+    pattern: core.PatternId,
+    channel: core.ChannelId,
+    shuffle: Option<u64>,
+) -> Built fails { core.EditError } {
+    check_channel(model, channel)?
+    check_pattern(model, pattern)?
+    let edits = core.dump_slices(mut model, pattern, channel, shuffle)?
+    let (notes, removed) = notes_changed(edits)
+    Built { edits, response: .NotesWritten { notes, removed } }
+}
+
+/// Writes a rhythm of slices, into a new pattern when none is named.
+fn chop_pattern(mut model: core.Project, spec: control.ChopPatternSpec) -> Built
+    fails { control.Invalid, core.EditError } {
+    let slices = 1u64
+    if channel_config(model, spec.channel)? is .Some(config) {
+        if plugin.slicer.SlicerLoop.from_blob(config.state.blob) is .Some(layout) { slices = layout.starts.len() }
+    }
+    let order = chop_order(spec.order)?
+    let beat = rhythm(model, spec, slices)?
+    let pitches: Vec<f64> = []
+    for pitch in spec.pitches { pitches.push(check_slice_setting(PITCHES, pitch, SEMITONES_RANGE)?) }
+    let rolls: Vec<core.ChopRoll> = []
+    for i in 0..spec.rolls.len() {
+        rolls.push(chop_roll(spec.rolls[i], beat.hits.len()) catch { error => fail error.at(ROLLS, i) })
+    }
+    let end = beat.end
+    let chops = core.ChopPattern { order, hits: beat.hits, end, pitches, rolls }
+    let edits: Vec<core.Edit> = []
+    let pattern = if spec.pattern is .Some(pattern) {
+        check_pattern(model, pattern)?
+        pattern
+    } else {
+        let id = model.allocate_pattern_id()
+        let index = model.patterns.len()
+        let made = core.Pattern.numbered(id, index + 1)
+        made.length = .Steps(steps_over(end))
+        edits.push(.AddPattern { pattern: made, index })
+        id
+    }
+    let written = core.write_chops(mut model, pattern, spec.channel, chops)?
+    for edit in written.edits { edits.push(edit.clone()) }
+    Built {
+        edits,
+        response: .ChopsWritten { pattern, slices: written.slices.clone(), notes: written.notes, length: end },
+    }
+}
+
+/// Starts of the hits, and where the last one ends.
+priv struct Rhythm {
+    hits: Vec<core.Tick>
+    end: core.Tick
+}
+
+priv fn rhythm(model: core.Project, spec: control.ChopPatternSpec, slices: u64) -> Rhythm fails { control.Invalid } {
+    if spec.rhythm.is_empty() { return even_rhythm(spec, slices)? }
+    if spec.grid.is_some() { fail .GridAndRhythm }
+    check_count(spec.rhythm.len(), MAX_HITS)?
+    for i in 1..spec.rhythm.len() {
+        if spec.rhythm[i - 1] >= spec.rhythm[i] { fail .RhythmOrder(spec.rhythm[i].raw) }
+    }
+    let last = spec.rhythm[spec.rhythm.len() - 1]
+    let bar = std.num.max(core.ticks_per_bar(model.time_signature).raw, 1)
+    let end = spec.length ?? core.Tick { raw: (last.raw / bar).saturating_add(1).saturating_mul(bar) }
+    let _ = check_length(end)?
+    if last >= end { fail .RhythmOrder(last.raw) }
+    Rhythm { hits: spec.rhythm.clone(), end }
+}
+
+/// A hit on every line of the grid.
+priv fn even_rhythm(spec: control.ChopPatternSpec, slices: u64) -> Rhythm fails { control.Invalid } {
+    let grid = spec.grid ?? DEFAULT_CHOP_GRID
+    if grid == core.Tick.ZERO { fail .ZeroLength }
+    let count = if spec.order is .Sequence { slices: order } { order.len() } else { slices }
+    let end = spec.length ?? core.Tick { raw: grid.raw.saturating_mul(count) }
+    let _ = check_length(end)?
+    let hits = (end.raw - 1) / grid.raw + 1
+    check_count(hits, MAX_HITS)?
+    Rhythm { hits: [core.Tick { raw: i * grid.raw } for i in 0..hits], end }
+}
+
+/// Steps that cover `length`.
+priv fn steps_over(length: core.Tick) -> u32 {
+    let step = core.ticks_per_step().raw
+    let whole = length.raw / step + (if length.raw % step == 0 { 0u64 } else { 1u64 })
+    std.num.min(whole, u32.MAX.to_u64()).to_u32()
+}
+
+priv fn chop_order(spec: control.ChopOrderSpec) -> core.ChopOrder fails { control.Invalid } {
+    match spec {
+        .Original => .Original,
+        .Sequence { slices } => {
+            if slices.is_empty() { fail .EmptyOrder }
+            check_count(slices.len(), MAX_HITS)?
+            .Sequence(slices.clone())
+        }
+        .Random { seed, roll_chance } => {
+            let chance = roll_chance ?? 0.0
+            let _ = check_slice_setting(ROLL_CHANCE, chance.to_f64(), ROLL_CHANCE_RANGE)?
+            .Random { seed, roll_chance: chance }
+        }
+    }
+}
+
+priv fn chop_roll(spec: control.ChopRollSpec, hits: u64) -> core.ChopRoll fails { control.Invalid } {
+    if spec.hit >= hits { fail .NoSuchHit(spec.hit, hits) }
+    let _ = check_slice_setting(REPEATS, spec.repeats.to_f64(), REPEATS_RANGE)?
+    core.ChopRoll {
+        hit: spec.hit,
+        repeats: spec.repeats,
+        step: check_length(spec.step ?? core.ticks_per_step())?,
+        semitones: check_slice_setting(ROLL_SEMITONES, spec.semitones ?? 0.0, SEMITONES_RANGE)?,
+    }
+}

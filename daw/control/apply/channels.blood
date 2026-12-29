@@ -1,0 +1,256 @@
+/// Channel commands.
+namespace control.apply
+
+/// Fields of `add_sampler_channel`.
+struct NewSampler {
+    name: Option<str>
+    sample: str
+    mixer_track: Option<core.MixerTrackIndex>
+    root_key: Option<u8>
+}
+
+/// Appends `channel` and says which it is.
+priv fn added(
+    model: core.Project,
+    move edits: Vec<core.Edit>,
+    move channel: core.Channel,
+    sample: Option<core.SampleId>,
+) -> Built {
+    let id = channel.id
+    edits.push(.AddChannel { channel, index: model.channels.len() })
+    Built { edits, response: .ChannelAdded { channel: id, sample } }
+}
+
+fn add_sampler(mut model: core.Project, new: NewSampler) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    let route = new.mixer_track ?? core.MixerTrackIndex.MASTER
+    check_mixer_track(model, route)?
+    let root_key = check_key(new.root_key ?? core.DEFAULT_ROOT_KEY)?
+    let edits: Vec<core.Edit> = []
+    let sample = sample_for(mut model, new.sample, mut edits)?
+    let name = if new.name is .Some(given) { given.clone() } else { file_stem(new.sample) }
+    let channel = core.Channel.sampler(model.allocate_channel_id(), name)
+    channel.kind = .Sampler { sample: .Some(sample), root_key }
+    channel.mixer_track = route
+    added(model, edits, channel, .Some(sample))
+}
+
+/// Fields of `add_instrument_channel`.
+struct NewInstrument {
+    name: Option<str>
+    processor: str
+    mixer_track: Option<core.MixerTrackIndex>
+    preset: Option<control.PresetSpec>
+}
+
+fn add_instrument(mut model: core.Project, new: NewInstrument) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    let route = new.mixer_track ?? core.MixerTrackIndex.MASTER
+    check_mixer_track(model, route)?
+    let processor = plugin.ProcessorId.new(new.processor)
+    let name = if new.name is .Some(given) {
+        given.clone()
+    } else {
+        plugin.builtins.builtin_name(processor) ?? new.processor.clone()
+    }
+    let config = if new.preset is .Some(spec) {
+        preset_config(spec, processor)?
+    } else {
+        plugin.ProcessorConfig.new(new.processor)
+    }
+    let channel = core.Channel.instrument(model.allocate_channel_id(), name, config)
+    channel.mixer_track = route
+    added(model, [], channel, .None)
+}
+
+fn add_layer(mut model: core.Project, name: Option<str>, children: [core.ChannelId]) -> Built
+    fails { control.Invalid, core.EditError } {
+    let id = model.allocate_channel_id()
+    check_layer_children(model, id, children)?
+    let shown = if name is .Some(given) { given.clone() } else { control.LAYER_NAME.clone() }
+    added(model, [], core.Channel.layer(id, shown, children.to_vec()), .None)
+}
+
+/// The voice settings after `setting`, `.None` when it is about something else.
+priv fn changed_voice(model: core.Project, channel: core.Channel, setting: control.ChannelSetting)
+    -> Option<core.ChannelVoice> fails { control.Invalid, core.EditError } {
+    let voice = channel.voice
+    match setting {
+        .Cut(group) => voice.cut = check_cut_group("cut", group)?,
+        .CutBy(group) => voice.cut_by = check_cut_group("cut_by", group)?,
+        .CutItself(on) => {
+            let .Some(next) = model.cut_itself_voice(channel.id, on) else { fail .NoFreeCutGroup }
+            voice = next
+        }
+        .Mono(mono) => voice.mono = mono,
+        .Porta(porta) => voice.porta = porta,
+        .SlideMs(ms) => voice.slide_ms = check_slide_ms(ms)?,
+        .SwingMix(mix) => voice.swing_mix = check_swing_mix(mix)?,
+        .TimeShift(shift) => voice.time_shift = check_time_shift(shift)?,
+        .Arp(spec) => voice.arp = check_arp(voice.arp, spec)?,
+        .NoteTarget(target) => {
+            if !(channel.kind is .Instrument { .. }) { fail .NoteTargetNeedsInstrument }
+            if target is .Some(track) { check_mixer_track(model, track)? }
+            voice.note_target = target
+        }
+        _ => return .None,
+    }
+    .Some(voice)
+}
+
+priv fn is_voice_setting(setting: control.ChannelSetting) -> bool {
+    match setting {
+        .Cut(_) | .CutBy(_) | .CutItself(_) | .Mono(_) | .Porta(_) => true,
+        .SlideMs(_) | .SwingMix(_) | .TimeShift(_) | .Arp(_) => true,
+        _ => false,
+    }
+}
+
+fn set_channel(mut model: core.Project, id: core.ChannelId, setting: control.ChannelSetting, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid, core.EditError } {
+    let .Some(found) = model.channel(id) else { fail .ChannelNotFound(id) }
+    let channel = found.to_owned()
+    if is_voice_setting(setting) && channel.kind is .Layer { .. } { fail control.Invalid.LayerVoice }
+    match setting {
+        .Sample(path) => return set_sample(mut model, channel, path, files)?,
+        .AtlasLayer(spec) => return atlas_layer(channel, spec)?,
+        .PrismWavetable(spec) => return prism_wavetable(channel, spec, files)?,
+        _ => {}
+    }
+    if changed_voice(model, channel, setting)? is .Some(voice) {
+        return Built.one(.SetChannel { id, field: .Voice(voice) })
+    }
+    Built.one(.SetChannel { id, field: plain_field(model, channel, setting)? })
+}
+
+/// The field that a setting without files or voices changes.
+priv fn plain_field(model: core.Project, channel: core.Channel, setting: control.ChannelSetting) -> core.ChannelField
+    fails { control.Invalid, core.EditError } {
+    match setting {
+        .Name(name) => .Name(name.clone()),
+        .Color(color) => .Color(color),
+        .Icon(icon) => .Icon(icon.model()),
+        .MuteLocked(locked) => .MuteLocked(locked),
+        .LoopSteps(steps) => .LoopSteps(check_loop_steps(steps)?),
+        .LoopBars(bars) => loop_units(bars, core.steps_per_bar(model.time_signature))?,
+        .LoopBeats(beats) => loop_units(beats, core.steps_per_signature_beat(model.time_signature))?,
+        .Group(group) => .Group(check_channel_group(group)?),
+        .Volume(volume) => .Volume(check_channel_volume(volume)?),
+        .Pan(pan) => .Pan(check_pan(pan)?),
+        .Muted(muted) => .Muted(muted),
+        .MixerTrack(track) => {
+            check_mixer_track(model, track)?
+            .MixerTrack(track)
+        }
+        .LayerChildren(children) => {
+            if !(channel.kind is .Layer { .. }) { fail .NotALayer }
+            check_layer_children(model, channel.id, children)?
+            .Kind(.Layer { children: children.clone() })
+        }
+        .RootKey(key) => {
+            let .Sampler { sample, .. } = channel.kind else { fail .RootKeyNeedsSampler }
+            .Kind(.Sampler { sample, root_key: check_key(key)? })
+        }
+        _ => .Voice(channel.voice),
+    }
+}
+
+/// A loop `count` units of `unit` steps long.
+priv fn loop_units(count: u32, unit: u32) -> core.ChannelField fails { control.Invalid } {
+    .LoopSteps(check_loop_steps(.Some(count.saturating_mul(unit)))?)
+}
+
+fn delete_channel(model: core.Project, id: core.ChannelId) -> Built fails { core.EditError } {
+    check_channel(model, id)?
+    Built.one(.RemoveChannel { id })
+}
+
+/// Gives a sampler channel, or an instrument that plays one file, the file at `path`.
+priv fn set_sample(mut model: core.Project, channel: core.Channel, path: str, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid } {
+    match channel.kind {
+        .Sampler { root_key, .. } => {
+            let edits: Vec<core.Edit> = []
+            let sample = sample_for(mut model, path, mut edits)?
+            edits.push(.SetChannel {
+                id: channel.id,
+                field: .Kind(.Sampler { sample: .Some(sample), root_key }),
+            })
+            Built { edits }
+        }
+        .Instrument { processor } => instrument_sample(channel.id, processor.clone(), path, files)?,
+        _ => fail .NotASampler,
+    }
+}
+
+/// Loads `path` into the Sampler or Grain Cloud instrument of channel `id`, which keep their file in
+/// the plugin state.
+priv fn instrument_sample(id: core.ChannelId, move config: plugin.ProcessorConfig, path: str, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid } {
+    let kind = config.processor.text
+    if kind != plugin.SAMPLER_ID && kind != plugin.GRAIN_ID { fail .NotASampler }
+    control.outside.check_sample_path(path)?
+    config.state.blob = files.blob(path)
+    Built.one(.SetProcessor { target: .Channel(id), config })
+}
+
+/// Points one layer of an Atlas channel at a new patch, keeping its parameters. The patch is checked
+/// here so a bad file fails the command instead of the engine rebuild.
+priv fn atlas_layer(channel: core.Channel, spec: control.AtlasLayerSpec) -> Built
+    needs { std.sys.Fs } fails { control.ControlError, control.Invalid } {
+    let .Instrument { processor } = channel.kind else { fail .NotAtlas }
+    if processor.processor.text != plugin.ATLAS_ID { fail .NotAtlas }
+    if spec.layer.to_u64() >= plugin.atlas.ATLAS_LAYERS { fail .AtlasLayer(spec.layer) }
+    let patch = atlas_patch(spec.patch)?
+    if patch is .Some(wanted) {
+        plugin.files.check_atlas_patch(wanted) catch { error => fail .Patch(reason_of(error)) }
+    }
+    let config = processor.clone()
+    let state = plugin.atlas.state_of(config.state.blob) catch { error => fail .Patch(reason_of(error)) }
+    state.layers[spec.layer.to_u64()] = patch
+    config.state.blob = state.blob()
+    Built.one(.SetProcessor { target: .Channel(channel.id), config })
+}
+
+priv fn atlas_patch(spec: Option<control.AtlasPatchSpec>) -> Option<plugin.atlas.AtlasPatch>
+    needs { std.sys.Fs } fails { control.ControlError } {
+    match spec {
+        .None => .None,
+        .Some(.Builtin { name }) => .Some(.Builtin { name: name.clone() }),
+        .Some(.File { path, preset }) => {
+            control.outside.check_patch_path(path)?
+            .Some(.File { path: path.clone(), preset: preset ?? 0 })
+        }
+    }
+}
+
+/// Points one or both oscillators of a Prism or Wavetable at a wavetable file, or clears it, keeping
+/// the other parameters. The file is decoded here so a bad one fails the command instead of falling
+/// back to the first table.
+priv fn prism_wavetable(channel: core.Channel, spec: control.PrismWavetableSpec, files: Files) -> Built
+    needs { std.sys.Fs } fails { control.Invalid } {
+    let .Instrument { processor } = channel.kind else { fail .NoWavetables }
+    let kind = processor.processor.text
+    if !plugin.wavetable_file.imports_wavetables(kind) { fail .NoWavetables }
+    let reference: Option<str> = .None
+    if spec.file is .Some(path) {
+        if !is_absolute(path) { fail .Wavetable("$path: must be an absolute path") }
+        let _ = plugin.files.load_wavetable(path, files.packs) catch {
+            error => fail .Wavetable(error.reason.clone())
+        }
+        reference = .Some(files.reference(path))
+    }
+    let config = processor.clone()
+    plugin.wavetable_file.set_wavetable(kind, mut config.state, spec.oscillator.index(), reference) catch {
+        error => fail .Wavetable(reason_of(error))
+    }
+    Built.one(.SetProcessor { target: .Channel(channel.id), config })
+}
+
+/// What went wrong, without the name of the processor.
+priv fn reason_of(error: plugin.PluginError) -> str {
+    match error {
+        .CreateFailed { reason, .. } | .InvalidState { reason, .. } => reason.clone(),
+        _ => "$error",
+    }
+}
