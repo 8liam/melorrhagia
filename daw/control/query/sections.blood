@@ -1,0 +1,152 @@
+/// What plays in each section of the song.
+namespace control.query
+
+/// A stretch of the song between two markers, or a block of bars.
+priv struct Section {
+    name: Option<str>
+    start: core.Tick
+    end: core.Tick
+}
+
+/// Section bounds: one per marker up to the next, plus the stretch before the first marker. Without
+/// markers they are blocks of `SECTION_BLOCK_BARS`.
+priv fn bounds(model: core.Project, end: core.Tick) -> Vec<Section> {
+    let sections: Vec<Section> = []
+    let markers = [(marker.at, marker.name.clone()) for marker in model.playlist.markers if marker.at < end]
+    if markers.is_empty() {
+        let bar = std.num.max(core.ticks_per_bar(model.time_signature).raw, 1)
+        let block = bar.saturating_mul(SECTION_BLOCK_BARS)
+        for i in 0..div_ceil(end.raw, block) {
+            let start = i * block
+            let stop = std.num.min(start.saturating_add(block), end.raw)
+            sections.push(Section { name: .None, start: core.Tick { raw: start }, end: core.Tick { raw: stop } })
+        }
+        return sections
+    }
+    markers.sort_by_key { marker => marker.0 }
+    if markers[0].0 > core.Tick.ZERO {
+        sections.push(Section { name: .None, start: core.Tick.ZERO, end: markers[0].0 })
+    }
+    for i in 0..markers.len() {
+        let next = if i + 1 < markers.len() { markers[i + 1].0 } else { end }
+        if next > markers[i].0 {
+            sections.push(Section { name: .Some(markers[i].1.clone()), start: markers[i].0, end: next })
+        }
+    }
+    sections
+}
+
+/// One hit in the song: its tick and channel.
+@derive(Copy)
+priv struct SongHit {
+    tick: u64
+    channel: core.ChannelId
+}
+
+/// Every hit pattern clips play, at song ticks. Patterns loop inside their clips the way the engine
+/// plays them. Muted clips, tracks and channels play nothing.
+priv fn song_hits(model: core.Project) -> Vec<SongHit> {
+    let found: Vec<SongHit> = []
+    for clip in model.playlist.clips {
+        let .Pattern { pattern: id, offset } = clip.source else { continue }
+        if !is_heard(model, clip) { continue }
+        let .Some(pattern) = model.pattern(id) else { continue }
+        let length = std.num.max(pattern.length_ticks(model.time_signature).raw, 1)
+        let window_end = offset.raw.saturating_add(clip.length.raw)
+        for lane in pattern.lanes {
+            let .Some(channel) = model.channel(lane.channel) else { continue }
+            if channel.muted { continue }
+            for hit in hits(model, lane, core.Tick { raw: length }) {
+                let first_pass = div_ceil(offset.raw.saturating_sub(hit.start), length)
+                let inner = hit.start + first_pass * length
+                while inner < window_end {
+                    found.push(SongHit { tick: clip.start.raw + inner - offset.raw, channel: lane.channel })
+                    inner += length
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether neither the clip nor its track is muted.
+priv fn is_heard(model: core.Project, clip: core.Clip) -> bool {
+    if clip.muted { return false }
+    if model.track(clip.track) is .Some(track) { !track.muted } else { false }
+}
+
+fn sections(model: core.Project, filter: LaneFilter) -> Vec<control.SectionStats> needs { std.Log } {
+    let tempo = project.compile.tempo_map(model)
+    let bar = std.num.max(core.ticks_per_bar(model.time_signature).raw, 1).to_f64()
+    let played = song_hits(model)
+    let all: Vec<control.SectionStats> = []
+    for section in bounds(model, song_length(model)) {
+        let bars = (section.end.raw - section.start.raw).to_f64() / bar
+        let elements = elements_in(model, played, section, filter, bars)
+        let drum_hits = 0u32
+        for element in elements { if element.drum { drum_hits += element.hits } }
+        elements.retain { element => filter.counts(element.channel) }
+        let counted = 0u32
+        for element in elements { counted += element.hits }
+        let (patterns, audio) = clips_in(model, section)
+        all.push(control.SectionStats {
+            name: section.name.clone(),
+            start: section.start,
+            end: section.end,
+            start_secs: tempo.seconds_at_tick(section.start),
+            end_secs: tempo.seconds_at_tick(section.end),
+            bars: bars.to_f32(),
+            hits_per_bar: ratio(counted, bars),
+            drum_hits_per_bar: ratio(drum_hits, bars),
+            patterns,
+            audio,
+            elements,
+        })
+    }
+    all
+}
+
+/// The channels that hit in a section, most hits first.
+priv fn elements_in(model: core.Project, played: [SongHit], section: Section, filter: LaneFilter, bars: f64)
+    -> Vec<control.SectionElement> {
+    let counts: Map<core.ChannelId, u32> = Map.new()
+    for hit in played {
+        if hit.tick < section.start.raw || hit.tick >= section.end.raw { continue }
+        counts.insert(hit.channel, (counts.lookup(hit.channel) ?? 0) + 1)
+    }
+    let elements: Vec<control.SectionElement> = Vec.with_capacity(counts.len())
+    for (channel, count) in counts.entries() {
+        elements.push(control.SectionElement {
+            channel,
+            name: channel_name(model, channel),
+            drum: filter.drums.contains(channel),
+            hits: count,
+            hits_per_bar: ratio(count, bars),
+        })
+    }
+    elements.sort_by { (a: control.SectionElement, b: control.SectionElement) -> std.Ordering =>
+        b.hits.cmp(a.hits).then(a.channel.cmp(b.channel))
+    }
+    elements
+}
+
+/// Names of the patterns and audio channels with an audible clip that overlaps `section`, each once and
+/// in order.
+priv fn clips_in(model: core.Project, section: Section) -> (Vec<str>, Vec<str>) {
+    let patterns: Vec<str> = []
+    let audio: Vec<str> = []
+    for clip in model.playlist.clips {
+        if clip.start >= section.end || clip.start.saturating_add(clip.length) <= section.start { continue }
+        if !is_heard(model, clip) { continue }
+        match clip.source {
+            .Pattern { pattern, .. } => if model.pattern(pattern) is .Some(found) { patterns.push(found.name.clone()) },
+            .Audio { channel, .. } => audio.push(channel_name(model, channel)),
+            .Automation { .. } => {}
+        }
+    }
+    patterns.sort()
+    patterns.dedup()
+    audio.sort()
+    audio.dedup()
+    (patterns, audio)
+}
