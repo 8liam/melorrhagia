@@ -1,0 +1,133 @@
+/// The Cloud engine: sixteen modulated delay lines, each with an all-pass and a damping filter,
+/// mixed through a Hadamard matrix that loses no energy. Even lines feed the left output, odd lines
+/// the right.
+namespace plugin.reverb
+
+const LINES: u64 = 16
+
+struct Line {
+    line: dsp.DelayLine
+    allpass: dsp.DelayLine
+    /// Frames at size 0.5 and at the rate.
+    base: u64 = 0
+    length: u64 = 0
+    allpass_length: u64 = 0
+    phase: dsp.PhaseOffset
+    filtered: f32 = 0.0
+    low: f32 = 0.0
+    gain: f32 = 0.0
+    input_gain: f32 = 0.0
+    /// Input polarity, so the lines start out of step.
+    sign: f32
+}
+
+struct Cloud {
+    lines: Vec<Line>
+    /// Line swing in frames.
+    swing: f32 = 0.0
+}
+
+fn Cloud.new() -> Cloud {
+    Cloud {
+        lines: [
+            Line {
+                line: .new(),
+                allpass: .new(),
+                phase: dsp.phase_offset(i.to_f32() / LINES.to_f32()),
+                sign: if i % 4 < 2 { 1.0 } else { -1.0 },
+            } for i in 0..LINES
+        ],
+    }
+}
+
+/// Allocates every line for the largest size.
+fn Cloud.allocate(mut cloud: Cloud, rate: f64) {
+    let room = dsp.ms_to_frames(CLOUD_SWING_ROOM_MS, rate) + 2
+    for i in 0..LINES {
+        let base = std.num.max(dsp.ms_to_frames(CLOUD_LINE_MS[i] / (SIZE_SCALE_MIN + SIZE_DEFAULT), rate), 1)
+        let held = std.num.max(dsp.ms_to_frames(CLOUD_ALLPASS_MS[i], rate), 1)
+        cloud.lines[i].base = base
+        cloud.lines[i].length = base
+        cloud.lines[i].line.allocate((base.to_f64() * SIZE_SCALE_MAX).ceil().to_u64() + room)
+        cloud.lines[i].allpass_length = held
+        cloud.lines[i].allpass.allocate(held + 1)
+    }
+}
+
+fn Cloud.clear(mut cloud: Cloud) {
+    for i in 0..LINES {
+        cloud.lines[i].line.clear()
+        cloud.lines[i].allpass.clear()
+        cloud.lines[i].filtered = 0.0
+        cloud.lines[i].low = 0.0
+    }
+}
+
+/// Sets the line lengths for `size_scale`, the per-line loss for `decay_seconds`, and the swing in
+/// frames. Frozen, the lines hold still, since a moving read would slowly lose the top end.
+fn Cloud.set(mut cloud: Cloud, size_scale: f64, decay_seconds: f64, rate: f64, freeze: bool, swing: f32) {
+    let room = dsp.ms_to_frames(CLOUD_SWING_ROOM_MS, rate)
+    cloud.swing = if freeze { 0.0 } else { swing.min(room.to_f32()) }
+    for i in 0..LINES {
+        let longest = std.num.max(cloud.lines[i].line.capacity().saturating_sub(room + 1), 1)
+        let length = std.num.clamp((cloud.lines[i].base.to_f64() * size_scale).round().to_u64(), 1, longest)
+        let (gain, input_gain) = if freeze { (1.0f32, 0.0f32) } else {
+            loop_gains((length + cloud.lines[i].allpass_length).to_f64() / rate, decay_seconds)
+        }
+        cloud.lines[i].length = length
+        cloud.lines[i].gain = gain
+        cloud.lines[i].input_gain = input_gain
+    }
+}
+
+/// One frame: the left and right inputs in, the left and right tails out. `lfo` is the sine and
+/// cosine of the frame.
+@inline
+fn Cloud.process(mut cloud: Cloud, input: (f32, f32), shared: Loop, diffusion: f32, lfo: (f32, f32)) -> (f32, f32) {
+    let (left, right) = (0.0f32, 0.0f32)
+    let fed: [f32; 16] = [0.0; 16]
+    let half_swing = cloud.swing * 0.5
+    let lines = cloud.lines.view_of_mut()
+    for i in 0..LINES {
+        let swing = half_swing * (1.0 + lines[i].phase.sine(lfo))
+        let delayed = lines[i].line.read_frac(lines[i].length.to_f32() - swing)
+        if i % 2 == 0 { left += delayed } else { right += delayed }
+        let held = lines[i].allpass.read(lines[i].allpass_length)
+        let stored = dsp.flush_denormal(delayed + held * diffusion)
+        lines[i].allpass.push(stored)
+        let diffused = held - stored * diffusion
+        let kept = dsp.flush_denormal(diffused * (1.0 - shared.damping) + lines[i].filtered * shared.damping)
+        lines[i].filtered = kept
+        if shared.low_damping > 0.0 {
+            let low = dsp.flush_denormal(lines[i].low * shared.low_coef + kept * (1.0 - shared.low_coef))
+            lines[i].low = low
+            kept -= low * shared.low_damping
+        }
+        fed[i] = kept * lines[i].gain
+    }
+    hadamard(mut fed)
+    for i in 0..LINES {
+        let entering = (if i % 2 == 0 { input.0 } else { input.1 }) * lines[i].input_gain * lines[i].sign
+        lines[i].line.push(fed[i] * CLOUD_MIX_SCALE + entering)
+    }
+    let norm = 1.0 / (LINES / 2).to_f32().sqrt()
+    (left * norm, right * norm)
+}
+
+/// In-place fast Walsh-Hadamard transform, unscaled.
+@inline
+priv fn hadamard(mut values: [f32; 16]) {
+    let span = 1
+    while span < LINES {
+        let start = 0
+        while start < LINES {
+            for i in start..start + span {
+                let (a, b) = (values[i], values[i + span])
+                values[i] = a + b
+                values[i + span] = a - b
+            }
+            start += 2 * span
+        }
+        span *= 2
+    }
+}

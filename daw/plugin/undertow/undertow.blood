@@ -1,0 +1,287 @@
+/// The undertow processor.
+///
+/// Per frame: the input goes into a delay line and is read back around a fixed base delay, swung by
+/// wow (sine plus random drift) and flutter. Then saturation, head bump, bit and rate crush, hiss
+/// and crackle, the tone low-pass (24 dB an octave), the smear all-passes, output gain and mix. The
+/// dry signal is read from the same line at the base delay, so the two stay aligned and the whole
+/// effect has the base delay as latency. Settings that macros or ramps move are worked out once per
+/// control block.
+namespace plugin.undertow
+
+pub struct Undertow {
+    priv rate: f64 = kit.DEFAULT_SAMPLE_RATE
+    priv wow_rate: f64 = WOW_RATE_DEFAULT
+    priv flutter_rate: f64 = FLUTTER_RATE_DEFAULT
+    priv tone: f64 = TONE_DEFAULT
+    priv bits: f64 = BITS_DEFAULT
+    priv crush_rate: f64 = RATE_DEFAULT
+    priv age: dsp.SmoothedParam
+    priv submerge: dsp.SmoothedParam
+    priv wow: dsp.SmoothedParam
+    priv flutter: dsp.SmoothedParam
+    priv saturation: dsp.SmoothedParam
+    priv head_bump: dsp.SmoothedParam
+    priv hiss: dsp.SmoothedParam
+    priv crackle: dsp.SmoothedParam
+    priv output: dsp.SmoothedParam
+    priv mix: dsp.SmoothedParam
+    /// Settings changed since the last control block.
+    priv dirty: bool = true
+    priv settings: Settings
+    /// Base delay in frames, also the latency.
+    priv base: u64
+    /// Where the wet signal is read now, in frames.
+    priv delay: f32 = 0.0
+    priv wow_lfo: dsp.Lfo
+    priv flutter_lfo: dsp.Lfo
+    priv drift: Drift
+    priv noise: Noise
+    priv hiss_coef: f32 = 0.0
+    priv crush_phase: f64 = 1.0
+    priv left: Channel
+    priv right: Channel
+}
+
+/// The undertow as a processor, with live meters for the editor.
+pub fn new() -> kit.EffectProcessor<Undertow> { kit.EffectProcessor.metered(Undertow.new()) }
+
+priv fn Undertow.new() -> Undertow {
+    let amount = dsp.SmoothedParam.new(AMOUNT_DEFAULT.to_f32())
+    let e = Undertow {
+        age: amount,
+        submerge: amount,
+        wow: amount,
+        flutter: amount,
+        saturation: amount,
+        head_bump: .new(HEAD_BUMP_DEFAULT.to_f32()),
+        hiss: amount,
+        crackle: amount,
+        output: .new(dsp.db_to_lin(OUTPUT_DEFAULT.to_f32())),
+        mix: .new(MIX_DEFAULT.to_f32()),
+        settings: Settings { low: .new(OPEN_HZ, 1.0 / LOW_PASS_Q, kit.DEFAULT_SAMPLE_RATE) },
+        base: dsp.ms_to_frames(BASE_DELAY_MS, kit.DEFAULT_SAMPLE_RATE),
+        wow_lfo: dsp.Lfo.default(),
+        flutter_lfo: dsp.Lfo.default(),
+        drift: Drift {},
+        noise: Noise {},
+        left: .new(),
+        right: .new(),
+    }
+    e.update()
+    e
+}
+
+priv fn Undertow.is_ramping(e: Undertow) -> bool {
+    e.age.is_ramping() || e.submerge.is_ramping() || e.wow.is_ramping() || e.flutter.is_ramping()
+        || e.saturation.is_ramping() || e.head_bump.is_ramping() || e.hiss.is_ramping()
+        || e.crackle.is_ramping() || e.output.is_ramping() || e.mix.is_ramping()
+}
+
+/// Moves every ramp on by `frames`.
+priv fn Undertow.advance(mut e: Undertow, frames: u64) {
+    e.age.advance(frames)
+    e.submerge.advance(frames)
+    e.wow.advance(frames)
+    e.flutter.advance(frames)
+    e.saturation.advance(frames)
+    e.head_bump.advance(frames)
+    e.hiss.advance(frames)
+    e.crackle.advance(frames)
+    e.output.advance(frames)
+    e.mix.advance(frames)
+}
+
+/// `param` for a new rate, at its target.
+priv fn settled(param: dsp.SmoothedParam, rate: f64) -> dsp.SmoothedParam {
+    let next = param
+    next.set_rate(rate)
+    next.snap()
+    next
+}
+
+/// An amount with what Age adds to it.
+priv fn aged(value: dsp.SmoothedParam, age: f64, add: f64) -> f64 {
+    (value.current().to_f64() + age * add).min(AMOUNT_RANGE.1)
+}
+
+/// Works out the block settings from the current parameter values.
+priv fn Undertow.update(mut e: Undertow) {
+    let rate = e.rate
+    let age = e.age.current().to_f64()
+    let submerge = e.submerge.current().to_f64()
+    let wow = aged(e.wow, age, AGE_WOW)
+    let flutter = aged(e.flutter, age, AGE_FLUTTER)
+    let saturation = aged(e.saturation, age, AGE_SATURATION)
+    let hiss = aged(e.hiss, age, AGE_HISS)
+    let crackle = aged(e.crackle, age, AGE_CRACKLE)
+    let bump_db = (e.head_bump.current().to_f64() + age * AGE_HEAD_BUMP_DB).min(HEAD_BUMP_RANGE.1)
+
+    // Wow and flutter, scaled down together if they would leave the line.
+    let wow_swing = swing_frames(wow * WOW_MAX_CENTS + submerge * SUBMERGE_CENTS, e.wow_rate, rate)
+    let flutter_swing = swing_frames(flutter * FLUTTER_MAX_CENTS, e.flutter_rate, rate)
+    let total = wow_swing * (1.0 + DRIFT_SHARE.to_f64()) + flutter_swing
+    let most = MAX_SWING_MS / dsp.MS_PER_SECOND * rate
+    if total > most {
+        wow_swing *= most / total
+        flutter_swing *= most / total
+    }
+
+    let drive = 1.0 + saturation * SATURATION_DRIVE
+    let cutoff = e.tone.min(sweep_down(AGE_CUTOFF_HZ, age)).min(sweep_down(SUBMERGE_CUTOFF_HZ, submerge))
+    let bump = dsp.Coeffs.peaking(HEAD_BUMP_HZ, HEAD_BUMP_Q, bump_db, rate)
+    e.left.bump.set(bump)
+    e.right.bump.set(bump)
+
+    e.settings = Settings {
+        wow_swing: wow_swing.to_f32(),
+        flutter_swing: flutter_swing.to_f32(),
+        wow_increment: (e.wow_rate / rate).to_f32(),
+        flutter_increment: (e.flutter_rate / rate).to_f32(),
+        saturation: saturation.to_f32(),
+        drive: drive.to_f32(),
+        drive_norm: (drive * drive.tanh()).sqrt().to_f32(),
+        bump: bump_db > 0.0,
+        // Half the levels per side: 1 bit is just the sign.
+        levels: if e.bits < BITS_OFF { std.f64.pow(2.0, e.bits - 1.0).to_f32() } else { 0.0 },
+        crush_step: e.crush_rate / rate,
+        crush_hold: e.crush_rate < rate,
+        hiss: hiss.to_f32() * dsp.db_to_lin(HISS_MAX_DB),
+        crackle_chance: (crackle * CRACKLE_MAX_RATE / rate).to_f32(),
+        crackle_level: crackle.to_f32() * CRACKLE_LEVEL,
+        low_pass: cutoff < LOW_PASS_OPEN,
+        low: .new(cutoff, 1.0 / (LOW_PASS_Q + submerge * SUBMERGE_Q), rate),
+        smear: submerge.to_f32() * SUBMERGE_SMEAR,
+        gain: e.output.current() * dsp.db_to_lin(submerge.to_f32() * SUBMERGE_GAIN_DB),
+        mix: e.mix.current(),
+    }
+    e.dirty = false
+}
+
+/// Renders `start..end` with the current block settings.
+priv fn Undertow.render_span(
+    mut e: Undertow,
+    input: plugin.Stereo,
+    mut left: [f32],
+    mut right: [f32],
+    start: u64,
+    end: u64,
+) {
+    let bias_offset = SATURATION_BIAS.tanh()
+    let (base, hiss_coef) = (e.base, e.hiss_coef)
+    let settings = e.settings.clone()
+    // Without wow and flutter the swing is exactly zero, so the sines are not worth their time.
+    let still = settings.wow_swing == 0.0 && settings.flutter_swing == 0.0
+    let middle = e.base.to_f32()
+    // What moves with every frame lives in locals until the end.
+    let (noise, drift, delay, crush_phase) = (e.noise, e.drift, e.delay, e.crush_phase)
+    let (wow, flutter) = (e.wow_lfo, e.flutter_lfo)
+    for frame in start..end {
+        let moved = drift.next(mut noise)
+        let swing = if still { 0.0 } else {
+            settings.wow_swing * (wow.sine(0.0) + DRIFT_SHARE * moved) + settings.flutter_swing * flutter.sine(0.0)
+        }
+        delay += (middle + swing - delay).clamp(-DELAY_SLEW, DELAY_SLEW)
+        wow.advance(settings.wow_increment)
+        flutter.advance(settings.flutter_increment)
+
+        // The same draws every frame, whatever the settings, so a render depends only on the seed
+        // and the input.
+        let hiss_left = noise.next()
+        let hiss_right = noise.next()
+        let spawn = (noise.next() + 1.0) * 0.5
+        let strike = noise.next()
+        let click = if spawn < settings.crackle_chance {
+            let size = CRACKLE_FLOOR + (1.0 - CRACKLE_FLOOR) * strike.abs()
+            size.copysign(strike) * settings.crackle_level
+        } else {
+            0.0
+        }
+
+        crush_phase += settings.crush_step
+        let take = crush_phase >= 1.0
+        if take { crush_phase -= 1.0 }
+
+        let now = Moment { base, delay, take, click, hiss_coef, bias_offset }
+        left[frame] = e.left.process(input.left[frame], hiss_left, settings, now)
+        right[frame] = e.right.process(input.right[frame], hiss_right, settings, now)
+    }
+    e.noise = noise
+    e.drift = drift
+    e.delay = delay
+    e.crush_phase = crush_phase
+    e.wow_lfo = wow
+    e.flutter_lfo = flutter
+}
+
+impl kit.Effect for Undertow {
+    fn prepare(mut e: Self, sample_rate: f64, _max_block_frames: u64) {
+        e.age = settled(e.age, sample_rate)
+        e.submerge = settled(e.submerge, sample_rate)
+        e.wow = settled(e.wow, sample_rate)
+        e.flutter = settled(e.flutter, sample_rate)
+        e.saturation = settled(e.saturation, sample_rate)
+        e.head_bump = settled(e.head_bump, sample_rate)
+        e.hiss = settled(e.hiss, sample_rate)
+        e.crackle = settled(e.crackle, sample_rate)
+        e.output = settled(e.output, sample_rate)
+        e.mix = settled(e.mix, sample_rate)
+        e.age.set_ramp(sample_rate, MACRO_GLIDE_SECONDS)
+        e.submerge.set_ramp(sample_rate, MACRO_GLIDE_SECONDS)
+        e.rate = sample_rate
+        e.base = dsp.ms_to_frames(BASE_DELAY_MS, sample_rate)
+        e.left.allocate(1.0, sample_rate)
+        e.right.allocate(SMEAR_STEREO, sample_rate)
+        e.hiss_coef = dsp.one_pole_coef(HISS_TONE_HZ, sample_rate)
+        e.drift.coef = dsp.one_pole_coef(DRIFT_GLIDE_HZ, sample_rate)
+        e.drift.hold = (DRIFT_HOLD_SECONDS * sample_rate).max(1.0).to_u64()
+        e.update()
+        kit.Effect.reset(mut e)
+    }
+
+    fn reset(mut e: Self) {
+        e.wow_lfo.reset()
+        e.flutter_lfo.reset()
+        e.drift.reset()
+        e.noise = Noise {}
+        e.crush_phase = 1.0
+        e.delay = e.base.to_f32()
+        e.left.clear()
+        e.right.clear()
+    }
+
+    fn set_param(mut e: Self, id: u32, value: f64) {
+        match id {
+            AGE => e.age.set(kit.within(value, AMOUNT_RANGE).to_f32()),
+            SUBMERGE => e.submerge.set(kit.within(value, AMOUNT_RANGE).to_f32()),
+            WOW => e.wow.set(kit.within(value, AMOUNT_RANGE).to_f32()),
+            WOW_RATE => e.wow_rate = kit.within(value, WOW_RATE_RANGE),
+            FLUTTER => e.flutter.set(kit.within(value, AMOUNT_RANGE).to_f32()),
+            FLUTTER_RATE => e.flutter_rate = kit.within(value, FLUTTER_RATE_RANGE),
+            SATURATION => e.saturation.set(kit.within(value, AMOUNT_RANGE).to_f32()),
+            HEAD_BUMP => e.head_bump.set(kit.within(value, HEAD_BUMP_RANGE).to_f32()),
+            HISS => e.hiss.set(kit.within(value, AMOUNT_RANGE).to_f32()),
+            CRACKLE => e.crackle.set(kit.within(value, AMOUNT_RANGE).to_f32()),
+            TONE => e.tone = kit.within(value, TONE_RANGE),
+            BITS => e.bits = kit.within(value, BITS_RANGE),
+            RATE => e.crush_rate = kit.within(value, RATE_RANGE),
+            OUTPUT => e.output.set(dsp.db_to_lin(kit.within(value, OUTPUT_RANGE).to_f32())),
+            MIX => e.mix.set(kit.within(value, MIX_RANGE).to_f32()),
+            _ => return,
+        }
+        e.dirty = true
+    }
+
+    fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
+        let start = 0
+        while start < block.frames {
+            let ramping = e.is_ramping()
+            let length = dsp.control_block(block.frames - start, ramping)
+            if ramping || e.dirty { e.update() }
+            e.render_span(block.input, mut left, mut right, start, start + length)
+            e.advance(length)
+            start += length
+        }
+    }
+
+    fn latency(e: Self) -> u32 { e.base.to_u32() }
+}
