@@ -1,0 +1,193 @@
+/// Plugins of a project that is open: made, moved, crashed, missing and closed while an engine plays.
+namespace project.hosted
+
+/// Longer than any wait in the sandbox except a hang.
+const PATIENCE: u64 = 4000
+
+/// An open project and the engine that plays it.
+linear struct Stage {
+    model: core.Project
+    host: project.processors.ProcessorHost
+    renderer: engine.Renderer
+    handle: engine.EngineHandle
+}
+
+fn Stage.new(model: core.Project) -> Stage
+    needs { project.processors.Plugins, engine.Guests, std.Log, std.sys.Fs } {
+    let (renderer, handle) = engine.Renderer.new(RATE, BLOCK)
+    let setup = plugin.ProcessSetup { sample_rate: RATE, max_block_frames: BLOCK }
+    let host = project.processors.ProcessorHost.new(setup, .None)
+    let stage = Stage { model: model.clone(), host, renderer, handle }
+    stage.update()
+    assert stage.handle.send(.SetPlayMode(.Song))
+    stage
+}
+
+/// Brings the engine in line with the project, as the app does after an edit.
+fn Stage.update(mut stage: Stage) needs { project.processors.Plugins, engine.Guests, std.Log, std.sys.Fs } {
+    let commands = stage.host.sync(stage.model)
+    assert project.processors.deliver(mut stage.handle, move commands)
+    stage.host.confirm_delivered()
+    let song = project.compile.compile_song(stage.model, project.compile.Sounds.new(), stage.host.slots())
+    assert stage.handle.swap_song(song)
+}
+
+/// Plays the bar from its start and returns its peak.
+fn Stage.play(mut stage: Stage) -> f32 needs { engine.Guests } {
+    let block = Vec.filled(BLOCK * 2, 0.0f32)
+    let highest: f32 = 0.0
+    assert stage.handle.send(.Stop)
+    assert stage.handle.send(.Play)
+    for _ in 0..RATE.to_u64() * 2 / BLOCK {
+        stage.renderer.render(mut block)
+        highest = highest.max(peak(block))
+        let _ = stage.handle.collect_garbage()
+    }
+    highest
+}
+
+fn Stage.close(move stage: Stage) needs { project.processors.Plugins, engine.Guests } {
+    let Stage { host, renderer, handle, .. } = move stage
+    renderer.close()
+    handle.close()
+    host.close()
+}
+
+test "a missing plugin keeps its state until a scan finds it" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let .Some(session) = Session.new(nothing(), loaded()) else { assert false }
+            defer session.close()
+            provide { HostedPlugins(session), engine.hosted.HostedGuests } {
+                let config = tone_config(0.5, false)
+                config.state.blob = plugin.StateBlob { bytes: [1, 2, 3] }
+                let (model, key) = bar_of(config)
+                let node = add_chain(mut model, config)?
+                let stage = Stage.new(model)
+                defer stage.close()
+                assert stage.host.error(key) is .Some(.UnknownProcessor(_))
+                assert stage.host.error(node) is .Some(.UnknownProcessor(_))
+                assert stage.play() == 0.0
+                stage.host.capture_blobs(mut stage.model)
+                assert stage.model == model
+                // The next scan finds it. The plugin cannot read those three bytes, so give it none.
+                stage.model.set_processor(key, tone_config(0.5, false))
+                stage.model.set_processor(node, tone_config(1.0, false))
+                session.offer(scanned(helper))
+                stage.host.retry_failed()
+                stage.update()
+                assert stage.host.error(key).is_none() && stage.host.error(node).is_none()
+                assert stage.play() > 0.05
+                assert session.open_halves() == (2, 2)
+            }
+        }
+    }
+}
+
+test "parameters and data go both ways" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let .Some(session) = Session.new(scanned(helper), loaded()) else { assert false }
+            defer session.close()
+            provide { HostedPlugins(session), engine.hosted.HostedGuests } {
+                for sandbox in [false, true] {
+                    let _ = session.collect()
+                    assert session.open_halves() == (0, 0)
+                    let (model, key) = bar_of(tone_config(1.0, sandbox))
+                    let node = add_chain(mut model, tone_config(1.0, sandbox))?
+                    let stage = Stage.new(model)
+                    defer stage.close()
+                    let loud = stage.play()
+                    set_param(mut stage.model, key, tone.PARAM_GAIN, 0.5)
+                    set_param(mut stage.model, node, tone.PARAM_GAIN, 0.5)
+                    stage.update()
+                    let _ = stage.play()
+                    assert (stage.play() / loud - 0.25).abs() < 0.02
+                    // Neither was made again for that.
+                    assert session.open_halves() == (2, 2)
+
+                    let .Some(handle) = stage.host.guest(node) else { assert false }
+                    let gain = param(tone.PARAM_GAIN)
+                    assert project.processors.Plugins.format_value(handle, gain, 0.5) is .Some(_)
+                    assert project.processors.Plugins.sandboxes(tone_config(1.0, sandbox)) == sandbox
+
+                    // Both move their own gain in the next block, as from their window.
+                    set_param(mut stage.model, key, tone.PARAM_COMMAND, tone.COMMAND_TURN)
+                    set_param(mut stage.model, node, tone.PARAM_COMMAND, tone.COMMAND_TURN)
+                    stage.update()
+                    let changes: Vec<(core.ProcessorKey, project.processors.ParamChange)> = []
+                    for _ in 0..PATIENCE {
+                        let _ = stage.play()
+                        stage.host.idle(mut changes)
+                        if has_turned(changes, key) && has_turned(changes, node) { break }
+                    }
+                    assert has_turned(changes, key) && has_turned(changes, node)
+
+                    // What they are now is what gets saved.
+                    stage.host.capture_blobs(mut stage.model)
+                    for owner in [key, node] {
+                        let .Some(saved) = stage.model.processor(owner) else { assert false }
+                        assert !saved.state.blob.bytes.is_empty()
+                    }
+                }
+                let _ = session.collect()
+                assert session.open_halves() == (0, 0)
+            }
+        }
+    }
+}
+
+fn has_turned(changes: [(core.ProcessorKey, project.processors.ParamChange)], key: core.ProcessorKey) -> bool {
+    for (owner, change) in changes {
+        if owner == key && change.id.raw == tone.PARAM_GAIN && change.value == tone.TURNED_GAIN { return true }
+    }
+    false
+}
+
+test "a plugin that crashes in its helper comes back where it was" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let .Some(session) = Session.new(scanned(helper), loaded()) else { assert false }
+            defer session.close()
+            provide { HostedPlugins(session), engine.hosted.HostedGuests } {
+                let (model, key) = bar_of(tone_config(0.5, true))
+                let node = add_chain(mut model, tone_config(0.5, true))?
+                let stage = Stage.new(model)
+                defer stage.close()
+                let before = stage.play()
+                assert before > 0.01 && stage.host.crashes().is_empty()
+                stage.host.capture_blobs(mut stage.model)
+                for owner in [key, node] {
+                    // Not part of the project: a user would not save a crash.
+                    let sound = stage.model.clone()
+                    set_param(mut stage.model, owner, tone.PARAM_COMMAND, tone.COMMAND_CRASH)
+                    stage.update()
+                    let changes: Vec<(core.ProcessorKey, project.processors.ParamChange)> = []
+                    for _ in 0..PATIENCE {
+                        let _ = stage.play()
+                        stage.host.idle(mut changes)
+                        if stage.host.crashed(owner).is_some() { break }
+                    }
+                    let crashes = stage.host.crashes()
+                    assert crashes.len() == 1 && crashes[0].0 == owner
+                    let _ = stage.play()
+                    assert stage.play() == 0.0
+                    // The dead helper still knows what it saved last.
+                    stage.host.capture_blobs(mut stage.model)
+                    let .Some(kept) = stage.model.processor(owner) else { assert false }
+                    let .Some(had) = sound.processor(owner) else { assert false }
+                    assert kept.state.blob == had.state.blob
+                    stage.model = sound
+                    assert stage.host.reload(owner)
+                    stage.update()
+                    assert stage.host.crashes().is_empty()
+                    let _ = stage.play()
+                    assert (stage.play() / before - 1.0).abs() < 0.02
+                }
+            }
+        }
+    }
+}

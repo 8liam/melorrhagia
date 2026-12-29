@@ -822,13 +822,13 @@ let instance = plugin.files.instantiate(config, packs, setup)?
 
 It asks `plugin.builtins.files_of(config)` for the references, decodes each with `plugin.files.load`, and calls `plugin.builtins.instantiate_with_files`. The convolver's impulse goes the same way. So does Filament's file, except that `plugin.files.load_resynthesis` first makes it into a map, which takes seconds for a long file: the app runs that on a worker, keeps the maps in a `plugin.filament.MapCache` and hands them over in `Files.resynthesis`. A host that decodes on several threads, or keeps files between two calls, does those three steps itself. No host calls it yet: the engine (C1, C2) and the app will, on the UI thread or a worker. To save a file that the user picked, turn its path into `plugin.files.reference(path, packs)`. `Instance.blob` is the state to save and `Instance.overview` what the sample display draws.
 
-Atlas names patches instead of sounds: SFZ files that name samples of their own, or presets of an SF2 file. `plugin.files.load_patches` reads them into `Files.patches`, and `plugin.atlas` parses the text and the font without touching a file. The samples of an SFZ file are decoded one after the other, where Rust uses every core: `instantiate` asks for no `std.tasks.Tasks`, which only `main` and tests can provide. Load a large patch on a worker. Rust also shares loaded patches between all Atlas processors, here each has its own copy.
+Atlas names patches instead of sounds: SFZ files that name samples of their own, or presets of an SF2 file. `plugin.files.load_patches` reads them into `Files.patches`, and `plugin.atlas` parses the text and the font without touching a file. The samples of an SFZ file are decoded one after the other, where Rust uses every core: `instantiate` asks for no `std.tasks.Tasks`, which only `main` and tests can provide. Load a large patch on a worker. All Atlas processors of a host share a loaded patch, as in Rust.
 
 Wavetable and Prism get their files from `plugin.files.load_wavetable`. It reads them with `media.decode_interleaved`, which keeps every channel, because Rust averages all channels of a wavetable file and `media.decode_file` folds those after the second into the first two. The parity cases `imported` play a file with four channels.
 
 Grain Cloud starts with the sound of the sampler and takes it with `plugin.sampler.loaded`.
 
-Two things differ from Rust. The sampler's default sound is compiled into the Rust program. Blood has no way to embed a file, so an empty state names `pack:/Instruments/Synth/Lead - Soft [A3].wav`, and the sampler cannot be made without the packs. And pads that play the same file share one copy, where Rust decodes it for every layer. Two processors with the same file each hold a copy, as in Rust: `std.sync.Shared` is linear and would make every type around a processor linear too.
+Two things differ from Rust. The sampler's default sound is compiled into the Rust program. Blood has no way to embed a file, so an empty state names `pack:/Instruments/Synth/Lead - Soft [A3].wav`, and the sampler cannot be made without the packs. And pads that play the same file share one copy, where Rust decodes it for every layer. Two processors with the same file also share one copy, see [what instances share](#what-instances-share). In Rust each decodes its own.
 
 ### A curve drawn while the song plays
 
@@ -838,7 +838,59 @@ Rust's Slackline shares its curves with the editor through a sequence lock for e
 2. The host sends each `CurveChange` to the audio thread, which calls `Slackline.redraw(change)`. That does not touch the heap, keeps what was recorded and fades to the new curve.
 3. `SlacklineBank.blob()` is the state to save.
 
-No host does step 2 yet. Until one does, making the processor again also works, but it forgets what it recorded.
+`ProcessorHost.sync` does steps 1 and 2. It compares the blobs of the running and the wanted state, returns a `HostCommand.Edit`, and `deliver` hands it to `EngineHandle.edit_processor`. The app only calls `sync` after an edit, as for everything else.
+
+### What changes while it plays
+
+Two processors take a new blob without being made again: Slackline its curves (`plugin.builtins.live_edit`), and Weave its chain. No other built-in has data that can move under a playing note, in Rust or here. All others are made again when their blob changes. Parameters are always live.
+
+For a chain `sync` calls `ChainController.update`. Nodes that stay keep their sound, new ones fade in and old ones come back through a mailbox. What the app has to do:
+
+- Call `ProcessorHost.sync` after each edit and undo.
+- While a control is dragged, call `set_node_param` or `set_cable_gain`. The project gets the final value with an ordinary edit.
+- Call `ProcessorHost.idle` on every frame of the interface. It frees the nodes that chains let go of and the files nobody plays.
+- Close every processor with `EngineProcessor.close`. A Weave that is only dropped leaks its mailbox, and a shared table that is not closed stays in memory.
+
+### What instances share
+
+Rust keeps large tables in a `static` and hands every instance an `Arc`. `std.sync.Shared` is linear, and would make every type around a processor linear too. [`kit.Lent`](../daw/plugin/kit/lent.blood) is the way around it: a value that is the instance's own, or the handle of a `std.hot` box that holds this instance's `Shared`.
+
+- `lent.with({ table => .. })` reads in place. It takes no heap and no lock that another instance could hold. Each instance has a box of its own, so two threads never meet at one.
+- A closure cannot change `p` while it reads a field of `p`. Take the field out first: `let held = std.mem.replace(mut p.tables, kit.Lent.away())`, and put it back after.
+- A `kit.Shelf` keeps the values of one kind by key and lends them. `plugin.builtins.Shelves` has one for each kind. `ProcessorHost` owns them, and `plugin.files.instantiate_sharing` takes them. `plugin.files.instantiate` and tests go without, and then every instance has its own.
+- The generated tables stay until the host closes. Kernels of the convolver and files go when `sweep` finds that no instance reads them. A file is known by path, time and length, so a changed one is read again.
+- Read once for each block or voice, not for each sample: a read costs about 25 ns.
+
+`daw/parity.sh instances` measures it. Milliseconds for the first and the second instance in one host, the fastest of ten runs on a busy Mac, and the growth of the resident memory by ten instances, the median. Before means before they shared:
+
+| Processor | First, Rust ms | Before | Now | Second, Rust ms | Before | Now | Ten, Rust MB | Before | Now |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Prism | 21 | 7.58 | 7.19 | 0.34 | 7.13 | 0.30 | 49 | 110 | 39 |
+| Convolver | 16 | 23 | 23 | 0.18 | 23 | 0.17 | 45 | 126 | 47 |
+| Filament | 6.79 | 6.63 | 6.21 | 0.03 | 6.50 | 0.05 | 10 | 38 | 11 |
+| Wavetable | 20 | 25 | 24 | 0.01 | 25 | 0.02 | 18 | 157 | 18 |
+| Xenology | 8.90 | 1.15 | 1.11 | 0.22 | 1.02 | 0.21 | 46 | 55 | 46 |
+| Atlas | 3.36 | 4.14 | 4.31 | 0.13 | 4.49 | 0.16 | 29 | 39 | 30 |
+| Atlas, SFZ file | 1.29 | 2.17 | 2.07 | 0.14 | 1.74 | 0.12 | 32 | 75 | 36 |
+| Sampler | 1.27 | 3.48 | 3.85 | 1.09 | 3.08 | 1.53 | 40 | 50 | 12 |
+| Drum Pads, one file on every pad | 18 | 1.91 | 1.94 | 18 | 1.65 | 0.03 | 594 | 50 | 13 |
+| Grain Cloud | 1.39 | 3.33 | 3.37 | 1.12 | 3.14 | 1.56 | 40 | 47 | 12 |
+
+The memory that is left belongs to the instances: voices, delay lines and reverbs. Rust decodes the file of a sampler, the pads or Grain Cloud for each instance, and the pads for each layer.
+
+### Hosted plugins in a project
+
+`daw/project/hosted` is the layer of `project.processors.Plugins` over `daw/hosting`. A `Session` holds the plugins the interface thread knows, `HostedPlugins(session)` serves `Plugins`, and `engine.hosted` plays the other half.
+
+```blood
+let session = project.hosted.Session.new(known, modules)?
+provide { project.hosted.HostedPlugins(session) } {
+    let commands = host.sync(model)     // makes, reloads and closes plugins
+    let _ = session.collect()           // often: closes what the engine let go of
+}
+```
+
+A plugin that is no built-in becomes a guest, on a channel, in an effect slot or as a node of a chain. `host_param_changed` tells the editor of a node when a macro or an undo moved its parameter. `project.processors.prepare_export` makes the processors of a project for a file, plugins included.
 
 ## Build time
 
@@ -908,8 +960,14 @@ The tests that touch files or devices run every time, which is most of the last 
 - `xs.view_of_mut()[a..b]` is read only. Take `xs.slice_mut(a, b)`.
 - A function stored in a field cannot fail or take an argument with `move`, and what it returns counts as a view of its arguments.
 - `let kernel = if fresh { x.a } else { x.b }` copies the one it picks when it owns memory, on the heap and without a message. Call the function in each branch, or `match` with one call per arm.
-- A `static` list has no counterpart. What Rust shares that way, such as the convolver's kernels or Prism's generated wavetables (8 MB), every instance owns.
-- `blood check` in a fresh worktree needs a `package.lock`. Run `blood pkg lock`, and do not commit the file.
+- A `static` list has no counterpart. What Rust shares that way belongs to whoever makes the instances, see [what instances share](#what-instances-share).
+- `package.lock` is committed, and `blood build` fails without it. Run `blood pkg lock` after a change to a `package.blood`, and commit the result.
+- `match move x { .A(a) => .., other => x = other }` clones the payload of the arm that catches the rest, on the heap. Ask `if !(x is .A(_)) { return }` first.
+- A closure given on to another function needs `from {}` in its type: `|mut GuestNode| -> () from {}`.
+- `.clone()` on a value of a type parameter is refused when the result leaves a closure. Clone where the type is known.
+- A layer can only be provided in `main` and in tests. Any other function asks for the service with `needs`.
+- `for each in mut list` does not take elements that only move. Use `for each in move list`, or `Vec.drain_with` for linear ones.
+- A `linear struct` can only be taken apart in its own package. Give it a `close`.
 - `Dep { name: "utils.paths" }` is not enough for a package with capabilities. Grant them: `Dep { name: "utils.paths", caps: [.Env, .Fs] }`.
 - A `Vec` cannot hold slices. A parameter of the type `[[f32]]` takes a literal: `f([left[..], right[..]])`.
 - A tuple is no place: `(a, b) = f()` is refused. Bind new names and assign each.
