@@ -26,6 +26,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | Saved state of `builtin/{pads,slicer,wavetable,atlas}` | `daw/plugin/{pads,slicer,wavetable_file,atlas}` | The blobs that projects hold. The sound is missing: B3, B6 and B7 go on in the same folders |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
 | `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
+| `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/hosting` | `daw/hosting` | Done, except `tests/export_render.rs`, which needs C2 and C3. The case of `hosting.Processor` in the enum of processors belongs to C2 |
 
 `daw/parity.sh` compares every ported processor with the Rust code and prints how many are still missing.
@@ -55,6 +56,15 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `Arc<PitchTrack>` in a `PitchDoc` | a field. For undo keep the `sheet()` and `restore` it |
 | a thread per channel for noise reduction | one thread, with the same processor time |
 | `walkdir` and its order | the order of a scan is the one of the file system |
+
+### What changed in analysis
+
+| Rust | Blood |
+|---|---|
+| everything in one crate | `analysis` reads files, keeps the cache and scans folders. The rest works on buffers, in packages without capabilities |
+| `AnalysisCache::get_or_analyze` returns `(Arc<Analysis>, bool)` | `CachedAnalysis { analysis, hit }` |
+| `analyze_folder` reports each file as soon as those before it are done | it reports after every group of 32 files, in the same order |
+| of several chord loops that cover a song equally well, any one, from run to run | the one heard first |
 
 ## Taken
 
