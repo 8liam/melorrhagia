@@ -1,0 +1,171 @@
+/// A connection to the session bus.
+namespace dbus
+
+pub linear struct Connection {
+    priv fd: std.os.Fd
+    /// One poller, or none after a failure.
+    priv poller: Vec<std.sys.Poller>
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv serial: u32 = 0
+    /// Messages that came while an answer was waited for.
+    priv kept: Vec<Message> = []
+    /// Our name on the bus, such as `:1.42`.
+    pub name: str = ""
+}
+
+/// The socket of the session bus, as the environment says.
+pub fn session_socket() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(address) && socket_in(address) is .Some(path) {
+        return .Some(path)
+    }
+    let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? return .None
+    if folder.is_empty() { .None } else { .Some("$folder/bus") }
+}
+
+/// The path in the first address of the list that is a socket in the file system.
+fn socket_in(addresses: str) -> Option<str> {
+    for address in addresses.split(";") {
+        let rest = address.strip_prefix("unix:") ?? continue
+        for pair in rest.split(",") {
+            let raw = pair.strip_prefix("path=") ?? continue
+            let path = ""
+            std.url.decode_segment(raw, mut path) catch { std.Malformed { .. } => continue }
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// Connects to the bus behind `socket`, and asks for a name.
+pub fn connect(socket: str) -> Connection needs { std.sys.Net, std.sys.Poll, std.sys.Unix } fails { BusError } {
+    let fd = std.sys.Unix.connect(socket) catch { why => fail BusError.NoBus("$why") }
+    let c = Connection { fd, poller: [] }
+    let ready: Result<(), BusError> = try {
+        c.watch()?
+        c.greet()?
+    }
+    match move ready {
+        .Ok(_) => move c
+        .Err(why) => {
+            c.close()
+            fail why
+        }
+    }
+}
+
+fn Connection.watch(mut c: Connection) needs { std.sys.Poll } fails { BusError } {
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        let interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: 0 }, interest)?
+        poller
+    }
+    match move opened {
+        .Ok(poller) => c.poller.push(poller)
+        .Err(why) => fail BusError.NoBus("$why")
+    }
+}
+
+priv fn Connection.greet(mut c: Connection) needs { std.sys.Net, std.sys.Poll } fails { BusError } {
+    std.sys.Net.send(c.fd, HELLO) catch { why => fail BusError.NoBus("$why") }
+    let until = std.perf.now_ns() + REPLY_NS
+    loop {
+        let line = c.line(until)?
+        if line.starts_with(ACCEPTED) { break }
+        if !line.starts_with(ASKED) { fail BusError.NoBus("it does not let us in: $line") }
+    }
+    let hello = c.request(bus().call("Hello"))?
+    if !hello.is_empty() { c.name = hello[0].text() ?? "" }
+}
+
+/// The next line of the handshake, without its end.
+fn Connection.line(mut c: Connection, until: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { BusError } {
+    loop {
+        let text = std.text.from_utf8_lossy(c.input.view_of())
+        if (try text.find(LINE_END)) is .Ok(end) {
+            c.input.consume(end + LINE_END.len())
+            return text[0..end].clone()
+        }
+        if text.len() > MOST_LINE { fail BusError.Malformed("a handshake without an end") }
+        let now = std.perf.now_ns()
+        if now >= until || !c.fill(until - now)? { fail BusError.Late }
+    }
+}
+
+/// Reads what is there, and waits for it at most `limit_ns`. False when nothing came.
+priv fn Connection.fill(mut c: Connection, limit_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { BusError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut c.poller[0], mut events, .Some(limit_ns)) catch { why => fail BusError.Lost("$why") }
+    if events.is_empty() { return false }
+    let count = std.sys.Net.recv_upto(c.fd, mut c.input, READ_BYTES) catch { why => fail BusError.Lost("$why") }
+    if count == 0 { fail BusError.Lost("it closed the connection") }
+    true
+}
+
+/// Sends a message and answers its number.
+pub fn Connection.send(mut c: Connection, message: Message) -> u32 needs { std.sys.Net } fails { BusError } {
+    c.serial += 1
+    let own = message.clone()
+    own.serial = c.serial
+    std.sys.Net.send(c.fd, own.bytes().view_of()) catch { why => fail BusError.Lost("$why") }
+    c.serial
+}
+
+/// The next message, for which it waits at most `limit_ns`.
+pub fn Connection.receive(mut c: Connection, limit_ns: u64) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll } fails { BusError } {
+    if !c.kept.is_empty() { return .Some(c.kept.remove(0) ?? return .None) }
+    let until = std.perf.now_ns() + limit_ns
+    loop {
+        if c.next()? is .Some(message) { return .Some(message) }
+        let now = std.perf.now_ns()
+        // Also without time to wait it looks once at what is there.
+        if !c.fill(until.saturating_sub(now))? && now >= until { return .None }
+    }
+}
+
+/// The next whole message that was read already.
+priv fn Connection.next(mut c: Connection) -> Option<Message> fails { BusError } {
+    loop {
+        let length = length_of(c.input.view_of())? ?? return .None
+        if c.input.len() < length { return .None }
+        let message = read(c.input.view_range(0, length))?
+        c.input.consume(length)
+        if message is .Some(found) { return .Some(found) }
+    }
+}
+
+/// Calls and waits for the answer. Messages that come meanwhile wait for `receive`.
+pub fn Connection.request(mut c: Connection, message: Message) -> Vec<Value>
+    needs { std.sys.Net, std.sys.Poll } fails { BusError } {
+    let serial = c.send(message)?
+    let until = std.perf.now_ns() + REPLY_NS
+    loop {
+        if c.next()? is .Some(came) {
+            if came.reply_to == .Some(serial) { return came.answer()? }
+            c.kept.push(came)
+            continue
+        }
+        let now = std.perf.now_ns()
+        if now >= until || !c.fill(until - now)? { fail BusError.Late }
+    }
+}
+
+/// What the answer to a call says.
+pub fn Message.answer(m: Message) -> Vec<Value> fails { BusError } {
+    if m.kind != .Error { return m.body.clone() }
+    let text = if m.body.is_empty() { "" } else { m.body[0].text() ?? "" }
+    fail BusError.Refused { name: m.error.clone(), text }
+}
+
+/// Asks the bus for the signals that fit `rule`.
+pub fn Connection.listen(mut c: Connection, rule: str) needs { std.sys.Net, std.sys.Poll } fails { BusError } {
+    let _ = c.request(bus().call("AddMatch", [.Str(rule.clone())]))?
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+    if !c.poller.is_empty() { let _ = try std.sys.Poll.close(mut c.poller[0]) }
+    let Connection { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}

@@ -20,7 +20,7 @@ The package is called `bloodkit`, so names read `bloodkit.Knob`. `ui` is taken b
 
 ## Widgets
 
-`Knob`, `Fader`, `Meter` with `Holds`, `LevelBar`, `ClipLight`, `StepButton`, `StepStrip`, `ToolButton`, `Lcd`, `KeyStrip`, `SampleView`, `CurveView`, `Panel`, `Tip`, and `Brush.wave` for waveforms are the ones of `crates/ui`. gpui-component gave the Rust app its buttons, tabs, menus and text fields. Here they are `TextButton`, `Tab`, `menu_view`, `menu_bar_view` and `Theme.field`.
+`Knob`, `Fader`, `Meter` with `Holds`, `LevelBar`, `ClipLight`, `StepButton`, `StepStrip`, `ToolButton`, `Lcd`, `KeyStrip`, `SampleView`, `CurveView`, `Panel`, `Tip`, and `Brush.wave` for waveforms are the ones of `crates/ui`. gpui-component gave the Rust app its buttons, tabs, menus and text fields. Here they are `TextButton`, `Tab`, `menu_view`, `menu_bar_view` and `Theme.field`, and for forms `Dialog`, `FormButton`, `Check`, `Selector`, `LineTab`, `field_spec` and `icon_view`, all flat as in Rust.
 
 ## Run it
 

@@ -1,0 +1,114 @@
+/// Tests of the wire format against bytes from the specification's rules, and of the connection against a bus
+/// that the test plays itself.
+namespace dbus
+
+test "a call has the bytes of the specification" {
+    let hello = bus().call("Hello")
+    hello.serial = 1
+    let bytes = hello.bytes()
+    // The length of the fields is at 12, and the first field is the path: 1, its signature, its length.
+    assert bytes.view_range(0, 12) == b"l\x01\x00\x01\x00\x00\x00\x00\x01\x00\x00\x00"
+    assert bytes.view_range(12, 24) == b"\x6d\x00\x00\x00\x01\x01o\x00\x15\x00\x00\x00"
+    assert bytes.len() == 128 && length_of(bytes.view_of())? == .Some(128)
+    assert read(bytes.view_of())? == .Some(hello)
+}
+
+test "values keep their form on the way" {
+    let filter: Value = .Struct([.Str("Project"), .Array { of: "(us)", items: [.Struct([.U32(0), .Str("*.osp")])] }])
+    let body: Vec<Value> = [
+        .Str("héllo"), .Byte(7), .Bool(true), .Path("/a/b"), .Signature("a{sv}")
+        .Number { kind: 'x', bits: 0xFFFF_FFFF_FFFF_FFFE }, .Number { kind: 'q', bits: 513 }
+        options([("many", .Bool(false)), ("filters", .Array { of: "(sa(us))", items: [filter] })])
+        Value.strings([]), Value.strings(["one", "two"]), .Variant([.Variant([.U32(2)])])
+    ]
+    let sent = Message { kind: .Signal, serial: 9, sender: ":1.4", path: "/x", interface: "a.b", member: "C", body }
+    assert signature_of(sent.body) == "sybogxqa{sv}asasv"
+    let back = read(sent.bytes().view_of())? ?? return
+    assert back == sent
+    assert back.body[7].get("many") == .Some(.Bool(false)) && back.body[7].get("none") is .None
+    assert back.body[10].inside() == .U32(2)
+}
+
+test "a broken message is refused" {
+    let sent = bus().call("C", [Value.strings(["one"]), options([("a", .U32(1))])]).bytes()
+    // Every byte that is wrong gives an error or another message, and never a trap.
+    for at in 0..sent.len() {
+        for wrong: u8 in [0u8, 1, 127, 255] {
+            let bent = sent.clone()
+            bent.set(at, wrong)
+            let length = (try length_of(bent.view_of())).unwrap_or(.None) ?? continue
+            if length <= bent.len() { let _ = try read(bent.view_range(0, length)) }
+        }
+    }
+    let long = sent.clone()
+    long.put_u32_le(4, 0xFFFF_FF00)
+    assert (try length_of(long.view_of())) is .Err(_)
+    assert (try type_end("a", 0)) is .Err(_) && (try type_end("(ss", 0)) is .Err(_)
+    assert (try type_end("a".repeat(100), 0)) is .Err(_)
+}
+
+test "the socket comes from the address" {
+    assert socket_in("unix:path=/run/user/1000/bus") == .Some("/run/user/1000/bus")
+    assert socket_in("tcp:host=a;unix:guid=12,path=/tmp/a%20b") == .Some("/tmp/a b")
+    assert socket_in("unix:abstract=/tmp/x") is .None
+}
+
+test "a connection greets, calls and keeps signals" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "dbus")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.join("bus")?
+        let listener = std.sys.Unix.listen(place, 1)?
+        scope {
+            let served = fork { try serve(listener) }
+            let told = try talk(place)
+            assert served.join_ok() is .Ok(_)
+            assert told is .Ok(_)
+        }
+        std.sys.Net.close_quiet(move listener)
+        let nobody = match try connect(folder.join("nobody")?) {
+            .Ok(c) => {
+                c.close()
+                false
+            }
+            .Err(why) => why is .NoBus(_)
+        }
+        assert nobody
+    }
+}
+
+priv fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } fails { BusError } {
+    let c = play_bus(listener)?
+    defer c.close()
+    loop {
+        let m = c.receive(REPLY_NS)? ?? return
+        if m.member == "Leave" { return }
+        if m.member == "Fail" {
+            let error: Message = m.reply([.Str("never")])
+            error.kind = .Error
+            error.error = "a.b.No"
+            let _ = c.send(error)?
+            continue
+        }
+        let news = Message { kind: .Signal, path: "/x", interface: "a.b", member: "News" }
+        if m.member == "Echo" { let _ = c.send(news)? }
+        let _ = c.send(m.reply(m.body.clone()))?
+    }
+}
+
+priv fn talk(place: str) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } fails { BusError } {
+    let c = connect(place)?
+    defer c.close()
+    assert c.name == FAKE_NAME
+    c.listen("type='signal'")?
+    let echo = Target { program: "a.b", path: "/x", interface: "a.b" }
+    assert c.request(echo.call("Echo", [.U32(4)]))? == [.U32(4)]
+    // The signal came before the answer.
+    let came = c.receive(REPLY_NS)? ?? fail BusError.Late
+    assert came.is_signal("a.b", "News") && c.receive(0)? is .None
+    let refused = try c.request(echo.call("Fail"))
+    assert refused == .Err(.Refused { name: "a.b.No", text: "never" })
+    let _ = c.send(echo.call("Leave"))?
+    assert (try c.receive(REPLY_NS)) is .Err(.Lost(_))
+}
