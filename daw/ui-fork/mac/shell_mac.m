@@ -1252,10 +1252,11 @@ static NSCursor *scissors_cursor(void) {
     return cursor;
 }
 
-static NSCursor *diagonal_cursor(void) {
+static NSCursor *diagonal_cursor(bool rising) {
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
-        return [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
+        return [NSCursor frameResizeCursorFromPosition:rising ? NSCursorFrameResizePositionTopRight
+                                                              : NSCursorFrameResizePositionBottomRight
                                           inDirections:NSCursorFrameResizeDirectionsAll];
     }
 #endif
@@ -1272,7 +1273,8 @@ static NSCursor *ns_cursor_for(uint32_t kind) {
         case UI_CURSOR_MOVE: // AppKit has no four arrow cursor: the open hand says the same.
         case UI_CURSOR_GRAB:        return [NSCursor openHandCursor];
         case UI_CURSOR_GRABBING:    return [NSCursor closedHandCursor];
-        case UI_CURSOR_RESIZE_NWSE: return diagonal_cursor();
+        case UI_CURSOR_RESIZE_NWSE: return diagonal_cursor(false);
+        case UI_CURSOR_RESIZE_NESW: return diagonal_cursor(true);
         case UI_CURSOR_FORBIDDEN:   return [NSCursor operationNotAllowedCursor];
         case UI_CURSOR_PENCIL:      return pencil_cursor();
         case UI_CURSOR_SCISSORS:    return scissors_cursor();

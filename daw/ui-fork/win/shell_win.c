@@ -3726,6 +3726,7 @@ uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor) {
         case UI_WIN_CURSOR_NOT_ALLOWED: idc = IDC_NO; break;
         case UI_WIN_CURSOR_SIZE_ALL:    idc = IDC_SIZEALL; break;
         case UI_WIN_CURSOR_SIZE_NWSE:   idc = IDC_SIZENWSE; break;
+        case UI_WIN_CURSOR_SIZE_NESW:   idc = IDC_SIZENESW; break;
         case UI_WIN_CURSOR_PEN:         idc = MAKEINTRESOURCEW(32631); break; // The system's pen, which has no IDC name.
         default:                        idc = IDC_ARROW; break;
     }
@@ -4238,6 +4239,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
         case UI_CURSOR_GRABBING:
         case UI_CURSOR_MOVE:        win_kind = UI_WIN_CURSOR_SIZE_ALL; break;
         case UI_CURSOR_RESIZE_NWSE: win_kind = UI_WIN_CURSOR_SIZE_NWSE; break;
+        case UI_CURSOR_RESIZE_NESW: win_kind = UI_WIN_CURSOR_SIZE_NESW; break;
         case UI_CURSOR_FORBIDDEN:   win_kind = UI_WIN_CURSOR_NOT_ALLOWED; break;
         case UI_CURSOR_PENCIL:      win_kind = UI_WIN_CURSOR_PEN; break;
         default:                  return 0uLL;

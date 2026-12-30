@@ -10,6 +10,14 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Click a file to hear the first 5 seconds and see its waveform. Alt+click (Opt+click on a Mac) plays it to the end, and Shift+Up and Shift+Down step through files.
 - Drag a sample onto the channel rack or the playlist, or press Enter to swap it into the selected channel.
 
+## Panels
+
+- The channel rack, piano roll, mixer and the other panels float over the playlist. Drag one by its title bar, also between the controls in it, and size it at any edge or corner.
+- An edge that comes within 10 points of the border of the workspace or of another panel sticks to it, and a line shows where. Panels stick side by side, and next to each other they also line up.
+- Drag a panel until the pointer is at the left or right border and let go: it fills that half, or a quarter near a corner. Drag it away and it has its old size again, until you close the project.
+- Hold Opt (Alt) while you drag to place a panel freely. Esc during a drag puts it back.
+- A part of the title bar always stays in reach, also after the window gets smaller.
+
 ## Channel rack
 
 - A new project starts with Kick, Clap, Hat and Snare from Packs. Turn on some steps and press Space.
