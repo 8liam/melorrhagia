@@ -131,6 +131,18 @@ The interface thread makes processors, so a second one should be almost free. [W
 
 The first instance was slow for the same reasons each time: a loop over a `Vec` with a check for each value, `f32.max` for a peak, and work done twice. The first Sampler went from 3.4 to 1.5 ms.
 
+### Reading and writing JSON
+
+Project files are indented text with the same few names thousands of times. Microseconds for 100 objects with four whole numbers each, or milliseconds for a file:
+
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Compare eight bytes at a time with spaces, and take the comma, the indentation, the name and the colon of a field in one step | indented objects | 8.0 µs | 5.3 µs |
+| The same | project with 4,000 clips | 1.06 ms | 0.81 ms |
+| Write a field name with its quotes and colon in one piece, made when the program is built | answer with all of `black-ice` | 51 µs | 42 µs |
+
+Whatever is unusual, such as an escape in a name or a float with 19 digits, goes back to the slower general reader. It also words the errors.
+
 ## What it costs today
 
 One processor with its defaults, in nanoseconds for each stereo frame. A frame at 48 kHz lasts 20,833 ns.
@@ -186,6 +198,9 @@ What made the engine faster:
 - When one gain moves, set the target of that gain, not of every strip.
 - Keep the end of the used part of a pool. Every loop over the voices went through all 128 slots, mostly empty ones.
 - Write a log into the snapshot of the state only when it has changed.
+- Ask once for a callback whether a mixer strip is silent. A silent strip without effects, delay or print costs nothing but the step of its faders.
+- Run the left and the right side of a fader in one vector, and add up the squares for the meter in frame order, so the readings keep their bits.
+- Work out the gains of a clip or a gliding voice for 32 frames first, then read the sample.
 
 An edit takes 48 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
 
