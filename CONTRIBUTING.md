@@ -111,7 +111,7 @@ blood test <packages you changed>
 daw/parity.sh <parts your change can reach>
 ```
 
-CI runs all tests on three systems, so you do not have to. `daw/check.sh` does the same on your machine. For a change in `site`, run `pnpm install`, `pnpm check` and `pnpm build` in that folder.
+Run `blood` from the root of the repository, one command at a time. CI runs all tests, so you do not have to: on Linux for a pull request, and on Linux, macOS and Windows once it is on `main`. `daw/check.sh` does the same on your machine. For a change in `site`, run `pnpm install`, `pnpm check` and `pnpm build` in that folder.
 
 ## Pull requests
 
@@ -119,7 +119,7 @@ CI runs all tests on three systems, so you do not have to. `daw/check.sh` does t
 - Fill in the template. Write `Fixes #123` for every issue the pull request finishes, so they close when it merges. For part of an issue, write `Part of #123`. Add a screenshot or a short recording for anything visible, and a rendered WAV or a description for anything audible.
 - Open a draft if you want early feedback.
 - Tick "Allow edits by maintainers" so small fixes do not need another round.
-- CI checks, lints and tests every package on Linux, macOS and Windows. On your first pull request a maintainer has to approve the run.
+- CI checks, lints and tests every package on Linux. macOS and Windows follow after the merge, so say in the pull request which system you tried it on. On your first pull request a maintainer has to approve the run.
 - `main` only takes pull requests with a passing "CI passed" check and no open review threads. Nobody can push to it directly or force-push it.
 
 Reviews are done by volunteers, so allow some time. If a pull request has gone quiet, leave a comment on it.

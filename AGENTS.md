@@ -7,9 +7,9 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Its rules for code, assets, depen
 Several agents often build this workspace on one computer at once. Keep each one's share small.
 
 - Before the first `blood` command, set `BLOOD_CACHE_DIR` to a folder on a disk with room, and `BLOOD_CACHE_MAX_GB` to limit it. The cache grows by gigabytes.
-- Run one heavy `blood` command at a time. Do not raise `BLOOD_JOBS`.
+- Run `blood` from the root of the repository. Run one `blood check`, `blood lint`, `blood test` or build at a time in a worktree: two would wait for each other or fight over memory. Do not raise `BLOOD_JOBS`.
 - While you work, check and test only the packages you changed: `blood test <package>`.
-- Leave `daw/check.sh` and tests of the whole workspace to CI, which runs them on three platforms for each push to a pull request. Run them here only for a change that CI cannot cover, and once. Report local results as partial.
+- Leave `daw/check.sh` and tests of the whole workspace to CI. A pull request runs them on Linux, and `main` on Linux, macOS and Windows. For code that only macOS or Windows runs, test the packages you changed on that system, or start the Blood workflow by hand on your branch. Run everything here only for a change that CI cannot cover, and once. Report local results as partial.
 - Never start a virtual machine or a container runtime (Colima, Docker, Lima). One took 24 GB, the Mac ran out of memory and restarted. Test Linux and Windows in CI.
 - Do not poll with `sleep`. Start a long command in the background and wait for its completion notice.
 

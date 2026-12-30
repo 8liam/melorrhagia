@@ -97,6 +97,7 @@ blood test engine.driver
 blood test engine.export
 blood test engine.hosted
 daw/parity.sh export          # two songs in every format
+daw/parity.sh device          # a muted song on the default output, a minute
 ```
 
 Rendering uses one thread.

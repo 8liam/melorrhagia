@@ -34,7 +34,7 @@ It differs from symphonia 0.6.1 in five places:
 
 ## Encoder
 
-Constant bitrate, at the legal bitrate nearest to the one asked for: 32 to 320 kbps for 32 kHz and up, 8 to 160 kbps below. These are the options `studio-media` offers. A sample rate that MP3 does not have fails with `InvalidInput`, and so does a sample that is not finite. Samples past 8 times full scale are cut to it.
+Constant bitrate, at the legal bitrate nearest to the one asked for: 32 to 320 kbps for 32 kHz and up, 8 to 160 kbps below. These are the options the Rust version of the app offers. A sample rate that MP3 does not have fails with `InvalidInput`, and so does a sample that is not finite. Samples past 8 times full scale are cut to it.
 
 A frame goes through these steps:
 
@@ -54,7 +54,7 @@ There is no variable bitrate, no intensity stereo and no mixed blocks in what it
 
 These numbers come from a comparison with the Rust codecs that the app used before. The script for it went with the Rust sources.
 
-Measured on an Apple Silicon Mac that was busy with other work, on 30 December 2026. Times are for 30 seconds of 44.1 kHz stereo at 192 kbps and are the best of 80 runs, with the two sides taking turns. The Rust times are for `studio-media` in the release profile and include reading or writing the file.
+Measured on an Apple Silicon Mac that was busy with other work, on 30 December 2026. Times are for 30 seconds of 44.1 kHz stereo at 192 kbps and are the best of 80 runs, with the two sides taking turns. The Rust times are for the Rust version of the app in a release build and include reading or writing the file.
 
 | | This package | Rust | Rust code |
 |---|---|---|---|

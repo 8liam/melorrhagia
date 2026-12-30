@@ -15,9 +15,9 @@
 
 > [!WARNING]
 > **Melorrhagia is alpha software and has no release yet.**
-> Expect bugs, and keep copies of anything you care about. It was built on macOS. CI builds, tests and starts it on Windows and Linux, but nobody has used the window there yet. Read the [known limitations](#known-limitations) first.
+> Expect bugs, and keep copies of anything you care about. It was built and used on macOS. On Windows and Linux only CI has built, tested and started it: nobody has used the window there yet. Read the [known limitations](#known-limitations) first.
 
-Melorrhagia is a free desktop app for making beats and songs from patterns. All of it is written in [Blood](https://github.com/anomalyco/blood): the window, the audio engine, every built-in instrument and effect, and the MCP server. It is a fork of [FeatherDAW](https://github.com/8liam/featherdaw), and everything on screen is [drawn in blood](docs/blood.md) too.
+Melorrhagia is a free desktop app for making beats and songs from patterns. It is written in [Blood](https://github.com/anomalyco/blood): the interface, the audio engine, every built-in instrument and effect, and the MCP server. Only the layer that opens a window on each system also has [C and Objective-C](#repository). It is a fork of [FeatherDAW](https://github.com/8liam/featherdaw), and everything on screen is [drawn in blood](docs/blood.md) too.
 
 - **Four editors, one song.** Program drums in the channel rack, write notes in the piano roll, arrange clips in the playlist, and mix on 32 inserts with 10 effect slots each.
 - **Sounds included.** [23 instruments, 48 effects and 543 presets](#batteries-included) are built in, with 30 samples to start from.
@@ -176,20 +176,23 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 <details>
 <summary>What this alpha does not do yet</summary>
 
-- Plugin hosting is new, and only macOS has loaded real plugins, none of them commercial. VST3 windows and embedded CLAP windows are written for Windows and Linux but were never tried. Every plugin also has a knob editor.
+- Nobody has used the window on Windows or Linux. CI draws pictures of it there and runs the tests.
+- Plugin hosting is new. It was tested with real plugins on macOS only, and with no commercial one. VST3 windows and embedded CLAP windows are written for Windows and Linux but were never tried. Every plugin also has a knob editor.
 - CLAP and VST3 plugins get stereo audio and a sidechain. Audio Units get no sidechain.
 - A plugin that crashes while playing takes Melorrhagia down with it, unless you turn on "Run sandboxed" for it (macOS and Linux, off by default). Scanning runs in a separate process, so a crash there is safe.
 - Plugin latency compensation stops at 16,384 frames, about 340 ms at 48 kHz. Longer latencies are only partly compensated.
-- Recording and MIDI keyboards were tested with made-up devices, not yet with a real microphone or keyboard.
+- Recording and MIDI keyboards were tested with made-up devices, not yet with a real microphone or keyboard. When macOS asks whether the app may use the microphone, the window goes on working and the recording waits for your answer. That was not tried with the real question either.
 - Pitch bend from a MIDI keyboard plays live on the selected channel but is not recorded.
 - "Wait for input", "Blend recording" and "Step editing" are in the menus and toolbar but do nothing yet.
 - Automation plays in Song mode only. Pattern mode ignores it. Pitch automation only affects sample channels.
 - Moving or resizing a panel counts as an undo step, so Cmd+Z may move a window before it undoes your last note.
-- Double-clicking a project file on macOS starts the app without opening it. Use File > Open.
-- The theme "System" is always dark on Linux.
+- On Linux you cannot drop files on the window. Use the browser or File > Open.
+- On a Wayland screen scaled by a fraction, such as 125 %, the window is drawn at the next whole number and shrunk, so it can look soft.
 - On Windows an AI client cannot edit the open song. The MCP server works on project files there.
+- An AI client cannot play or stop the song while the app has no sound output. The call answers with an error.
+- Pitch edits and samples made from a sound in the built-in packs are saved in the settings folder, not beside the sound. File > Export > Zipped loop package puts them in one file with the song.
 - A screen reader reads the controls but cannot change their values. The arrow keys can.
-- Testing is mostly automated. The Windows and Linux builds are the least proven.
+- Testing is mostly automated.
 
 </details>
 
@@ -209,7 +212,9 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 | [`docs`](docs/) | [Architecture](docs/architecture.md), [development](docs/development.md), [writing Blood](docs/writing-blood.md), [the look](docs/blood.md) and the guides linked above |
 | [`site`](site/) | Website source |
 
-The app is 346,000 lines of Blood in 200 packages with 3,695 tests. Our copy of `ui` adds 170,000 lines and its own 1,687 tests.
+Our code is 323,000 lines of Blood in 202 packages, tests included and tables of data left out, with 3,694 tests.
+
+The library that draws the window, `daw/ui-fork`, came with Blood: it is Blood's own `ui`, 170,000 lines with 1,777 tests, which count [our changes](daw/ui-fork/PATCHES.md) to it. It has C and Objective-C for the window and the drawing on each system. On Linux it draws through [wgpu-native](https://github.com/gfx-rs/wgpu-native), a library in Rust that is linked into the package. Everything else in the app is Blood.
 
 ## Credits and license
 
