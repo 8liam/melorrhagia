@@ -300,6 +300,12 @@ A trap on the UI thread ends the app: the launcher sees that the library did not
 
 `Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. `bloodkit.Rounds.lift` takes the `Host` of a window out of its rounds for that, and `lower` puts it back. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
 
+The editors of plugins use this. [windows.blood](../daw/app/windows.blood) keeps them in `Editors`, beside the `App` and not in it, because a `Host` is a resource and the `App` is plain data. `turn` hands them the news of the turn (`hear`), lends them the `Studio` and draws them (`serve`), and closes the ones whose plugin is gone. They close before the main window does. The Rust app shows the editor of a built-in plugin as a dialog inside its window, and here it is a window of the system. On macOS its picture stretches while the user drags an edge and is drawn again afterwards.
+
+The window of a hosted plugin belongs to the plugin. `project.processors.Plugins.open_editor` opens it on the main thread, and `turn` waits for a shorter time while one is open, because the plugin lives on the turns of this loop.
+
+Three things follow from hosted plugins for work beside the main thread. A worker may not reach a plugin host, so the rig makes the processors of an export or a consolidated clip on the main thread, `state.rig.work_renders` renders with them, and the main thread closes them. The environment belongs to the main thread as well, so a scan first collects its folders there with `hosting.ScanPlaces.find()` and then runs on a thread. A plugin that the engine lets go of is freed by `Plugins.collect()`, once in each turn.
+
 ## Port one panel
 
 1. List what the Rust view shows, every gesture, every key and every menu. The tests of the Rust panel are part of this list.

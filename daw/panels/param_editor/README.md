@@ -6,7 +6,7 @@ An editor is a window of its own and not a panel, so it has no line in `daw/app/
 
 ## Put an editor into the app
 
-The loop of the app keeps an `EditorWindow` in a `bloodkit.Host` for each open plugin, and lends it the `Studio` as "Several windows" in [docs/porting-ui.md](../../../docs/porting-ui.md) describes. Nothing in the app opens one yet.
+The loop of the app keeps an `EditorWindow` in a `bloodkit.Host` for each open plugin, and lends it the `Studio` as "Several windows" in [docs/porting-ui.md](../../../docs/porting-ui.md) describes. [windows.blood](../../app/windows.blood) does it.
 
 1. Make one `Shelf.new(program)` for all editors. It holds the presets and the installed packs. Give it the hosted plugins with `shelf.install(infos)`, where `infos` is `project.hosted.Session.infos`.
 2. Make the editor with `ParamEditor.new(key, title)` and call `follow(s)` once. The window is `editor_width(processor, params)` wide and `full_height()` high. A lower window scrolls.

@@ -13,7 +13,13 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
-| `unsaved.blood` | the question about unsaved changes |
+| `files.blood` | templates, packages, MIDI and FL Studio files, and the next version |
+| `autosave.blood` | backups, and the offer to open one after a crash |
+| `patterns.blood` | the commands that find, add, move and copy patterns |
+| `to_midi.blood` | the dialog that turns audio into notes |
+| `windows.blood` | the editors of plugins, each in a window of its own |
+| `plugins.blood` | the plugins on this computer, the scan and the presets |
+| `crews.blood` | the workers and what they answered |
 | `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
 | `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
@@ -92,7 +98,8 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Link to controller has no dialog yet, so its button in the automation editor only waits for a moved control. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input, and no autosave.
+- A command without its part says "Not available yet" in the hint bar.
+- There is no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.
