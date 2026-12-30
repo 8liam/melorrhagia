@@ -103,15 +103,15 @@ The status is 1 when the app could not start, 2 for wrong arguments, 127 when th
 
 Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`.
 
-Release builds on an Apple M6 with little else to do (a load of 3), December 2026. The window has 1440 x 900 points and `black-ice`, the demo song. Playing is 1250 frames, scrolling and zooming 312 each.
+Release builds on an Apple M6 with little else to do (a load of 3), December 2026. The window has 1440 x 900 points and `black-ice`, the demo song. Playing is 1250 frames, scrolling and zooming 312 each, after 60 frames that do not count. Blood's numbers are the medians of four runs.
 
 | Milliseconds per frame | Rust p50 | p95 | p99 | Blood p50 | p95 | p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `black-ice`, playing | 2.01 | 2.17 | 2.29 | 0.033 | 0.041 | 0.042 |
-| `black-ice`, scrolling | 2.24 | 2.54 | 2.76 | 0.49 | 1.27 | 2.39 |
-| `black-ice`, zooming | 1.58 | 2.42 | 2.62 | 0.49 | 0.62 | 0.62 |
+| `black-ice`, playing | 2.01 | 2.17 | 2.29 | 0.010 | 0.014 | 0.018 |
+| `black-ice`, scrolling | 2.24 | 2.54 | 2.76 | 0.37 | 0.40 | 0.45 |
+| `black-ice`, zooming | 1.58 | 2.42 | 2.62 | 0.38 | 0.46 | 0.47 |
 
-Both columns are layout and paint without the graphics card, and Blood's has the turn of the app as well: the bench of the Rust app never reached a graphics card. With the card on the clock, Blood took 4.1 ms (p95 4.1, p99 4.2). There is no Rust number for that. At rest none of 1250 frames was drawn.
+Both columns are layout and paint without the graphics card, and Blood's has the turn of the app as well: the bench of the Rust app never reached a graphics card. With the card on the clock, Blood took 3.2 ms (p95 3.3, p99 3.5), nearly all of it waiting for the card. There is no Rust number for that. At rest none of 1250 frames was drawn.
 
 A made-up project with 100 channels and 4,000 clips was only measured on a busy Mac (a load of 35 to 44), where a frame while playing had a p95 of 134 ms in Rust and 0.067 ms in Blood, and 8.0 ms with the graphics card.
 
@@ -121,6 +121,8 @@ A made-up project with 100 channels and 4,000 clips was only measured on a busy 
 | The same, first run after a build | 2295 ms | 344 ms |
 | Memory after 3 s | 131 MB | 150 MB |
 | Largest amount of memory | 165 MB | 184 MB |
+
+The memory of Blood in this table is from before the window gave the decoded atlas back to the system. Without a window on the screen that took it from 162 to 151 MB after 3 s, and the largest amount from 165 to 154 MB.
 
 A song made with `--script` from an empty project (drums, notes, mixer, reverb, automation, arrangement) and exported as 32-bit float has the same bits as the file that the Rust engine rendered from the saved project.
 

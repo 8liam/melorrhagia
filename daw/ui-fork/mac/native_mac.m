@@ -3,6 +3,8 @@
 #import <AppKit/AppKit.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "../ui_host_abi.h"
 #include "../native.h"
 
@@ -366,4 +368,14 @@ uint64_t blood_ui_child_close(uint64_t child) {
     [view removeFromSuperview];
     [g_children removeObjectForKey:@(child)];
     return 1;
+}
+
+// Memory ----------------------------------------------------------------------------------------
+
+uint64_t blood_ui_give_up(const uint8_t *memory, uint64_t length) {
+    // Only whole pages inside the block, so nothing next to it is touched.
+    uintptr_t page = (uintptr_t)getpagesize();
+    uintptr_t from = ((uintptr_t)memory + page - 1) & ~(page - 1);
+    uintptr_t to = ((uintptr_t)memory + length) & ~(page - 1);
+    return to > from && madvise((void *)from, to - from, MADV_FREE_REUSABLE) == 0;
 }

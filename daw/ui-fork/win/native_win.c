@@ -111,3 +111,9 @@ uint64_t blood_ui_child_close(uint64_t child) {
     (void)child;
     return 0;
 }
+
+uint64_t blood_ui_give_up(const uint8_t *memory, uint64_t length) {
+    (void)memory;
+    (void)length;
+    return 0;
+}

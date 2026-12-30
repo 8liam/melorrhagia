@@ -164,6 +164,8 @@ typedef struct {
     CTLineRef trunc;      // `line` cut with "…" to `trunc_w` points, or NULL.
     double width;
     double trunc_width;
+    CGRect ink;           // Bounds of the glyph paths of `line`, measured when first needed.
+    bool ink_known;
     uint64_t used;
     uint8_t *bytes;       // Owned key copy (`len` bytes, `cap` allocated).
     uint32_t len, cap;
@@ -3978,6 +3980,7 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
         slot->trunc = NULL;
         slot->trunc_w = 0.0f;
         slot->trunc_width = 0.0;
+        slot->ink_known = false;
         slot->width = *width;
         slot->used = ++m->label_clock;
         slot->size = run->size_milli;
@@ -4524,7 +4527,9 @@ static bool shape_runs_to_glyphs(
                     float ox = 0.0f, by = 0.0f;
                     single_line_origin(sl, trim_cap, al, tw, cur_asc, cur_desc, cur_cap, &ox, &by);
                     if (al == 1u && tw < sl->rect[2] && trim_cap && draw_line == line && sl->byte_len <= 16u) {
-                        CGRect gb = CTLineGetBoundsWithOptions(draw_line, kCTLineBoundsUseGlyphPathBounds);
+                        CGRect gb = slot && slot->ink_known
+                            ? slot->ink : CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
+                        if (slot) { slot->ink = gb; slot->ink_known = true; }
                         if (gb.size.width > 0.0 && gb.size.width < sl->rect[2]) {
                             ox = sl->rect[0] + (float)((sl->rect[2] - gb.size.width) * 0.5 - gb.origin.x);
                         }

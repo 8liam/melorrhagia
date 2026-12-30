@@ -25,3 +25,5 @@ uint64_t blood_ui_child_open(uint64_t host);
 uint64_t blood_ui_child_place(uint64_t child, float x, float y, float w, float h);
 uint64_t blood_ui_child_native(uint64_t child, uint32_t *kind);
 uint64_t blood_ui_child_close(uint64_t child);
+// The bytes may change to anything. The caller frees them next and never reads them again.
+uint64_t blood_ui_give_up(const uint8_t *memory, uint64_t length);
