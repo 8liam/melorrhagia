@@ -1,0 +1,205 @@
+/// A running app without a window, and clients that talk to it through a real socket in a temporary folder.
+/// The test plays the socket thread, the main thread and the workers in turn.
+namespace app.control_server
+
+const RATE: u32 = 48_000
+const BLOCK: u64 = 512
+/// Turns after which an answer is late.
+const PATIENCE: u64 = 60_000
+const LOOP_FILE: str = "assets/packs/Loops/Break - 140 BPM.wav"
+
+linear struct Booth {
+    s: state.Studio
+    rig: state.rig.Rig
+    lanes: state.rig.Lanes
+    server: Server
+    desk: Desk = Desk {}
+    /// The audio thread's side, or nothing while the app is silent.
+    renderer: Vec<engine.Renderer>
+    /// The settings, the socket and the files of the test.
+    dir: str
+    home: std.test.TempDir
+}
+
+/// A client of the socket.
+linear struct Caller { fd: std.os.Fd, input: std.bytes.Bytes = std.bytes.Bytes.new(), next: u64 = 1 }
+
+fn Booth.new() -> Booth
+    needs { engine.driver.Callbacks, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix }
+    fails { StartError, std.sys.IoError } {
+    // The path of a socket has room for about a hundred bytes.
+    let home = std.test.TempDir.new_in("/tmp", "daw")?
+    let dir = home.path()
+    std.sys.Env.Test.set(utils.paths.CONFIG_DIR_ENV, dir)
+    let server = Server.at(std.path.join(dir, control.SOCKET_FILE_NAME)) catch { why => {
+        home.close_quiet()
+        fail why
+    } }
+    Booth {
+        s: state.Studio.new(), rig: state.rig.Rig.new(state.rig.Places {}, engine.driver.Callbacks.render())
+        lanes: state.rig.Lanes.new(), server, renderer: Vec.new_linear<engine.Renderer>(), dir, home
+    }
+}
+
+/// Puts an engine to work that the test renders.
+fn Booth.give_engine(mut b: Booth) needs { audio_io.AudioHost, engine.Guests, project.processors.Plugins } {
+    let (renderer, handle) = engine.Renderer.new(RATE, engine.MAX_BLOCK_FRAMES)
+    b.renderer.push(renderer)
+    b.rig.attach(mut b.s, handle, .None, .None)
+}
+
+fn Booth.close(move b: Booth)
+    needs { audio_io.AudioHost, engine.Guests, project.processors.Plugins, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Booth { rig, lanes, server, renderer, home, .. } = move b
+    server.stop()
+    server.release()
+    Vec.drain_with(move renderer, { move each => each.close() })
+    rig.close()
+    lanes.stop()
+    lanes.release()
+    home.close_quiet()
+}
+
+/// One turn of the window, of the workers and of the socket thread.
+fn Booth.turn(mut b: Booth)
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.tasks.Tasks
+    } {
+    let _ = b.s.take_news()
+    let now = std.perf.now_ns()
+    let _ = b.rig.serve(mut b.s, b.lanes, now)
+    let _ = b.desk.serve(mut b.s, mut b.rig, b.lanes, b.server, now)
+    let _ = b.lanes.pump() + b.lanes.pump_renders()
+    while b.server.crew.waiting() is .Some(job) { let _ = b.server.crew.done().send(job.run()) }
+    let _ = b.server.door.with { mut door => door.turn(b.server.asks, b.server.answers, .Some(0)) }
+}
+
+/// Renders frames and returns the loudest sample.
+fn Booth.hear(mut b: Booth, frames: u64) -> f32 needs { engine.Guests } {
+    let out: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+    let loudest: f32 = 0.0
+    for _ in 0..(frames + BLOCK - 1) / BLOCK {
+        b.renderer[0].render(mut out)
+        for x in out { loudest = std.num.max(loudest, x.abs()) }
+    }
+    loudest
+}
+
+fn Booth.call_in(b: Booth) -> Caller needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(std.path.join(b.dir, control.SOCKET_FILE_NAME))?
+    let done = try std.sys.Net.set_nonblocking(fd, true)
+    if done is .Err(why) {
+        let _ = try std.sys.Net.close(move fd)
+        fail why
+    }
+    Caller { fd }
+}
+
+fn Caller.hang_up(move c: Caller) needs { std.sys.Net } {
+    let Caller { fd, .. } = move c
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Sends bytes as they are.
+fn Caller.say(c: Caller, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(c.fd, bytes)?
+}
+
+/// The next line that comes, after as many turns as it takes. `.None` when the server hung up.
+fn Booth.line(mut b: Booth, mut c: Caller) -> Option<str>
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.tasks.Tasks
+    } {
+    for _ in 0..PATIENCE {
+        if std.bytes.find_byte_opt(c.input.view_of(), LINE_END) is .Some(end) {
+            let line = std.text.from_utf8_lossy(c.input.view_range(0, end))
+            c.input.consume(end + 1)
+            return .Some(line)
+        }
+        b.turn()
+        match try std.sys.Net.recv_upto(c.fd, mut c.input, READ_BYTES) {
+            .Ok(count) => if count == 0 { return .None }
+            .Err(why) => if why.kind != .WouldBlock { return .None }
+        }
+    }
+    assert "no answer" == ""
+    .None
+}
+
+/// Sends a request and returns what came of it. The JSON of `payload` has ' in place of ".
+fn Booth.ask(mut b: Booth, mut c: Caller, payload: str) -> control.Outcome
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.tasks.Tasks, std.test.Asserts
+    } fails { control.ControlError, std.sys.IoError } {
+    let id = c.next
+    c.next += 1
+    c.say(std.bytes.of_str("{\"id\":$id,\"payload\":${payload.replace("'", "\"")}}\n").view_of())?
+    let envelope = control.decode_response(b.line(mut c) ?? "")?
+    assert envelope.id.raw == id
+    envelope.result
+}
+
+/// A request that works out.
+fn Booth.ok(mut b: Booth, mut c: Caller, payload: str) -> control.Response
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.tasks.Tasks, std.test.Asserts
+    } fails { control.ControlError, std.sys.IoError } {
+    match b.ask(mut c, payload)? {
+        .Ok(response) => response.get().clone()
+        .Error(why) => {
+            std.test.assert_eq("$payload: ${why.message}", "refused", "worked")
+            .Done
+        }
+    }
+}
+
+/// A request that is refused.
+fn Booth.refused(mut b: Booth, mut c: Caller, payload: str) -> control.WireError
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.tasks.Tasks, std.test.Asserts
+    } fails { control.ControlError, std.sys.IoError } {
+    match b.ask(mut c, payload)? {
+        .Error(why) => why.clone()
+        .Ok(_) => {
+            std.test.assert_eq("$payload", "worked", "refused")
+            control.WireError { code: .Internal, message: "" }
+        }
+    }
+}
+
+/// A client that said hello.
+fn Booth.greeted(mut b: Booth) -> Caller
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.sys.Unix, std.tasks.Tasks, std.test.Asserts
+    } fails { std.sys.IoError } {
+    let c = b.call_in()?
+    let hello: Option<control.Response> = try b.ok(mut c, "{'hello':{'protocol_version':${control.PROTOCOL_VERSION}}}")
+    assert hello == .Some(.Hello { protocol_version: control.PROTOCOL_VERSION, live: true })
+    c
+}
+
+/// Writes a mono take into the folder of the test.
+fn Booth.write(b: Booth, name: str, move plane: Vec<f32>) -> str needs { std.sys.Fs } fails { media.AudioFileError } {
+    let path = std.path.join(b.dir, name)
+    media.save_wav(media.edit.AudioDoc { sample_rate: RATE, planes: [plane] }, path)?
+    path
+}
+
+/// Puts a file on the first track as the app does.
+fn Booth.place(mut b: Booth, path: str, frames: u64) -> core.ClipId fails { control.ControlError } {
+    let part = state.AudioPart { path: path.clone(), frames, sample_rate: RATE }
+    b.s.place_audio(part, core.Tick.ZERO, "Place") ?? fail .LiveOnly
+}
+
+/// A drum loop of the factory packs, copied into the folder of the test. Requests need whole paths.
+fn Booth.loop_file(b: Booth) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(b.dir, std.path.file_name(LOOP_FILE) ?? "")
+    std.sys.Fs.write(path, std.sys.Fs.read(LOOP_FILE)?)?
+    path
+}

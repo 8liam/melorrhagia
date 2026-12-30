@@ -1,0 +1,253 @@
+/// The desk of the main thread: it takes the requests, answers them with the state that the interface has
+/// too, and remembers those whose answer takes longer.
+namespace app.control_server
+
+/// The requests that wait, and what is known about files. Make one with the window and keep it.
+pub struct Desk {
+    /// The files that instruments were seen to read are kept, so that each is analyzed once.
+    files: control.apply.Files = control.apply.Files.new(.None)
+    pending: Vec<Pending> = []
+    /// The number of the next piece of work.
+    next: u64 = 1
+    /// Until when a client counts as talking.
+    talk_ns: u64 = 0
+    /// A client switched the sandbox of all plugins, and the app has to move them.
+    sandbox: Option<bool> = .None
+}
+
+/// A request without its answer.
+struct Pending { client: u64, id: control.RequestId, wait: Wait }
+
+/// What a request waits for.
+enum Wait {
+    Save(state.Ticket),
+    Open(state.Ticket),
+    /// The files of a change are being analyzed.
+    Analyses { tickets: Vec<state.Ticket>, files: Vec<str>, change: Change },
+    Bounce(state.Ticket),
+    /// The audio thread reports what an effect shows.
+    Live { ticket: u64, reading: Reading, until_ns: u64 },
+    Work(u64),
+}
+
+/// What became of a request.
+enum Handled { Ready(control.Response), Later(Wait) }
+
+/// Edits that become one undo step.
+struct Change {
+    commands: Vec<control.Command>
+    /// The label of a batch. `alone` is a command without one.
+    label: Option<str>
+    alone: bool
+    probes: Map<str, media.AudioFileInfo>
+}
+
+/// Gives the desk its turn: after that of the rig, while the news of the turn are still there. Returns how
+/// long the window may wait in milliseconds, and whether something changed.
+pub fn Desk.serve(
+    mut d: Desk, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, server: Server, now: u64,
+) -> (u64, bool)
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    let count: u64 = 0
+    while server.crew.collect() is .Some(done) {
+        d.worked(done, mut s, mut rig, server)
+        count += 1
+    }
+    count += d.look(mut s, mut rig, server, now)
+    while server.asks.try_recv() is .Ok(ask) {
+        d.talk_ns = now + TALK_NS
+        count += 1
+        let Ask { client, id, payload, probes } = move ask
+        let handled = try d.handle(payload, probes, mut s, mut rig, lanes, server.crew, now)
+        match move handled {
+            .Ok(.Ready(response)) => server.reply(Answer { client, id, reply: .Ok(response) })
+            .Ok(.Later(wait)) => d.pending.push(Pending { client, id, wait })
+            .Err(why) => server.reply(Answer { client, id, reply: .Err(why) })
+        }
+    }
+    // Some work was over at once, and the news of it are gone after this turn.
+    count += d.look(mut s, mut rig, server, now)
+    let busy = now < d.talk_ns || !d.pending.is_empty()
+    (if busy { BUSY_MS } else if server.bell.is_empty() { std.u64.MAX } else { REST_MS }, count > 0)
+}
+
+/// Whether plugins shall move into helpers or back, once after a client asked for it.
+pub fn Desk.take_sandbox(mut d: Desk) -> Option<bool> { std.mem.replace(mut d.sandbox, .None) }
+
+/// Answers the requests whose wait is over. Returns how many.
+priv fn Desk.look(mut d: Desk, mut s: state.Studio, mut rig: state.rig.Rig, server: Server, now: u64) -> u64
+    needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs } {
+    let answered: u64 = 0
+    for each in move std.mem.replace(mut d.pending, []) {
+        let Pending { client, id, wait } = move each
+        let step = try d.check(wait, mut s, mut rig, now)
+        match move step {
+            .Ok(.Later(still)) => d.pending.push(Pending { client, id, wait: still })
+            .Ok(.Ready(response)) => {
+                server.reply(Answer { client, id, reply: .Ok(response) })
+                answered += 1
+            }
+            .Err(why) => {
+                server.reply(Answer { client, id, reply: .Err(why) })
+                answered += 1
+            }
+        }
+    }
+    answered
+}
+
+/// How the work with `ticket` ended, if it did in this turn.
+priv fn ended(s: state.Studio, ticket: state.Ticket) -> Option<Option<state.Failure>> {
+    for news in s.news() {
+        if news is .Finished { ticket: other, failure } && other == ticket { return .Some(failure.clone()) }
+    }
+    .None
+}
+
+/// Looks whether the wait is over.
+priv fn Desk.check(mut d: Desk, move wait: Wait, mut s: state.Studio, mut rig: state.rig.Rig, now: u64) -> Handled
+    needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs }
+    fails { control.WireError } {
+    match move wait {
+        .Save(ticket) => {
+            let failure = ended(s, ticket) ?? return .Later(.Save(ticket))
+            if failure is .Some(why) { fail of_failure(why) }
+            let path = s.path() ?? fail Refusal.TaskDropped.wire()
+            .Ready(.Saved { path })
+        }
+        .Open(ticket) => {
+            let failure = ended(s, ticket) ?? return .Later(.Open(ticket))
+            if failure is .Some(why) { fail of_failure(why) }
+            opened(s)?
+        }
+        .Analyses { tickets, files, change } => {
+            let left = [ticket for ticket in tickets if ended(s, ticket) is .None]
+            if !left.is_empty() { return .Later(.Analyses { tickets: left, files, change }) }
+            // A file that failed is analyzed again by the edit, which then says why.
+            for file in files { d.files.analyzed.insert(file.clone()) }
+            .Ready(d.edit(change, mut s, mut rig)?)
+        }
+        .Bounce(ticket) => match move rig.bounced(ticket) {
+            .None => .Later(.Bounce(ticket))
+            .Some(.Ok(response)) => .Ready(response)
+            .Some(.Err(why)) => fail why
+        }
+        .Live { ticket, reading, until_ns } => {
+            if rig.answer(ticket) is .Some(live) { return .Ready(reading.of(s.project(), .Some(live))?) }
+            if now < until_ns { return .Later(.Live { ticket, reading, until_ns }) }
+            // The device stands still.
+            rig.forget_question(ticket)
+            let live = rig.live_at_rest(.Effect(reading.slot))
+            .Ready(reading.of(s.project(), live)?)
+        }
+        .Work(number) => .Later(.Work(number))
+    }
+}
+
+/// The answer to an open that is done: the file, and the samples that are not there.
+priv fn opened(s: state.Studio) -> Handled needs { std.sys.Fs } fails { control.WireError } {
+    let path = s.path() ?? fail Refusal.TaskDropped.wire()
+    let missing = [sample.id for sample in s.project().samples if !control.outside.is_file(sample.path)]
+    .Ready(.Opened { path, missing_samples: missing })
+}
+
+fn of_failure(why: state.Failure) -> control.WireError {
+    match why {
+        .File(error) => error.clone()
+        .NoPath => {
+            let error: control.ControlError = .NoPath
+            error.on_wire()
+        }
+        other => control.WireError { code: .Internal, message: "$other" }
+    }
+}
+
+/// Puts what a worker made into the project, and answers.
+priv fn Desk.worked(mut d: Desk, move done: Done, mut s: state.Studio, mut rig: state.rig.Rig, server: Server)
+    needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs } {
+    let Done { number, made } = move done
+    let at = d.pending.find_index({ each => each.wait is .Work(other) && other == number }) ?? return
+    let gone = d.pending.remove(at) ?? return
+    let Pending { client, id, .. } = move gone
+    let finished = try d.finish(made, mut s, mut rig)
+    match move finished {
+        .Ok(.Ready(response)) => server.reply(Answer { client, id, reply: .Ok(response) })
+        .Ok(.Later(wait)) => d.pending.push(Pending { client, id, wait })
+        .Err(why) => server.reply(Answer { client, id, reply: .Err(why) })
+    }
+}
+
+priv fn Desk.finish(mut d: Desk, move made: Made, mut s: state.Studio, mut rig: state.rig.Rig) -> Handled
+    needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs }
+    fails { control.WireError } {
+    match move made {
+        .Answer(response) => .Ready(response)
+        .Failed(why) => fail why
+        .Chop(plan) => .Ready(commit(mut s, { mut model => try plan.apply(mut model) })?)
+        .Notes(plan) => .Ready(commit(mut s, { mut model => try plan.apply(mut model) })?)
+        .Edit(edit) => {
+            let follow_up = edit.follow_up ?? return .Ready(edit.response(.None))
+            // A new file goes again when the project does not take it.
+            let placed = d.edit(Change.one(follow_up.clone(), Map.new()), mut s, mut rig) catch { why => {
+                edit.discard()
+                fail why
+            } }
+            .Ready(edit.response(.Some(placed)))
+        }
+        .Pitch(result) => {
+            let placed = state.rig.commit(mut s, { mut model => try result.finish(mut model) }) catch { why => {
+                result.discard()
+                fail why.on_wire()
+            } }
+            .Ready(placed.response)
+        }
+        .Unpacked(path) => .Later(.Open(s.open(path)))
+        .Imported(found) => {
+            s.open_untitled(found.project)
+            .Ready(found.response)
+        }
+    }
+}
+
+/// Runs a change as one undo step and names it in the hint bar.
+priv fn commit(mut s: state.Studio, change: |mut core.Project| -> Result<control.apply.Applied, control.ControlError>)
+    -> control.Response fails { control.WireError } {
+    let done = state.rig.commit(mut s, change) catch { why => fail why.on_wire() }
+    if done.label is .Some(label) { s.set_hint("$HINT_PREFIX $label") }
+    done.response
+}
+
+fn Change.one(move command: control.Command, move probes: Map<str, media.AudioFileInfo>) -> Change {
+    Change { commands: [command], label: .None, alone: true, probes }
+}
+
+/// Applies a change once the files that it gives to a Filament are analyzed, away from this thread.
+fn Desk.change(mut d: Desk, move change: Change, mut s: state.Studio, mut rig: state.rig.Rig) -> Handled
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs, std.Log } fails { control.WireError } {
+    d.files.packs = rig.packs()
+    let files = control.apply.pending_resynthesis(s.project(), change.commands, d.files)
+    if files.is_empty() { return .Ready(d.edit(change, mut s, mut rig)?) }
+    let tickets = [s.analyze(file) for file in files]
+    .Later(.Analyses { tickets, files, change })
+}
+
+/// Applies a change as one undo step. The processors are checked against the project before the batch, as
+/// without the app.
+fn Desk.edit(mut d: Desk, move change: Change, mut s: state.Studio, mut rig: state.rig.Rig) -> control.Response
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs, std.Log } fails { control.WireError } {
+    let Change { commands, label, alone, probes } = move change
+    d.files.packs = rig.packs()
+    d.files.probes = probes
+    let known = control.catalog.known_processors(s.engine.plugins)
+    for i in 0..commands.len() { control.catalog.fill_current_points(s.project(), mut commands[i], d.files) }
+    for command in commands {
+        control.catalog.check_processors(known, s.project(), command, d.files) catch { why => fail why.on_wire() }
+    }
+    let files = d.files
+    commit(mut s, { mut model =>
+        if alone { try control.apply.apply(mut model, commands[0], files) }
+        else { try control.apply.apply_batch(mut model, label, commands, files) }
+    })?
+}
