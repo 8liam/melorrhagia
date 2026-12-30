@@ -1,0 +1,183 @@
+/// Plays one story on both servers.
+namespace parity.mcp
+
+/// Numbers may be this far apart, against the larger of both and 1.
+const TOLERANCE: f64 = 1e-5
+/// How much of two answers is shown around the place where they part.
+const SHOWN: u64 = 220
+/// Both servers get folders with names of the same length, so texts that name them are equally long.
+const SIDES: [str; 2] = ["one", "two"]
+
+struct Report {
+    calls: u64 = 0
+    different: u64 = 0
+    /// Calls that were refused and should not have been, or the other way round.
+    surprises: u64 = 0
+    tools: Vec<str> = []
+    /// Tools that refused a call.
+    refusing: Vec<str> = []
+    fractions: u64 = 0
+    moved: u64 = 0
+    largest: f64 = 0.0
+}
+
+/// One server, its folder and the answers it gave that later calls use.
+linear struct Side {
+    client: studio_mcp.client.Client
+    folder: str
+    kept: Vec<(str, serde.Value)>
+}
+
+priv fn open_side(program: str, folder: str) -> Side
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { studio_mcp.client.ClientError } {
+    make_library(folder) catch { _ => fail .Silent("cannot prepare $folder") }
+    let variables: Vec<(str, str)> = [
+        ("MELORRHAGIA_CONFIG_DIR", "$folder/config"), ("MELORRHAGIA_CACHE_DIR", "$folder/cache"),
+        ("MELORRHAGIA_MCP_LOG", "error"),
+    ]
+    let client = studio_mcp.client.Client.start(program, variables, []) catch { error =>
+        fail .Silent("cannot start $program: $error")
+    }
+    let hello: Result<serde.Value, studio_mcp.client.ClientError> = try client.initialize()
+    if hello is .Err(error) {
+        client.close()
+        fail error.clone()
+    }
+    Side { client, folder: folder.clone(), kept: [] }
+}
+
+/// Sounds, and the list of library folders.
+priv fn make_library(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, project.ProjectError, core.EditError } {
+    let _ = try std.sys.Fs.remove_tree(folder)
+    for name in ["config", "cache", "lib"] { std.sys.Fs.make_dir_all("$folder/$name")? }
+    let entry = "{\"id\":1,\"path\":\"$folder/lib\",\"display_name\":\"Test library\"}"
+    std.sys.Fs.write("$folder/config/library.json", std.bytes.of_str("{\"version\":1,\"folders\":[$entry]}"))?
+    studio_mcp.client.write_tone("$folder/lib/Kick 01.wav", 55.0, 0.4, 12.0)?
+    studio_mcp.client.write_tone("$folder/lib/Hat.wav", 7_000.0, 0.08, 60.0)?
+    studio_mcp.client.write_tone("$folder/lib/Bass C.wav", 261.63, 1.5, 1.0)?
+    studio_mcp.client.write_glide("$folder/lib/808s/Boom.wav", 110.0, 55.0, 1.5)?
+    studio_mcp.client.write_clicks("$folder/lib/Loop 120.wav", 2.0, 0.25)?
+    studio_mcp.client.write_tone("$folder/outside.wav", 440.0, 0.2, 5.0)?
+    for name in ["song.wav", "lib/song.wav"] { studio_mcp.client.write_reference_song("$folder/$name", 4)? }
+    studio_mcp.client.write_flp("$folder/old.flp", "C:\\Kits\\Kick 01.wav")?
+    studio_mcp.client.write_note_takes("$folder/takes.osp")?
+}
+
+/// This tool lists files in the order in which the file system names them. Rust leaves it so, and the port
+/// sorts them.
+const UNORDERED_TOOL: str = "search_samples"
+
+priv fn ordered(text: str) -> str {
+    let read: Option<serde.Value> = try serde.Value.parse(text)
+    let .Some(answer) = read else { return text.clone() }
+    let .Some(.List(items)) = answer.get("results") else { return text.clone() }
+    let sorted = [item.clone() for item in items]
+    sorted.sort_by { a, b => serde.json_text(a.get("path") ?? .Null).cmp(serde.json_text(b.get("path") ?? .Null)) }
+    let copy = answer.clone()
+    copy.set("results", .List(sorted))
+    serde.json_text(copy)
+}
+
+/// The text of an answer with the folder of its server taken out, and whether the tool refused.
+priv fn Side.answer(mut side: Side, call: Call) -> (str, bool) fails { studio_mcp.client.ClientError } {
+    let arguments = filled(call.arguments, side.folder, side.kept)
+    let got: Result<str, studio_mcp.client.ClientError> = try side.client.call_text(call.tool, arguments)
+    match move got {
+        .Ok(text) => {
+            if call.keep != "" {
+                let value: Option<serde.Value> = try serde.Value.parse(text)
+                side.kept.push((call.keep.clone(), value ?? serde.Value.Null))
+            }
+            let shown = if call.tool == UNORDERED_TOOL { ordered(text) } else { text }
+            (std.text.replace(shown, side.folder, "$$W"), false)
+        },
+        .Err(.Tool(text)) => (std.text.replace(text, side.folder, "$$W"), true),
+        .Err(.Refused(text)) => (text, true),
+        .Err(error) => fail error,
+    }
+}
+
+fn play(mut report: Report, story: Story, programs: [str; 2], folder: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, studio_mcp.client.ClientError } {
+    let rust = open_side(programs[0], "$folder/${SIDES[0]}")?
+    let opened: Result<Side, str> = open_second(programs[1], "$folder/${SIDES[1]}")
+    match move opened {
+        .Err(why) => {
+            rust.client_close()
+            say("${story.name}: $why")?
+            report.different += 1
+        },
+        .Ok(blood) => {
+            let played: Result<(), std.sys.IoError> = try play_calls(mut report, story, mut rust, mut blood)
+            rust.client_close()
+            blood.client_close()
+            played?
+        },
+    }
+}
+
+priv fn open_second(program: str, folder: str) -> Result<Side, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let side: Result<Side, studio_mcp.client.ClientError> = try open_side(program, folder)
+    match move side {
+        .Ok(side) => .Ok(side),
+        .Err(error) => .Err("$error"),
+    }
+}
+
+priv fn Side.client_close(move side: Side) needs { std.sys.Process } {
+    let Side { client, .. } = move side
+    client.close()
+}
+
+priv fn play_calls(mut report: Report, story: Story, mut rust: Side, mut blood: Side)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for call in story.calls {
+        report.calls += 1
+        if !report.tools.contains(call.tool) { report.tools.push(call.tool.clone()) }
+        let place = "${story.name} ${call.line} ${call.tool}"
+        let theirs = rust.answer(call) catch { error => {
+            say("$place: Rust: $error")?
+            report.surprises += 1
+            return
+        } }
+        if theirs.1 && !report.refusing.contains(call.tool) { report.refusing.push(call.tool.clone()) }
+        if theirs.1 != call.refused {
+            report.surprises += 1
+            say("$place: unexpected: ${theirs.0}")?
+        }
+        let ours = blood.answer(call) catch { error => {
+            say("$place: Blood: $error")?
+            report.different += 1
+            return
+        } }
+        report.compare(place, ours, theirs)?
+    }
+}
+
+priv fn Report.compare(mut report: Report, place: str, ours: (str, bool), theirs: (str, bool))
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (left, right) = (std.bytes.of_str(ours.0), std.bytes.of_str(theirs.0))
+    let gap = parity.json.compare_json(left.view_of(), right.view_of())
+    report.fractions += gap.fractions
+    report.moved += gap.different
+    report.largest = report.largest.max(gap.largest)
+    if gap.alike && ours.1 == theirs.1 && gap.largest <= TOLERANCE { return }
+    report.different += 1
+    if gap.alike && ours.1 == theirs.1 { return say("$place: numbers differ by ${gap.largest}")? }
+    say("$place: differs at ${gap.at}\n  Rust  ${around(theirs.0, gap.at)}\n  Blood ${around(ours.0, gap.at)}")?
+}
+
+priv fn around(text: str, at: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let start = at.saturating_sub(SHOWN / 3)
+    let from = std.num.min(start, bytes.len())
+    std.text.from_utf8_lossy(bytes.view_of()[from..std.num.min(from + SHOWN, bytes.len())])
+}
+
+fn Report.print(report: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say(
+        "mcp: ${report.calls} calls of ${report.tools.len()} tools, ${report.refusing.len()} of them also refused; ${report.different} differ, ${report.surprises} surprises; ${report.moved} of ${report.fractions} fractions moved, by at most ${report.largest}",
+    )?
+}

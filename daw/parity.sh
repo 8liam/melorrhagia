@@ -5,7 +5,7 @@
 #   daw/parity.sh            every comparison
 #   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, compile,
 #                            project, edits, files, media, compose, analysis, flp, presets,
-#                            preset-sound, control or session
+#                            preset-sound, control, session or mcp
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -15,6 +15,8 @@
 #                            and MIDI files
 #   daw/parity.sh flp-speed  milliseconds for the import of a large FL Studio project
 #   daw/parity.sh session-speed  milliseconds for snapshots, the catalog, an analysis and a render
+#   daw/parity.sh mcp-speed  milliseconds from the start of the MCP server to its list of tools, for a
+#                            mix analysis and for the analysis of a reference song. SONG names the project
 #   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
 #                            median, 99th percentile and longest callback in microseconds
 #   daw/parity.sh instances  milliseconds for the first and the second instance of the processors with
@@ -44,6 +46,24 @@ export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/conf
 if [[ ! -e package.lock ]]; then
     trap 'rm -f package.lock' EXIT
     cp daw/audio-io/examples/player/package.lock package.lock
+fi
+
+# The servers compare each other and need no golden data.
+if [[ $* =~ ^mcp(-speed)?$ ]]; then
+    scripts/cargo-slot.sh build --quiet --release -p studio-mcp
+    mkdir -p target/mcp "$goldens/mcp"
+    blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp
+    blood build parity.mcp.main --release -o "$blood-mcp"
+    servers=(target/release/melorrhagia-mcp target/mcp/melorrhagia-mcp)
+    # Real paths, because the servers resolve links in the paths they answer with.
+    folder=$(cd "$goldens/mcp" && pwd -P)
+    if [[ $1 == mcp-speed ]]; then
+        export SONG=${SONG:-$PWD/assets/demo/night-drive.osp}
+        "$blood-mcp" --speed "${servers[@]}" "$folder/speed"
+    else
+        "$blood-mcp" "${servers[@]}" daw/parity/mcp/calls.txt "$folder/calls"
+    fi
+    exit
 fi
 
 scripts/cargo-slot.sh build --quiet --release -p studio-project --example goldens
@@ -127,12 +147,17 @@ fi
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
     set -- maths kit audio engine export compile project edits files media compose analysis flp \
-        presets preset-sound control session
+        presets preset-sound control session mcp
 fi
-"$rust" "$goldens" "$@"
+# The example knows nothing of the part `mcp`, which `daw/parity.sh mcp` runs.
+golden_parts=()
+for part in "$@"; do if [[ $part != mcp ]]; then golden_parts+=("$part"); fi; done
+"$rust" "$goldens" "${golden_parts[@]}"
 failed=0
 for part in "$@"; do
-    if [[ $part == control ]]; then
+    if [[ $part == mcp ]]; then
+        daw/parity.sh mcp || failed=1
+    elif [[ $part == control ]]; then
         blood build parity.control.main --release -o "$blood-control"
         "$blood-control" "$goldens/control" || failed=1
     elif [[ $part == session ]]; then
