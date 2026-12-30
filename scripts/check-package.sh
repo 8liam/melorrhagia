@@ -42,7 +42,8 @@ case "$(uname -s)" in
         ;;
     *)
         exe=.exe
-        "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$package")" -C "$(cygpath -w "$place")"
+        # tar.exe cannot be told to go to a folder whose name the old code page has no letters for.
+        (cd -- "$place" && "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$package")")
         root=$place programs=$place code=$place/melorrhagia.dll
         helper=$place/melorrhagia-plugin-host.exe sounds=$place
         ;;
