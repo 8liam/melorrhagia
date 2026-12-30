@@ -9,10 +9,12 @@ pub(crate) mod monitor;
 pub(crate) mod mpe;
 mod types;
 
+#[cfg(test)]
+pub(crate) use audio::init_with;
+#[cfg(all(test, unix))]
+pub(crate) use audio::init_without_devices;
 pub(crate) use audio::{
     attach, init, initialized, list_devices, monitor_opener, open, open_in_background, open_now,
     running, set_settings, settings, suspend,
 };
-#[cfg(test)]
-pub(crate) use audio::{init_with, init_without_devices};
 pub(crate) use types::{Opened, PendingAudio};
