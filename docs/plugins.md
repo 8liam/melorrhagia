@@ -1,129 +1,87 @@
 # Processors and plugins
 
-Instruments and mixer effects are processors. The API lives in `crates/plugin` (`studio-plugin`) and has no gpui, IO or engine dependency, so the built-ins and the CLAP, VST3 and Audio Unit hosts all implement the same traits.
+Instruments and mixer effects are processors. The package `plugin` in `daw/plugin` says what one is, without files, window or engine, so the built-ins and the hosts for CLAP, VST3 and Audio Units follow the same rules. This page describes those rules, each built-in, and the hosts. [writing-blood.md](writing-blood.md#add-a-processor) shows how to add a built-in.
 
 ## Pieces
 
-| Type | Thread | Role |
-|------|--------|------|
-| `Processor` | audio, after `prepare` | Renders blocks and applies events |
-| `Controller` | UI | Parameter list, value text, state chunk for saving, live spectrum for an analyzer |
-| `ProcessorFactory` | UI | Creates a `ProcessorInstance` (processor plus controller) from saved state |
-| `Registry` | UI | Factories keyed by a stable string id |
-| `ProcessorHost` (`studio-project`) | UI | Keeps one instance per instrument channel and effect slot in step with the project |
+| Piece | Where | Thread | Role |
+| --- | --- | --- | --- |
+| `Processor` | `daw/plugin/processor.blood` | audio, after `prepare` | Renders blocks and applies events |
+| `ParamDescriptor` | `daw/plugin/param.blood` | any | Id, name, range, default and texts of a parameter |
+| `AnyProcessor` and the catalog | `daw/plugin/builtins` | interface | All built-ins, by id |
+| `Processor` and `Controller` of a hosted plugin | `daw/hosting` | audio, interface | The same for a third-party plugin, with its state and window |
+| `ProcessorHost` | `daw/project/processors` | interface | Keeps one instance for each instrument channel and effect slot in step with the project |
 
-```rust
-pub trait Processor: Send {
-    fn prepare(&mut self, setup: &ProcessSetup);          // UI thread, allocate here
-    fn reset(&mut self);
-    fn process(&mut self, block: &mut ProcessBlock<'_>);
-    fn set_param(&mut self, id: ParamId, value: f64);
-    fn latency(&self) -> u32 { 0 }
-    fn realtime_safe(&self) -> bool { true }
-    fn sidechain_input(&self) -> bool { false }           // read at prepare
-    // A processor in another process waits no longer than the deadline.
-    fn set_deadline(&mut self, deadline: Instant) {}
-    fn missed_deadline(&self) -> bool { false }
-}
+These are the parts of the trait. [processor.blood](../daw/plugin/processor.blood) has the comments and the rest:
 
-pub trait Controller {
-    fn params(&self) -> &[ParamDescriptor];
-    fn format_value(&self, id: ParamId, value: f64) -> String { /* from the descriptor */ }
-    fn save_blob(&mut self) -> Option<StateBlob> { Some(StateBlob::default()) }
-    fn spectrum(&self) -> Option<CurvePoints> { None }    // the EQ's analyzer
-    fn equalizer(&self) -> Option<EqualizerReadout> { None } // Tideline's spectra and band gains
-    fn sample_overview(&self) -> Option<Arc<[f32]>> { None } // peaks for a sample picture
-    // Hosted plugins override these; built-ins keep the defaults.
-    fn idle(&mut self) {}                                  // main-thread work, timers, editor resizes
-    fn drain_param_changes(&mut self, out: &mut Vec<ParamChange>) {}
-    fn host_param_changed(&mut self, id: ParamId, value: f64) {}
-    fn has_editor(&self) -> bool { false }
-    fn open_editor(&mut self, title: &str) -> Result<(), PluginError> { Err(PluginError::NoEditor) }
-    fn close_editor(&mut self) {}
-    fn editor_open(&self) -> bool { false }
-    fn sandbox(&self) -> SandboxStatus { SandboxStatus::Off } // Off, Running or Crashed
-}
-
-pub trait ProcessorFactory: Send + Sync {
-    fn info(&self) -> &ProcessorInfo;                     // id, name, vendor, Instrument or Effect
-    fn create(&self, state: &ProcessorState) -> Result<ProcessorInstance, PluginError>;
-    fn create_prepared(&self, state: &ProcessorState, setup: &ProcessSetup)
-        -> Result<ProcessorInstance, PluginError> { /* create, then prepare */ }
-    fn can_sandbox(&self) -> bool { false }
-    fn create_sandboxed(&self, state: &ProcessorState, setup: &ProcessSetup)
-        -> Result<ProcessorInstance, PluginError> { /* create_prepared */ }
+```blood
+pub trait Processor {
+    fn prepare(mut p: Self, setup: ProcessSetup)          // interface thread, allocate here
+    fn reset(mut p: Self)
+    fn process(mut p: Self, block: Block, mut left: [f32], mut right: [f32])
+    fn set_param(mut p: Self, id: ParamId, value: f64)
+    fn latency(_p: Self) -> u32 { 0 }
+    fn sidechain_input(_p: Self) -> bool { false }
+    fn accepts_notes(_p: Self) -> bool { false }
+    fn report(_p: Self, mut _live: Live) {}               // what the editor shows
 }
 ```
 
-`ProcessBlock` carries `frames`, planar stereo `inputs` and `outputs` (separate buffers, `CHANNELS = 2`), the block's `events` sorted by `offset`, and `TransportInfo` (playing, tempo, position in beats, beats per bar). Instruments overwrite the outputs and get silent inputs. Effects read the inputs and write the outputs.
+`Block` carries `frames`, the planar stereo `input`, the `events` of the block sorted by offset, and `transport` (playing, tempo, position in beats, beats per bar). The outputs are the slices beside it. Instruments overwrite them and get silent inputs. Effects read the inputs and write the outputs.
 
 `position_beats` is exact, not rounded to a tick (a tick is 1/96 of a beat). An effect gets the position of the audio it is given: when latent effects run before it, or its bus waits for a slower one, its position is earlier by the same number of frames. Weave does the same for each node. So a synced effect stays on the beat behind a latent one, and its position can be below zero just after the song starts or loops. Notes from `note_target` and automation are not held back this way, so behind a latent effect they still act early by its latency.
 
-An effect whose `sidechain_input()` returns true gets `block.sidechain`: planar stereo key audio, `Some` while it sits on a mixer track. Every sidechain send into that track sums into one key, silent when none play. Other processors always see `None`. The compressor and gate use it through their `Sidechain` choice parameter (id 7): Internal detects on their own input, External on the key. External with no key detects silence, so the gain stays at rest (open on the compressor, closed on the gate). The ducker reads it when its `Trigger` choice (id 0) is Sidechain: each hit on the key starts one duck cycle. The vocoder plays the key as its carrier when `Carrier source` (id 12) is Sidechain.
+An effect whose `sidechain_input` returns true gets `block.sidechain`: planar stereo key audio while it sits on a mixer track. Every sidechain send into that track sums into one key, silent when none play. Other processors get `.None`. The compressor and gate use it through their `Sidechain` choice parameter (id 7): Internal detects on their own input, External on the key. External with no key detects silence, so the gain stays at rest (open on the compressor, closed on the gate). The ducker reads it when its `Trigger` choice (id 0) is Sidechain: each hit on the key starts one duck cycle. The vocoder plays the key as its carrier when `Carrier source` (id 12) is Sidechain.
 
-Events are `NoteOn` and `NoteOff` (key, velocity, MIDI channel, optional note id), `AllNotesOff`, `PitchBend { channel, value }` (value from -1 to 1, centre 0), `NoteExpression` and `Param { id, value }`, each at a frame offset inside the block. `NoteExpression` changes one sounding note, found by key, channel and note id: `Bend` in semitones, `Pressure` 0 to 1 or `Timbre` 0 to 1 with 0.5 neutral. A note starts neutral. Wavetable, Synth, FM and Filament follow it per voice: bend moves the pitch, pressure adds up to 60% gain and timbre moves the filter up to two octaves either way. Prism, Xenology and Atlas follow the bend only. The other built-in instruments ignore it. Inside the crate, `builtin/segments.rs` splits a block at event offsets so the built-ins get sample-accurate changes without writing that loop each time.
+Events are note on and note off (key, velocity, MIDI channel, optional note id), all notes off, pitch bend (from -1 to 1, centre 0), note expression and parameter changes, each at a frame offset inside the block. A note expression changes one sounding note, found by key, channel and note id: bend in semitones, pressure 0 to 1 or timbre 0 to 1 with 0.5 neutral. A note starts neutral. Wavetable, Synth, FM and Filament follow it per voice: bend moves the pitch, pressure adds up to 60% gain and timbre moves the filter up to two octaves either way. Prism, Xenology and Atlas follow the bend only. The other built-in instruments ignore it. `kit.Segmented` splits a block at the offsets of its events, so the built-ins get sample-accurate changes without writing that loop each time.
 
 ## Parameters and state
 
-A `ParamDescriptor` has a numeric `ParamId`, a name, `min`, `max`, `default` and a kind: `Continuous { unit, curve }`, `Stepped`, `Choice { labels }` or `Toggle`. Values are plain `f64` in the parameter's own units, as in CLAP. `to_normalized` and `from_normalized` map to a 0 to 1 knob position (logarithmic curves included), `clamp` rounds discrete kinds and `format` writes the display text.
+A `ParamDescriptor` has a numeric id, a name, `min`, `max`, `default` and a kind: continuous with a unit and a curve, stepped, a choice with labels, or a toggle. Values are plain `f64` in the parameter's own units, as in CLAP. The descriptor maps them to a knob position from 0 to 1, logarithmic curves included, and writes the display text.
 
-The EQ's controller returns `Some` from `spectrum`. Its processor writes each output block, summed to mono, into a ring of atomics shared with the controller (`SpectrumTap`); the editor reads the newest 2048 samples about 30 times a second while an analyzer is on screen and runs the FFT on the UI thread. The audio thread never locks or allocates for it. A layout shows it with `analyzer(curve)`, which draws the response curve over the spectrum.
+What an editor shows live goes through `report`. The host lends the processor a `plugin.Live` that it allocated and cleared, and only while an editor is open. The processor copies out its levels, gain reduction or spectra, and the interface thread draws them. An effect made with `kit.EffectProcessor.metered` reports input and output peaks, gain reduction, and the output's correlation and width by itself.
 
-Built-in effects also return `Some` from `meters`. `EffectProcessor::metered` wraps the effect and, after each block, writes the input and output peaks, the gain reduction the effect reports from `Effect::take_reduction_db`, and the output's correlation and width into a `MeterTap`: plain atomics, `Relaxed`, no locks or allocation. `metered_effect_factory` builds the `MeteredFactory` whose controller reads them. The editor repaints about 30 times a second while a live display is on screen.
+A project stores each processor as its id plus the parameter values that were set, sorted by id, and an opaque blob in base64. Unset values use the default. On load the blob is restored first, then the values. Before a save, the host asks each hosted plugin for its blob.
 
-Effect layouts draw pictures with `graph(curve, style)` or its shorthands, and the meters with `meters(MeterSet)`:
+A parameter's id is its position in the processor's list, so new parameters are only ever appended, and their defaults keep the old sound. An existing range never changes: automation clips store positions from 0 to 1 on the parameter's range, so a wider range would move every saved envelope. The reverb's 100 s tails show the way around it: `Decay` keeps its 0.1 to 20 s range and a second parameter, `Decay scale` (1 to 5), multiplies it. The [frozen answers](parity.md) hold renders of old settings bit for bit.
 
-| Helper | Style | Axes |
-| --- | --- | --- |
-| `transfer` | `GraphStyle::Transfer` | Level in against level out, -60 to 0 dB, with the unity line and a dot at the live input level |
-| `response` | `GraphStyle::Response` | Log frequency 20 Hz to 20 kHz, with decade guides |
-| `timeline` | `GraphStyle::Time` | A shape over time, with quarter guides |
-| `taps` | `GraphStyle::Taps` | Separate stems, one per pair of points |
-| `shape` | `GraphStyle::Shape` | Sample in against sample out, -1 to 1, with centre lines |
-
-`MeterSet::LEVELS` shows input and output, `DYNAMICS` adds gain reduction and `STEREO` adds correlation and width. `gain_meters(count)` puts the bars of a `Readout::Gain` beside a picture, as Ducker and Grit do; a layout without it gets them in a strip above the page. `layout::curve` has `transfer_curve`, `response_curve`, `shape_curve` and `tap_points` to sample a picture into the unit square, and `builtin::display` holds the shared picture maths (soft knee, filter responses, band splits, decays, delay echoes and reverb tails). Curves are plain `fn` pointers of the parameter values, so they stay cheap to redraw on every change.
-
-A page is as tall as its rows, and every tab of an editor gets the height of the tallest one, so the tab strip stays put when the page changes. When the window has less room, the page scrolls. The wheel scrolls the page also over a knob or fader; hold Ctrl, Alt or Command, or focus the control with Tab, to turn it instead. `param_editor/fit_tests.rs` draws every built-in in a 900 pixel window and fails if a page other than Slicer's slices or Filament's Motion has to scroll.
-
-A project stores each processor as a `ProcessorConfig`: the processor id plus `ProcessorState`, which holds the parameter values that were set (sorted by id; unset ones use the default) and an opaque `StateBlob` (base64 in JSON). On load the factory restores the blob first, then applies the saved values with `set_param`. Before a save, `ProcessorHost::capture_blobs` asks each controller for `save_blob`.
-
-A parameter's id is its position in the processor's list, so new parameters are only ever appended, and their defaults keep the old sound. `builtin/legacy_tests.rs` renders effects and the Stack, Prism and Tri Osc synths from old saved values and compares bit-exact hashes recorded before each upgrade. Widening an existing range (Stack's Unison Voices went from 1-4 to 1-8) keeps saved plain values but moves what a normalized automation value maps to.
-
-A processor whose id is not registered keeps its config untouched through load and save. Its instrument channel is silent, its effect slot is skipped, the mixer shows the id with "(not installed)", and the editor says the plugin is not installed and that its settings are kept. When a later scan finds the plugin, the instance is created with the saved state.
+A processor whose id is not known keeps its settings untouched through load and save. Its instrument channel is silent, its effect slot is skipped, the mixer shows the id with "(not installed)", and the editor says that the settings are kept. When a later scan finds the plugin, the instance is made with the saved state.
 
 ## Presets
 
-A preset is a `ProcessorConfig` plus a name, saved as a small JSON file with the extension `.ospreset` and a `version` field (`studio_plugin::Preset`). Files with a newer version are refused. Loading one into an instrument or effect is a single `Edit::SetProcessor`, so it is one undo step. The preset must be for the same processor id.
+A preset is a processor id, its state and a name, saved as a small JSON file with the extension `.ospreset` and a `version` field. Files with a newer version are refused. Loading one into an instrument or effect is one undo step. The preset must be for the same processor id.
 
 | Where | Path |
 |-------|------|
-| Factory | `assets/presets/<group>/<processor>/<name>.ospreset`, found next to the executable like `packs` (`studio_library::presets::root`) |
+| Factory | `assets/presets/<group>/<processor>/<name>.ospreset`, in the package beside `packs` |
 | User | `<config dir>/presets/<processor id>/<name>.ospreset`, with `:` and other odd characters in the id replaced by `_` |
 
-The factory presets are authored by parameter name in `crates/plugin/src/preset/factory.rs`. A misspelled name or an out-of-range value fails the tests. Regenerate the files with `cargo run -p studio-plugin --example gen_presets -- assets/presets`. A test fails when the files are stale. The Blood port has the same tables in `daw/plugin/preset/factory/packs` and the same command, `blood run plugin.preset.files.main -- assets/presets`. Change a preset in both until the Rust code is gone, see [porting.md](porting.md#factory-presets).
+The factory presets are tables in `daw/plugin/preset/factory/packs`. [writing-blood.md](writing-blood.md#factory-presets) says how to add one and write the files.
 
-The Sampler's blob is a UTF-8 path. A file inside the packs folder is stored as `pack:/<relative path>` (`builtin::sample_blob`) and resolved when the processor is created, so presets and projects survive moving the install. Decoding happens in `create`, on the UI thread, never on the audio thread. A long file blocks the UI for the time it takes to decode.
+The Sampler's blob is a UTF-8 path. A file inside the packs folder is stored as `pack:/<relative path>`, so presets and projects survive moving the install. A processor never opens a file: whoever creates it hands the decoded audio over.
 
 ## Real-time rules
 
-- `prepare` and `create` run on the UI thread. Allocate buffers there.
-- `process`, `reset` and `set_param` must not allocate, lock or block. The engine tests run them inside `assert_no_alloc`.
-- A processor that cannot promise this returns `false` from `realtime_safe`. The engine then wraps its calls in an allocation permit (behind the engine's `alloc-check` feature) instead of aborting. Hosted plugins should report `false` unless the format guarantees otherwise.
-- Instances move to the audio thread in `EngineCommand::InstallProcessor` and come back in `Garbage::Processor`, so they are dropped on the UI thread.
+- `prepare` runs on the interface thread. Allocate buffers there.
+- `process`, `reset`, `set_param` and `report` must not allocate, lock or block. `testkit.Rig` counts allocations in every test that renders sound.
+- A processor that cannot promise this returns `false` from `realtime_safe`. Hosted plugins do.
+- Instances travel to the audio thread in a box and come back through the garbage queue, so they are freed on the interface thread.
+
+[writing-blood.md](writing-blood.md#the-audio-thread) lists the hidden allocations.
 
 ## How the host drives a processor
 
-1. An edit changes the project (`Edit::AddEffect`, `SetProcessorParam`, `SetProcessor` and the rest go through undo).
-2. `EngineBridge` calls `ProcessorHost::sync`. New, re-kinded or blob-changed processors are created, prepared and sent with `InstallProcessor`. Removed ones get `RemoveProcessor`. A change in parameter values only sends `SetProcessorParam`.
-3. `compile_song` gives each instrument channel and enabled effect its engine slot, then the song is swapped in.
-4. The renderer queues notes from patterns, the playlist and the typing keyboard as events with their offsets. It runs instruments into the channel voice path, then runs each insert's chain before its fader. Mix is `dry * (1 - mix) + wet * mix`.
-5. Knob drags in the editor send `SetProcessorParam` through the command ring with no allocation, then commit one `Edit::SetProcessorParam` on release.
+1. An edit changes the project, and undo with it.
+2. `ProcessorHost.sync` compares the project with the instances. New, replaced or reloaded processors are made, prepared and sent. Removed ones are taken out. A change in parameter values only sends the values.
+3. The song is compiled, which gives each instrument channel and enabled effect its slot in the engine, and swapped in.
+4. The renderer queues notes from patterns, the playlist and the typing keyboard as events with their offsets. It runs instruments into the voices of their channel, then each track's effects before its fader. Mix is `dry * (1 - mix) + wet * mix`.
+5. Knob drags send values through the command queue without an allocation, and commit one edit on release.
 
-Offline export builds fresh instances with `studio_project::compile_offline_hosted` so a render never shares state with live playback. The app keeps the returned `ProcessorHost` (the controllers) on the UI thread until the render ends, so plugins shut down on the thread that created them.
+An export makes fresh instances, so a render never shares state with live playback.
 
 ## Built-ins
 
-`builtin::factories()` registers 71 processors: 23 instruments and 48 effects. The id is what a project saves and what `add_instrument_channel` and `add_effect` take. `get_processor_params` lists every parameter with its id, range, unit and choices; parameters are set by name or id with `set_processor_param`. Parameter counts grow as processors gain features, so treat `get_processor_params` as the source of truth.
+The catalog in `daw/plugin/builtins` has 71 processors: 23 instruments and 48 effects. The id is what a project saves and what `add_instrument_channel` and `add_effect` take. `get_processor_params` lists every parameter with its id, range, unit and choices; parameters are set by name or id with `set_processor_param`. Parameter counts grow as processors gain features, so treat `get_processor_params` as the source of truth.
 
 | Id | Name | Kind | Parameters |
 | --- | --- | --- | --- |
@@ -205,17 +163,17 @@ Offline export builds fresh instances with `studio_project::compile_offline_host
 
 The mallet is a half-sine contact pulse with an area of 1. Hardness sets the contact time from 6 ms (yarn) to 0.25 ms (plastic), and a shorter pulse reaches higher modes, so the brightness comes from the strike itself rather than a filter. Velocity Hardness lets a harder strike harden the mallet; Velocity sets how much velocity changes the level. Position moves the strike from the centre, which leaves out modes with a node there, towards the end. Mallet Noise adds a contact burst. Decay is the fundamental's ring time at middle C, halving every 24 keys up; Damping shortens the upper modes in proportion to their ratio, and Stretch spreads them out or squeezes them in.
 
-Resonator adds a tube under the bar: a second phasor 1.5 cents sharp of the fundamental that fills over 25 ms and rings 1.5 times as long, so it swells and beats slowly against the bar. Striking a key that still rings adds to the ring instead of restarting it, as a real bar does. Release damps a body after its note off. Sustain is a toggle that holds every body past its note off until it is turned off, at which point those whose keys are up are damped; link it to CC 64 with `link_controller` for a sustain pedal, since the engine sends no pedal events. Motor is a vibraphone-style amplitude wobble at Motor Rate, and Spread pans keys across the field (and offsets the motor between the sides). Tone is a low-pass after the voice sum, then Tune, Fine and Level. Fine pitch on notes is not played: `NoteEvent` does not carry it. The editor shows the struck modes as stems on an octave axis and the summed ring over 8 seconds, both from the functions the voice uses. A 24-voice chord at full Resonator renders 10 s in about 0.1 s in a release build. Its factory presets are under `Instruments/Bellwood/`.
+Resonator adds a tube under the bar: a second phasor 1.5 cents sharp of the fundamental that fills over 25 ms and rings 1.5 times as long, so it swells and beats slowly against the bar. Striking a key that still rings adds to the ring instead of restarting it, as a real bar does. Release damps a body after its note off. Sustain is a toggle that holds every body past its note off until it is turned off, at which point those whose keys are up are damped; link it to CC 64 with `link_controller` for a sustain pedal, since the engine sends no pedal events. Motor is a vibraphone-style amplitude wobble at Motor Rate, and Spread pans keys across the field (and offsets the motor between the sides). Tone is a low-pass after the voice sum, then Tune, Fine and Level. Fine pitch on notes is not played: `NoteEvent` does not carry it. The editor shows the struck modes as stems on an octave axis and the summed ring over 8 seconds, both from the functions the voice uses. Its factory presets are under `Instruments/Bellwood/`.
 
 ## Filament
 
 `openstudio.filament` is an additive synth and resynthesizer: 82 parameters, 16 voices, up to 512 partials each and 8 unison copies. A voice plays a partial map, a list of moments that hold the pitch, level and noise of a sound. Nine maps are generated (Saw, Square, Reed, Choir, Voice, Bell, Glass, Growl, Wind) and the tenth Source, File, is made from an audio file or a picture.
 
-The voice sums its partials with an inverse FFT (`spectrum.rs`). Each partial is deposited as the eight bins of a Blackman-Harris lobe, the frame is transformed back, reshaped to a triangle and overlapped four times. Frames are 20 ms, rounded up to a power of two, and start on the note, so a note begins on its exact sample and there is no latency. Pitch, level and modulation change once per hop, about 5 ms, so attacks are softer than an oscillator's. `bank.rs` holds a plain sine bank for the tests: the two agree to -80 dB. `engine_speed` in `filament/tests.rs` times both; the inverse FFT was 3.4 times faster at 512 partials and about even at 64.
+The voice sums its partials with an inverse FFT. Each partial is deposited as the eight bins of a Blackman-Harris lobe, the frame is transformed back, reshaped to a triangle and overlapped four times. Frames are 20 ms, rounded up to a power of two, and start on the note, so a note begins on its exact sample and there is no latency. Pitch, level and modulation change once per hop, about 5 ms, so attacks are softer than an oscillator's. The tests compare it with a plain bank of sines: the two agree to -80 dB.
 
-`analysis.rs` turns up to 30 seconds of a file into a map. It finds spectral peaks in 60 ms windows, corrects their frequencies by reassignment and joins them into tracks. Short or shaky tracks go to the noise layer with whatever the partials leave behind. A pitch detector checked against the harmonics gives the melody and the root. A steady tone comes back within 0.01 cents in the tests, whatever the file's sample rate. Consonants, drums and dense mixes come back softened, since everything that is not a steady partial is played as shaped noise. A PNG up to 4096 pixels a side is read left to right over four seconds, with its rows as harmonics (the bottom row is the first) and brightness as level.
+`analysis.blood` turns up to 30 seconds of a file into a map. It finds spectral peaks in 60 ms windows, corrects their frequencies by reassignment and joins them into tracks. Short or shaky tracks go to the noise layer with whatever the partials leave behind. A pitch detector checked against the harmonics gives the melody and the root. A steady tone comes back within 0.01 cents in the tests, whatever the file's sample rate. Consonants, drums and dense mixes come back softened, since everything that is not a steady partial is played as shaped noise. A PNG up to 4096 pixels a side is read left to right over four seconds, with its rows as harmonics (the bottom row is the first) and brightness as level.
 
-The blob is the file's path, as the Sampler's is. The app decodes and analyzes the file on a background thread (`EngineBridge::analyze`) and shows the progress in the editor. The processor host leaves the old instance playing until then (`ProcessorHost::defer_analysis`), also after an undo, a preset or opening a project. Offline renders analyze when the processor is created. A map is kept while anything plays it, and so are the last eight. A file that cannot be read plays the Saw map and keeps its path. A debug build takes about 2 seconds for a 10 second file and 7 for a 60 second one, of which it reads the first 30.
+The blob is the file's path, as the Sampler's is. The app decodes and analyzes the file on a worker and shows the progress in the editor. The old instance plays until then, also after an undo, a preset or opening a project. Offline renders analyze when the processor is created. A map is kept while anything plays it, and so are the last eight. A file that cannot be read plays the Saw map and keeps its path. Of a longer file it reads the first 30 seconds.
 
 Scan Position, Scan Speed (negative plays backwards), Freeze and Scan Mode move through the map without changing pitch. With Auto Root a file plays at the pitch of its key; Pitch Follow sets how much of its melody remains. Formant Keep holds the spectral envelope still while the pitch moves, and Formant Shift moves it. Noise Balance fades from partials only to noise only.
 
@@ -231,7 +189,7 @@ Each band has a stereo-linked peak follower with Attack and Release. Over Thresh
 
 Input drives the bands. Depth scales the gain changes of all bands in dB and leaves their Gain alone. Mix blends against the sum of the unprocessed bands, after Input and the lookahead, so a parallel blend does not comb filter. Output comes next, and a brickwall limiter with 1.5 ms of lookahead holds Ceiling last, so no Output setting can pass it. Lookahead (0 to 10 ms) delays the bands behind their detectors; both lookaheads are reported as latency. Sidechain on External feeds the detectors from the sidechain sends into the mixer track, split at the same crossovers, so a kick ducks only the bands it sounds in.
 
-The parameters after id 8 and the band block at id 200 were added later. With them at their defaults an old project renders bit for bit as before (`legacy_tests.rs`). The editor draws the band gains over the live output spectrum with a handle at each crossover in use, and a gain meter per band. In a release build on an M-series Mac the default three bands cost about 52 ns per stereo frame, and five bands with the sidechain and Upward on about 160 ns (`hot_loop_multiband`).
+The parameters after id 8 and the band block at id 200 were added later. With them at their defaults an old project renders bit for bit as before. The editor draws the band gains over the live output spectrum with a handle at each crossover in use, and a gain meter per band.
 
 Eight presets live under `Effects/Multiband Dynamics/`. Over the Top is the OTT-style squash (hard cuts, 75% Upward, Depth at 60%), Gentle Master works at 1.8:1 and below with wide knees, Vocal De-Harsh only touches 2.2 kHz and up, and 808 Tame holds the sub and evens out the harmonics.
 
@@ -265,11 +223,11 @@ Every noise layer comes from one seeded generator that draws the same values eve
 
 Correction pulls the lead towards its nearest scale note, and the interval voices move with it, so the chord stays in tune with itself. In MIDI notes mode the voices are always on their notes and Correction takes out the vibrato they copy from the lead. Glide is the time constant of pitch moves. Consonants and breaths keep the last shift.
 
-Each voice has Level, Pan, Detune (cents), Delay (0 to 100 ms), Keep Formants and Formant (semitones). Voices read the mono sum through the pitch shifter's taps. The taps fit their window to the detected period (`TapShifter::set_period`), so the two crossfade in phase and a held note keeps a steady level. A `FormantWarp` then restores or moves the spectral envelope, two voices to one stereo stage. Stages with nothing in them do not run.
+Each voice has Level, Pan, Detune (cents), Delay (0 to 100 ms), Keep Formants and Formant (semitones). Voices read the mono sum through the pitch shifter's taps. The taps fit their window to the detected period so the two crossfade in phase and a held note keeps a steady level. A second stage then restores or moves the spectral envelope, two voices to one stereo stage. Stages with nothing in them do not run.
 
 The latency is 20 ms plus one formant frame (2,048 frames at 48 kHz), about 63 ms, whatever the settings. The lead is delayed to match, and with Correction at 0 it is otherwise untouched.
 
-The controller reports `Readout::Harmony`. The editor draws it as five lanes, the lead and each voice, with a line through them at the lead's pitch.
+The editor draws five lanes, the lead and each voice, with a line through them at the lead's pitch.
 
 ## Tideline
 
@@ -281,11 +239,11 @@ The detector hears only the band's own part of the spectrum: a band-pass for a b
 
 Key picks what the detector hears, per band: Internal, or External for the sidechain sends into the mixer track. A track has one key signal, so all External bands share it, each filtered to its own range. External with no send leaves the band at rest in both modes.
 
-The filters are designed to match their analog prototypes (`design.rs`), so treble bells keep their width: a +12 dB bell at 14 kHz is within 1 dB of the analog curve at 20 kHz, where a bilinear one is 5.7 dB low at 48 kHz. A cut is the exact inverse of the same boost. They run as state-variable filters, which stay stable while the gain moves every four frames.
+The filters are designed to match their analog prototypes (`design.blood`), so treble bells keep their width: a +12 dB bell at 14 kHz is within 1 dB of the analog curve at 20 kHz, where a bilinear one is 5.7 dB low at 48 kHz. A cut is the exact inverse of the same boost. They run as state-variable filters, which stay stable while the gain moves every four frames.
 
 Phase set to Linear convolves with a symmetric kernel drawn from the same curves: 8192 taps up to 50 kHz, 16384 above. It adds 4608 frames of latency at 44.1 and 48 kHz (8704 above 50 kHz), which the host compensates. The kernel follows the dynamics every 512 frames with a cross-fade, delayed to stay in line with the audio, so attacks under about 10 ms are softer than in Zero latency. Switching Phase live clears the path and leaves a short gap.
 
-The editor (`crates/panels/src/param_editor/tideline/`) draws the input spectrum as a filled area and the output spectrum as a line. The accent curve is the live response with the dynamics in it, and a faint curve shows it at rest. A second curve appears for the side signal once a band works on mid or side. Drag a numbered node for frequency and gain (Q for shapes without a gain), scroll for Q, double-click to reset the gain and right-click to switch the band. A dynamic band shows how far it may move and where it is. The chips below show each band's live gain change, and the selected band's controls sit under them. A drag is one undo step.
+The editor draws the input spectrum as a filled area and the output spectrum as a line. The accent curve is the live response with the dynamics in it, and a faint curve shows it at rest. A second curve appears for the side signal once a band works on mid or side. Drag a numbered node for frequency and gain (Q for shapes without a gain), scroll for Q, double-click to reset the gain and right-click to switch the band. A dynamic band shows how far it may move and where it is. The chips below show each band's live gain change, and the selected band's controls sit under them. A drag is one undo step.
 
 ## Tape
 
@@ -297,9 +255,9 @@ Wow (up to 2.5 ms at 0.55 Hz) and Flutter (up to 0.25 ms at 6.5 Hz, with a quiet
 
 `openstudio.ducker` shapes volume in time with the song, the classic sidechain pump without a kick. Shape picks the curve drawn over one cycle: Pump (drops at once and recovers by 80% of the cycle), Smooth (a cosine), Gate (down for the first 40%), Ramp (a straight rise) or Custom (straight lines through four time and level points that wrap from the last back to the first). Tension bends Pump, Smooth and Ramp and lengthens or shortens Gate. Rate sets the cycle from 2/1 to 1/16, with triplet and dotted lengths; Depth scales the drop; Offset moves the cycle against the beat.
 
-With Trigger on Tempo, the cycle is locked to `TransportInfo`: at each block start where the song position moved (or playback started) the beat counter jumps to `position_beats`, and it runs on at the tempo between blocks and while stopped (120 BPM when the host gives none). A seek or loop wrap lands on the right phase straight away. With Trigger on Sidechain, the key from the track's sidechain sends is followed with an instant attack and a 20 ms release. Crossing Threshold starts one cycle; when it ends the volume holds at full until the next hit, and the key must fall 6 dB under Threshold before it can trigger again. No key, no ducking. Attack and Release (0 ms is instant) smooth the volume as it falls and rises, so Gate does not click.
+With Trigger on Tempo, the cycle is locked to the song: at each block start where the song position moved (or playback started) the beat counter jumps to `position_beats`, and it runs on at the tempo between blocks and while stopped (120 BPM when the host gives none). A seek or loop wrap lands on the right phase straight away. With Trigger on Sidechain, the key from the track's sidechain sends is followed with an instant attack and a 20 ms release. Crossing Threshold starts one cycle; when it ends the volume holds at full until the next hit, and the key must fall 6 dB under Threshold before it can trigger again. No key, no ducking. Attack and Release (0 ms is instant) smooth the volume as it falls and rises, so Gate does not click.
 
-The controller reports a `Readout::Gain` with the volume reached in each block and the cycle position, and the in and out levels next to it. The editor draws the duck curve with a playhead at that position. Four presets live under `Effects/Ducker/`: Pump 1-4, Pump 1-8, Swell 1-2 and Kick Sidechain.
+The editor draws the duck curve with a playhead at that position. Four presets live under `Effects/Ducker/`: Pump 1-4, Pump 1-8, Swell 1-2 and Kick Sidechain.
 
 ## Vocoder
 
@@ -309,7 +267,7 @@ In MIDI mode (Carrier source id 12, value 2) the vocoder accepts notes: give an 
 
 Bands (8, 16, 24 or 32) splits both signals with log-spaced pairs of state-variable band-passes from Low band to High band (capped at 45% of the sample rate). Band width scales every Q. Each modulator band has a peak follower with Attack and Release, and its level scales the matching carrier band. Formant shift (-12 to 12 semitones) moves the carrier bands against the modulator ones, so the voice sounds smaller or larger. Changing the band count while playing retunes in place; bands that start playing again begin from silence. Sibilance mixes a 24 dB per octave high-pass of the input at 5 kHz back in, so "s" and "t" stay clear over a pitched carrier. Output and Mix finish it. The result is the same on both channels. Nothing allocates on the audio thread, and a NaN or infinite key or input frame is treated as silence before it reaches the filters.
 
-The controller reports each modulator band's level through `Controller::spectrum` as bars, and the input and output peaks through `Controller::meters`. The editor draws the carrier's filter bank over those bars, next to the level meters. Nine presets live under `Effects/Vocoder/`: Classic Robot, Glass Stack, Low Formant Fifths, Pocket Radio and Whisper Bank use the internal carrier; Talking Synth and Sidechain Choir read the sidechain; MIDI Choir (supersaw, long note release) and MIDI Glide Lead play routed notes. 32 bands with a sidechain key and sibilance render about 108 times faster than real time on one core (Apple silicon, release build, `vocoder_cpu_benchmark`).
+The editor draws the carrier's filter bank over the level of each modulator band, next to the input and output meters. Nine presets live under `Effects/Vocoder/`: Classic Robot, Glass Stack, Low Formant Fifths, Pocket Radio and Whisper Bank use the internal carrier; Talking Synth and Sidechain Choir read the sidechain; MIDI Choir (supersaw, long note release) and MIDI Glide Lead play routed notes.
 
 ## Reelcut
 
@@ -317,7 +275,7 @@ The controller reports each modulator band's level through `Controller::spectrum
 
 Length sets the cycle (1/2, 1, 2 or 4 bars). The read delay is `(x - y)` times the cycle, capped at one bar, and the history buffer holds 8 seconds (one 4/4 bar at 30 BPM). It is allocated in `prepare` at the session rate, so tempo changes never allocate; slower bars read at most 8 seconds back. Trigger on Bar follows `position_beats` at each block where the song moved, so cycles start on bars; Free restarts the cycle when playback starts and then runs on its own. Pattern is a choice parameter, so automation switches patterns. MIDI notes switch them too, like FL's Gross Beat: Reelcut reads notes, so a channel's `note_target` on its track sends them in on their own frames. Base note (MIDI key 0 to 112, default 60) plays pattern 1 and each key above it the next one; keys outside those sixteen are ignored. The newest held key plays, a release falls back to the next newest, and with none held the Pattern parameter's slot plays, so a slot with no notes routed behaves as before. Hold set to Restart starts the cycle on the note's frame, where Follow keeps it on the song or free clock. Latch keeps the last pattern after its release until all notes off (stop or panic). Velocity mix scales Mix by the note's velocity. Every change of the playing pattern, by note or parameter, crossfades from the note's frame over Smooth or at least 2 ms, with the old head keeping its gain and mix, so a switch never clicks even with Smooth at 0. Smooth (0 to 20 ms) sets both the crossfade when the read position jumps more than 8 frames and a linear volume slew, so a full-range gate step takes that long. Non-finite input samples are written as zero, and bad tempo, meter and position values fall back to 120 BPM in 4/4.
 
-An empty blob loads the factory bank, so a project saved before an edit, or a new instance, sounds the same. The bank saves as JSON with a version field. Missing patterns come from the factory bank, and points are clamped, sorted and capped on load. Slots 1 to 8 are Half-time, Triplet stutter, Tape stop, Reverse tail, Gate 1-16, Quarter repeat, Build roll and Beat pump; slots 9 to 16 play straight, and new instances start on slot 9. Eight presets under `Effects/Reelcut/` pick those slots. The editor shows the selected pattern's two curves with a playhead from the controller's `Readout::Gain`. A click adds or moves a point and an Alt-click removes one; each click is one undoable `Edit::SetProcessor`. `set_stutter_pattern` draws a pattern over MCP. In a release build on an Apple Silicon Mac, Reelcut renders a minute of stereo audio in 0.054 s, about 1,100 times real time or 19 ns a frame (`stutter_cpu_benchmark`, ignored by default).
+An empty blob loads the factory bank, so a project saved before an edit, or a new instance, sounds the same. The bank saves as JSON with a version field. Missing patterns come from the factory bank, and points are clamped, sorted and capped on load. Slots 1 to 8 are Half-time, Triplet stutter, Tape stop, Reverse tail, Gate 1-16, Quarter repeat, Build roll and Beat pump; slots 9 to 16 play straight, and new instances start on slot 9. Eight presets under `Effects/Reelcut/` pick those slots. The editor shows the selected pattern's two curves with a playhead. A click adds or moves a point and an Alt-click removes one; each click is one undo step. `set_stutter_pattern` draws a pattern over MCP.
 
 ## Slackline
 
@@ -333,7 +291,7 @@ A jump of the read position leaves the old read head fading out under the new on
 
 Slackline reads notes, so a channel's `note_target` on its track switches slots on the notes' own frames. Time key (default 48) plays time slot 1 and each key above it the next slot; Volume key (default 12) does the same for the volume slots, so the two default ranges sit side by side. Each envelope follows its own newest held key, and with none held its slot parameter. Hold set to Restart starts that envelope's cycle on the note. Latch keeps the last key after its release until all notes off. Velocity mix scales Time mix or Volume mix by the key's velocity. Trigger works as in Reelcut.
 
-The blob is JSON and holds only the slots that differ from the factory bank, so an empty blob is the factory bank and its curves can never change. `Controller::load_blob` hands an edited curve to the running processor through a sequence lock per slot, so drawing during playback keeps the record buffer; `ProcessorHost` creates the processor again when a controller returns false. The editor shows the picked slot with a playhead from `Readout::Slots` and all 36 slots as thumbnails, with a ring on the one playing. A click adds a point, a drag moves it on the grid, dragging the square in the middle of a segment bends it, and an Alt-click removes a point or a bend. Each drag is one undo step. `set_stutter_pattern` draws a slot over MCP. A frame costs 37 to 52 ns in a release build on Apple silicon (`slackline_cpu_benchmark`, ignored by default). Eight presets live under `Effects/Slackline/`.
+The blob is JSON and holds only the slots that differ from the factory bank, so an empty blob is the factory bank and its curves can never change. An edited curve travels to the running processor as a value, so drawing during playback keeps the record buffer. The editor shows the picked slot with a playhead and all 36 slots as thumbnails, with a ring on the one playing. A click adds a point, a drag moves it on the grid, dragging the square in the middle of a segment bends it, and an Alt-click removes a point or a bend. Each drag is one undo step. `set_stutter_pattern` draws a slot over MCP. Eight presets live under `Effects/Slackline/`.
 
 The factory slots. Slots 31 to 36 are straight and full, to draw on:
 
@@ -372,13 +330,13 @@ The factory slots. Slots 31 to 36 are straight and full, to draw on:
 
 ## Weave
 
-`openstudio.weave` (an effect) and `openstudio.weave_synth` (an instrument) hold a graph of other processors. The graph is a `studio_plugin::chain::Chain` in `ProcessorState::chain`, which is left out of the file for every other processor, so older projects read and write as before. Presets save it with the rest of the state, so a chain is shared as one `.ospreset` file.
+`openstudio.weave` (an effect) and `openstudio.weave_synth` (an instrument) hold a graph of other processors. The graph is a `plugin.Chain` in the processor's state, which is left out of the file for every other processor. Presets save it with the rest of the state, so a chain is shared as one `.ospreset` file.
 
-Node 0 is the input (audio, the track's sidechain, notes), node 1 the output, and nodes from 2 are built-in or hosted plugins or key filters, which pass a key range transposed by up to 48 semitones. Cables into the same input add up, and each audio cable has its own gain from -60 dB (silent) to +12 dB. Every plugin has a bypass and a wet share. `Chain::connect` refuses a cable that would close a loop. A chain holds at most 32 nodes, 96 cables and 64 macro links, and no other chain.
+Node 0 is the input (audio, the track's sidechain, notes), node 1 the output, and nodes from 2 are built-in or hosted plugins or key filters, which pass a key range transposed by up to 48 semitones. Cables into the same input add up, and each audio cable has its own gain from -60 dB (silent) to +12 dB. Every plugin has a bypass and a wet share. `Chain.connect` refuses a cable that would close a loop. A chain holds at most 32 nodes, 96 cables and 64 macro links, and no other chain.
 
 Parameters 0 to 7 are the macros and carry the names the user gives them ("M1 Squash"). 8 is Output, and the effect adds 9, Mix. A macro moves any number of node parameters, each over its own range of knob positions and along a linear, slow start, fast start or smooth curve. A parameter belongs to one macro at most. Macros are automated and linked to controllers like any parameter; the parameters of a node are not automated on their own.
 
-The UI thread compiles a chain to a list of steps in dependency order with every buffer and delay line it needs, then hands it to the audio thread over a ring, so nothing is allocated there. Plugins that stay in the chain keep running across an edit, with their tails. Where paths of different latency meet, the shorter ones are delayed to match (up to 16,384 frames), as are the notes and the dry half of each mix, and the processor reports the longest path to the host.
+The interface thread compiles a chain to a list of steps in dependency order with every buffer and delay line it needs, then hands it to the audio thread, so nothing is allocated there. Plugins that stay in the chain keep running across an edit, with their tails. Where paths of different latency meet, the shorter ones are delayed to match (up to 16,384 frames), as are the notes and the dry half of each mix, and the processor reports the longest path to the host.
 
 In the project, a plugin in a chain has its own `ProcessorKey` (`ChannelNode` or `EffectNode`), so its editor, presets and window work as they do outside. It follows the app's sandbox default; there is no choice per node.
 
@@ -390,7 +348,7 @@ The factory chains are Vocal Chop Shop, Parallel Drum Crush and Attic Tape under
 
 `openstudio.grit` is a clipper that hears transients. Tri-Squash already covers 3-band upward and downward compression, so this pack adds Grit instead. A stereo-linked fast follower (0.3 ms attack, 15 ms release) and slow follower (15 ms, 150 ms) track the input level. Their gap in dB, less 2 dB so a steady tone's ripple does not count, times Sensitivity, over 6 dB, is how much of a transient the current frame is (0 to 1). Punch (-12 to 12 dB) times that share is added to Drive: below zero hits pass through cleaner and keep their snap, above zero they are slammed harder than the body.
 
-The driven signal is clipped at Ceiling (-18 to 0 dB) by Shape: Soft (tanh), Hard (a clamp) or Warm (tanh with the negative half clipping at 70% of the ceiling, then a DC blocker). Tone is a low-pass from 1 to 20 kHz that is bypassed fully open; there, Soft and Hard never pass the ceiling. The controller reports a `Readout::Gain` with two meters: Clip (the most the clipper took off in the last block) and Punch (the most drive transients got), and the in and out levels. The editor draws the clip curve at the body drive. Three presets live under `Effects/Grit/`: Drum Bus Grit, 808 Crunch and Slam Hits.
+The driven signal is clipped at Ceiling (-18 to 0 dB) by Shape: Soft (tanh), Hard (a clamp) or Warm (tanh with the negative half clipping at 70% of the ceiling, then a DC blocker). Tone is a low-pass from 1 to 20 kHz that is bypassed fully open; there, Soft and Hard never pass the ceiling. The editor has two meters beside the in and out levels: Clip (the most the clipper took off in the last block) and Punch (the most drive transients got). The editor draws the clip curve at the body drive. Three presets live under `Effects/Grit/`: Drum Bus Grit, 808 Crunch and Slam Hits.
 
 ## Vocal pack
 
@@ -435,11 +393,11 @@ Mode picks the shifter window and transform frame. Quality uses a 40 ms window a
 
 `openstudio.tremolo` moves volume or pan with an LFO. Shape is Sine, Triangle, Square or S&H (a random value held for each cycle). Smooth turns the square's edges into ramps up to a quarter cycle long, and lets the held value glide for up to half a cycle; every shape also gets a 1 ms gain glide so hard edges never click. Depth sets how far the gain drops at the bottom of the cycle. In Tremolo mode the right channel's LFO runs Stereo phase of a cycle ahead (0.5 is opposite); Auto-pan mode pans by Depth times the LFO with a constant-power law (unity at the centre, +3 dB at the edges) and ignores Stereo phase.
 
-Sync picks a note length from 1/64 to 2/1, with triplet and dotted values, or Off to run free at Rate (0.05 to 20 Hz). Synced, the cycle follows `TransportInfo`: at each block start where the song position moved (or playback started) the beat counter jumps to `position_beats`, so a seek or loop wrap lands on the right phase at once, and it runs on at the tempo between blocks and while stopped (120 BPM when the host gives none). Cycle 0 starts on beat 0, so a 1/4 sine peaks a quarter beat in. The editor draws the left and right gains over two cycles. Four presets live under `Effects/Tremolo/`: Amp Tremolo, Chop 1-16, Wide Pan 1-4 and Random Steps.
+Sync picks a note length from 1/64 to 2/1, with triplet and dotted values, or Off to run free at Rate (0.05 to 20 Hz). Synced, the cycle follows the song: at each block start where the song position moved (or playback started) the beat counter jumps to `position_beats`, so a seek or loop wrap lands on the right phase at once, and it runs on at the tempo between blocks and while stopped (120 BPM when the host gives none). Cycle 0 starts on beat 0, so a 1/4 sine peaks a quarter beat in. The editor draws the left and right gains over two cycles. Four presets live under `Effects/Tremolo/`: Amp Tremolo, Chop 1-16, Wide Pan 1-4 and Random Steps.
 
 ## Prism
 
-`openstudio.prism` is the flagship wavetable synth: 370 parameters. Ids 0 to 142 are the original two-oscillator engine; everything after was appended, and with the new parameters at their defaults a patch renders bit for bit as before (`legacy_tests.rs` checks it).
+`openstudio.prism` is the flagship wavetable synth: 370 parameters. Ids 0 to 142 are the original two-oscillator engine; everything after was appended, and with the new parameters at their defaults a patch renders bit for bit as before.
 
 Oscillator C (ids 143 to 160) has the same 16 fields as A and B, plus its detune curve and range. A and B import their own wavetable files; C's `Imported` table plays A's file. The warp list gained Bend -, Asym (moves the cycle's midpoint), Quantize (10 bits down to 1), AM, RM and PWM (the cycle minus a shifted copy). Pulse squeezes the cycle into a narrowing pulse. FM, AM and RM read another oscillator: A hears B, B and C hear A. The filter types gained Low, High and Band Pass 24 (two 12 dB stages), Peak, Comb - (negative feedback), Formant (three vowel bands; the cutoff sweeps a, e, i, o, u) and Drive LP (a saturating four-stage ladder). Each filter also has Mix, Pan and Fat (saturation after the filter).
 
@@ -451,35 +409,47 @@ Voicing adds Legato (mono modes keep the envelopes running; poly glides only out
 
 ## Prism editor
 
-Prism has its own editor instead of the generic tabbed knob grid (`crates/panels/src/param_editor/prism/`, screenshot `assets/screenshots/prism-editor.png`). The FL wrapper bar stays on top. Under it, a header holds the PRISM wordmark, the OSC, MIX, FX, MATRIX and GLOBAL page tabs, the preset name with previous and next arrows, and the master Level knob.
+Prism has its own editor instead of the generic tabbed knob grid (`daw/panels/param_editor/prism*.blood`, [picture](../site/src/assets/plugins/prism.webp)). The FL wrapper bar stays on top. Under it, a header holds the PRISM wordmark, the OSC, MIX, FX, MATRIX and GLOBAL page tabs, the preset name with previous and next arrows, and the master Level knob.
 
 The OSC page puts one strip per oscillator (A, B, C) on the left: switch, table dropdown, octave, semitone and fine LCDs, a wavetable display, then Unison, Detune, Blend, Phase, Random, Pan, Level, Position, Warp mode and Warp. Sub and Noise sit under them. Filter 1 and Filter 2 sit on the right with their type, a response curve, routing buttons (A, B, C, N, S), Cutoff, Resonance, Pan, Drive, Fat, Mix and Key Track, plus the serial or parallel switch. Along the bottom are the eight macros, a tabbed source strip (ENV 1 to 4 with an attack-hold-decay-sustain-release graph, LFO 1 to 8 with a shape graph, VELO, NOTE) and the voicing box. MIX has a fader, pan and route per source and per filter, with each oscillator's unison spread. FX is the effect rack, MATRIX has 16 rows of source, aux source, amount, destination, curve and bipolar, and GLOBAL has tuning, velocity, voices, the pitch envelope and the wavetable file buttons.
 
-Every control looks its parameter up by name in the running instance's parameter list, never by id. A name the instance does not have keeps its place but shows only a dimmed label, and a strip whose switch is missing is dimmed as a whole, so the editor works with older or newer Prism parameter lists. Controls reuse the generic editor's knobs, LCDs, dropdowns and switches and write through the same `Edit::SetProcessorParam`, so undo, automation clips, MCP edits and presets behave as they do elsewhere.
+Every control looks its parameter up by name in the running instance's parameter list, never by id. A name the instance does not have keeps its place but shows only a dimmed label, and a strip whose switch is missing is dimmed as a whole, so the editor works with older or newer Prism parameter lists. Controls reuse the generic editor's knobs, LCDs, dropdowns and switches and write through the same edits, so undo, automation clips, MCP edits and presets behave as they do elsewhere.
 
-The displays draw from `studio_plugin::builtin::prism_preview`: one cycle of the table at the current position with the next frames stacked faintly behind it, the filter's analytic response at a 48 kHz preview rate, the LFO shape and the envelope. They read the committed project state, so the picture moves when a knob drag is released, not during it. The wavetable display shows the unwarped frame, and the Imported table shows the first built-in table, as it plays while no file is loaded. A filter's route buttons expect each source's Route choices to be labelled "Filter 1", "Filter 2", "Both" and anything else for neither (such as "Direct"); the MIX page shows every route as a plain dropdown either way.
+The displays draw one cycle of the table at the current position with the next frames stacked faintly behind it, the filter's analytic response at a 48 kHz preview rate, the LFO shape and the envelope. They read the committed project state, so the picture moves when a knob drag is released, not during it. The wavetable display shows the unwarped frame, and the Imported table shows the first built-in table, as it plays while no file is loaded. A filter's route buttons expect each source's Route choices to be labelled "Filter 1", "Filter 2", "Both" and anything else for neither (such as "Direct"); the MIX page shows every route as a plain dropdown either way.
 
 ## Editor layouts
 
-A built-in's editor is a `LayoutSpec` from its `layout.rs` (`crates/plugin/src/layout`): tabs of titled sections, each a list of rows. A row holds parameter controls by name and pictures that redraw from the current values. `builtin::layout_spec` lists the hand-written layouts; any other processor gets `auto_layout`, which groups parameters by the first word of their names. The tests in `builtin/layout_tests.rs` check that every layout places each parameter once and that every instrument has a layout of its own with at least one picture.
+A built-in's editor is a `layout.LayoutSpec` from its `layout.blood`: tabs of titled sections, each a list of rows. A row holds parameter controls by name and pictures that redraw from the current values. A processor without one gets `auto_layout`, which groups parameters by the first word of their names. Tests check that every layout places each parameter once and that every instrument has a layout of its own with at least one picture.
 
 The pictures are:
 
 | Item | Draws | Used by |
 | --- | --- | --- |
 | `envelope(prefix)` | the ADSR shape of `{prefix}Attack` to `{prefix}Release` | most synths, Sampler, Drum Pads |
-| `curve(fn)` | a filled curve the processor computes, such as `filter_curve` or `fall_curve` | filter responses, pitch drops, decays, grain windows |
-| `analyzer(fn)` | a curve over the live spectrum from `Controller::spectrum` | EQ |
-| `crossovers(fn, splits)` | a band split over the live spectrum, with a handle at each crossover parameter `splits` returns; a drag stays between the neighbouring crossovers | Multiband Dynamics |
-| `wave(fn)` | one cycle around a centre line, from `wave_curve` or `cycle` | oscillator shapes, the TriOsc mix, the FM operator pair, LFOs, pitch envelopes |
-| `steps(fn)` | a step strip: a bar per step at its note, lit when on, with accent dots and slide ties; steps past the length are dimmed | Step Bass |
-| `keys(fn)` | a keyboard strip with shaded zones and marked keys (`KeyMap`, `KeyMap::around` for a root key) | Drum Synth, Drum Pads, Sampler, Grain Cloud, Loop Slicer, Atlas layers |
-| `editable(read, write)` | a breakpoint curve kept in the blob, drawn on by clicking (`edit_points`: a click moves the nearest point within 4% or adds one, an Alt-click removes one, and the end points keep their `x`), with the playhead of a `Readout::Gain` | Reelcut |
-| `sample(fn)` | the loaded sample's peaks (`Controller::sample_overview`) with start and end markers, a loop bar, a direction flag and a highlighted region (`SampleMarks`) | Sampler, Grain Cloud |
+| `curve(draw)` | a filled curve the processor computes, such as `filter_curve` or `fall_curve` | filter responses, pitch drops, decays, grain windows |
+| `analyzer(draw)` | a curve over the live spectrum | EQ |
+| `crossovers(draw, splits)` | a band split over the live spectrum, with a handle at each crossover parameter `splits` returns; a drag stays between the neighbouring crossovers | Multiband Dynamics |
+| `wave(draw)` | one cycle around a centre line, from `wave_curve` or `cycle` | oscillator shapes, the Tri Osc mix, the FM operator pair, LFOs, pitch envelopes |
+| `frames(draw, oscillator)` | the frames of a wavetable in perspective with the playing one lit, over a rail that marks the position | Wavetable |
+| `steps(draw)` | a step strip: a bar per step at its note, lit when on, with accent dots and slide ties; steps past the length are dimmed | Step Bass |
+| `keys(draw)` | a keyboard strip with shaded zones and marked keys (`KeyMap`, `KeyMap.around` for a root key) | Drum Synth, Drum Pads, Sampler, Grain Cloud, Loop Slicer, Atlas layers |
+| `editable(curve)` | a breakpoint curve kept in the blob, drawn on by clicking: a click moves the nearest point within 4% or adds one, an Alt-click removes one, and the end points keep their `x` | Reelcut |
+| `sample(draw)` | the loaded sample's peaks with start and end markers, a loop bar, a direction flag and a highlighted region | Sampler, Grain Cloud |
+| `meters(set)`, `gain_meters(count)` | level, gain reduction and stereo meters, or the bars of a gain readout beside a picture | effects |
 
-Picture functions are plain `fn` pointers that read values by `ParamId`. Instruments built from a `Param` list find ids by name with `instrument::param_id`, a `const fn`, so a misspelt name fails the build. `choice_of` maps a choice parameter's value to a shape, and `BASIC_FILTERS` covers the common Off, Low Pass, High Pass and Band Pass list. A picture that needs one function per oscillator or layer uses a const-generic function, as TriOsc, Stack and Atlas do. The widgets behind them (`CurveView` with `bipolar`, `StepStrip`, `KeyStrip`, `SampleView`) live in `studio-ui` and take their colours from the active theme. The accent and playhead are darkened or lightened where needed (`ThemeColors::for_pictures`) so lines keep a 3:1 contrast on the picture background in every theme. Pictures follow a knob or fader while it is dragged: the editor reads the dragged value from `LiveParams` before the project's, and the project takes the value on release.
+Effects draw what they do to a signal with these:
 
-The editor packs a page's sections into rows (`layout::pack`, measured by `param_editor/measure.rs`):
+| Item | Axes |
+| --- | --- |
+| `transfer` | Level in against level out, -60 to 0 dB, with the unity line and a dot at the live input level |
+| `response` | Log frequency 20 Hz to 20 kHz, with decade guides |
+| `timeline` | A shape over time, with quarter guides |
+| `taps` | Separate stems, one per pair of points |
+| `shape` | Sample in against sample out, -1 to 1, with centre lines |
+
+Picture functions are plain functions of `layout.Values`, which reads parameters by id, so they stay cheap to redraw on every change. `choice_of` maps the value of a choice to a shape. `daw/plugin/display` holds curves that the effects share. The widgets behind the pictures are in `daw/blood-kit` and take their colors from the theme. `Theme.for_pictures` keeps lines at a 3:1 contrast on the picture background. Pictures follow a knob or fader while it is dragged, and the project takes the value on release.
+
+The editor packs a page's sections into rows (`layout.pack`):
 
 - Sections go left to right at their natural width. A row may run up to 12 % past the page if its sections squeeze toward their narrowest to fit.
 - Every row fills the page width. The spare width goes to sections with pictures, or to all of them when none has one.
@@ -488,49 +458,35 @@ The editor packs a page's sections into rows (`layout::pack`, measured by `param
 - Controls in a section sit on one grid, so knobs line up from row to row. A dropdown or a long switch takes two columns; a dropdown whose choices have at most 5 characters takes one.
 - The controls of a row are centred in one band, so the names under a dropdown, a fader and a knob share a line and so do the values.
 
-Labels lose their section's prefix and are shown in sentence case, with acronyms and proper names kept (`layout/config.rs`). A hosted plugin's names keep their own case. `param("Carrier source").label("Source")` sets a label by hand, and `.unit(":1")` adds a unit to the value of a parameter that has none. Neither changes the parameter's name, which presets, automation and the MCP tools use. In a built-in, an instrument's output level is a fader and an effect's output is a knob, with Mix last.
+A page is as tall as its rows, and every tab of an editor gets the height of the tallest one, so the tab strip stays put when the page changes. When the window has less room, the page scrolls. The wheel scrolls the page also over a knob or fader. Hold Ctrl, Alt or Command, or focus the control with Tab, to turn it instead. A test draws every built-in in a 900 point window and fails if a page other than Slicer's slices or Filament's Motion has to scroll.
 
-An editor whose colours are part of its identity declares an accent: `LayoutSpec::accent(EditorAccent::Aqua)`, as Prism does. Every theme has its own version of that accent (`ThemeColors::aqua`), and `ThemeColors::with_accent` puts it in place of the theme's accent and gives the surfaces its hue at the theme's lightness. Text, meters and warnings stay the theme's. To add another accent, add a variant, an `AccentColors` token and its values for each theme; a test checks the contrast in all of them.
+Labels lose their section's prefix and are shown in sentence case, with acronyms and proper names kept. A hosted plugin's names keep their own case. `param("Carrier source").label("Source")` sets a label by hand, and `.unit(":1")` adds a unit to the value of a parameter that has none. Neither changes the parameter's name, which presets, automation and the MCP tools use. In a built-in, an instrument's output level is a fader and an effect's output is a knob, with Mix last.
 
-`cargo test -p studio-panels measure` checks that every built-in page fills its rows and leaves no small section on its own. `MELORRHAGIA_PRINT_PLANS=1` with `-- --nocapture` prints each packed page. `cargo run -p studio-panels --example plugin_gallery -- <folder> [--theme=light] [id words]` renders every tab of every built-in to a PNG without opening a window.
+An editor whose colors are part of its identity declares an accent in its `LayoutSpec`, as Prism does. Every theme has its own version of that accent, and `Theme.with_accent` puts it in place of the theme's and gives the surfaces its hue at the theme's lightness. Text, meters and warnings stay the theme's. A test checks the contrast in all of them.
+
+`blood test param_editor` checks that every built-in page fills its rows and leaves no small section on its own. [daw/panels/param_editor](../daw/panels/param_editor/README.md#pictures-and-speed) says how to draw every tab of every built-in into a PNG file.
 
 ## Wavetable
 
-`openstudio.wavetable` is a lighter wavetable synth than Prism: 102 parameters, two oscillators. Ids 0 to 80 are the original synth and the rest were appended, so a patch that leaves the new ones at their defaults renders bit for bit as before (`legacy_tests.rs`). Each scans one of ten built-in tables of 16 frames, crossfading between neighbouring frames. Every frame is generated from a formula (harmonic amplitudes, or a shape sampled at eight times the frame size and analysed with a real FFT) and stored as eleven band-limited copies, one per octave. A voice reads the copy whose top harmonic stays below Nyquist for its fastest unison copy, so a saw at C8 keeps its off-harmonic energy near -50 dB (`tests.rs` checks below -30 dB). The tables are built once in a `OnceLock` on the first factory or editor call; the audio thread only reads them.
+`openstudio.wavetable` is a lighter wavetable synth than Prism: 102 parameters, two oscillators. Ids 0 to 80 are the original synth and the rest were appended, so a patch that leaves the new ones at their defaults renders bit for bit as before. Each scans one of ten built-in tables of 16 frames, crossfading between neighbouring frames. Every frame is generated from a formula (harmonic amplitudes, or a shape sampled at eight times the frame size and analysed with a real FFT) and stored as eleven band-limited copies, one per octave. A voice reads the copy whose top harmonic stays below Nyquist for its fastest unison copy, so a saw at C8 keeps its off-harmonic energy near -50 dB (a test checks below -30 dB). The tables are built once and shared by all instances. The audio thread only reads them.
 
-An oscillator can also play the user's own file: `Imported` swaps its table for a WAV cut into 2048-sample frames (Serum's layout, up to 256 frames), and a file shorter than one frame is a single cycle. `builtin/wavetable_file.rs` loads and stores the files for both this synth and Prism. `Imported` is a switch of its own and not an eleventh table, because a longer table list would move every saved Table envelope.
+An oscillator can also play the user's own file: `Imported` swaps its table for a WAV cut into 2048-sample frames (Serum's layout, up to 256 frames), and a file shorter than one frame is a single cycle. `daw/plugin/wavetable_file` reads the files for both this synth and Prism. `Imported` is a switch of its own and not an eleventh table, because a longer table list would move every saved Table envelope.
 
-Each oscillator has one warp (`warp.rs`): Bend + reads the ends of the cycle faster and its middle slower, Bend - does the reverse, Sync runs the cycle faster than the note and restarts it with every period, Mirror plays it forwards then backwards, and FM bends its phase with the other oscillator, which has to be on but can sit at level 0. When both FM warp, each hears the other before its own FM, since a loop of the two turns to noise at higher amounts. Mirror reads a folded, band-limited copy of each frame made with the table. Sync and FM run both oscillators at twice the rate and bring them down through a 64-tap low pass (`decimator.rs`), which delays them by a third of a millisecond. Around a restart Sync fades from the run it cuts off to the one it starts, over 2.5 of those samples each side. FM's depth and the modulator's harmonics are held back by the modulator's steepest slope. Warps also read denser versions of the high copies. The tests hold off-harmonic energy from C3 to C8 below -50 dB for Sync, Mirror and FM, and -44 dB for the bends. An oscillator without a warp takes none of these paths: `voice.rs` compiles a separate loop for patches with no warp and no second filter.
+Each oscillator has one warp (`warp.blood`): Bend + reads the ends of the cycle faster and its middle slower, Bend - does the reverse, Sync runs the cycle faster than the note and restarts it with every period, Mirror plays it forwards then backwards, and FM bends its phase with the other oscillator, which has to be on but can sit at level 0. When both FM warp, each hears the other before its own FM, since a loop of the two turns to noise at higher amounts. Mirror reads a folded, band-limited copy of each frame made with the table. Sync and FM run both oscillators at twice the rate and bring them down through a 64-tap low pass (`decimator.blood`), which delays them by a third of a millisecond. Around a restart Sync fades from the run it cuts off to the one it starts, over 2.5 of those samples each side. FM's depth and the modulator's harmonics are held back by the modulator's steepest slope. Warps also read denser versions of the high copies. The tests hold off-harmonic energy from C3 to C8 below -50 dB for Sync, Mirror and FM, and -44 dB for the bends. An oscillator without a warp takes none of these paths: patches with no warp and no second filter have a loop of their own.
 
 Each oscillator has up to eight unison copies spread across Detune (cents) and the stereo field; Blend sets how loud the outer copies are against the middle. A sub (sine, triangle or square, one or two octaves down) and one-pole coloured noise join them. The mix runs through Drive (a tanh blend) into the shared state-variable filter as low, high or band pass; the 24 dB slope adds a second, unpeaked stage. A second filter with the same controls runs after the first or beside it (Filter Routing). Env 1 is the amplitude, Env 2 is free and drives both filters' Env Amount, and Env 3 is free. Two LFOs, tempo-synced through the shared note lengths, velocity, key and a per-note random value feed an eight-slot matrix, evaluated every 16 frames. Poly, Mono and Legato modes glide over Glide milliseconds; the mono modes keep the last held key, as Xenology does. Notes carry their fine pitch, and pitch bend is kept per channel with channel 0 as the master, as MPE does; the engine itself only sends bend on channel 0 today.
 
-The editor (`layout.rs`) draws each oscillator's current frame with a `CurveFn` that reads the shared tables, the filter response, both envelopes and each LFO's shape, and lays the matrix out as a grid of Source, Destination and Amount rows. The table display is a `frames` layout item: the table's frames stacked in perspective with the playing one lit, over a rail that marks Position. Each oscillator page also has a row to load or clear its file.
-
-## Adding a processor
-
-Built-ins: add a folder under `crates/plugin/src/builtin/`, implement `Processor` and a parameter list, wrap them in the crate's `BuiltinFactory` and list it in `builtin::factories()`, with an id under `openstudio.`. Add a row for it to the Built-ins table above. The synth (`openstudio.synth`) and delay (`openstudio.delay`) are small examples. Thump (`openstudio.thump`) shows a mono voice with legato glide and a second, delayed voice (its kick layer) reused from another built-in. Tines (`openstudio.tines`) shows a polyphonic modal voice with its own voice stealing, a per-voice nonlinearity (the pickup) and a stereo effect chain after the mono voice sum; its editor draws curves from the same functions the voice uses. Drawbar (`openstudio.drawbar`) shows an instrument with no voices at all: one bank of phase accumulators shared by every key, which add their levels to the wheels they tap, so its cost depends on the wheels sounding rather than the notes held. Xenology (`openstudio.xenology`) shows a large instrument: a parameter list built by macros from per-partial blocks, procedurally generated wave tables shared through a `OnceLock`, other built-in effects driven as its multi-effect and sends, and per-partial editor curves drawn by const-generic `CurveFn`s.
-
-Shared DSP lives in `builtin/dsp` (filters, smoothing, followers) and `builtin/dynamics_kit` (Linkwitz-Riley band splitter, halfband oversampler, band compressor, limiter). Floorline (`openstudio.floorline`) shows a split-band effect built from both: it splits at `Split`, keeps the sub clean and mono, drives the upper band at 2x or 4x the rate, delays the sub to match and reports that delay through `latency()`.
-
-Undertow (`openstudio.undertow`) is a larger example with macros. Age and Submerge are plain parameters that the processor folds into its other amounts once per control block. Age adds wow, flutter, saturation, head bump, hiss and crackle and closes the tone low-pass towards 6 kHz. Submerge closes the low-pass towards 300 Hz and adds resonance, a slow wobble, an all-pass smear and some make-up gain, for under-water bridges. Its hiss, crackle and drift come from a seeded generator that draws the same values every frame, so two renders of the same input match sample for sample. The wet path is a delay line read around a fixed 14 ms, and the dry signal is read from the same line at that delay. The effect reports the 14 ms as latency, and with every amount at zero it gives back the input unchanged, 14 ms late.
-
-A new parameter is appended with the next free id and a default that keeps the old sound, and an existing range never changes: automation clips store 0 to 1 positions on the parameter's range, so a wider range would move every saved envelope. `builtin/legacy_tests.rs` pins renders of old parameter sets bit for bit. The reverb's 100 s tails show the pattern: `Decay` keeps its 0.1 to 20 s range and a new `Decay scale` (1 to 5) multiplies it.
-
-The reverb has two engines. Classic is the comb and all-pass reverb. Cloud is a 16-line feedback delay network with an all-pass and damping in each line, a lossless Hadamard mix and slow per-line modulation that never stops. `Shimmer` pitch-shifts the tail (+12, +7 or -12 semitones, with the pitch shifter's tap engine and a 60 ms window) and feeds it back into either engine. The shimmer return is low-passed before and after the shift and high-passed after it, so shifted energy leaves the band instead of circling: an octave up folds back from Nyquist, and DC is its own octave. The delay's `Smear` adds four all-passes of 14 to 62 ms and a soft clip inside the feedback loop.
-
-Hosted plugins: see the next section. A new format gets its own crate that turns a scanned plugin into a `ProcessorFactory`, and `studio-hosting` registers it.
+The editor draws each oscillator's current frame from the shared tables, the filter response, both envelopes and each LFO's shape, and lays the matrix out as a grid of Source, Destination and Amount rows. The table display is a `frames` layout item: the table's frames stacked in perspective with the playing one lit, over a rail that marks Position. Each oscillator page also has a row to load or clear its file.
 
 ## Plugin hosting
 
-This section describes the Rust hosts, which the app uses. Their port to Blood is in [`daw/hosting`](../daw/hosting/README.md).
+| Format | Package | Platforms |
+|--------|---------|-----------|
+| CLAP | `daw/host-clap` | macOS, Windows, Linux |
+| VST3 | `daw/host-vst3` | macOS, Windows, Linux |
+| Audio Unit (v2 API) | `daw/host-au` | macOS |
 
-| Format | Crate | Platforms | Binding |
-|--------|-------|-----------|---------|
-| CLAP | `studio-host-clap` | macOS, Windows, Linux | `clack-host` (MIT or Apache-2.0) |
-| VST3 | `studio-host-vst3` | macOS, Windows, Linux | `vst3` crate (MIT or Apache-2.0), generated from the MIT VST3 SDK headers |
-| Audio Unit (v2 API) | `studio-host-au` | macOS | AudioToolbox through a small hand-written FFI |
-
-`studio-host-common` holds what the formats share: `PluginDescriptor`, folder walking, the parameter change queue and the macOS editor window. `studio-hosting` scans every format, caches the result and builds the registry. Unsafe code stays in each crate's private `ffi` module; the rest of the workspace still denies `unsafe_code`.
+[daw/hosting/README.md](../daw/hosting/README.md) lists the packages below them, shows how to call them and has the measured costs. `daw/hosting` scans every format, caches the result and makes plugins. There is no C in between: the packages declare the layouts of the CLAP and VST3 headers themselves.
 
 ### Folders
 
@@ -544,15 +500,15 @@ This section describes the Rust hosts, which the app uses. Their port to Blood i
 
 ### Scanning
 
-Loading a plugin runs its code, so a broken one could crash the app. `studio_hosting::scan` therefore starts the app binary again as `melorrhagia --scan-plugin <clap|vst3> <path> <result file>` for each plugin file. The child loads the file, writes the plugins it found as JSON and exits. A child that crashes or takes longer than 30 seconds is killed, and the file is listed as failed with the reason. Audio Units are listed in process, since listing asks the system without loading any unit.
+Loading a plugin runs its code, so a broken one could crash the app. The scan therefore starts `melorrhagia-plugin-host` for each plugin file. It loads the file, writes the plugins it found as JSON and exits. A child that crashes or takes longer than 30 seconds is killed, and the file is listed as failed with the reason. Audio Units are listed in process, since listing asks the system without loading any unit.
 
 A file that failed to scan stays in the cache with its reason and is not loaded again, so a broken or crashing plugin is skipped on every later start. It is retried when its modification time changes (an update or reinstall) or when the user presses Rescan. This is the blocklist; there is no separate list to edit.
 
-Results go to `plugin-cache.json` in the config directory (`MELORRHAGIA_CONFIG_DIR` overrides it), keyed by path and the newest modification time inside the file or bundle. At startup the app builds the registry from the cache alone, before the starter kit or a project from the command line loads, then scans in the background and swaps in the new registry with `EngineBridge::set_registry`. Only new or changed files are loaded. Instances that failed because their plugin was missing are retried after the swap. Options > Plugins lists what was found and what failed, and Rescan scans every file again.
+Results go to `plugin-cache.json` in the config directory (`MELORRHAGIA_CONFIG_DIR` overrides it), keyed by path and the newest modification time inside the file or bundle. At startup the app builds its list of plugins from the cache alone, then scans in the background and swaps in the new one. Only new or changed files are loaded. Instances that failed because their plugin was missing are retried after the swap. Options > Plugins lists what was found and what failed, and Rescan scans every file again.
 
 Each plugin also gets a category from what it reports: the first VST3 subcategory that is not a role or channel layout (`Fx|Delay` gives "Delay"), the first such CLAP feature (`pitch-shifter` gives "Pitch shifter"), and for Audio Units the component type (Instrument, Effect or Music effect), since the system has nothing finer. Options > Plugins lists plugins per format, sorted by vendor, then category, then name, with columns for vendor, category and kind. The add-instrument menu in the channel rack and the add-effect menu in the mixer list the built-ins first, then a submenu per format with a submenu per vendor.
 
-The cache layout has a version (`CACHE_VERSION` in `studio-hosting`). An older cache is ignored and every file is scanned again once, which is how categories reach plugins scanned before they existed.
+The cache layout has a version. An older cache is ignored and every file is scanned again once.
 
 ### Ids, state and parameters
 
@@ -564,61 +520,55 @@ The cache layout has a version (`CACHE_VERSION` in `studio-hosting`). An older c
 
 Ids never contain the install path. A project saved with a plugin finds it again after the plugin is reinstalled, updated or moved between the user and system folders, as long as the vendor keeps its CLAP id, VST3 class id or AU codes, which they do across versions. The path is only used to load the file and comes from the latest scan.
 
-Hidden parameters are left out, and read-only ones too for VST3 and AU. VST3 list parameters become `Choice` kinds with the plugin's names. Saved parameter values are applied after the blob is restored. CLAP and VST3 processors get them again with the first block.
+Hidden parameters are left out, and read-only ones too for VST3 and AU. VST3 list parameters become choices with the plugin's names. Saved parameter values are applied after the blob is restored. CLAP and VST3 processors get them again with the first block.
 
 ### Events, latency and threads
 
-Notes reach plugins with their sample offsets: CLAP note events (or MIDI for plugins that only take MIDI), VST3 note events and AU MIDI events. `AllNotesOff` becomes a CLAP note off that matches every key, MIDI all notes off for MIDI-only CLAP plugins and Audio Units, and a note off per held key for VST3. `PitchBend` becomes MIDI pitch bend for MIDI-only CLAP plugins and Audio Units and a CLAP tuning expression (in semitones, at the built-in 2 semitone range) for CLAP note plugins. VST3 drops it for now, since VST3 maps it through `IMidiMapping` to a parameter. A note's fine pitch (`NoteEvent::fine_pitch`, cents) reaches CLAP note plugins as a tuning expression right after the note on, keyed by the note's port, channel, key and note id, in semitones and added to the current bend. When the bend moves, held notes with a fine pitch get their own tuning expression after the channel-wide one, so they stay detuned. VST3 plugins get it as `NoteOnEvent.tuning` in cents. A note at 0 cents sends exactly what it did before fine pitch existed. MIDI-only CLAP plugins and Audio Units get the plain key: MIDI 1.0 can only detune one note through a per-note pitch bend on its own channel, which needs the plugin in MPE mode, and the host cannot tell whether it is. A note's expression reaches CLAP note plugins as tuning (added to the fine pitch and the current bend), pressure and brightness expressions, and VST3 plugins as tuning and brightness note expressions and poly pressure events. Parameter events are sent at their offsets too. Latency is read once at activation and reported through `Processor::latency`. Hosted processors return `false` from `realtime_safe`.
+Notes reach plugins with their sample offsets: CLAP note events (or MIDI for plugins that only take MIDI), VST3 note events and AU MIDI events. All notes off becomes a CLAP note off that matches every key, MIDI all notes off for MIDI-only CLAP plugins and Audio Units, and a note off per held key for VST3. Pitch bend becomes MIDI pitch bend for MIDI-only CLAP plugins and Audio Units and a CLAP tuning expression (in semitones, at the built-in 2 semitone range) for CLAP note plugins. A VST3 plugin gets it as a change of the parameter that it maps to pitch bend, and not at all if it maps none. A note's fine pitch, in cents, reaches CLAP note plugins as a tuning expression right after the note on, keyed by the note's port, channel, key and note id, in semitones and added to the current bend. When the bend moves, held notes with a fine pitch get their own tuning expression after the channel-wide one, so they stay detuned. VST3 plugins get it as `NoteOnEvent.tuning` in cents. MIDI-only CLAP plugins and Audio Units get the plain key: MIDI 1.0 can only detune one note through a per-note pitch bend on its own channel, which needs the plugin in MPE mode, and the host cannot tell whether it is. A note's expression reaches CLAP note plugins as tuning (added to the fine pitch and the current bend), pressure and brightness expressions, and VST3 plugins as tuning and brightness note expressions and poly pressure events. Parameter events are sent at their offsets too. Latency is read once at activation. Hosted processors return `false` from `realtime_safe`.
 
 Tempo, time signature, play state and song position reach every plugin with each block: a CLAP transport event, the VST3 `ProcessContext`, and for Audio Units the host callbacks (`kAudioUnitProperty_HostCallbacks`: beat and tempo, musical time location, transport state 1 and 2), which read a lock-free clock the processor updates before each render. Tempo-synced delays and arpeggiators follow the song. Loop points are not reported, so plugins see no cycle.
 
-Plugins are created for one sample rate and block size. When the audio device changes either, `ProcessorHost::set_setup` recreates every instance. Before the old instance goes, its state is saved, and the new one starts from that state instead of the last project save, so a preset picked in the plugin window survives the change. A later project change of processor or blob wins over the carried state.
+Plugins are created for one sample rate and block size. When the audio device changes either, every instance is made again. Before the old instance goes, its state is saved, and the new one starts from that state instead of the last project save, so a preset picked in the plugin window survives the change. A later project change of processor or blob wins over the carried state.
 
-The processor and controller of one instance share the plugin object. CLAP instances shut down when the last half is dropped; VST3 and AU instances hold it in an `Arc`. Plugins are created and destroyed on the UI thread, except during export, where the processors drop on the render thread first.
+The processor and controller of one instance share the plugin object. Plugins are created and closed on the interface thread. The engine only marks one that it no longer plays.
 
 ### Plugin windows and edits from them
 
-The parameter editor dialog has a Plugin window button when the plugin has an editor. It opens the plugin's own editor; the knobs stay in the dialog as the fallback. On macOS the editor view goes into a separate floating `NSWindow` owned by the host, for all three formats; gpui has no API to embed a foreign `NSView`. On Windows and Linux only CLAP plugins that offer a floating window of their own open one. Other plugins there use the knobs.
+The parameter editor has a Plugin window button when the plugin has an editor. It opens the plugin's own editor; the knobs stay as the fallback. It goes into a separate floating window owned by the host, for all formats and on all systems. On Windows and Linux that has only been tried with our own test plugins.
 
-While an editor is open, an idle timer runs every 16 ms (every 250 ms otherwise). It calls `Controller::idle` for timers, resize requests and closed windows, then reads the parameter changes the plugins made themselves from their lock-free queues. A change between a gesture's begin and end becomes one `Edit::SetProcessorParam` when the gesture ends. A change outside a gesture is recorded after it has been still for 300 ms. Either way the edit lands in the project and in undo. When the project changes a value, `ProcessorHost` tells the plugin through `host_param_changed`, so its editor follows undo and the knobs.
+While an editor is open, an idle timer runs every 16 ms (every 250 ms otherwise). It serves the plugin's timers, resize requests and closed windows, then reads the parameter changes the plugins made themselves. A change between a gesture's begin and end becomes one edit when the gesture ends. A change outside a gesture is recorded after it has been still for 300 ms. Either way the edit lands in the project and in undo. When the project changes a value, the host tells the plugin, so its editor follows undo and the knobs.
 
 ### Sandbox
 
-A hosted plugin can run in a helper process on macOS and Linux, so its crash does not end the app. It is off by default. The slot menu of an effect and the channel menu of an instrument have a "Run sandboxed" submenu (default, on, off), saved as `sandbox` in the project's `ProcessorConfig` and left out when it follows the default. Options > Plugins sets the default for every plugin without a choice, saved as `sandbox_plugins` in `settings.json`.
+A hosted plugin can run in a helper process on macOS and Linux, so its crash does not end the app. It is off by default. The slot menu of an effect and the channel menu of an instrument have a "Run sandboxed" submenu (default, on, off), saved as `sandbox` in the project and left out when it follows the default. Options > Plugins sets the default for every plugin without a choice, saved as `sandbox_plugins` in `settings.json`.
 
-The helper is the app binary started again as `melorrhagia --sandbox-plugin`, one process per plugin instance. `crates/hosting/src/sandbox` holds both ends:
+The helper is `melorrhagia-plugin-host`, one process per plugin instance. `daw/hosting/sandbox` holds both ends:
 
-- Audio goes through a ring of 8 blocks in POSIX shared memory. The audio thread writes the block's input, events and transport, raises a counter to publish it, and waits for the counter the helper raises when it is done. Either side spins for up to 30 microseconds, then sleeps on the counter: a futex on Linux, `__ulock_wait` on macOS, which is what the Rust standard library uses there. It takes no lock and allocates nothing. The reply is used in the same block, so the sandbox adds no latency.
+- Audio goes through a ring of 8 blocks in shared memory. The audio thread writes the block's input, events and transport, raises a counter to publish it, and waits for the counter the helper raises when it is done. Either side spins for up to 30 microseconds, then sleeps on the counter: a futex on Linux, `__ulock_wait` on macOS. It takes no lock and allocates nothing. The reply is used in the same block, so the sandbox adds no latency.
 - The helper renders on a realtime thread: a time constraint policy on macOS, `SCHED_FIFO` on Linux. Linux grants that only to users with an `rtprio` limit; without it the thread runs at normal priority and more blocks can be late.
-- The renderer gives every processor of a callback the same deadline, 70% into the time the callback's audio plays (`DEADLINE_SHARE`), so the waits of several sandboxed plugins do not add up. A block that misses it is silent, the callback counts as an xrun, and later blocks do not wait until the helper has caught up. Note offs and parameter changes of skipped blocks are kept; note ons are dropped. An offline render waits up to 30 seconds for each block instead.
-- State, value texts, the editor and the plugin's own parameter changes go over a Unix socket as length-prefixed postcard messages, on the UI thread.
+- The renderer gives every processor of a callback the same deadline, 70% into the time the callback's audio plays, so the waits of several sandboxed plugins do not add up. A block that misses it is silent, the callback counts as an xrun, and later blocks do not wait until the helper has caught up. Note offs and parameter changes of skipped blocks are kept; note ons are dropped. An offline render waits up to 30 seconds for each block instead.
+- State, value texts, the editor and the plugin's own parameter changes go over the helper's standard input and output as JSON, on the interface thread.
 
-When the helper ends, or finishes no block for 5 seconds, the plugin counts as crashed. It plays silence, and its mixer slot, channel row and parameter editor show "Crashed: reload" with the reason in the tooltip. The project is not touched. The helper sends the plugin's state at most 3 seconds after it changed, and Reload starts a new helper from the last one, so at most the last few seconds of edits made in the plugin's own window are lost. Saving the project while a plugin is down saves that last state too. An export or bounce in which a sandboxed plugin crashes fails instead of writing a file with a gap.
+When the helper ends, or finishes no block for 5 seconds, the plugin counts as crashed. It plays silence, and its mixer slot, channel row and editor show "Crashed: reload" with the reason in the tooltip. The project is not touched. The helper sends the plugin's state at most 3 seconds after it changed, and Reload starts a new helper from the last one, so at most the last few seconds of edits made in the plugin's own window are lost. Saving the project while a plugin is down saves that last state too. An export or bounce in which a sandboxed plugin crashes fails instead of writing a file with a gap.
 
-The plugin's editor is a window of the helper process, since a view cannot be embedded across processes. It opens from the same button. It can fall behind the main window like the window of any other app. On Linux only CLAP plugins with their own floating window open one, as without the sandbox.
+The plugin's editor is a window of the helper process, since a view cannot be embedded across processes. It opens from the same button. It can fall behind the main window like the window of any other app.
 
-Windows has no sandbox yet: the choice is kept in the project and the plugin runs in the app.
+Windows has no sandbox: the choice is kept in the project and the plugin runs in the app.
 
-Cost on the audio thread per `process` call, 3000 blocks at 48 kHz on an Apple Silicon Mac (`cargo bench -p studio-hosting --bench sandbox`). The calling thread has realtime priority, as a device's audio thread does:
-
-| Plugin | Frames | In process, median | Sandboxed, median | Sandboxed, p99 | Sandboxed, max |
-|---|---|---|---|---|---|
-| Test gain | 64 | 41 ns | 3,375 ns | 4,792 ns | 7,416 ns |
-| Test gain | 512 | 292 ns | 4,458 ns | 9,541 ns | 15,167 ns |
-| AULowpass | 64 | 334 ns | 4,166 ns | 5,083 ns | 7,166 ns |
-| AULowpass | 512 | 5,709 ns | 17,042 ns | 21,875 ns | 96,042 ns |
-
-No block was late and the added latency was 0 samples, with other builds running on the machine. From a thread of normal priority the slowest call took 0.6 ms. Linux has not been measured. Each instance also costs a process, so the sandbox is off by default.
+Each instance costs a process and a few microseconds per block, most of it the system waking the helper. [The README](../daw/hosting/README.md#the-sandbox) has the numbers.
 
 ### Testing
 
-`cargo test -p studio-hosting --test sandbox` runs a test plugin in a real helper process and makes it crash, panic, hang and fail to load.
+```sh
+blood test native host host.clap host.vst3 host.au hosting
+daw/hosting/run.sh            # hosts real plugins, about 20 seconds, windows open for a moment
+```
 
-`cargo test -p studio-hosting --test export_render` renders projects through the WAV export path with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `MELORRHAGIA_TEST_PLUGINS` at a folder with the plugin files; without it the test is skipped. The Blood port has the same test: `blood test daw/project/hosted -k "through an export"`, with the same variable. The format crates have smoke tests gated the same way.
+The tests need no installed plugin. A small synth, built as a CLAP and as a VST3 plugin, runs in a real helper process and crashes, hangs and fails to load there. On a Mac, Apple's units are hosted too.
 
-`cargo test -p studio-host-au` runs Apple's AUDelay and DLSMusicDevice with no setup, on any Mac: rendering, notes to the instrument, state save and restore, and the host callbacks read back from a real unit. `cargo test -p studio-mcp --test hosted` drives the `melorrhagia-mcp` binary in headless mode: it lists the Apple units, adds DLSMusicDevice as an instrument channel and AUDelay on the master, sets and reads back AUDelay's wet/dry mix, renders, saves, reopens and renders again.
+`blood test daw/project/hosted -k "through an export"` renders projects through an export with the clack example plugins (`clack-plugin-polysynth.clap`, `clack-plugin-gain.clap`), the VST3 SDK examples (`note-expression-synth.vst3`, `adelay.vst3`, `again.vst3`) and Apple's DLSMusicDevice and AUDelay. Point `MELORRHAGIA_TEST_PLUGINS` at a folder with the plugin files. Without it the test covers Apple's units only.
 
-`MELORRHAGIA_OPEN_PLUGIN=<processor id>` makes the app add that plugin on start, as an instrument channel or as the first effect on insert 1, and open its editor: the plugin's own window, or the parameter editor dialog for a built-in. It is for demos and screenshots.
+`MELORRHAGIA_OPEN_PLUGIN=<processor id>` makes the app add that plugin on start, as an instrument channel or as the first effect on insert 1, and open its editor: the plugin's own window, or the parameter editor for a built-in. It is for demos and screenshots.
 
 ### Support matrix (macOS)
 
@@ -626,7 +576,7 @@ No block was late and the added latency was 0 samples, with other builds running
 |--|------|------|----|
 | Found in | `~/Library/Audio/Plug-Ins/CLAP`, `/Library/Audio/Plug-Ins/CLAP`, `CLAP_PATH` | `~/Library/Audio/Plug-Ins/VST3`, `/Library/Audio/Plug-Ins/VST3`, `VST3_PATH` | the system component registry (both Components folders, and app extensions) |
 | Scan | child process, 30 s timeout, failures cached | child process, 30 s timeout, failures cached | in process, listing only, no plugin code runs |
-| Instruments, notes, pitch bend | yes | yes, no pitch bend | yes, as MIDI |
+| Instruments, notes, pitch bend | yes | yes, bend only if the plugin maps it | yes, as MIDI |
 | Note fine pitch | yes, tuning expression (not for MIDI-only plugins) | yes, note on tuning | no |
 | Per-note bend, pressure, timbre | yes, tuning, pressure and brightness expressions (not for MIDI-only plugins) | yes, tuning and brightness expressions, poly pressure | no |
 | Effects, stereo in and out | yes | yes | yes; units without stereo float fail to load with the reason |
@@ -642,15 +592,14 @@ No commercial plugin has been tested in this repository, since none can be insta
 
 ## Limits today
 
-- Stereo only. Hosted VST3, AU and CLAP plugins get no sidechain input: their extra input buses get silence, so a sidechain send keys built-ins only. Wiring it needs per-format bus activation and a second input buffer in each host wrapper.
+- Stereo only. CLAP and VST3 plugins with a second input get the sidechain. Audio Units get none.
 - A track has one sidechain key, the sum of its sidechain sends. FL lets each plugin pick which sidechain input it listens to; Melorrhagia feeds the same key to every keyed effect on the track.
-- Plugin windows open on macOS for every format, and on Windows and Linux only for CLAP plugins with a floating window. They float next to the main window instead of sitting inside it.
+- Plugin windows float next to the main window instead of sitting inside it.
 - No MIDI CC is sent to plugins, Audio Units and MIDI-only CLAP plugins play notes without their fine pitch or expression curves, VST3 plugins bend only if they map MIDI pitch bend to a parameter, and plugin output events other than parameter changes are dropped.
-- Plugins are tested on macOS only. The Windows and Linux builds compile but have not loaded a plugin.
+- Plugins are tested on macOS only. On Windows and Linux only our own test plugins were loaded, in CI.
 - A plugin that crashes after it was scanned, while it plays or in its editor, takes the app down with it unless it runs sandboxed. The sandbox is off by default and missing on Windows. Audio Units are not loaded during the scan at all, so without the sandbox a unit that crashes when opened takes the app down the first time it is added.
 - Audio Unit v3 app extensions are opened with the synchronous `AudioComponentInstanceNew`, which runs them out of process and can stall the UI while they start. Only version 2 units have been tested.
 - Audio Unit categories are the component type only. Generators (`augn`) and MIDI processors (`aumi`) are not listed.
 - A plugin that shows a licence or activation dialog while it is scanned hits the 30 second timeout and is listed as failed until Rescan.
 - Headless MCP sessions read the app's scan cache and do not scan, so a CLAP or VST3 plugin installed since the app last ran is missing there until the app scans it.
-- If the command ring drops an install, the bridge reinstalls every processor on the next tick. Removals are sent again until a whole batch is delivered, and only then is the slot reused.
 - Effect mix changes apply on release through a recompile. There is no live mix command.
