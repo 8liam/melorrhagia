@@ -1,0 +1,207 @@
+/// `view_audio`: waveform and spectrogram pictures.
+namespace studio_mcp
+
+/// Bars of the song.
+@derive(Copy, serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct BarsArg {
+    /// First bar, from 1.
+    first: u32
+    /// Number of bars.
+    count: u32
+}
+
+/// A file to draw.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct FileArg {
+    /// Absolute path of an audio file; it may lie outside the library.
+    @serde.Json(rust: "path")
+    path: str
+    /// Left edge in seconds; defaults to the start of the file.
+    start_secs: f64 = 0.0
+    /// Right edge in seconds; defaults to the end of the file.
+    end_secs: Option<f64> = .None
+}
+
+/// Arguments of `view_audio`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct ViewArgs {
+    /// Files to draw below the project, or alone when `project` is false.
+    files: Vec<FileArg> = []
+    /// Draw the project; defaults to true without files and false with them.
+    project: Option<bool> = .None
+    /// Bars of the project to draw; defaults to the whole song. Two to four
+    /// bars show single hits.
+    bars: Option<BarsArg> = .None
+    /// Mixer tracks to draw alone, one panel each, instead of the full mix.
+    tracks: Vec<u16> = []
+    /// Absolute .png path to write; defaults to a file in the cache folder
+    /// that the next call replaces.
+    @serde.Json(rust: "path")
+    output: Option<str> = .None
+}
+
+/// Writes the panels as one picture and returns the result with the key the server attaches images from.
+priv fn write_picture(panels: [analysis.picture.Panel], output: Option<str>, name: str) -> serde.Value
+    needs { World } fails { ToolError } {
+    let png = analysis.picture.encode_png(analysis.picture.draw(panels)) catch { error => fail .Analysis("$error") }
+    let path = if output is .Some(chosen) {
+        check_output(chosen, PICTURE_EXTENSION)?
+        chosen.clone()
+    } else {
+        let cache = utils.paths.cache_dir() catch { error => fail .Library("$error") }
+        let dir = std.path.join(cache, PICTURES_DIR)
+        std.sys.Fs.make_dir_all(dir) catch { error => fail .Io(error.kind) }
+        std.path.join(dir, "$name.$PICTURE_EXTENSION")
+    }
+    std.sys.Fs.write(path, png) catch { error => fail .Io(error.kind) }
+    let titles: Vec<serde.Value> = [.Str(panel.title.clone()) for panel in panels]
+    object([(IMAGES_KEY, .List([.Str(path)])), ("panels", .List(titles))])
+}
+
+/// Draws several sounds below each other, for `audition_sounds`.
+fn contact_sheet(sounds: [(str, Heard)], name: str) -> serde.Value needs { World } fails { ToolError } {
+    let panels: Vec<analysis.picture.Panel> = []
+    for i in 0..std.num.min(sounds.len(), PANELS_MAX) {
+        panels.push(analysis.picture.Panel {
+            title: sounds[i].0.clone(),
+            samples: sounds[i].1.mono(),
+            sample_rate: LISTEN_RATE,
+        })
+    }
+    write_picture(panels, .None, name)?
+}
+
+/// The ticks `bars` cover.
+fn range_of(bars: Option<BarsArg>, info: control.ProjectInfo) -> control.RangeSpec fails { ToolError } {
+    let .Some(BarsArg { first, count }) = bars else { return .Song }
+    if first == 0 || count == 0 { fail .Arguments("bars.first counts from 1 and bars.count is at least 1") }
+    let bar = info.ticks_per_bar.raw
+    let start = (first - 1).to_u64() * bar
+    if start >= info.song_length.raw {
+        let bars_in_song = (info.song_length.raw + bar - 1) / std.num.max(bar, 1)
+        fail .Arguments("bar $first is past the end of the song, which has $bars_in_song bars")
+    }
+    .Ticks { start: core.Tick { raw: start }, end: core.Tick { raw: start + count.to_u64() * bar } }
+}
+
+/// Renders `range` through the session or the app and reads it back.
+priv fn render_mix(mut studio: Studio, range: control.RangeSpec) -> Heard needs { World } fails { ToolError } {
+    let dir = new_scratch(RENDER_REPORT_DIR_PREFIX)?
+    let heard: Result<Heard, ToolError> = try render_mix_in(mut studio, range, dir)
+    remove_scratch(dir)
+    heard?
+}
+
+priv fn render_mix_in(mut studio: Studio, range: control.RangeSpec, dir: str) -> Heard
+    needs { World } fails { ToolError } {
+    let spec = control.RenderSpec {
+        path: std.path.join(dir, "mix.$RENDER_EXTENSION"),
+        sample_rate: .Some(LISTEN_RATE),
+        bit_depth: .Some(.Float32),
+        tail: .Some(.Cut),
+        range: .Some(range),
+    }
+    Heard.open(render_file(mut studio, spec)?.path)?
+}
+
+/// The project's panels: the full mix, or each track alone.
+priv fn project_panels(mut studio: Studio, args: ViewArgs) -> Vec<analysis.picture.Panel>
+    needs { World } fails { ToolError } {
+    let info = read_info(mut studio)?
+    if info.clips == 0 { fail .Arguments("the playlist has no clips, so there is nothing to draw") }
+    let range = range_of(args.bars, info)?
+    let first_bar: f64 = if args.bars is .Some(bars) { bars.first.to_f64() } else { 1.0 }
+    let bar_secs = info.ticks_per_bar.raw.to_f64() / info.ppq.to_f64() * 60.0 / info.tempo_bpm
+    let sections: Vec<analysis.picture.SectionMark> = []
+    for section in read_stats(mut studio)?.sections {
+        let .Some(name) = section.name else { continue }
+        let bar = section.start.raw.to_f64() / std.num.max(info.ticks_per_bar.raw, 1).to_f64()
+        sections.push(analysis.picture.SectionMark {
+            at_secs: (bar - first_bar + 1.0) * bar_secs,
+            name: name.clone(),
+        })
+    }
+    let bars = analysis.picture.BarGrid { bar_secs, first_bar }
+    if args.tracks.is_empty() {
+        let mix = render_mix(mut studio, range)?
+        return [song_panel("${info.name} (bars)", mix, bars, sections)]
+    }
+    let model = studio.project_copy()?
+    let songs = control.render.SongRenderer.new(model, Installed.packs(), LISTEN_RATE, range, .Cut) catch {
+        error => fail of_control(error)
+    }
+    let heard: Result<Vec<(str, Heard)>, ToolError> = try tracks_alone(songs, model, args.tracks)
+    songs.release()
+    [song_panel(title, sound, bars, sections) for (title, sound) in heard?]
+}
+
+priv fn song_panel(
+    title: str,
+    heard: Heard,
+    bars: analysis.picture.BarGrid,
+    sections: Vec<analysis.picture.SectionMark>,
+) -> analysis.picture.Panel {
+    analysis.picture.Panel {
+        title: title.clone(),
+        samples: heard.mono(),
+        sample_rate: LISTEN_RATE,
+        bars: .Some(bars),
+        sections: sections.clone(),
+    }
+}
+
+priv fn tracks_alone(songs: control.render.SongRenderer, model: core.Project, tracks: [u16]) -> Vec<(str, Heard)>
+    needs { World } fails { ToolError } {
+    let titles: Vec<str> = []
+    let alone: Vec<core.Project> = []
+    for index in tracks {
+        let track = core.MixerTrackIndex { raw: index }
+        let .Some(strip) = model.mixer_track(track) else { fail .Arguments("no mixer track $index") }
+        titles.push("$index ${strip.name} (bars)")
+    }
+    for index in tracks { alone.push(engine.export.isolate_track(model, core.MixerTrackIndex { raw: index })) }
+    let heard = songs.render_each(alone, BothChannels {}) catch { error => fail of_control(error) }
+    [(titles[i].clone(), heard[i].clone()) for i in 0..titles.len()]
+}
+
+priv fn file_panel(file: FileArg) -> analysis.picture.Panel needs { World } fails { ToolError } {
+    check_audio_file(file.path)?
+    let heard = Heard.open(file.path)?
+    let end = file.end_secs ?? f64.INFINITY
+    if end <= file.start_secs || file.start_secs >= heard.seconds() {
+        let shown = if end == f64.INFINITY { "inf" } else { utils.plain(end) }
+        fail .Arguments(
+            "${utils.plain(file.start_secs)} to $shown s holds nothing of ${file.path}, which is ${plugin.fixed(heard.seconds(), 2)} s long",
+        )
+    }
+    let name: str = if utils.file_stem(file.path) is .Some(stem) { stem.to_owned() } else { "" }
+    analysis.picture.Panel {
+        title: "$name (seconds)",
+        samples: heard.part(file.start_secs, end).mono(),
+        sample_rate: LISTEN_RATE,
+        start_secs: file.start_secs,
+    }
+}
+
+fn view_audio(mut studio: Studio, args: ViewArgs) -> serde.Value needs { World } fails { ToolError } {
+    let project = args.project ?? args.files.is_empty()
+    let own = if project { std.num.max(args.tracks.len(), 1) } else { 0 }
+    let count = own + args.files.len()
+    if count == 0 || count > PANELS_MAX {
+        fail .Arguments("asked for $count panels; one picture holds 1 to $PANELS_MAX")
+    }
+    let panels: Vec<analysis.picture.Panel> = if project { project_panels(mut studio, args)? } else { [] }
+    for file in args.files { panels.push(file_panel(file)?) }
+    write_picture(panels, args.output, "view")?
+}
+
+/// The pictures a result names, read for the client.
+pub fn image_paths(result: serde.Value) -> Vec<str> {
+    let .Some(images) = result.get(IMAGES_KEY) else { return [] }
+    let paths: Vec<str> = []
+    for image in items_of(images) { if text_of(image) is .Some(path) { paths.push(path) } }
+    paths
+}

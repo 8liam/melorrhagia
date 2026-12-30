@@ -1,0 +1,253 @@
+/// Bulk helpers: write a whole drum groove, arrange sections from a plan, apply a batch of commands. Each is
+/// one undo step.
+namespace studio_mcp
+
+/// Which channel plays a drum lane.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct LaneChannel {
+    /// Drum voice from the groove.
+    lane: compose.DrumLane
+    /// Channel id that plays it: a sampler, Drum Synth or any instrument.
+    /// Several lanes may share one kit channel.
+    channel: u32
+    /// MIDI key the lane plays, 0 to 127. Default: a sampler's root key,
+    /// the General MIDI key on Drum Synth (36 kick, 38 snare, 39 clap, 42
+    /// closed hat, 46 open hat, 37 perc), else 60.
+    key: Option<u8> = .None
+}
+
+/// Arguments of `write_drum_groove`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct WriteGrooveArgs {
+    /// Pattern id to write into.
+    pattern: u32
+    /// Genre whose drum pattern to use.
+    genre: compose.Genre
+    /// Length in steps; 16 is one 4/4 bar.
+    steps: Option<u32> = .None
+    /// Channel per drum lane. Lanes without a channel are skipped.
+    channels: Vec<LaneChannel>
+    @serde.Json(flatten: true)
+    style: GrooveStyleArgs
+}
+
+/// One section to fill. A `song_plan` section can be passed unchanged.
+@derive(serde.Json)
+struct SectionArg {
+    /// Start in ticks.
+    start: u64
+    /// Length in ticks.
+    length: u64
+    /// Elements that play here. Empty or omitted means every part.
+    elements: Vec<compose.Element> = []
+    /// Patterns that replace a part's pattern in this section only, such as
+    /// a busier drum pattern in the drop. The part's track is kept.
+    patterns: Vec<SectionPattern> = []
+}
+
+/// The pattern an element plays in one section.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct SectionPattern {
+    /// Song element such as drums, bass, chords; it needs a part.
+    element: compose.Element
+    /// Pattern id it plays in this section.
+    pattern: u32
+}
+
+/// The pattern and track that play an element.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct PartArg {
+    /// Song element such as drums, bass, chords.
+    element: compose.Element
+    /// Pattern id that plays it.
+    pattern: u32
+    /// Playlist track id to place its clips on.
+    track: u32
+}
+
+/// Arguments of `arrange_sections`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct ArrangeArgs {
+    /// Sections in order, such as the sections of song_plan.
+    sections: Vec<SectionArg>
+    /// Which pattern and track play each element.
+    parts: Vec<PartArg>
+    /// Also set the tempo, in the same undo step.
+    tempo: Option<f64> = .None
+}
+
+/// Arguments of `apply_batch`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct BatchArgs {
+    /// Undo label.
+    label: Option<str> = .None
+    /// Commands in order. Each is an object with "op" set to a command tool name
+    /// (set_tempo, write_notes, set_mixer_track...) plus that tool's arguments.
+    commands: Vec<control.Command>
+}
+
+/// Each command's fields are described on its own tool, so the batch schema keeps their shapes and drops the
+/// repeated text.
+fn batch_schema() -> serde.Value {
+    let schema = serde.schema_of<BatchArgs>()
+    strip_def_descriptions(mut schema)
+    schema
+}
+
+fn call_bulk(mut studio: Studio, name: str, args: serde.Value) -> serde.Value
+    needs { World } fails { ToolError } {
+    match name {
+        "write_drum_groove" => write_groove(mut studio, parse<WriteGrooveArgs>(args)?)?,
+        "arrange_sections" => arrange(mut studio, parse<ArrangeArgs>(args)?)?,
+        "apply_batch" => {
+            let BatchArgs { label, commands } = parse<BatchArgs>(args)?
+            ask(mut studio, .Batch { label, commands })?
+        },
+        _ => fail no_code(name),
+    }
+}
+
+/// The key the lane of `target` plays: its own `key`, a sampler's root key, the General MIDI key on Drum
+/// Synth, else the default step key.
+priv fn lane_key(snapshot: control.Snapshot, target: LaneChannel) -> u8 fails { ToolError } {
+    let .Some(at) = snapshot.channels.find_index({ one => one.id.raw == target.channel }) else {
+        fail .Arguments("no channel ${target.channel}")
+    }
+    if target.key is .Some(key) {
+        if key > core.MIDI_KEY_MAX { fail .Arguments("key $key is above ${core.MIDI_KEY_MAX}") }
+        return key
+    }
+    match snapshot.channels[at].source {
+        .Sampler { root_key, .. } => root_key,
+        .Instrument { processor, .. } => {
+            if processor != plugin.DRUMS_ID { return DEFAULT_STEP_KEY }
+            if kit_key(target.lane) is .Some(key) { return key }
+            fail .Arguments(
+                "Drum Synth (channel ${target.channel}) has no ${utils.variant_name("${target.lane}")} sound; map that lane to another channel or give it a key",
+            )
+        },
+        _ => DEFAULT_STEP_KEY,
+    }
+}
+
+/// The notes of one channel.
+priv struct ChannelNotes {
+    channel: core.ChannelId
+    notes: Vec<control.NoteSpec>
+}
+
+priv fn write_groove(mut studio: Studio, args: WriteGrooveArgs) -> serde.Value needs { World } fails { ToolError } {
+    let request = args.style.request(args.genre, args.steps ?? DEFAULT_GROOVE_STEPS)
+    // A mapped crash channel asks for crashes even without the flag.
+    if args.channels.any({ target => target.lane == .Crash }) { request.crash = true }
+    let groove = compose.build_groove(request) catch { error => fail .Compose(error) }
+    let lane_notes = compose.groove_notes(groove, args.style.humanize, args.style.seed)
+    let snapshot = read_snapshot(mut studio)?
+    // Lanes that share a kit channel go into one write, so replacing the channel's lane keeps all of them.
+    let writes: Vec<ChannelNotes> = []
+    let written: Vec<serde.Value> = []
+    for target in args.channels {
+        let .Some(at) = lane_notes.find_index({ one => one.0 == target.lane }) else { continue }
+        let key = lane_key(snapshot, target)?
+        let notes: Vec<control.NoteSpec> = [
+            control.NoteSpec {
+                start: note.start, length: note.length, key, velocity: .Some(note.velocity),
+            }
+            for note in lane_notes[at].1
+        ]
+        written.push(object([
+            ("lane", serde.to_value(target.lane)),
+            ("channel", serde.to_value(target.channel)),
+            ("key", serde.to_value(key)),
+            ("notes", serde.to_value(notes.len())),
+        ]))
+        let channel = core.ChannelId { raw: target.channel }
+        if writes.find_index({ write => write.channel == channel }) is .Some(known) {
+            for note in notes { writes[known].notes.push(note.clone()) }
+        } else { writes.push(ChannelNotes { channel, notes }) }
+    }
+    if writes.len() == 0 {
+        let lanes: Vec<str> = [utils.variant_name("${lane.lane}") for lane in groove.lanes]
+        let genre = utils.variant_name("${groove.genre}")
+        fail .Arguments("none of the given lanes play in $genre; its lanes are [${std.text.join(lanes, ", ")}]")
+    }
+    let pattern = core.PatternId { raw: args.pattern }
+    let commands: Vec<control.Command> = [
+        .WriteNotes { pattern, channel: write.channel, notes: write.notes.clone(), mode: .ReplaceLane }
+        for write in writes
+    ]
+    let _ = studio.request(.Batch { label: .Some(GROOVE_UNDO_LABEL), commands })?
+    let result = groove_head(groove)
+    result.set("written", .List(written))
+    result
+}
+
+/// The pattern a part plays in a section, with its length in ticks.
+priv fn pattern_in(snapshot: control.Snapshot, section: SectionArg, part: PartArg) -> (core.PatternId, u64)
+    fails { ToolError } {
+    let id = part.pattern
+    for choice in section.patterns {
+        if choice.element == part.element {
+            id = choice.pattern
+            break
+        }
+    }
+    let .Some(at) = snapshot.patterns.find_index({ one => one.id.raw == id }) else { fail .Arguments("no pattern $id") }
+    let length = snapshot.patterns[at].length.raw
+    (core.PatternId { raw: id }, if length == 0 { std.num.max(snapshot.info.ticks_per_bar.raw, 1) } else { length })
+}
+
+/// Repeats the part's pattern over the section.
+priv fn fill_section(
+    snapshot: control.Snapshot,
+    section: SectionArg,
+    part: PartArg,
+    mut clips: Vec<control.PatternClipSpec>,
+) fails { ToolError } {
+    if section.elements.len() > 0 && !section.elements.contains(part.element) { return }
+    let (pattern, length) = pattern_in(snapshot, section, part)?
+    let end = std.u64.saturating_add(section.start, section.length)
+    let start = section.start
+    while start < end {
+        if clips.len() >= ARRANGE_MAX_CLIPS {
+            fail .Arguments(
+                "the sections would place more than $ARRANGE_MAX_CLIPS clips; shorten them or use longer patterns",
+            )
+        }
+        clips.push(control.PatternClipSpec {
+            track: core.PlaylistTrackId { raw: part.track },
+            pattern,
+            start: core.Tick { raw: start },
+            length: .Some(core.Tick { raw: std.num.min(length, end - start) }),
+        })
+        if end - start <= length { return }
+        start += length
+    }
+}
+
+priv fn arrange(mut studio: Studio, args: ArrangeArgs) -> serde.Value needs { World } fails { ToolError } {
+    let snapshot = read_snapshot(mut studio)?
+    let clips: Vec<control.PatternClipSpec> = []
+    for section in args.sections {
+        for choice in section.patterns {
+            if args.parts.any({ part => part.element == choice.element }) { continue }
+            fail .Arguments(
+                "section at ${section.start} picks a pattern for ${utils.variant_name("${choice.element}")}, which has no part; add a part with its track",
+            )
+        }
+        for part in args.parts { fill_section(snapshot, section, part, mut clips)? }
+    }
+    if clips.len() == 0 { fail .Arguments("no clips to place: no part matches any section's elements") }
+    let count = clips.len()
+    let commands: Vec<control.Command> = []
+    if args.tempo is .Some(bpm) { commands.push(.SetTempo { bpm }) }
+    commands.push(.PlacePatternClips { clips })
+    let response = studio.request(.Batch { label: .Some(ARRANGE_UNDO_LABEL), commands })?
+    object([("clips_placed", serde.to_value(count)), ("result", serde.to_value(response))])
+}

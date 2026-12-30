@@ -1,0 +1,218 @@
+/// The tool table: names, descriptions, schemas and how a call runs.
+namespace studio_mcp
+
+/// How a tool touches the project, sent to clients as annotations.
+@derive(Copy, Eq)
+pub enum Effect {
+    /// Reads only.
+    Read,
+    /// Adds or changes things; undoable.
+    Edit,
+    /// Deletes things or replaces the project.
+    Destructive,
+}
+
+/// The file in `tools/` that runs a tool of its own.
+@derive(Copy, Eq)
+enum Group {
+    Project, Library, Compose, Edit, Chain, Presets, Bulk, Render, Listen, Audio, Chop, Pitch, ClipTempo, Vocal,
+    MixAssist, Reference,
+}
+
+/// The enum of `control` that a tool is one variant of.
+@derive(Copy, Eq)
+enum Kind { Command, Query, Session, Live }
+
+/// How a call runs.
+enum Runner {
+    /// Sends this variant.
+    Variant { kind: Kind, name: str },
+    /// Calls the function of a group.
+    Own(Group),
+}
+
+/// One registered tool.
+pub struct ToolEntry {
+    pub name: str
+    pub description: str
+    /// JSON Schema of the arguments.
+    pub schema: serde.Value
+    pub effect: Effect
+    runner: Runner
+}
+
+/// Every tool the server offers, in the order clients see.
+pub struct Registry {
+    pub entries: Vec<ToolEntry> = []
+    /// The schemas of the enums in `control`, for the tools that are one variant.
+    commands: serde.Value
+    queries: serde.Value
+    sessions: serde.Value
+    lives: serde.Value
+}
+
+/// A table without tools.
+fn Registry.new() -> Registry {
+    Registry {
+        commands: serde.schema_of<control.Command>(),
+        queries: serde.schema_of<control.Query>(),
+        sessions: serde.schema_of<control.SessionCommand>(),
+        lives: serde.schema_of<control.LiveCommand>(),
+    }
+}
+
+/// Name of the field that holds the variant.
+fn Kind.tag(kind: Kind) -> str { if kind == .Query { "query" } else { "op" } }
+
+fn Registry.root(registry: Registry, kind: Kind) -> view serde.Value from { registry } {
+    match kind {
+        .Command => registry.commands,
+        .Query => registry.queries,
+        .Session => registry.sessions,
+        .Live => registry.lives,
+    }
+}
+
+/// Adds a tool with its own schema.
+fn Registry.add_raw(
+    mut registry: Registry,
+    group: Group,
+    name: str,
+    effect: Effect,
+    schema: serde.Value,
+    description: str,
+) {
+    registry.push(name, effect, input_schema(schema), description, .Own(group))
+}
+
+/// Adds a tool whose arguments are the struct `A`.
+fn Registry.add<A: serde.Json>(
+    mut registry: Registry,
+    group: Group,
+    name: str,
+    effect: Effect,
+    description: str,
+) {
+    registry.add_raw(group, name, effect, serde.schema_of<A>(), description)
+}
+
+/// Adds a tool without arguments.
+fn Registry.add_plain(mut registry: Registry, group: Group, name: str, effect: Effect, description: str) {
+    registry.push(name, effect, empty_schema(), description, .Own(group))
+}
+
+/// Adds a tool that is one variant of an enum of `control`.
+fn Registry.variant(
+    mut registry: Registry,
+    kind: Kind,
+    name: str,
+    variant: str,
+    effect: Effect,
+    description: str,
+) {
+    let schema = variant_schema(registry.root(kind), kind.tag(), variant)
+    // A misspelled variant is a mistake in the tables, and every test that builds them finds it here.
+    assert schema.is_some()
+    registry.push(name, effect, schema ?? empty_schema(), description, .Variant { kind, name: variant.clone() })
+}
+
+priv fn Registry.push(
+    mut registry: Registry,
+    name: str,
+    effect: Effect,
+    move schema: serde.Value,
+    description: str,
+    move runner: Runner,
+) {
+    assert registry.find(name).is_none()
+    registry.entries.push(ToolEntry {
+        name: name.clone(),
+        description: description.clone(),
+        schema,
+        effect,
+        runner,
+    })
+}
+
+fn Registry.find(registry: Registry, name: str) -> Option<u64> {
+    registry.entries.find_index { entry => entry.name == name }
+}
+
+/// The arguments as `T`.
+fn from_value<T: serde.Json>(args: serde.Value) -> T fails { ToolError } {
+    serde.decode_value<T>(args) catch { error => fail .Schema("$error") }
+}
+
+/// Parses tool arguments; a missing argument object reads as `{}`.
+fn parse<A: serde.Json>(args: serde.Value) -> A fails { ToolError } {
+    if args is .Null { return from_value<A>(.Object([]))? }
+    from_value<A>(args)?
+}
+
+/// Runs tool `name` with `args`. Argument errors name the tool. One that breaks the input schema also names
+/// the place and points at the schema; an unknown name lists similar tool names.
+pub fn Registry.call(registry: Registry, mut studio: Studio, name: str, args: serde.Value) -> serde.Value
+    needs { World } fails { ToolError } {
+    let .Some(at) = registry.find(name) else { fail registry.unknown(name) }
+    // Rust reads the arguments into a sorted map.
+    let sorted = args.sorted()
+    let entry = registry.entries[at]
+    let result: Result<serde.Value, ToolError> = try run_entry(mut studio, entry, sorted)
+    match move result {
+        .Ok(value) => value.sorted(),
+        .Err(.Schema(message)) => {
+            let found = mismatch(entry.schema, sorted)
+            let place = if found is .Some(path) { " (at $path)" } else { "" }
+            fail .Schema(
+                "$name: $message$place. Check the field names, types and ranges in the $name input schema",
+            )
+        },
+        .Err(.Arguments(message)) => fail .Arguments("$name: $message"),
+        .Err(error) => fail error,
+    }
+}
+
+priv fn run_entry(mut studio: Studio, entry: ToolEntry, args: serde.Value) -> serde.Value
+    needs { World } fails { ToolError } {
+    match entry.runner {
+        .Variant { kind, name } => run_payload(mut studio, payload_of(kind, name, args)?)?,
+        .Own(group) => call_group(mut studio, group, entry.name, args)?,
+    }
+}
+
+priv fn Registry.unknown(registry: Registry, name: str) -> ToolError {
+    let ranked: Vec<(u64, str)> = []
+    for entry in registry.entries {
+        let distance = edit_distance(name, entry.name)
+        if distance <= name.len() / SIMILAR_TOOL_DISTANCE_DIVISOR || entry.name.contains(name)
+            || name.contains(entry.name) {
+            ranked.push((distance, entry.name.clone()))
+        }
+    }
+    ranked.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    }
+    ranked.truncate(SIMILAR_TOOLS_SHOWN)
+    let similar: Vec<str> = [tool.clone() for (_, tool) in ranked]
+    let hint = if similar.len() == 0 { "see tools/list for every tool" } else {
+        "did you mean ${std.text.join(similar, ", ")}"
+    }
+    .Arguments("unknown tool ${serde.debug_text(name)}; $hint")
+}
+
+/// Levenshtein distance over bytes; tool names are ASCII.
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let (from, to) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let row: Vec<u64> = [i for i in 0..to.len() + 1]
+    for i in 0..from.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..to.len() {
+            let above = row[j + 1]
+            let changed: u64 = if from[i] == to[j] { 0 } else { 1 }
+            row[j + 1] = std.num.min(std.num.min(above + 1, row[j] + 1), diagonal + changed)
+            diagonal = above
+        }
+    }
+    row[to.len()]
+}

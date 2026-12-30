@@ -1,0 +1,221 @@
+/// Loudness and peak per song section, for the master and every mixer track. Built from `pattern_stats`
+/// (section bounds in seconds) and `render_stems` (one file per track) or `render_wav` for the master alone,
+/// so it works the same live and headless.
+namespace studio_mcp
+
+/// Arguments of `render_report`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct RenderReportArgs {
+    /// Frames per second of the renders, at least 8000; defaults to 48000.
+    sample_rate: Option<u32> = .None
+    /// Also render and measure every mixer track; defaults to true. Off
+    /// renders the master only, which is faster.
+    tracks: Option<bool> = .None
+}
+
+/// Peak and loudness of one stretch of one file.
+@derive(Copy, serde.Json)
+priv struct Level {
+    /// Sample peak in dBFS.
+    peak_dbfs: f32
+    /// Integrated loudness in LUFS; null when the stretch is shorter than one 400 ms block or silent.
+    loudness_lufs: Option<f32>
+}
+
+@derive(serde.Json)
+priv struct TrackLevel {
+    track: u16
+    name: str
+    /// Whether a channel that feeds this track, directly or through routing and sends, has notes or audio
+    /// clips in the section. When not, its loudness is null whatever the file holds (master effect noise,
+    /// tails).
+    playing: bool
+    @serde.Json(flatten: true)
+    level: Level
+}
+
+@derive(serde.Json)
+priv struct SectionLevel {
+    name: Option<str>
+    start: u64
+    end: u64
+    start_secs: f64
+    end_secs: f64
+    master: Level
+    tracks: Vec<TrackLevel>
+}
+
+/// The channels with hits or audio clips in `section`, and the children of layers among them.
+priv fn playing_channels(section: control.SectionStats, snapshot: control.Snapshot) -> Vec<core.ChannelId> {
+    let channels: Vec<core.ChannelId> = [element.channel for element in section.elements]
+    for channel in snapshot.channels {
+        if channel.source is .AudioClip { .. } {
+            if section.audio.contains(channel.name) { channels.push(channel.id) }
+        }
+    }
+    let at: u64 = 0
+    while at < channels.len() {
+        let id = channels[at]
+        at += 1
+        for channel in snapshot.channels {
+            if channel.id != id { continue }
+            if channel.source is .Layer { children } {
+                for child in children { if !channels.contains(child) { channels.push(child) } }
+            }
+        }
+    }
+    channels
+}
+
+/// Mixer tracks that carry sound in `section`: the inserts of the playing channels, and every track those
+/// route or send audio to. Master always plays.
+priv fn playing_tracks(section: control.SectionStats, snapshot: control.Snapshot) -> Vec<core.MixerTrackIndex> {
+    let channels = playing_channels(section, snapshot)
+    let tracks: Vec<core.MixerTrackIndex> = [core.MixerTrackIndex.MASTER]
+    for channel in snapshot.channels { if channels.contains(channel.id) { tracks.push(channel.mixer_track) } }
+    let at: u64 = 0
+    while at < tracks.len() {
+        let track = tracks[at]
+        at += 1
+        for strip in snapshot.mixer {
+            if strip.index != track { continue }
+            let outputs: Vec<core.MixerTrackIndex> = [strip.route_to]
+            for (to, _) in strip.sends { if !strip.sidechain_sends.contains(to) { outputs.push(to) } }
+            for to in outputs { if !tracks.contains(to) { tracks.push(to) } }
+        }
+    }
+    tracks
+}
+
+/// One rendered file, decoded.
+priv struct Decoded {
+    track: u16
+    name: str
+    buffer: core.SampleBuffer
+}
+
+/// Peak and loudness of the frames between two song times. BS.1770 sums the power of the channels.
+priv fn Decoded.level(file: Decoded, start_secs: f64, end_secs: f64) -> Level {
+    let buffer = file.buffer
+    let from = frame_at(start_secs, buffer.sample_rate, buffer.frames)
+    let to = std.num.max(frame_at(end_secs, buffer.sample_rate, buffer.frames), from)
+    let left = buffer.data[from..to]
+    let peak = analysis.features.peak_dbfs(left)
+    if buffer.channels < 2 {
+        return Level {
+            peak_dbfs: peak,
+            loudness_lufs: media.signal.integrated_loudness_channels([left], buffer.sample_rate),
+        }
+    }
+    let right = buffer.data[buffer.frames + from..buffer.frames + to]
+    Level {
+        peak_dbfs: peak.max(analysis.features.peak_dbfs(right)),
+        loudness_lufs: media.signal.integrated_loudness_channels([left, right], buffer.sample_rate),
+    }
+}
+
+/// The frame at a time, inside a file of `frames`.
+fn frame_at(secs: f64, sample_rate: u32, frames: u64) -> u64 {
+    (secs * sample_rate.to_f64()).max(0.0).min(frames.to_f64()).to_u64()
+}
+
+priv fn decode_render(path: str, sample_rate: u32) -> core.SampleBuffer needs { std.sys.Fs } fails { ToolError } {
+    media.decode_file(path, sample_rate) catch {
+        error => fail .Unexpected("$path: ${media_text(error)}")
+    }
+}
+
+fn render_report(mut studio: Studio, args: RenderReportArgs) -> serde.Value needs { World } fails { ToolError } {
+    let sections = read_stats(mut studio)?.sections
+    let snapshot = read_snapshot(mut studio)?
+    if sections.is_empty() {
+        return object([
+            ("sections", .List([])), ("note", .Str("the playlist has no clips, so there is nothing to measure")),
+        ])
+    }
+    let dir = new_scratch(RENDER_REPORT_DIR_PREFIX)?
+    let measured: Result<serde.Value, ToolError> = try measure_sections(mut studio, args, sections, snapshot, dir)
+    remove_scratch(dir)
+    measured?
+}
+
+priv fn measure_sections(
+    mut studio: Studio,
+    args: RenderReportArgs,
+    sections: Vec<control.SectionStats>,
+    snapshot: control.Snapshot,
+    dir: str,
+) -> serde.Value needs { World } fails { ToolError } {
+    if !(args.tracks ?? true) {
+        // The master alone costs one pass instead of one per track.
+        let spec = control.RenderSpec {
+            path: std.path.join(dir, "$RENDER_REPORT_STEM_NAME.$RENDER_EXTENSION"),
+            sample_rate: args.sample_rate,
+            format: .Some(.Wav),
+            bit_depth: .Some(.Float32),
+            tail: .Some(.Cut),
+            range: .Some(.Song),
+        }
+        let file = render_file(mut studio, spec)?
+        let master = Decoded { track: 0, name: "", buffer: decode_render(file.path, file.sample_rate)? }
+        return report_of(master, [], sections, snapshot, file.skipped_samples)
+    }
+    let spec = control.StemSpec {
+        dir: dir.clone(),
+        name: .Some(RENDER_REPORT_STEM_NAME),
+        sample_rate: args.sample_rate,
+        format: .Some(.Wav),
+        bit_depth: .Some(.Float32),
+        tail: .Some(.Cut),
+        range: .Some(.Song),
+    }
+    let stems = render_stem_files(mut studio, spec)?
+    let (masters, tracks): (Vec<Decoded>, Vec<Decoded>) = ([], [])
+    for stem in stems.stems {
+        let file = Decoded {
+            track: stem.track.raw,
+            name: stem.name.clone(),
+            buffer: decode_render(stem.path, stems.sample_rate)?,
+        }
+        if file.track == 0 { masters.push(file) } else { tracks.push(file) }
+    }
+    if masters.is_empty() { fail .Unexpected("render_stems wrote no master file") }
+    report_of(masters[0], tracks, sections, snapshot, stems.skipped_samples)
+}
+
+/// Measures the rendered files over every section.
+priv fn report_of(
+    master: Decoded,
+    tracks: [Decoded],
+    sections: Vec<control.SectionStats>,
+    snapshot: control.Snapshot,
+    skipped_samples: Vec<str>,
+) -> serde.Value {
+    let measured: Vec<SectionLevel> = []
+    for section in sections {
+        let playing = playing_tracks(section, snapshot)
+        let levels: Vec<TrackLevel> = []
+        for file in tracks {
+            let on = playing.contains(core.MixerTrackIndex { raw: file.track })
+            let level = file.level(section.start_secs, section.end_secs)
+            if !on { level.loudness_lufs = .None }
+            levels.push(TrackLevel { track: file.track, name: file.name.clone(), playing: on, level })
+        }
+        measured.push(SectionLevel {
+            name: section.name.clone(),
+            start: section.start.raw,
+            end: section.end.raw,
+            start_secs: section.start_secs,
+            end_secs: section.end_secs,
+            master: master.level(section.start_secs, section.end_secs),
+            tracks: levels,
+        })
+    }
+    object([
+        ("sample_rate", serde.to_value(master.buffer.sample_rate)),
+        ("whole_song", serde.to_value(master.level(0.0, f64.INFINITY))),
+        ("sections", serde.to_value(measured)),
+        ("skipped_samples", serde.to_value(skipped_samples)),
+    ])
+}

@@ -1,0 +1,134 @@
+/// Reference song tools, from `daw/reference`.
+///
+/// The reference may be any absolute path to an existing audio file, as MIDI import allows: it is only read,
+/// never placed on the playlist. Plans are made on a copy of the project (`Studio.project_copy`) and applied
+/// stage by stage through the mix assistant's `run_plan`, so path rules, undo and both modes work as for
+/// `mix_apply_suggestions`. Comparisons render through the session, or the app in live mode.
+namespace studio_mcp
+
+/// Name of the render that a comparison reads.
+priv const COMPARE_FILE: str = "compare.wav"
+/// Start of the temp folder name of a comparison.
+priv const COMPARE_DIR_PREFIX: str = "melorrhagia-compare"
+
+fn reference_tools(mut t: Registry) {
+    for spec in reference.tool_specs() {
+        let effect: Effect = if spec.name == reference.BUILD_TOOL { .Edit } else { .Read }
+        t.add_raw(.Reference, spec.name, effect, spec.input_schema, "${spec.description}${reference.MODE_NOTE}")
+    }
+}
+
+/// Maps a reference error onto the server's error kinds.
+priv fn of_reference(error: reference.ReferenceError) -> ToolError {
+    match error {
+        .Control(inner) => of_control(inner),
+        .Mix(inner) => of_mix(inner),
+        .Compose(inner) => .Compose(inner.clone()),
+        .Analysis { source, .. } => of_analysis(source),
+        .Io(kind) => .Io(kind),
+        .Invalid(_) | .NoPreset(_) => .Arguments("$error"),
+        .UnexpectedResponse(_) => .Unexpected("$error"),
+    }
+}
+
+/// A reference or render to read: absolute, an audio extension, existing. It may be outside the library
+/// folders, since it is only analyzed.
+fn check_audio_file(path: str) needs { std.sys.Fs } fails { ToolError } {
+    check_absolute(path)?
+    let known = false
+    if std.path.extension_view_in(std.path.host_flavor(), path) is .Some(extension) {
+        let lower = std.text.ascii_lower_str(extension.to_owned())
+        for kind in library.AUDIO_EXTENSIONS {
+            for name in kind.extensions { if name == lower { known = true } }
+        }
+    }
+    if !known { fail .Path { path: path.clone(), reason: "must be an audio file (wav, flac, mp3, ogg, aiff)" } }
+    if !control.outside.is_file(path) { fail .Path { path: path.clone(), reason: "file does not exist" } }
+}
+
+fn call_reference(mut studio: Studio, name: str, args: serde.Value) -> serde.Value
+    needs { World } fails { ToolError } {
+    if name == reference.ANALYZE_TOOL {
+        let request = parse<reference.AnalyzeRequest>(args)?
+        check_audio_file(request.path)?
+        let response = reference.analyze(mut studio.analyses, request) catch { error => fail of_reference(error) }
+        return serde.to_value(response)
+    }
+    if name == reference.PLAN_TOOL {
+        let request = parse<reference.PlanRequest>(args)?
+        check_audio_file(request.path)?
+        let model = studio.project_copy()?
+        let (response, _) = reference.plan(mut studio.analyses, model, builtin_machine(), request) catch {
+            error => fail of_reference(error)
+        }
+        return serde.to_value(response)
+    }
+    if name == reference.BUILD_TOOL { return build_song(mut studio, parse<reference.BuildRequest>(args)?)? }
+    if name == reference.COMPARE_TOOL { return compare_song(mut studio, parse<reference.CompareRequest>(args)?)? }
+    fail no_code(name)
+}
+
+priv fn build_song(mut studio: Studio, request: reference.BuildRequest) -> serde.Value
+    needs { World } fails { ToolError } {
+    check_audio_file(request.path)?
+    let model = studio.project_copy()?
+    let machine = builtin_machine()
+    let planning = reference.PlanRequest {
+        path: request.path.clone(),
+        overrides: request.overrides.clone(),
+        options: request.options.clone(),
+    }
+    let (planned, built) = reference.plan(mut studio.analyses, model, machine, planning) catch {
+        error => fail of_reference(error)
+    }
+    if request.mix ?? false {
+        let mix = mixassist.MixAnalyzeRequest { target_lufs: planned.profile.mix.value.integrated_lufs }
+        let suggested = mixassist.mix_analyze(built, machine, mix) catch { error => fail of_mix(error) }
+        for stage in suggested.plan.stages { planned.plan.stages.push(stage.clone()) }
+        planned.summary = "${planned.summary}\nMix assistant: ${suggested.summary}"
+    }
+    let applied = run_plan(mut studio, model, planned.plan)?
+    serde.to_value(reference.BuildResponse { planned, applied })
+}
+
+priv fn compare_song(mut studio: Studio, request: reference.CompareRequest) -> serde.Value
+    needs { World } fails { ToolError } {
+    check_audio_file(request.path)?
+    if request.rendered_path is .Some(path) {
+        check_audio_file(path)?
+        return compare_file(mut studio, request, path)?
+    }
+    let dir = new_scratch(COMPARE_DIR_PREFIX)?
+    let compared: Result<serde.Value, ToolError> = try render_and_compare(mut studio, request, dir)
+    remove_scratch(dir)
+    compared?
+}
+
+priv fn render_and_compare(mut studio: Studio, request: reference.CompareRequest, dir: str) -> serde.Value
+    needs { World } fails { ToolError } {
+    let path = std.path.join(dir, COMPARE_FILE)
+    let spec = control.RenderSpec {
+        path: path.clone(),
+        sample_rate: .Some(reference.RENDER_SAMPLE_RATE),
+        bit_depth: .Some(.Pcm24),
+    }
+    let _ = render_file(mut studio, spec)?
+    compare_file(mut studio, request, path)?
+}
+
+priv fn compare_file(mut studio: Studio, request: reference.CompareRequest, rendered: str) -> serde.Value
+    needs { World } fails { ToolError } {
+    // Suggestions name the master EQ and limiter when the project can be read (in live mode only when it is
+    // saved); otherwise they say what to add.
+    let targets = master_targets(mut studio)
+    let response = reference.compare_to_reference(
+        mut studio.analyses, request.path, request.overrides, .File(rendered.clone()), targets,
+    ) catch { error => fail of_reference(error) }
+    serde.to_value(response)
+}
+
+priv fn master_targets(mut studio: Studio) -> reference.Targets needs { World } {
+    let read: Result<core.Project, ToolError> = try studio.project_copy()
+    let .Ok(model) = move read else { return reference.Targets {} }
+    reference.targets(model, builtin_machine()) catch { _ => reference.Targets {} }
+}

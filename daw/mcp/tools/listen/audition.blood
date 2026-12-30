@@ -1,0 +1,270 @@
+/// `audition_sounds`: plays presets, samples or channels alone and measures what comes out.
+namespace studio_mcp
+
+/// One sound to play.
+@derive(serde.Json)
+@serde.Json(rename_all: "snake_case", deny_unknown_fields: true)
+enum SoundArg {
+    /// Factory instrument preset id from list_presets.
+    Preset(str),
+    /// Absolute path of a library sample, played at its recorded pitch.
+    Sample(str),
+    /// Channel id of the project, heard through its mixer track's effects.
+    Channel(u32),
+}
+
+/// Arguments of `audition_sounds`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct AuditionArgs {
+    /// Sounds to compare, such as [{"preset": "..."}, {"sample": "/..."},
+    /// {"channel": 3}]; at most 24.
+    sounds: Vec<SoundArg>
+    /// MIDI keys to play one after another, at most 8. Defaults to 60, or
+    /// the root key of a sampler. Use the keys your part plays: many sounds
+    /// change over the keyboard.
+    keys: Vec<u8> = []
+    /// Seconds each key is held; defaults to 1.
+    hold_secs: Option<f64> = .None
+    /// Also return a picture of the first six sounds.
+    picture: bool = false
+}
+
+/// A project that holds one sound to play, and the channel that has it.
+priv struct Audition {
+    label: str
+    model: core.Project
+    channel: core.ChannelId
+}
+
+/// Runs a command on a project that only this call knows.
+priv fn run_on(mut model: core.Project, command: control.Command) -> control.Response
+    needs { World } fails { ToolError } {
+    let files = control.apply.Files.new(Installed.packs())
+    let applied = control.apply.apply(mut model, command, files) catch { error => fail of_control(error) }
+    applied.response
+}
+
+/// An empty song at the audition tempo.
+priv fn blank_song() -> core.Project needs { World } fails { ToolError } {
+    let model = core.Project.new_default()
+    let _ = run_on(mut model, .SetTempo { bpm: AUDITION_BPM })?
+    model
+}
+
+priv fn added_channel(mut model: core.Project, command: control.Command) -> core.ChannelId
+    needs { World } fails { ToolError } {
+    match run_on(mut model, command)? {
+        .ChannelAdded { channel, .. } => channel,
+        other => fail unexpected(other),
+    }
+}
+
+priv fn root_key_of(model: core.Project, channel: core.ChannelId) -> u8 {
+    let .Some(found) = model.channel(channel) else { return AUDITION_KEY }
+    if found.kind is .Sampler { root_key, .. } { root_key } else { AUDITION_KEY }
+}
+
+priv fn set_up(mut studio: Studio, sound: SoundArg) -> Audition needs { World } fails { ToolError } {
+    let ready = match sound {
+        .Preset(id) => preset_alone(id)?,
+        .Sample(path) => sample_alone(studio, path)?,
+        .Channel(id) => channel_alone(mut studio, core.ChannelId { raw: id })?,
+    }
+    ready.model.playlist.loop_region = .None
+    ready
+}
+
+priv fn preset_alone(id: str) -> Audition needs { World } fails { ToolError } {
+    let entries = plugin.preset.factory.factory_entries()
+    let .Some(at) = entries.find_index({ preset => preset.id() == id }) else {
+        fail .Arguments("no factory preset ${serde.debug_text(id)}; see list_presets")
+    }
+    let model = blank_song()?
+    let channel = added_channel(mut model, .AddInstrumentChannel {
+        name: .None,
+        processor: entries[at].processor.clone(),
+        mixer_track: .None,
+        preset: .Some(.Factory { id: id.clone() }),
+    })?
+    Audition { label: id.clone(), model, channel }
+}
+
+priv fn sample_alone(studio: Studio, path: str) -> Audition needs { World } fails { ToolError } {
+    let _ = check_in_library(path, studio.library_config()?)?
+    let model = blank_song()?
+    let channel = added_channel(mut model, .AddSamplerChannel {
+        name: .None, sample: path.clone(), mixer_track: .None, root_key: .None,
+    })?
+    let label: str = if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(name) {
+        name.to_owned()
+    } else {
+        ""
+    }
+    Audition { label, model, channel }
+}
+
+priv fn channel_alone(mut studio: Studio, id: core.ChannelId) -> Audition needs { World } fails { ToolError } {
+    let model = studio.project_copy()?
+    let .Some(at) = model.channels.find_index({ channel => channel.id == id }) else {
+        fail .Arguments("no channel ${id.raw}")
+    }
+    let label = model.channels[at].name.clone()
+    let track = model.channels[at].mixer_track
+    // Clips hold the song's notes and its automation.
+    model.playlist.clips.clear()
+    model.channels[at].muted = false
+    if track != core.MixerTrackIndex.MASTER { model = engine.export.isolate_track(model, track) }
+    if model.mixer.tracks.len() > 0 { model.mixer.tracks[0].effects_bypassed = true }
+    let _ = run_on(mut model, .SetTempo { bpm: AUDITION_BPM })?
+    Audition { label, model, channel: id }
+}
+
+/// The ticks of a time at the audition tempo, at least one.
+priv fn audition_ticks(secs: f64) -> u64 { (secs * AUDITION_TICKS_PER_SEC).round().max(1.0).to_u64() }
+
+/// Writes the keys one after another, `slot_secs` apart, into a new pattern and places it at the start of the
+/// song.
+priv fn write_keys(mut model: core.Project, channel: core.ChannelId, keys: [u8], hold_secs: f64, slot_secs: f64)
+    needs { World } fails { ToolError } {
+    let step = AUDITION_STEP_TICKS
+    let steps = (audition_ticks(slot_secs * keys.len().to_f64()) + step - 1) / step
+    let created = run_on(mut model, .CreatePattern { length_steps: .Some(steps.to_u32()) })?
+    let .PatternCreated { pattern } = created else { fail unexpected(created) }
+    let notes: Vec<control.NoteSpec> = []
+    for i in 0..keys.len() {
+        notes.push(control.NoteSpec {
+            start: core.Tick { raw: audition_ticks(slot_secs) * i },
+            length: core.Tick { raw: audition_ticks(hold_secs) },
+            key: keys[i],
+            velocity: .Some(AUDITION_VELOCITY),
+        })
+    }
+    let _ = run_on(mut model, .WriteNotes { pattern, channel, notes, mode: .ReplaceLane })?
+    if model.playlist.tracks.is_empty() { fail .Unexpected("the project has no playlist track") }
+    model.playlist.tracks[0].muted = false
+    let clip = control.PatternClipSpec { track: model.playlist.tracks[0].id, pattern, start: core.Tick { raw: 0 } }
+    let _ = run_on(mut model, .PlacePatternClips { clips: [clip] })?
+}
+
+/// Attack and tail of a note held for `hold_secs`: seconds until it is nearly at its loudest, and seconds it
+/// rings on after the release.
+priv fn attack_and_tail(mono: [f32], hold_secs: f64) -> (f32, f32) {
+    let window = std.num.max((ENVELOPE_WINDOW_SECS * LISTEN_RATE.to_f32()).to_u64(), 1)
+    let levels: Vec<f32> = []
+    let start: u64 = 0
+    while start < mono.len() {
+        let end = std.num.min(start + window, mono.len())
+        let sum: f32 = 0.0
+        for i in start..end { sum += mono[i] * mono[i] }
+        levels.push((sum / (end - start).to_f32()).sqrt())
+        start = end
+    }
+    let loudest: f32 = 0.0
+    for level in levels { loudest = loudest.max(level) }
+    if loudest <= 0.0 { return (0.0, 0.0) }
+    let near_top = loudest * gain_of(-ATTACK_REACHED_DB)
+    let near_end = loudest * gain_of(-TAIL_DROP_DB)
+    let attack = levels.find_index({ level => level >= near_top }) ?? 0
+    let last: u64 = 0
+    for i in 0..levels.len() { if levels[i] >= near_end { last = i } }
+    let ring = (last + 1).to_f32() * ENVELOPE_WINDOW_SECS - hold_secs.to_f32()
+    (attack.to_f32() * ENVELOPE_WINDOW_SECS, ring.max(0.0))
+}
+
+/// The gain of a level in dB.
+fn gain_of(db: f32) -> f32 { (10.0f32).pow(db / 20.0) }
+
+/// Pitch one key sounds at against the key that was played.
+priv fn tuning(mono: [f32], key: u8) -> serde.Value {
+    let .Some(pitch) = analysis.features.root_pitch(mono, LISTEN_RATE) else {
+        return object([("key", serde.to_value(key)), ("sounds", .Null)])
+    }
+    let off = (pitch.midi.to_f32() - key.to_f32()) * 100.0 + pitch.cents
+    let octaves = (off / 1_200.0).round()
+    object([
+        ("key", serde.to_value(key)),
+        ("written", .Str(analysis.features.note_name(key))),
+        ("sounds", .Str(pitch.name.clone())),
+        ("octaves_off", serde.to_value(octaves)),
+        ("cents_off", round1(off)),
+        ("in_tune", .Bool((off - octaves * 1_200.0).abs() <= TUNE_LIMIT_CENTS)),
+        ("confidence", round2(pitch.confidence)),
+    ])
+}
+
+/// Measures a rendered sound: levels, times and color of the first key and the pitch of every key.
+priv fn measure_sound(label: str, keys: [u8], heard: Heard, hold_secs: f64, slot_secs: f64) -> serde.Value {
+    let first = heard.part(0.0, slot_secs)
+    let scan = first.scan()
+    let frames = scan.all()
+    let full = scan.level_db(frames, FULL.low, FULL.high)
+    let bands: Vec<(str, serde.Value)> = []
+    for band in BANDS { bands.push((band.name.clone(), round1(scan.level_db(frames, band.low, band.high) - full))) }
+    let above = (10.0f32).pow((scan.level_db(frames, HIGH_VOICE_HZ, FULL.high) - full) / 10.0)
+    let harsh = scan.level_db(frames, HARSH.low, HARSH.high) - scan.level_db(frames, BODY.low, BODY.high)
+    let (attack, tail) = attack_and_tail(first.mono(), hold_secs)
+    let lufs = first.lufs()
+    let to_match: Option<f32> = if lufs is .Some(level) { .Some(AUDITION_MATCH_LUFS - level) } else { .None }
+    let pitches: Vec<serde.Value> = []
+    for i in 0..keys.len() {
+        let start = i.to_f64() * slot_secs
+        pitches.push(tuning(heard.part(start, start + hold_secs).mono(), keys[i]))
+    }
+    object([
+        ("sound", .Str(label.clone())),
+        ("silent", .Bool(lufs.is_none() && first.peak_db() < -60.0)),
+        ("lufs", round1_or_null(lufs)),
+        ("gain_to_match_db", round1_or_null(to_match)),
+        ("peak_dbfs", round1(first.peak_db())),
+        ("attack_ms", serde.to_value((attack * 1_000.0).round())),
+        ("tail_secs", round2(tail)),
+        ("width_db", round1(scan.width_db(frames, ABOVE_BASS_HZ, FULL.high))),
+        ("bands_db", object(bands)),
+        ("above_c6", round2(above)),
+        ("harsh_over_body_db", round1(harsh)),
+        ("pitch", .List(pitches)),
+    ])
+}
+
+/// Renders a song of a project that only this call knows.
+priv fn hear_song(model: core.Project) -> Heard needs { World } fails { ToolError } {
+    let songs = control.render.SongRenderer.new(model, Installed.packs(), LISTEN_RATE, .Song, .Cut) catch {
+        error => fail of_control(error)
+    }
+    let outcome = try songs.render(model)
+    songs.release()
+    match move outcome {
+        .Ok(audio) => Heard.of_render(audio),
+        .Err(error) => fail of_control(error),
+    }
+}
+
+fn audition(mut studio: Studio, args: AuditionArgs) -> serde.Value needs { World } fails { ToolError } {
+    if args.sounds.is_empty() || args.sounds.len() > AUDITION_SOUNDS_MAX {
+        fail .Arguments("give 1 to $AUDITION_SOUNDS_MAX sounds, got ${args.sounds.len()}")
+    }
+    if args.keys.len() > AUDITION_KEYS_MAX || args.keys.any({ key => key > 127 }) {
+        fail .Arguments("keys takes at most $AUDITION_KEYS_MAX MIDI keys from 0 to 127")
+    }
+    let hold = args.hold_secs ?? AUDITION_HOLD_SECS
+    if !(hold > 0.0 && hold <= AUDITION_HOLD_MAX_SECS) {
+        fail .Arguments("hold_secs must be above 0 and at most ${utils.plain(AUDITION_HOLD_MAX_SECS)}")
+    }
+    let slot = hold + AUDITION_TAIL_SECS
+    let sheet: Vec<(str, Heard)> = []
+    let results: Vec<serde.Value> = []
+    for sound in args.sounds {
+        let Audition { label, model, channel } = set_up(mut studio, sound)?
+        let keys: Vec<u8> = if args.keys.is_empty() { [root_key_of(model, channel)] } else { args.keys.clone() }
+        write_keys(mut model, channel, keys, hold, slot)?
+        let heard = hear_song(model)?
+        results.push(measure_sound(label, keys, heard, hold, slot))
+        if args.picture && sheet.len() < PANELS_MAX { sheet.push((label, heard)) }
+    }
+    let result = object([("sounds", .List(results))])
+    if args.picture {
+        result.set(IMAGES_KEY, contact_sheet(sheet, "audition")?.get(IMAGES_KEY) ?? .Null)
+    }
+    result
+}
