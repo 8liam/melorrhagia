@@ -14,7 +14,7 @@ export const footer: FooterContent = {
     text: "Melorrhagia is a fork of",
     link: { label: "FeatherDAW", href: "https://github.com/8liam/featherdaw" },
   },
-  legal: "Free and open source.",
+  legal: "Free and open source. Written in Blood.",
   licenses: [
     { label: "Icon license", href: "/fontawesome-license.txt" },
     { label: "Inter license", href: "/inter-license.txt" },
