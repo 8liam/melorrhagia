@@ -32,6 +32,17 @@ priv const CENTIBELS: f64 = 10.0
 /// Pan unit: 0.1 percent, so 500 is hard right.
 priv const PAN_RANGE: f64 = 500.0
 
+/// Chunks in one list. The format has 11 at most.
+priv const MAX_CHUNKS: u64 = 1_024
+/// Regions of one preset. A piano with every key sampled at 16 velocities in stereo has 2,816.
+priv const MAX_REGIONS: u64 = 65_536
+/// Generators read for one preset. Zones may share theirs, so a small file could ask for billions.
+priv const MAX_STEPS: u64 = 16_000_000
+/// Bytes of audio one preset may read: `AUDIO_SHARE` times what the file has, or `SMALL_AUDIO` if that is
+/// more. Samples may share their audio, too.
+priv const AUDIO_SHARE: u64 = 4
+priv const SMALL_AUDIO: u64 = 256 << 20
+
 /// Generator numbers.
 priv const START_OFFSET: u64 = 0
 priv const END_OFFSET: u64 = 1
@@ -121,6 +132,7 @@ priv fn sub_chunks(list: Span, read: |Span| -> Result<Vec<u8>, str>) -> Vec<(str
     let found: Vec<(str, Span)> = []
     let at = list.start
     while at + CHUNK_HEADER <= list.end {
+        if found.len() == MAX_CHUNKS { fail FontError { reason: "the SoundFont has too many chunks" } }
         let start = at + CHUNK_HEADER
         let header = bytes_of(read(Span { start: at, end: start }))?
         let size = u32_at(header, 4).to_u64()
@@ -201,8 +213,15 @@ priv const PRESET_ZONES: ZoneTable = ZoneTable { header_size: PHDR_SIZE, bag_off
 priv const INSTRUMENT_ZONES: ZoneTable = ZoneTable { header_size: INST_SIZE, bag_offset: 20, terminal: SAMPLE_ID }
 
 /// Zones of preset or instrument `index`, each with the values of the global zone where it has none. A first
-/// zone without the terminal generator is the global one.
-priv fn ZoneTable.zones(table: ZoneTable, headers: [u8], bags: [u8], gens: [u8], index: u64) -> Vec<Zone> {
+/// zone without the terminal generator is the global one. `steps` counts the generators read for the preset.
+priv fn ZoneTable.zones(
+    table: ZoneTable,
+    headers: [u8],
+    bags: [u8],
+    gens: [u8],
+    index: u64,
+    mut steps: u64,
+) -> Vec<Zone> fails { FontError } {
     let first_bag = u16_at(headers, index * table.header_size + table.bag_offset).to_u64()
     let last_bag = u16_at(headers, (index + 1) * table.header_size + table.bag_offset).to_u64()
     let global = Zone {}
@@ -210,6 +229,9 @@ priv fn ZoneTable.zones(table: ZoneTable, headers: [u8], bags: [u8], gens: [u8],
     for bag in first_bag..std.num.max(first_bag, last_bag) {
         let first = u16_at(bags, bag * BAG_SIZE).to_u64()
         let last = u16_at(bags, (bag + 1) * BAG_SIZE).to_u64()
+        // A zone also costs a look at each of its values.
+        steps += GENERATORS + last.saturating_sub(first)
+        if steps > MAX_STEPS { fail too_complex() }
         let zone = Zone {}
         for generator in first..std.num.max(first, last) {
             let id = u16_at(gens, generator * GEN_SIZE).to_u64()
@@ -258,22 +280,27 @@ pub fn load_sf2(length: u64, preset: u64, read: |Span| -> Result<Vec<u8>, str>) 
     if preset >= presets { fail no_preset(preset, presets) }
     let instruments = (chunks.inst.len() / INST_SIZE).saturating_sub(1)
     let patch = Patch { samples: [], regions: [] }
-    let sample_ids: Vec<u64> = []
-    for outer in PRESET_ZONES.zones(chunks.phdr, chunks.pbag, chunks.pgen, preset) {
+    let known: Map<u64, u64> = Map.new()
+    let steps: u64 = 0
+    let audio_left = std.num.max(chunks.smpl.len() * AUDIO_SHARE, SMALL_AUDIO)
+    for outer in PRESET_ZONES.zones(chunks.phdr, chunks.pbag, chunks.pgen, preset, mut steps)? {
         let instrument = (outer.unsigned(INSTRUMENT) ?? continue).to_u64()
         if instrument >= instruments { continue }
-        for zone in INSTRUMENT_ZONES.zones(chunks.inst, chunks.ibag, chunks.igen, instrument) {
+        for zone in INSTRUMENT_ZONES.zones(chunks.inst, chunks.ibag, chunks.igen, instrument, mut steps)? {
             let id = (zone.unsigned(SAMPLE_ID) ?? continue).to_u64()
             let header = sample_header(chunks.shdr, id) ?? continue
-            let index = sample_ids.len()
-            if sample_ids.find_index({ known => known == id }) is .Some(known) {
-                index = known
+            let index = patch.samples.len()
+            if (try known.get(id)) is .Ok(place) {
+                index = place
             } else {
                 let span = header.audio(chunks.smpl)
                 if span.len() == 0 || header.rate == 0 { continue }
+                if span.len() > audio_left { fail too_complex() }
+                audio_left -= span.len()
                 patch.samples.push(decoded(bytes_of(read(span))?, header.rate) ?? continue)
-                sample_ids.push(id)
+                known.insert(id, index)
             }
+            if patch.regions.len() == MAX_REGIONS { fail too_complex() }
             patch.regions.push(region_of(zone, outer, header, index))
         }
     }
@@ -283,6 +310,8 @@ pub fn load_sf2(length: u64, preset: u64, read: |Span| -> Result<Vec<u8>, str>) 
     }
     patch
 }
+
+priv fn too_complex() -> FontError { FontError { reason: "the preset has more zones or audio than Atlas can load" } }
 
 /// Why preset number `preset` cannot be played from a SoundFont that has `count`.
 pub fn no_preset(preset: u64, count: u64) -> FontError {
