@@ -765,6 +765,16 @@ Decoding belongs to `media` and is 5 % of the time a song takes, so it is left a
 | Parameters of 69 processors | 2.52 | 0.59 | -77 % |
 | Analysis of a voice | 26.1 | 8.9 | -66 % |
 | Open and render `night-drive` | 2,327 | 2,263 | -3 % |
+
+`daw/parity.sh stems-speed`, seconds, the fastest of six rounds in turns, eight workers on 12 cores of a busy Mac:
+
+| Work | Rust | Blood | Change |
+|---|---:|---:|---:|
+| 18 solo renders of `black-ice`, one by one | 10.07 | 6.84 | -32 % |
+| The same together | 2.25 | 1.82 | -19 % |
+| 8 files of `night-drive`, one by one | 9.16 | 6.80 | -26 % |
+| The same together | 2.64 | 2.44 | -8 % |
+
 The next section says how to add a processor.
 
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
@@ -1034,7 +1044,7 @@ The tests that touch files or devices run every time, which is most of the last 
 - `std.compress` reads gzip but no bare deflate stream. `daw/utils/zip` puts a gzip header before it and a trailer after it.
 - An `assert` cannot run in a callback that is passed to a function with `needs { std.tasks.Tasks }`. Take notes in the callback and assert afterwards.
 - In `f(g()?) catch { .. }` a failure of `g` lands in the `catch` too. Bind the result of `g` first.
-- `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, so eight items for eight workers on 12 cores use four. For a few long jobs call `std.tasks.for_n_bounded(n, workers, f)`.
+- `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, since the scheduler starts a worker for each run. A few long jobs of unequal length finish sooner with `std.tasks.for_n_bounded(n, workers, f)`, which hands them out one by one.
 - Text takes values as `$name` and `${expression}`. `{name}` stays as it is, without a warning.
 - `"${value}"` of an enum prints the type too: `DrumPart.Kick`.
 - A Rust `HashMap` that is walked to find a maximum breaks ties at random. Write the golden twice before you look for the fault in the port.

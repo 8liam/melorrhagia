@@ -15,6 +15,8 @@
 #                            and MIDI files
 #   daw/parity.sh flp-speed  milliseconds for the import of a large FL Studio project
 #   daw/parity.sh session-speed  milliseconds for snapshots, the catalog, an analysis and a render
+#   daw/parity.sh stems-speed  seconds for rendering many ranges and all stems of a demo, one by one
+#                            and together, as the ignored timing tests of crates/control do
 #   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
 #                            median, 99th percentile and longest callback in microseconds
 #   daw/parity.sh instances  milliseconds for the first and the second instance of the processors with
@@ -51,7 +53,7 @@ scripts/cargo-slot.sh build --quiet --release -p studio-project --example golden
 # optimisation does it later, see "Fast loops" in docs/porting.md. Linux needs ld.lld for it.
 # The control protocol and the session have small programs of their own, so those parts alone do not
 # need the large one.
-if [[ ! $* =~ ^(control|session|session-speed|control session)$ ]]; then
+if [[ ! $* =~ ^(control|session|session-speed|stems-speed|control session)$ ]]; then
     blood build parity.main --release --lto thin -o "$blood"
 fi
 
@@ -94,6 +96,16 @@ if [[ ${1:-} =~ ^(media|analysis|compile|flp|session)-speed$ ]]; then
         awk -F ', | ms ?' 'BEGIN { print "part, Rust ms, Blood ms, change" }
             { if ($1 != $3) { print "the reports differ at " $1; exit 1 }
               printf "%s, %s, %s, %+.0f %%\n", $1, $2, $4, ($4 / $2 - 1) * 100 }'
+    exit
+fi
+
+if [[ ${1:-} == stems-speed ]]; then
+    blood build parity.session.main --release --lto thin -o "$blood-session"
+    echo "Rust:"
+    scripts/cargo-slot.sh test --quiet --release -p studio-control --test stems -- \
+        --ignored --nocapture --test-threads 1 | grep 'one by one'
+    echo "Blood:"
+    "$blood-session" --stems-speed "$goldens/stems-speed"
     exit
 fi
 
