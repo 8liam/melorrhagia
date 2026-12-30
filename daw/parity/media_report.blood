@@ -46,7 +46,7 @@ struct SearchCase {
 priv struct Tally { failed: u64 = 0 }
 
 /// Compares everything in `folder` and prints how close it came. Returns the number of failures.
-fn check_media(folder: str) -> u64
+fn check_media(folder: str, mut answers: parity.frozen.Answers) -> u64
     needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails {
         std.sys.IoError, serde.Error, media.MediaError, media.edit.AudioEditError, media.pitch.PitchError,
@@ -55,33 +55,47 @@ fn check_media(folder: str) -> u64
     let results: MediaResults = serde.decode(std.sys.Fs.read(std.path.join(folder, "results.json"))?)?
     let tally = Tally {}
     std.sys.Stdio.write_out("part, null level, different samples, golden peak\n")?
-    tally.decode(std.path.join(folder, "decode"))?
+    tally.decode(std.path.join(folder, "decode"), mut answers)?
     let source = read_doc(std.path.join(folder, "source.f32"), 2)?
     let buffer = source.to_buffer()
     for index in 0..results.ratios.len() {
-        let golden = read_doc(std.path.join(folder, "stretch.$index.f32"), 2)?
+        let golden = std.path.join(folder, "stretch.$index.f32")
         let ours = media.edit.AudioDoc.from_buffer(media.signal.time_stretch(buffer, results.ratios[index]))
-        tally.sound("stretch by ${results.ratios[index]}", golden, ours, .Some(MATHS_LIMIT_DB))?
+        tally.sound("stretch by ${results.ratios[index]}", golden, ours, .Some(MATHS_LIMIT_DB), mut answers)?
     }
     for case in results.edits {
-        let golden = read_doc(std.path.join(folder, "edit.${case.name}.f32"), 2)?
+        let golden = std.path.join(folder, "edit.${case.name}.f32")
         let doc = source.clone()
         let memory = media.edit.EditMemory {}
         for op in case.ops { media.edit.apply_op(mut doc, mut memory, op)? }
-        tally.sound("edit ${case.name}", golden, doc, edit_limit(case.name))?
+        tally.sound("edit ${case.name}", golden, doc, edit_limit(case.name), mut answers)?
     }
     let measured = media.signal.integrated_loudness_channels(
         [source.planes[0].view_of(), source.planes[1].view_of()],
         SIGNAL_RATE,
     )
     let gap = ((measured ?? 0.0) - (results.loudness ?? 0.0)).abs()
-    tally.fact("loudness", gap <= LEVEL_LIMIT, "$gap LU apart")?
-    tally.pitch(folder, results)?
+    if answers.is_frozen() {
+        if !answers.holds("loudness", "$measured", "${results.loudness}")? { tally.failed += 1 }
+    } else {
+        tally.fact("loudness", gap <= LEVEL_LIMIT, "$gap LU apart")?
+    }
+    tally.pitch(folder, results, mut answers)?
     let index = search_index()
     let same = true
-    for case in results.searches { if search_ids(index, case.text) != case.found { same = false } }
-    tally.fact("search", same, "${results.searches.len()} queries over 10,000 files")?
-    tally.disk(folder, source)?
+    for case in results.searches {
+        let found = search_ids(index, case.text)
+        if answers.is_frozen() {
+            if !answers.holds("search for ${case.text}", "$found", "${case.found}")? { tally.failed += 1 }
+        }
+        if found != case.found { same = false }
+    }
+    if answers.is_frozen() {
+        tally.frozen_disk(folder, source, mut answers)?
+    } else {
+        tally.fact("search", same, "${results.searches.len()} queries over 10,000 files")?
+        tally.disk(folder, source)?
+    }
     std.sys.Stdio.write_out("${tally.failed} media parts failed\n")?
     tally.failed
 }
@@ -97,13 +111,12 @@ priv fn edit_limit(name: str) -> Option<f64> {
 }
 
 /// Decodes every file and compares with what Rust decoded from it.
-priv fn Tally.decode(mut tally: Tally, folder: str)
+priv fn Tally.decode(mut tally: Tally, folder: str, mut answers: parity.frozen.Answers)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, media.MediaError } {
     for entry in std.sys.Fs.list(folder)? {
         if entry.name.ends_with(".f32") { continue }
         let path = std.path.join(folder, entry.name)
         for rate in DECODE_RATES {
-            let golden = read_doc("$path.$rate.f32", 2)?
             let ours = media.edit.AudioDoc.from_buffer(media.decode_file(path, rate)?)
             let lossy = entry.name.ends_with(".mp3") || entry.name.ends_with(".ogg")
                 || entry.name.starts_with("aac")
@@ -114,16 +127,32 @@ priv fn Tally.decode(mut tally: Tally, folder: str)
             } else {
                 .Some(RESAMPLED_LIMIT_DB)
             }
-            tally.sound("decode ${entry.name} at $rate", golden, ours, limit)?
+            tally.sound("decode ${entry.name} at $rate", "$path.$rate.f32", ours, limit, mut answers)?
         }
     }
 }
 
 /// Finds the notes of the voice, makes the same edits and renders them.
-priv fn Tally.pitch(mut tally: Tally, folder: str, results: MediaResults)
+priv fn Tally.pitch(mut tally: Tally, folder: str, results: MediaResults, mut answers: parity.frozen.Answers)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, media.pitch.PitchError } {
     let voice = read_doc(std.path.join(folder, "voice.f32"), 1)?
     let doc = media.pitch.detect(voice)
+    if answers.is_frozen() {
+        let track: Vec<f32> = [pitch ?? -1.0 for pitch in doc.track.pitch]
+        if !answers.hears("pitch track", [track.view_of()], .None)? { tally.failed += 1 }
+        if !answers.hears("level track", [doc.track.level.view_of()], .None)? { tally.failed += 1 }
+        let notes = std.text.from_utf8_lossy(serde.encode(doc.sheet()))
+        let golden = std.text.from_utf8_lossy(serde.encode(results.detected))
+        if !answers.holds("notes", notes, golden)? { tally.failed += 1 }
+        edit_notes(mut doc, results.edited.settings)?
+        let notes = std.text.from_utf8_lossy(serde.encode(doc.sheet()))
+        let golden = std.text.from_utf8_lossy(serde.encode(results.edited))
+        if !answers.holds("edited notes", notes, golden)? { tally.failed += 1 }
+        doc.restore(results.edited)?
+        let golden = std.path.join(folder, "tuned.f32")
+        tally.sound("tuned voice", golden, media.pitch.render(voice, doc), .None, mut answers)?
+        return
+    }
     let track = read_floats(std.path.join(folder, "track.f32"))?
     let level = read_floats(std.path.join(folder, "level.f32"))?
     let furthest: f32 = if track.len() == doc.track.pitch.len() { 0.0 } else { std.f32.INFINITY }
@@ -134,7 +163,17 @@ priv fn Tally.pitch(mut tally: Tally, folder: str, results: MediaResults)
     tally.fact("level track", level == doc.track.level, "${level.len()} levels")?
     let found = doc.sheet()
     tally.fact("notes", same_notes(found, results.detected), "${found.notes.len()} notes")?
-    doc.set_settings(results.edited.settings)?
+    edit_notes(mut doc, results.edited.settings)?
+    tally.fact("edited notes", same_notes(doc.sheet(), results.edited), "${doc.notes.len()} notes")?
+    // The notes Rust saved, so that only the rendering is compared.
+    doc.restore(results.edited)?
+    let golden = std.path.join(folder, "tuned.f32")
+    tally.sound("tuned voice", golden, media.pitch.render(voice, doc), .Some(MATHS_LIMIT_DB), mut answers)?
+}
+
+/// The edits that the Rust side made.
+priv fn edit_notes(mut doc: media.pitch.PitchDoc, settings: core.PitchSettings) fails { media.pitch.PitchError } {
+    doc.set_settings(settings)?
     doc.split(0, 19_200)?
     let change = media.pitch.NoteChange { shift: .Some(3.0), formant: .Some(0.0), gain_db: .Some(-3.0), vibrato: .Some(1.0) }
     doc.change(1, change)?
@@ -142,11 +181,6 @@ priv fn Tally.pitch(mut tally: Tally, folder: str, results: MediaResults)
     doc.change(3, change)?
     let (start, end) = (doc.notes[3].out_start, doc.notes[3].out_end)
     doc.stretch(3, start, end + 9_600)?
-    tally.fact("edited notes", same_notes(doc.sheet(), results.edited), "${doc.notes.len()} notes")?
-    // The notes Rust saved, so that only the rendering is compared.
-    doc.restore(results.edited)?
-    let golden = read_doc(std.path.join(folder, "tuned.f32"), 1)?
-    tally.sound("tuned voice", golden, media.pitch.render(voice, doc), .Some(MATHS_LIMIT_DB))?
 }
 
 /// Equal but for the last digits of the pitches.
@@ -191,6 +225,33 @@ priv fn Tally.disk(mut tally: Tally, folder: str, source: media.edit.AudioDoc)
     tally.fact("library lists", known && before == after, "${before.len()} files read and written")?
 }
 
+/// The files that `disk` compares, held against their digests. In memory the peak file has another name than
+/// Rust gave it, because the name depends on when the sound was written.
+priv fn Tally.frozen_disk(
+    mut tally: Tally,
+    folder: str,
+    source: media.edit.AudioDoc,
+    mut answers: parity.frozen.Answers,
+)
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, media.MediaError, library.LibraryError, utils.paths.PathsError } {
+    let peaks = std.path.join(utils.paths.cache_dir()?, media.PEAK_CACHE_DIR)
+    std.sys.Fs.remove_tree(peaks)?
+    let cache = media.PeakCache.open()?
+    let path = std.path.join(folder, "peaks.wav")
+    let made = cache.get_or_compute(path, source.to_buffer())?
+    // From the file this time, or the silence would show.
+    let silent = media.edit.AudioDoc.silent(SIGNAL_RATE, 2, source.frames()).to_buffer()
+    if cache.get_or_compute(path, silent)? != made { tally.failed += 1 }
+    for bytes in files_in(peaks)? { if !answers.weighs("peak file", bytes, .None)? { tally.failed += 1 } }
+    library.save_config(library.load_config()?)?
+    library.save_lists(library.load_lists()?)?
+    let texts = files_in(utils.paths.config_dir()?)?
+    for i in 0..texts.len() {
+        if !answers.holds("library list $i", std.text.from_utf8_lossy(texts[i]), "")? { tally.failed += 1 }
+    }
+}
+
 /// The bytes of every file in `folder`. The part `files` leaves a folder of presets beside them.
 priv fn files_in(folder: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<Vec<u8>> = []
@@ -200,14 +261,27 @@ priv fn files_in(folder: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.s
     files
 }
 
-/// Compares audio. Without a limit it has to be bit equal.
+/// Compares audio with the golden file at `path`. Without a limit it has to be bit equal.
 priv fn Tally.sound(
     mut tally: Tally,
     name: str,
-    golden: media.edit.AudioDoc,
+    path: str,
     ours: media.edit.AudioDoc,
     limit: Option<f64>,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    mut answers: parity.frozen.Answers,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if answers.is_frozen() {
+        let against: Option<str> = .None
+        if std.sys.Fs.exists(path)? {
+            let golden = read_doc(path, ours.planes.len())?
+            let difference = Difference {}
+            for n in 0..golden.planes.len() { difference.add(golden.planes[n], ours.planes[n]) }
+            against = .Some("Rust: ${difference.level()}")
+        }
+        if !answers.hears(name, [plane.view_of() for plane in ours.planes], against)? { tally.failed += 1 }
+        return
+    }
+    let golden = read_doc(path, ours.planes.len())?
     if golden.frames() != ours.frames() || golden.planes.len() != ours.planes.len() {
         tally.failed += 1
         std.sys.Stdio.write_out("$name, FAILED: ${ours.frames()} frames, not ${golden.frames()}\n")?

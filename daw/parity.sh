@@ -6,6 +6,12 @@
 #   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, compile,
 #                            project, edits, files, media, compose, analysis, flp, presets,
 #                            preset-sound, control or session
+#   daw/parity.sh frozen [PART]...  the same parts against the files in daw/parity/frozen/data, without
+#                            Rust. Everything has to be bit equal. See docs/without-rust.md
+#   daw/parity.sh record PART...  writes the answers of the Blood code into those files, after a
+#                            change of sound or behaviour that was meant
+#   daw/parity.sh pack CHECKOUT PART...  makes those files anew from golden data that Rust wrote in
+#                            the target/goldens of a checkout
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -43,7 +49,54 @@ export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/conf
 # Blood wants a lock file at the root, which the repository does not have. Make it for this run only.
 if [[ ! -e package.lock ]]; then
     trap 'rm -f package.lock' EXIT
+    made_lock=1
     cp daw/audio-io/examples/player/package.lock package.lock
+fi
+
+# The program that repeats a part.
+program_of() {
+    case $1 in
+        control) echo parity.control.main ;;
+        session) echo parity.session.main ;;
+        *) echo parity.main ;;
+    esac
+}
+
+if [[ ${1:-} =~ ^(frozen|record|pack)$ ]]; then
+    order=$1
+    shift
+    if [[ $order == frozen ]]; then order=check; fi
+    checkout=()
+    if [[ $order == pack ]]; then
+        checkout=("${1:?the checkout with the golden data}")
+        shift
+    fi
+    if (($# == 0)); then
+        if [[ $order != check ]]; then echo "name the parts to $order" >&2; exit 1; fi
+        set -- session analysis preset-sound compile media export audio engine kit project edits files \
+            compose flp presets control
+    fi
+    work=$(mktemp -d "${TMPDIR:-/tmp}/parity-XXXXXX")
+    trap 'rm -rf "$work"; if [[ -n ${made_lock:-} ]]; then rm -f package.lock; fi' EXIT
+    for part in "$@"; do program_of "$part"; done | sort -u > "$work/programs"
+    while read -r program; do
+        blood build "$program" --release -o "$work/$program"
+    done < "$work/programs"
+    # The longest parts come first, so that they run next to the short ones.
+    for part in "$@"; do echo "$part $(program_of "$part")"; done |
+        xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -n 2 bash -c '
+            work=$1 order=$2 checkout=$3 part=$4 program=$5
+            start=$SECONDS
+            "$work/$program" frozen "$order" "$part" ${checkout:+"$checkout"} > "$work/$part.log" 2>&1 ||
+                echo "$part" >> "$work/failed"
+            echo "  $((SECONDS - start)) s" >> "$work/$part.log"
+        ' parity "$work" "$order" "${checkout[0]:-}"
+    for part in "$@"; do
+        # All that a part printed when it failed, otherwise its result.
+        if grep -qx "$part" "$work/failed" 2> /dev/null; then cat "$work/$part.log"; else tail -2 "$work/$part.log"; fi
+    done
+    if [[ -e $work/failed ]]; then echo "failed: $(paste -s -d ' ' "$work/failed")" >&2; exit 1; fi
+    exit
 fi
 
 scripts/cargo-slot.sh build --quiet --release -p studio-project --example goldens
