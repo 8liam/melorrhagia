@@ -718,7 +718,7 @@ The worker owns the open project in headless mode. After each call that changed 
 - Caches: the scanned library, analyses of reference songs and the connection to the app. The next call that needs one makes it again, which takes as long as the first time.
 - When the app quits in the moment between the crash and the next call, that call says that the connection was lost, as it does without a crash.
 
-The second process costs time once, at the first tool call: about 23 ms. The start up to the answer of `tools/list` does not wait for it. Handing over `black-ice.osp`, the largest demo, takes less than a millisecond for each edit, also with 250 steps in the undo history. Measured on a Mac with other work running.
+The second process starts beside the first and looks for the plugins before it is asked, so a first call right after `tools/list` takes about 2 ms and a later one 0.2. When the worker started with the call, it took 12. The start up to the answer of `tools/list`, 13 ms, does not wait for it. Handing over `black-ice.osp`, the largest demo, takes less than a millisecond for each edit, also with 250 steps in the undo history. Measured on a Mac with other work running.
 
 No worker stays behind. It ends when its input closes, which happens too when the server is killed, and a call that still runs then is cut off after a second.
 
