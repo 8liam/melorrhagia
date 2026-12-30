@@ -106,5 +106,5 @@ No compiler bug turned up. These cost time:
 - Integers have no `.min` or `.max`. Use `std.num.min(a, b)`.
 - `region`, `recur` and `test` are keywords.
 - `std.simd.f32x8.to_i32` converts lane by lane. Adding 2^23 and masking the bits is a vector operation.
-- A dependency by path needs a workspace around both packages. `compare.sh` makes a temporary one.
+- A dependency by path needs a workspace around both packages.
 - Every checkout path gets its own folder in `~/.cache/blood`, and nothing removes it. Pass `--db` for throwaway builds.
