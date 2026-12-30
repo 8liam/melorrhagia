@@ -94,7 +94,7 @@ A feedback path can run in chunks too, as long as a chunk is no longer than the 
 
 **Calls.** `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches: 2.5 ns against 0.5 for `dsp.larger`. Use `dsp.louder(left, right)` for the level of a frame. `std.num.clamp` checks its bounds and calls a function when they are wrong. A call that never happens still costs, because the compiler keeps the registers free for it and loads every constant again in each frame. Write two compares. `f32.clamp` is fine.
 
-**Inlining.** `@inline` is a hint. `@inline(always)` is a promise only for a function that the loop calls directly. The compiler gives all chains of such functions in one part of the program a common budget, and past it calls them without a word: the band engine made 24 calls of `Biquad.process` per frame although every function on the way was marked. So force the small functions at the bottom, and leave a big one that runs once per frame (`BandSplitter.split`) unmarked. Forcing everything made the soft clipper slower, 16.7 to 21.3 ns, because it used up the budget. Thin link-time optimisation inlines after that step and brought it back to 17.4. `scripts/package-blood.sh` does not turn it on yet. Linux needs `ld.lld` for it. It is not free: `kit.voices` lost 6 %. `otool -tV PROGRAM` shows each call that is left, if the program is built with `--symbols`.
+**Inlining.** `@inline` is a hint. `@inline(always)` is a promise only for a function that the loop calls directly. The compiler gives all chains of such functions in one part of the program a common budget, and past it calls them without a word: the band engine made 24 calls of `Biquad.process` per frame although every function on the way was marked. So force the small functions at the bottom, and leave a big one that runs once per frame (`BandSplitter.split`) unmarked. Forcing everything made the soft clipper slower, 16.7 to 21.3 ns, because it used up the budget. Thin link-time optimisation inlines after that step and brought it back to 17.4. `scripts/package-blood.sh` and the speed tests build with it. Without it the Pitch Shifter takes 15.6 ns instead of 7.3 and the Wavetable 46.8 instead of 35.4. Linux needs `ld.lld` for it. It is not free: the Ducker went from 2.9 to 3.9 ns. `otool -tV PROGRAM` shows each call that is left, if the program is built with `--symbols`.
 
 **Waiting.** The processor hands a load the value of a write that has not reached the cache yet, but not when one load covers several writes, or a write and older memory. It then waits, and for how long depends on where the data happens to lie. `let heard = split` on a `[f32; 5]` that was filled one by one costs 10 ns. In the oversampler the newest sample was written alone and then loaded together with three older ones. The same program took from 32 to 113 ns, depending on the length of its command line. Now the first vector is made from the sample itself, and the time stays between 25 and 31 ns. When a number moves from run to run, look for this first. The Sampler took from 11.9 to 17.3 ns in one program, by the length of its environment, until it read, filtered and mixed 32 frames at a time: 9.8 ns every time. The Ducker took 2.9 ns alone and 3.9 after other processors, until its gains no longer waited for writes to the output.
 
@@ -208,8 +208,8 @@ Whole songs, rendered in callbacks of 64 frames, which last 1,333 µs. The callb
 
 | Demo song | Render, ms | Median callback | 99th percentile | Longest |
 |---|---:|---:|---:|---:|
-| `night-drive` | 1,211 | 18.6 | 25.9 | 33.5 |
-| `black-ice` | 7,840 | 79.0 | 93.1 | 108.5 |
+| `night-drive` | 1,004 | 15.5 | 20.8 | 30.8 |
+| `black-ice` | 7,549 | 76.1 | 89.7 | 104.4 |
 
 What made the engine faster:
 

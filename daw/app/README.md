@@ -101,17 +101,17 @@ The status is 1 when the app could not start, 2 for wrong arguments, 127 when th
 
 ## Measured
 
-Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`.
+Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`. The frames in the first table are those of FeatherDAW itself (`c4672ca5`), because the look of Melorrhagia had made the Rust app slower.
 
-Release builds on an Apple M6 with little else to do (a load of 3), December 2026. The window has 1440 x 900 points and `black-ice`, the demo song. Playing is 1250 frames, scrolling and zooming 312 each, after 60 frames that do not count. Blood's numbers are the medians of four runs.
+Release builds on an Apple M6 with little else to do (a load of 3), December 2026. The window has 1440 x 900 points and `black-ice`, the demo song. Playing is 1250 frames, scrolling and zooming 312 each, after 60 frames that do not count. Rust counts all of them, since its bench does not rest before it scrolls. The numbers are the medians of three runs in turns, Blood's from the packaged app.
 
 | Milliseconds per frame | Rust p50 | p95 | p99 | Blood p50 | p95 | p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `black-ice`, playing | 2.01 | 2.17 | 2.29 | 0.010 | 0.014 | 0.018 |
-| `black-ice`, scrolling | 2.24 | 2.54 | 2.76 | 0.37 | 0.40 | 0.45 |
-| `black-ice`, zooming | 1.58 | 2.42 | 2.62 | 0.38 | 0.46 | 0.47 |
+| `black-ice`, playing | 1.29 | 1.34 | 1.38 | 0.010 | 0.013 | 0.013 |
+| `black-ice`, scrolling | 1.32 | 1.43 | 1.56 | 0.37 | 0.40 | 0.45 |
+| `black-ice`, zooming | 1.24 | 1.40 | 1.51 | 0.38 | 0.45 | 0.47 |
 
-Both columns are layout and paint without the graphics card, and Blood's has the turn of the app as well: the bench of the Rust app never reached a graphics card. With the card on the clock, Blood took 3.2 ms (p95 3.3, p99 3.5), nearly all of it waiting for the card. There is no Rust number for that. At rest none of 1250 frames was drawn.
+Both columns are layout and paint without the graphics card, and Blood's has the turn of the app as well: the bench of the Rust app never reached a graphics card. With the card on the clock, Blood took 3.2 ms (p95 3.2, p99 3.3), nearly all of it waiting for the card. There is no Rust number for that. At rest none of 1250 frames was drawn.
 
 A made-up project with 100 channels and 4,000 clips was only measured on a busy Mac (a load of 35 to 44), where a frame while playing had a p95 of 134 ms in Rust and 0.067 ms in Blood, and 8.0 ms with the graphics card.
 
