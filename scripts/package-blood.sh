@@ -66,9 +66,10 @@ if [[ $platform == linux-x64 ]]; then
 fi
 
 build() { blood build "$1" --release "${@:3}" -o "$built/$2"; }
-# The small programs are built while the app is.
+# The smallest goes first and alone: it makes the build cache, which two builds cannot do at once. The other
+# programs are built while the app is.
+build app.launcher.main "melorrhagia$exe"
 programs() {
-    build app.launcher.main "melorrhagia$exe"
     build hosting.helper.main "$helper$exe"
     # The MCP server joins the package as soon as its program is there.
     if [[ -e daw/mcp/server/main.blood ]]; then build studio_mcp.server.main "melorrhagia-mcp$exe"; fi

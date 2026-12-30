@@ -56,7 +56,7 @@ the Linux package that is, and Blood's `ui` has no other renderer on Linux.
 | Program | `Contents/MacOS/melorrhagia` | `bin/melorrhagia` | `melorrhagia.exe` |
 | Library with the app | `Contents/Frameworks` | `lib/melorrhagia` | `melorrhagia.dll` |
 | `melorrhagia-plugin-host` | `Contents/MacOS` | `lib/melorrhagia` | beside the program |
-| `melorrhagia-mcp`, once `daw/mcp/main.blood` exists | `Contents/MacOS` | `bin` | beside the program |
+| `melorrhagia-mcp`, once `daw/mcp/server/main.blood` exists | `Contents/MacOS` | `bin` | beside the program |
 | `packs`, `presets`, `demo`, `licenses` | `Contents/Resources` | `share/melorrhagia` | beside the program |
 | Oldest system | macOS 15 on Apple Silicon | glibc 2.38, x64 with AVX2 | Windows 10, x64 with AVX2 |
 
