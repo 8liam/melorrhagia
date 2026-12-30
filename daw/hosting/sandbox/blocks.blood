@@ -10,7 +10,7 @@ const AT_REPLY: u64 = 128
 /// Latency the plugin reported after its last block.
 const AT_LATENCY: u64 = 256
 const HEADER_BYTES: u64 = 384
-/// Places start on their own cache line.
+/// Places and the buffers in them start on their own cache line.
 const PLACE_ALIGN: u64 = 128
 
 /// Audio buffers in a block: input, sidechain and output, two channels each.
@@ -34,11 +34,13 @@ priv struct BlockHead {
 struct Blocks { at: u64, max_frames: u64, request: native.Signal, reply: native.Signal }
 
 priv fn events_at() -> u64 { std.mem.size_of<BlockHead>() }
-priv fn audio_at() -> u64 { events_at() + RING_EVENTS * std.mem.size_of<WireEvent>() }
+priv fn audio_at() -> u64 { aligned(events_at() + RING_EVENTS * std.mem.size_of<WireEvent>()) }
+priv fn aligned(bytes: u64) -> u64 { (bytes + PLACE_ALIGN - 1) / PLACE_ALIGN * PLACE_ALIGN }
+/// Bytes from one audio buffer to the next.
+priv fn buffer_bytes(max_frames: u64) -> u64 { aligned(max_frames * 4) }
 
 priv fn place_bytes(max_frames: u64) -> u64 {
-    let bytes = audio_at() + BUFFERS * max_frames * 4
-    (bytes + PLACE_ALIGN - 1) / PLACE_ALIGN * PLACE_ALIGN
+    audio_at() + BUFFERS * buffer_bytes(max_frames)
 }
 
 priv fn ring_bytes(max_frames: u64) -> u64 { HEADER_BYTES + RING_BLOCKS.to_u64() * place_bytes(max_frames) }
@@ -130,7 +132,13 @@ priv fn Blocks.place(b: Blocks, number: u32) -> u64 {
     b.at + HEADER_BYTES + (number % RING_BLOCKS).to_u64() * place_bytes(b.max_frames)
 }
 
-priv fn Blocks.buffer(b: Blocks, place: u64, index: u64) -> u64 { place + audio_at() + index * b.max_frames * 4 }
+priv fn Blocks.buffer(b: Blocks, place: u64, index: u64) -> u64 {
+    place + audio_at() + index * buffer_bytes(b.max_frames)
+}
+/// Both channels of the input, the sidechain or the output.
+priv fn Blocks.pair(b: Blocks, place: u64, index: u64) -> [u64; 2] {
+    [b.buffer(place, index), b.buffer(place, index + 1)]
+}
 
 /// Writes block `number` and asks for it. `kept` goes before the events of `block`. App only, and only
 /// while fewer than `RING_BLOCKS` blocks wait.
@@ -177,55 +185,32 @@ fn Blocks.read_output(b: Blocks, number: u32, mut left: [f32], mut right: [f32])
     native.copy_out(mut right, b.buffer(place, OUTPUT + 1))
 }
 
-/// What the helper copies a block to. Everything is allocated before the first one.
-struct Rendering {
-    input: (Vec<f32>, Vec<f32>)
-    sidechain: (Vec<f32>, Vec<f32>)
-    output: (Vec<f32>, Vec<f32>)
-    events: Vec<plugin.Event>
-}
-
-fn Rendering.new(max_frames: u64) -> Rendering {
-    Rendering {
-        input: (Vec.filled(max_frames, 0.0), Vec.filled(max_frames, 0.0))
-        sidechain: (Vec.filled(max_frames, 0.0), Vec.filled(max_frames, 0.0))
-        output: (Vec.filled(max_frames, 0.0), Vec.filled(max_frames, 0.0))
-        events: Vec.with_capacity(RING_EVENTS)
-    }
-}
-
 /// Runs `render` on block `number`, then hands it back. The first argument of `render` says whether to
-/// reset first. Helper only, for each requested number in order.
+/// reset first, and the second where the samples lie. `events` is scratch with room for `RING_EVENTS`.
+/// Helper only, for each requested number in order.
+///
+/// The plugin works in the shared memory itself. Nothing there can lead the app astray: it copies as many
+/// samples out as it asked for, whatever the helper wrote.
 fn Blocks.render(
-    b: Blocks, number: u32, mut r: Rendering, render: (bool, plugin.Block, mut [f32], mut [f32]) -> ()
+    b: Blocks, number: u32, mut events: Vec<plugin.Event>
+    render: (bool, host.Place, [plugin.Event], plugin.TransportInfo) -> ()
 ) needs { native.System, std.Unsafe } {
     let place = b.place(number)
     let head = native.read<BlockHead>(place)
     let frames = std.num.min(head.frames.to_u64(), b.max_frames)
-    r.events.clear()
+    events.clear()
     for i in 0..std.num.min(head.events.to_u64(), RING_EVENTS) {
-        if native.read_at<WireEvent>(place + events_at(), i).decode(frames) is .Some(event) { r.events.push(event) }
+        if native.read_at<WireEvent>(place + events_at(), i).decode(frames) is .Some(event) { events.push(event) }
     }
-    native.copy_out(mut r.input.0[..frames], b.buffer(place, INPUT))
-    native.copy_out(mut r.input.1[..frames], b.buffer(place, INPUT + 1))
-    let keyed = head.flags & FLAG_SIDECHAIN != 0
-    if keyed {
-        native.copy_out(mut r.sidechain.0[..frames], b.buffer(place, SIDECHAIN))
-        native.copy_out(mut r.sidechain.1[..frames], b.buffer(place, SIDECHAIN + 1))
-    }
-    let key = plugin.Stereo { left: r.sidechain.0[..frames], right: r.sidechain.1[..frames] }
-    let block = plugin.Block {
+    let at = host.Place {
         frames
-        input: plugin.Stereo { left: r.input.0[..frames], right: r.input.1[..frames] }
-        sidechain: if keyed { .Some(key) } else { .None }
-        events: r.events
-        transport: plugin.TransportInfo {
-            playing: head.flags & FLAG_PLAYING != 0, tempo: head.tempo, position_beats: head.position_beats
-            beats_per_bar: std.num.min(head.beats_per_bar, BYTE_MAX).to_u8()
-        }
+        input: b.pair(place, INPUT)
+        sidechain: if head.flags & FLAG_SIDECHAIN != 0 { b.pair(place, SIDECHAIN) } else { [0, 0] }
+        output: b.pair(place, OUTPUT)
     }
-    render(head.flags & FLAG_RESET != 0, block, mut r.output.0[..frames], mut r.output.1[..frames])
-    native.copy_in(b.buffer(place, OUTPUT), r.output.0[..frames])
-    native.copy_in(b.buffer(place, OUTPUT + 1), r.output.1[..frames])
+    render(head.flags & FLAG_RESET != 0, at, events, plugin.TransportInfo {
+        playing: head.flags & FLAG_PLAYING != 0, tempo: head.tempo, position_beats: head.position_beats
+        beats_per_bar: std.num.min(head.beats_per_bar, BYTE_MAX).to_u8()
+    })
     b.reply.raise()
 }

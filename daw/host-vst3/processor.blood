@@ -22,9 +22,9 @@ pub linear struct Processor {
     /// The `ProcessData` every call gets, and where it lies.
     priv data: plugabi.vst3.ProcessData
     priv data_at: u64
-    /// Address of the samples of every input channel, over all buses, and of the first output bus.
-    priv inputs: Vec<u64>
-    priv outputs: Vec<u64>
+    /// Every input channel, over all buses, and those of the first output bus.
+    priv inputs: Vec<Channel>
+    priv outputs: Vec<Channel>
     priv lists: BlockLists
     /// Normalized values from the plugin's editor.
     priv edits: native.Ring<host.Edit>
@@ -38,6 +38,15 @@ pub linear struct Processor {
     /// Release every key with the next block.
     priv quiet: bool
     priv steady: i64
+}
+
+/// One channel of a bus.
+@derive(Copy)
+priv struct Channel {
+    /// Where the plugin reads the address of the samples.
+    slot: u64
+    /// Memory of our own for them.
+    own: u64
 }
 
 /// Queues between the halves, by address in their pool.
@@ -73,18 +82,17 @@ fn Processor.new(
     }
 }
 
-/// Buffers for buses with these numbers of channels: the array of `AudioBusBuffers` and the address of
-/// each channel's samples.
-priv fn buses(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<u64>) needs { Native, std.Unsafe } {
+/// Buffers for buses with these numbers of channels: the array of `AudioBusBuffers` and the channels.
+priv fn buses(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<Channel>) needs { Native, std.Unsafe } {
     let list = pool.array<plugabi.vst3.AudioBus>(std.num.max(channels.len(), 1))
-    let samples: Vec<u64> = []
+    let samples: Vec<Channel> = []
     for bus in 0..channels.len() {
         let count = channels[bus].to_u64()
         let buffers = pool.array<u64>(std.num.max(count, 1))
         for channel in 0..count {
-            let at = pool.array<f32>(std.num.max(frames, 1))
-            native.write(buffers + channel * 8, at)
-            samples.push(at)
+            let one = Channel { slot: buffers + channel * 8, own: pool.array<f32>(std.num.max(frames, 1)) }
+            native.write(one.slot, one.own)
+            samples.push(one)
         }
         native.write(list + bus * std.mem.size_of<plugabi.vst3.AudioBus>(), plugabi.vst3.AudioBus {
             channels: count.to_i32(), silence: 0, buffers
@@ -152,7 +160,8 @@ priv fn Processor.fill_inputs(p: Processor, block: plugin.Block, frames: u64) ne
     let at: u64 = 0
     for bus in 0..p.layout.inputs.len() {
         for channel in 0..p.layout.inputs[bus].to_u64() {
-            let to = p.inputs[at]
+            let to = p.inputs[at].own
+            native.write(p.inputs[at].slot, to)
             at += 1
             if bus == 0 {
                 native.copy_in(to, side(block.input, channel)[..frames])
@@ -167,25 +176,65 @@ priv fn Processor.fill_inputs(p: Processor, block: plugin.Block, frames: u64) ne
 
 priv fn side(x: plugin.Stereo, channel: u64) -> [f32] from { x } { if channel == 0 { x.left } else { x.right } }
 
+/// Lets the plugin read and write the samples of `at` themselves. What `at` does not have is silence, and
+/// what it has no room for goes to memory of our own.
+priv fn Processor.point_to(p: Processor, at: host.Place) needs { Native, std.Unsafe } {
+    let next: u64 = 0
+    for bus in 0..p.layout.inputs.len() {
+        for channel in 0..p.layout.inputs[bus].to_u64() {
+            let one = p.inputs[next]
+            next += 1
+            let side = std.num.min(channel, 1)
+            let from: u64 = if bus == 0 { at.input[side] } else if bus == 1 { at.sidechain[side] } else { 0 }
+            if from == 0 { native.clear(one.own, at.frames * 4) }
+            native.write(one.slot, if from == 0 { one.own } else { from })
+        }
+    }
+    for channel in 0..p.outputs.len() {
+        native.write(p.outputs[channel].slot, if channel < 2 { at.output[channel] } else { p.outputs[channel].own })
+    }
+}
+
 /// Renders one block. Allocates nothing and takes no lock. The plugin may, so it is not safe to call
 /// where that is forbidden. A plugin that fails plays silence.
 pub fn Processor.process(mut p: Processor, block: plugin.Block, mut left: [f32], mut right: [f32])
 needs { Native, std.Unsafe } {
     let frames = std.num.min(block.frames, p.layout.max_frames)
+    p.fill_inputs(block, frames)
+    for one in p.outputs { native.write(one.slot, one.own) }
+    let sounds = if p.run(frames, block.events, block.transport) { frames } else { 0 }
+    native.copy_out_padded(mut left, p.main_output(0), sounds)
+    native.copy_out_padded(mut right, p.main_output(1), sounds)
+}
+
+/// The same where the samples lie. `at.frames` is at most the `max_block_frames` of the setup, and the plugin
+/// may write to the input too.
+pub fn Processor.process_at(mut p: Processor, at: host.Place, events: [plugin.Event], transport: plugin.TransportInfo)
+needs { Native, std.Unsafe } {
+    p.point_to(at)
+    if !p.run(at.frames, events, transport) { return at.silence() }
+    if p.outputs.len() == 1 { native.copy_raw(at.output[1], at.output[0], at.frames * 4) }
+}
+
+/// The samples of a side of the main output, once it is known to have a channel.
+priv fn Processor.main_output(p: Processor, side: u64) -> u64 {
+    if p.outputs.is_empty() { 0 } else { p.outputs[std.num.min(side, p.outputs.len() - 1)].own }
+}
+
+/// Has the plugin render what its channels point to. False when it made no sound for us.
+priv fn Processor.run(mut p: Processor, frames: u64, events: [plugin.Event], transport: plugin.TransportInfo) -> bool
+needs { Native, std.Unsafe } {
     if !p.started {
         let _ = act_flag(p.it.processor, plugabi.vst3.PROCESSOR_SET_PROCESSING, true)
         p.started = true
     }
-    p.queue_events(block.events)
-    p.fill_inputs(block, frames)
-    native.write(p.data.context, context_at(block.transport, p.layout.sample_rate, p.steady))
+    p.queue_events(events)
+    native.write(p.data.context, context_at(transport, p.layout.sample_rate, p.steady))
     native.write(p.data_at, plugabi.vst3.ProcessData { frames: frames.to_i32(), ..p.data })
     let result = act_with(p.it.processor, plugabi.vst3.PROCESSOR_PROCESS, p.data_at)
     p.steady = p.steady.saturating_add(frames.to_i64())
     p.lists.report(p.reports)
-    let sounds = if result == plugabi.vst3.OK && !p.outputs.is_empty() { frames } else { 0 }
-    native.copy_out_padded(mut left, p.outputs.get(0) ?? 0, sounds)
-    native.copy_out_padded(mut right, p.outputs.get(1) ?? p.outputs.get(0) ?? 0, sounds)
+    result == plugabi.vst3.OK && !p.outputs.is_empty()
 }
 
 /// Releases every key with the next block, since VST3 has no call for it.
