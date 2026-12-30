@@ -1,6 +1,6 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view and the dialogs. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the dialogs and the editors of a clip. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
@@ -47,6 +47,7 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
+| `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
 
 A script has one step in each line. `301.1` is the middle of the canvas with that family and index, and `301.1+4+8` is 4 across and 8 down from its corner.
@@ -98,8 +99,7 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- A command without its part says "Not available yet" in the hint bar.
-- There is no recording, also not in the audio editor, which says so, and no MIDI input.
+- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.
