@@ -16,7 +16,8 @@
 //!
 //! Run in release:
 //! `cargo test -p melorrhagia --release frame_bench -- --ignored --nocapture`
-//! Set `FRAME_BENCH_PHASE=play` to run one phase.
+//! Set `FRAME_BENCH_PHASE=play` to run one phase, and `FRAME_BENCH_PROJECT` to
+//! the path of another song to measure that one.
 
 use std::path::PathBuf;
 
@@ -40,6 +41,8 @@ const IDLE_PHASE: &str = "idle";
 const OVERLAY_PHASE: &str = "overlay";
 /// Names the one phase to run, so a whole-process counter measures it alone.
 const PHASE_ENV: &str = "FRAME_BENCH_PHASE";
+/// Names another song than the dense demo.
+const PROJECT_ENV: &str = "FRAME_BENCH_PROJECT";
 /// Ticks before the wheel turns the other way, so the view stays in range.
 const WHEEL_SWING: usize = 30;
 /// Wheel step in pixels.
@@ -129,7 +132,10 @@ impl Bench<'_> {
         let engine = Rc::new(RefCell::new(EngineState::default()));
         let control = Playback::new(engine.clone());
         let (workspace, cx) = launch_window(cx, Box::new(control));
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DENSE_DEMO);
+        let path = std::env::var_os(PROJECT_ENV).map_or_else(
+            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DENSE_DEMO),
+            PathBuf::from,
+        );
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| this.open_then(path, false, None, window, cx));
         });
