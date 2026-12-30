@@ -112,8 +112,8 @@ if [[ ${1:-} =~ ^(frozen|record|pack)$ ]]; then
     fi
     if (($# == 0)); then
         if [[ $order != check ]]; then echo "name the parts to $order" >&2; exit 1; fi
-        set -- session analysis preset-sound compile media export audio engine kit project edits files \
-            compose flp presets control
+        set -- engine compile session control preset-sound audio edits export presets media analysis kit project files \
+            compose flp
         # The control server listens on a Unix socket.
         if [[ $(uname -s) != MINGW* && $(uname -s) != MSYS* ]]; then set -- live "$@"; fi
     fi
@@ -121,10 +121,10 @@ if [[ ${1:-} =~ ^(frozen|record|pack)$ ]]; then
     trap 'rm -rf "$work"; if [[ -n ${made_lock:-} ]]; then rm -f package.lock; fi' EXIT
     for part in "$@"; do program_of "$part"; done | sort -u > "$work/programs"
     mkdir -p target/frozen
-    while read -r program; do
-        # Inside the checkout, because the control server finds the packs from its program.
-        blood build "$program" --release -o "target/frozen/$program"
-    done < "$work/programs"
+    # Inside the checkout, because the control server finds the packs from its program. Two at a time, because one
+    # build keeps only some of the cores busy.
+    xargs -P 2 -I % blood build % --release -o target/frozen/% < "$work/programs"
+    echo "built in $SECONDS s"
     export -f lay_out_live live_part
     export LIVE_PATH_LETTERS=97
     # The longest parts come first, so that they run next to the short ones.
