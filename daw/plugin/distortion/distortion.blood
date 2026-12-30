@@ -35,6 +35,17 @@ priv fn shaped(kind: u32, x: f32) -> f32 {
     if kind == TUBE && x < 0.0 { x / (TUBE_NEGATIVE_KNEE + x.abs()) } else { dsp.tanh_near(x) }
 }
 
+/// `shaped` for every sample, in loops without jumps.
+priv fn shape_all(kind: u32, mut samples: [f32]) {
+    if kind == HARD {
+        for n in 0..samples.len() { samples[n] = samples[n].clamp(-1.0, 1.0) }
+    } else if kind == TUBE {
+        for n in 0..samples.len() { samples[n] = shaped(TUBE, samples[n]) }
+    } else if kind != OFF {
+        dsp.tanhs(mut samples)
+    }
+}
+
 /// `x` rounded to one of `levels` steps to each side of 0.
 @inline(always)
 priv fn crushed(x: f32, levels: f32) -> f32 { (x * levels).round() / levels }
@@ -60,13 +71,19 @@ priv fn Thicken.new(drive_db: f32) -> Thicken {
     Thicken { norm: 1.0 / gain.tanh(), ratio, makeup_db }
 }
 
+/// The filters of both channels.
+@derive(Copy)
+struct Filters {
+    up: dsp.StereoSteepLowPass = dsp.StereoSteepLowPass.new()
+    down: dsp.StereoSteepLowPass = dsp.StereoSteepLowPass.new()
+    tone: dsp.StereoBiquad = dsp.StereoBiquad.new()
+}
+
+/// What else one channel remembers.
+@derive(Copy)
 struct Channel {
-    up: dsp.SteepLowPass = dsp.SteepLowPass.new()
-    down: dsp.SteepLowPass = dsp.SteepLowPass.new()
-    tone: dsp.Biquad = dsp.Biquad.new()
     dc: dsp.DcBlocker
     held: f32 = 0.0
-    counter: u32 = 0
     /// Thicken's compressor: level of its last output, and that output.
     glue: dsp.Follower
     last: f32 = 0.0
@@ -75,24 +92,20 @@ struct Channel {
 priv fn Channel.new() -> Channel { Channel { dc: dsp.DcBlocker.default(), glue: dsp.Follower.default() } }
 
 priv fn Channel.reset(mut c: Channel) {
-    c.up.reset()
-    c.down.reset()
-    c.tone.reset()
     c.dc.reset()
     c.held = 0.0
-    c.counter = 0
     c.glue.reset()
     c.last = 0.0
 }
 
-/// Thicken's glue stage on one base-rate sample.
+/// Thicken's glue stage on one base-rate sample, before its soft clip.
 @inline(always)
 priv fn Channel.thicken(mut c: Channel, sample: f32, thicken: Thicken) -> f32 {
     let level = c.glue.follow(c.last.abs())
     let over = dsp.lin_to_db(level) - THICKEN_THRESHOLD_DB
     let reduction = if over > 0.0 { over * (1.0 - 1.0 / thicken.ratio) } else { 0.0 }
     c.last = dsp.flush_denormal(sample * thicken.norm * dsp.db_to_lin(thicken.makeup_db - reduction))
-    dsp.tanh_near(c.last)
+    c.last
 }
 
 pub struct Distortion {
@@ -106,8 +119,11 @@ pub struct Distortion {
     priv oversample: bool = true
     priv output: dsp.SmoothedParam
     priv mix: dsp.SmoothedParam
+    priv filters: Filters = Filters {}
     priv left: Channel
     priv right: Channel
+    /// Frames since the last one that Downsample held.
+    priv counter: u32 = 0
 }
 
 priv fn Distortion.new() -> Distortion {
@@ -121,69 +137,80 @@ priv fn Distortion.new() -> Distortion {
     }
 }
 
-priv fn Channel.set(mut c: Channel, tone: dsp.Coeffs, rate: f64) {
-    let doubled = rate * 2.0
-    c.up.set(doubled * OVERSAMPLE_CUTOFF_RATIO / 2.0, doubled)
-    c.down.set(doubled * OVERSAMPLE_CUTOFF_RATIO / 2.0, doubled)
-    c.tone.set(tone)
+priv fn Channel.set_rate(mut c: Channel, rate: f64) {
     c.dc.set_rate(rate)
     c.glue.set(THICKEN_ATTACK_MS, THICKEN_RELEASE_MS, rate)
 }
 
 priv fn Distortion.update(mut e: Distortion) {
-    let tone = dsp.Coeffs.low_pass(e.tone, TONE_Q, e.rate)
-    e.left.set(tone, e.rate)
-    e.right.set(tone, e.rate)
+    let doubled = e.rate * 2.0
+    e.filters.up.set(doubled * OVERSAMPLE_CUTOFF_RATIO / 2.0, doubled)
+    e.filters.down.set(doubled * OVERSAMPLE_CUTOFF_RATIO / 2.0, doubled)
+    e.filters.tone.set(dsp.Coeffs.low_pass(e.tone, TONE_Q, e.rate))
+    e.left.set_rate(e.rate)
+    e.right.set_rate(e.rate)
 }
 
-/// What both channels read during a block.
-@derive(Copy)
-struct Settings {
-    kind: u32
-    drive: f32
-    thicken: Thicken
-    levels: f32
-    crush: bool
-    downsample: u32
-    oversample: bool
-    open_tone: bool
-}
-
-/// One sample through the shaper, at twice the rate if asked to.
-@inline(always)
-priv fn Channel.shape(mut c: Channel, s: Settings, dry: f32) -> f32 {
-    if s.kind == OFF { return dry }
-    let driven = dry * s.drive
-    if !s.oversample { return shaped(s.kind, driven) }
-    let first = shaped(s.kind, c.up.process(driven * 2.0))
-    let second = shaped(s.kind, c.up.process(0.0))
-    let _ = c.down.process(first)
-    c.down.process(second)
-}
-
-priv fn Channel.run(
-    mut c: Channel,
-    s: Settings,
-    output: dsp.SmoothedParam,
-    mix: dsp.SmoothedParam,
-    input: [f32],
-    mut out: [f32],
-) {
-    for frame in 0..input.len() {
-        let dry = input[frame]
-        let wet = c.shape(s, dry)
-        if s.kind == TUBE { wet = c.dc.process(wet) }
-        if s.kind == THICKEN { wet = c.thicken(wet, s.thicken) }
-        if s.crush { wet = crushed(wet, s.levels) }
-        if s.downsample > 1 {
-            if c.counter == 0 { c.held = wet }
-            c.counter = (c.counter + 1) % s.downsample
-            wet = c.held
-        }
-        if !s.open_tone { wet = c.tone.process(wet) }
-        let blend = mix.peek(frame)
-        out[frame] = dry * (1.0 - blend) + wet * output.peek(frame) * blend
+/// Runs both channels through the shaper, at twice the rate if asked to. `frames` holds left and right in
+/// turn, at most `CHUNK` frames.
+priv fn Distortion.shape(mut e: Distortion, mut frames: [f32]) {
+    if e.kind == OFF { return }
+    for n in 0..frames.len() { frames[n] *= e.drive }
+    if !e.oversample {
+        shape_all(e.kind, mut frames)
+        return
     }
+    // Every other frame is silent, twice as loud makes up for it.
+    let doubled: [f32; 128] = [0.0; 128]
+    for n in 0..frames.len() / 2 {
+        doubled[4 * n] = frames[2 * n] * 2.0
+        doubled[4 * n + 1] = frames[2 * n + 1] * 2.0
+    }
+    let used = 2 * frames.len()
+    e.filters.up.run(mut doubled[0..used])
+    shape_all(e.kind, mut doubled[0..used])
+    e.filters.down.run(mut doubled[0..used])
+    for n in 0..frames.len() / 2 {
+        frames[2 * n] = doubled[4 * n + 2]
+        frames[2 * n + 1] = doubled[4 * n + 3]
+    }
+}
+
+/// The stages after the shaper but the tone filter, which wait for the frame before. Both channels share
+/// each loop, so that one goes on while the other waits.
+priv fn Distortion.remember(mut e: Distortion, mut frames: [f32]) {
+    let (left, right) = (e.left, e.right)
+    if e.kind == TUBE {
+        for n in 0..frames.len() / 2 {
+            frames[2 * n] = left.dc.process(frames[2 * n])
+            frames[2 * n + 1] = right.dc.process(frames[2 * n + 1])
+        }
+    }
+    if e.kind == THICKEN {
+        let thicken = e.thicken
+        for n in 0..frames.len() / 2 {
+            frames[2 * n] = left.thicken(frames[2 * n], thicken)
+            frames[2 * n + 1] = right.thicken(frames[2 * n + 1], thicken)
+        }
+        dsp.tanhs(mut frames)
+    }
+    if e.bits < FULL_BITS {
+        let levels = levels_of(e.bits)
+        for n in 0..frames.len() { frames[n] = crushed(frames[n], levels) }
+    }
+    if e.downsample > 1 {
+        for n in 0..frames.len() / 2 {
+            if e.counter == 0 {
+                left.held = frames[2 * n]
+                right.held = frames[2 * n + 1]
+            }
+            e.counter = (e.counter + 1) % e.downsample
+            frames[2 * n] = left.held
+            frames[2 * n + 1] = right.held
+        }
+    }
+    e.left = left
+    e.right = right
 }
 
 impl kit.Effect for Distortion {
@@ -198,8 +225,12 @@ impl kit.Effect for Distortion {
     }
 
     fn reset(mut e: Self) {
+        e.filters.up.reset()
+        e.filters.down.reset()
+        e.filters.tone.reset()
         e.left.reset()
         e.right.reset()
+        e.counter = 0
     }
 
     fn set_param(mut e: Self, id: u32, value: f64) {
@@ -224,18 +255,30 @@ impl kit.Effect for Distortion {
     }
 
     fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
-        let settings = Settings {
-            kind: e.kind,
-            drive: e.drive,
-            thicken: e.thicken,
-            levels: levels_of(e.bits),
-            crush: e.bits < FULL_BITS,
-            downsample: e.downsample,
-            oversample: e.oversample,
-            open_tone: e.tone >= TONE_OPEN,
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        let start = 0u64
+        while start < block.frames {
+            let end = std.num.min(start + CHUNK, block.frames)
+            // Left and right in turn.
+            let both: [f32; 64] = [0.0; 64]
+            let used = 2 * (end - start)
+            for frame in start..end {
+                both[2 * (frame - start)] = in_left[frame]
+                both[2 * (frame - start) + 1] = in_right[frame]
+            }
+            e.shape(mut both[0..used])
+            e.remember(mut both[0..used])
+            if e.tone < TONE_OPEN { e.filters.tone.run(mut both[0..used]) }
+            for frame in start..end {
+                left[frame] = both[2 * (frame - start)]
+                right[frame] = both[2 * (frame - start) + 1]
+            }
+            e.output.scale_from(start, mut left[start..end])
+            e.output.scale_from(start, mut right[start..end])
+            e.mix.blend(start, in_left[start..end], mut left[start..end])
+            e.mix.blend(start, in_right[start..end], mut right[start..end])
+            start = end
         }
-        e.left.run(settings, e.output, e.mix, block.input.left[0..block.frames], mut left)
-        e.right.run(settings, e.output, e.mix, block.input.right[0..block.frames], mut right)
         e.output.advance(block.frames)
         e.mix.advance(block.frames)
     }
