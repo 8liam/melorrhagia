@@ -1,0 +1,120 @@
+/// An app without a window, and the client that talks to it.
+namespace parity.live
+
+linear struct App {
+    s: state.Studio
+    rig: state.rig.Rig
+    lanes: state.rig.Lanes
+    server: app.control_server.Server
+    desk: app.control_server.Desk
+}
+
+/// `program` is the path of this program, from which the factory files are found.
+fn App.new(program: str) -> App
+    needs { engine.driver.Callbacks, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let a = App {
+        s: state.Studio.new()
+        rig: state.rig.Rig.new(state.rig.Places.find(program), engine.driver.Callbacks.render())
+        lanes: state.rig.Lanes.new(), server: app.control_server.Server.new(), desk: app.control_server.Desk {}
+    }
+    a.rig.read_settings(mut a.s)
+    a.rig.open_library(mut a.s, a.lanes)
+    a
+}
+
+fn App.close(move a: App) needs { audio_io.AudioHost, engine.Guests, project.processors.Plugins } {
+    let App { rig, lanes, server, .. } = move a
+    rig.close()
+    lanes.stop()
+    lanes.release()
+    server.release()
+}
+
+/// One turn as in the window. The work of the lanes is done on this thread. True when there was some.
+priv fn App.turn(mut a: App) -> bool
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    let _ = a.s.take_news()
+    let now = std.perf.now_ns()
+    let _ = a.rig.serve(mut a.s, a.lanes, now)
+    let (_, changed) = a.desk.serve(mut a.s, mut a.rig, a.lanes, a.server, now)
+    a.lanes.pump() + a.lanes.pump_renders() > 0 || changed
+}
+
+/// Sends the lines one by one and returns the answers.
+fn App.answer(
+    mut a: App, door: std.sync.Mutex<app.control_server.Door>, fd: std.os.Fd, script: Vec<str>, marks: Vec<(str, str)>,
+) -> Vec<str>
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.tasks.Tasks
+    } {
+    // The library is read before the first request.
+    while a.turn() {}
+    let answers: Vec<str> = []
+    let input = std.bytes.Bytes.new()
+    let (asks, back, stopping) = (a.server.asks(), a.server.answers(), a.server.stopping())
+    let (jobs, done) = (a.server.crew.jobs(), a.server.crew.done())
+    scope {
+        let helpers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        helpers.push(fork { app.control_server.listen(door, asks, back, stopping) })
+        for _ in 0..app.control_server.WORKERS { helpers.push(fork { app.control_server.work(jobs, done) }) }
+        for line in script {
+            let request = line.clone()
+            for (mark, path) in marks { request = request.replace(mark, path) }
+            let answer = a.ask(fd, "$request\n", mut input) ?? break
+            for (mark, path) in marks { answer = answer.replace(path, mark) }
+            answers.push(answer)
+            // What the request started ends before the next one.
+            while a.turn() {}
+        }
+        a.server.stop()
+        Vec.drain_with(move helpers, { move helper => helper.join_ok() })
+    }
+    answers
+}
+
+/// Sends one line and waits for the next one that comes back. `.None` when none does.
+priv fn App.ask(mut a: App, fd: std.os.Fd, line: str, mut input: std.bytes.Bytes) -> Option<str>
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.tasks.Tasks
+    } {
+    (try std.sys.Net.send(fd, std.bytes.of_str(line).view_of())).ok()?
+    let end = std.perf.now_ns() + PATIENCE_NS
+    while std.perf.now_ns() < end {
+        if std.bytes.find_byte_opt(input.view_of(), LINE_END) is .Some(at) {
+            let answer = std.text.from_utf8_lossy(input.view_range(0, at))
+            input.consume(at + 1)
+            return .Some(answer)
+        }
+        let _ = a.turn()
+        match try std.sys.Net.recv_upto(fd, mut input, READ_BYTES) {
+            .Ok(count) => if count == 0 { return .None }
+            .Err(why) => if why.kind != .WouldBlock { return .None }
+        }
+    }
+    .None
+}
+
+fn hang_up(move fd: std.os.Fd) needs { std.sys.Net } { let _ = try std.sys.Net.close(move fd) }
+
+/// Where two lines part.
+fn parting(a: str, b: str) -> u64 {
+    let (left, right) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let i: u64 = 0
+    while i < left.len() && i < right.len() && left[i] == right[i] { i += 1 }
+    i
+}
+
+/// As much of a line as fits, from a byte on.
+fn part_of(line: str, from: u64) -> str {
+    let bytes = std.bytes.of_str(line)
+    let start = std.num.min(from, bytes.len())
+    let part = std.text.from_utf8_lossy(bytes[start..std.num.min(bytes.len(), start + SHOWN)])
+    if start > 0 { "...$part" } else { part }
+}
+
+/// Prints one line.
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

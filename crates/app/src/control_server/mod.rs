@@ -13,6 +13,8 @@ mod types;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
 mod tests;
 
 use gpui::App;
