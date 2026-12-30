@@ -42,7 +42,7 @@ The check is stricter than the comparison with Rust. That one allows -120 dBFS a
 | `preset-sound` | 230 | 543 | |
 | `control` | 1,095 | 46,992 | |
 | `session` | 1,510 | 2,484 | The contents of one zip package. `files` reads packages |
-| `live` | 147 | 563 | |
+| `live` | 147 | 557 | Six requests to play, stop and record: without an engine the port refuses them, unlike Rust |
 | `mcp` | 504 | 542 | The plugins of the system. The comparison inside two running apps, `daw/parity.sh mcp-live` |
 | Total | 16,582 | | `maths` only prints a report |
 
