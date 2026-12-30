@@ -34,6 +34,6 @@ Noise substitution uses the seed and the generator of symphonia, so noisy bands 
 
 ## Sources
 
-ISO/IEC 14496-3 for AAC, 14496-12 and 14496-14 for MP4, ISO/IEC 13818-7 for ADTS, and Apple's QuickTime File Format. The ALAC decoder follows Apple's description and reference decoder (Apache-2.0). `scripts/codecs/aac-tables.py` takes the numbers of the standard's codebook and band tables from the sources of symphonia (MPL-2.0). No code comes from there.
+ISO/IEC 14496-3 for AAC, 14496-12 and 14496-14 for MP4, ISO/IEC 13818-7 for ADTS, and Apple's QuickTime File Format. The ALAC decoder follows Apple's description and reference decoder (Apache-2.0). The numbers of the standard's codebook and band tables were taken from the sources of symphonia (MPL-2.0). No code comes from there.
 
 The files in the tests were made by Apple's `afconvert` from generated triangle waves.
