@@ -32,7 +32,7 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Opt+F8 (F8 on Linux) | Browser |
 | F8 (not on Linux) | Plugin picker: click an instrument to add a channel, or an effect to add it to the selected channel's mixer track |
 | Enter | Maximize or restore the playlist |
-| Esc, F12 | Close the focused panel, close all |
+| Esc, F12 | Close the focused panel or plugin editor, close all |
 | Tab | Next panel |
 
 ## Panels

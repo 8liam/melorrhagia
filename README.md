@@ -201,7 +201,7 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 | Folder | Contents |
 | --- | --- |
 | [`daw/app`](daw/app/) | The app: window, loop, menus, keys, control socket |
-| [`daw/panels`](daw/panels/), [`daw/editors`](daw/editors/) | Panels, dialogs and plugin windows, then the playlist, piano roll and clip editors |
+| [`daw/panels`](daw/panels/), [`daw/editors`](daw/editors/) | Panels, dialogs and plugin editors, then the playlist, piano roll and clip editors |
 | [`daw/state`](daw/state/) | Everything the interface reads, and every way to change it |
 | [`daw/core`](daw/core/), [`daw/project`](daw/project/) | Project model and edits, then files, undo and import |
 | [`daw/engine`](daw/engine/), [`daw/media`](daw/media/) | Audio thread, mixer and export, then audio files |

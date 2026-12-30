@@ -26,7 +26,7 @@ The window of Melorrhagia, with every panel, dialog and editor of the app. [docs
 | `autosave.blood` | backups, and the offer to open one after a crash |
 | `patterns.blood` | the commands that find, add, move and copy patterns |
 | `to_midi.blood` | the dialog that turns audio into notes |
-| `windows.blood` | the editors of plugins, each in a window of its own |
+| `plugin_panels.blood` | the editors of plugins, each in a panel of the window |
 | `plugins.blood` | the plugins on this computer, the scan and the presets |
 | `crews.blood` | the workers and what they answered |
 | `live_half.blood` | what the window passes to recording, the keyboards and the control server, and what they say back |
@@ -91,8 +91,8 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 | `places WORD` | prints where each canvas lies, and what a screen reader says of each control. Only lines that hold the word |
 | `play` | shows the levels and the place of a song that plays |
 | `shot FILE` | saves a picture |
-| `window FILE` | saves a picture of the plugin editor that was opened last |
-| `editor STEP` | does a step with the pointer, a key or `places` in the window of that editor |
+| `window FILE` | saves a picture of the plugin editor in front, without its frame and as high as its page |
+| `editor STEP` | does a step with the pointer, a key or `places` in that editor |
 | `crowd` | opens the four large panels and the lane with the most notes |
 | `bench FRAMES` | measures frames in which every level and the playhead move, then frames drawn after Stop |
 | `wheels FRAMES` | measures frames in which the wheel scrolls the playlist as well, then zooms it |

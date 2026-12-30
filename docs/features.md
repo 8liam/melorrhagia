@@ -17,6 +17,8 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Drag a panel until the pointer is at the left or right border and let go: it fills that half, or a quarter near a corner. Drag it away and it has its old size again, until you close the project.
 - Hold Opt (Alt) while you drag to place a panel freely. Esc during a drag puts it back.
 - A part of the title bar always stays in reach, also after the window gets smaller.
+- Editors of the built-in instruments and effects open as panels too, as many as you like. Each keeps its place and size until you close the project. That is not saved in the project and is no undo step.
+- Tab goes through the open panels, also the editors.
 
 ## Channel rack
 
@@ -30,7 +32,7 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Drag either end of a note to change its length. Selected notes change together. Hold Opt (Alt) to ignore the grid.
 - Velocity lane, quantize, legato, octave shifts, copy and paste.
 - A sample plays at its own pitch on C4 and is repitched on other keys.
-- Click the on-screen keys to audition, or turn on the typing keyboard (Cmd+T) and play from your computer keys.
+- Click the on-screen keys to audition, or turn on the typing keyboard (Cmd+T) and play from your computer keys. They also play while the editor of a plugin is in front, and on macOS in the windows of third-party plugins. The editor of an instrument plays that instrument.
 
 ## Playlist
 
@@ -65,7 +67,7 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - CLAP and VST3 plugins are found in the standard folders, plus Audio Units on macOS. They appear next to the built-ins, grouped by format and maker.
 - Each plugin is scanned in a separate process, so a broken plugin cannot crash the scan. Add > Manage plugins lists what was found and rescans on request.
 - Run a plugin in its own process on macOS and Linux, so a crash only silences that plugin and a click on its slot reloads it.
-- Open a plugin's own window, or use the generic knob editor.
+- Open a plugin's own window, or use the generic knob editor. On macOS the window floats above the app and goes away with it.
 - A project keeps the settings of plugins you don't have, so it still works on a machine that has them.
 
 ## Automation

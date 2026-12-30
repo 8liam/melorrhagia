@@ -1,24 +1,24 @@
 # Plugin editors
 
-The window of a plugin: every knob, picture and meter of a built-in processor drawn from its layout, the preset bar and browser, the pages of Prism, Tideline and Weave, and the parameter list of a hosted plugin.
+The editor of a plugin: every knob, picture and meter of a built-in processor drawn from its layout, the preset bar and browser, the pages of Prism, Tideline and Weave, and the parameter list of a hosted plugin.
 
-An editor is a window of its own and not a panel, so it has no line in `daw/app/panels.blood`. Its canvas families start at 1.
+The app shows it in a panel of its window, and several can be open. Its canvas families start at 1, and the app puts them into a space of their own.
 
 ## Put an editor into the app
 
-The loop of the app keeps an `EditorWindow` in a `bloodkit.Host` for each open plugin, and lends it the `Studio` as "Several windows" in [docs/interface.md](../../../docs/interface.md#several-windows) describes. [windows.blood](../../app/windows.blood) does it.
+The app keeps a `ParamEditor` for each open plugin. [plugin_panels.blood](../../app/plugin_panels.blood) does it, and "Plugin panels" in [docs/interface.md](../../../docs/interface.md#plugin-panels) says why it can. `EditorWindow` is an app struct around one editor, for pictures, measurements and tests.
 
 1. Make one `Shelf.new(program)` for all editors. It holds the presets and the installed packs. Give it the hosted plugins with `shelf.install(infos)`, where `infos` is `project.hosted.Session.infos`.
-2. Make the editor with `ParamEditor.new(key, title)` and call `follow(s)` once. The window is `editor_width(processor, params)` wide and `full_height()` high. A lower window scrolls.
-3. Call `rig.watch_live(.Some(key))` when the window comes to the front, and with `.None` when the last one closes. One processor reports its live values at a time.
-4. In each turn, after `Rig.serve` and with the `Studio` lent to the window:
+2. Make the editor with `ParamEditor.new(key, title)` and call `follow(s)` once. It wants to be `editor_width(processor, params)` wide and `full_height()` high. In less room it scrolls. `framed` says that a panel shows the title already.
+3. Call `rig.watch_live(.Some(key))` for the editor in front, and with `.None` when none shows. One processor reports its live values at a time.
+4. In each turn, after `Rig.serve`:
 
 ```blood
 let moved = editor.attend(s, rig.processors(), rig.live(), now)
 let changed = editor.work(mut s, mut rig.processors, mut shelf, now)
 ```
 
-`moved` goes into `EditorWindow.moved` and paints the live pictures again. `changed` builds the view again.
+`moved` paints the live pictures again. `changed` builds the view again.
 
 5. Pass on what comes from outside:
 
@@ -43,7 +43,7 @@ let changed = editor.work(mut s, mut rig.processors, mut shelf, now)
 | `rows`, `rows_view`, `files`, `slicer`, `jobs` | The rows for samples, wavetables, patches, pads and slices, and their work on files |
 | `bar`, `presets`, `browser`, `compare` | The preset bar, the browser, A and B |
 | `prism*`, `tideline`, `weave*` | The plugins with pages of their own |
-| `window` | `EditorWindow`, the app struct of one window |
+| `window` | `EditorWindow`, one editor alone in a window |
 
 ## Pictures and speed
 
