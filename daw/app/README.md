@@ -1,19 +1,26 @@
 # The app
 
-The window of Melorrhagia in Blood. It has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the editors of a clip, the windows of plugins, and every dialog with all pages of the settings. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood, with every panel, dialog and editor of the app. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
 | `app.blood` | the state of the window, its messages, opening and saving |
 | `layout.blood` | the browser beside the desk, and what is dragged between panels |
+| `glass.blood` | the canvas over the panels: the clock of the bleeding, and what the master throws when it clips |
 | `menus.blood` | the open menu |
+| `bar.blood` | the menu bar of macOS. Other systems have the one in the toolbar |
 | `desk.blood` | the playlist behind the others, and the messages of the editors and the rack |
 | `floating.blood` | the panels that float, their order and who has the keyboard |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
+| `controls.blood` | the keys that walk through the controls, and the way back from a dialog |
+| `panel_keys.blood` | the keys that the panels hear themselves, for the list of the shortcuts |
+| `launch.blood` | what happens at the start: a file, a first project, `--play` and `--song` |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
 | `files.blood` | templates, packages, MIDI and FL Studio files, and the next version |
+| `exports.blood` | exports of audio, stems, and audio that is rendered back into the project |
+| `package.blood` | projects packed together with their samples |
 | `autosave.blood` | backups, and the offer to open one after a crash |
 | `patterns.blood` | the commands that find, add, move and copy patterns |
 | `to_midi.blood` | the dialog that turns audio into notes |
@@ -23,14 +30,13 @@ The window of Melorrhagia in Blood. It has the toolbar, the browser, the playlis
 | `live_half.blood` | what the window passes to recording, the keyboards and the control server, and what they say back |
 | `live/` | recording of sound and notes, MIDI keyboards, monitoring, and devices that come and go |
 | `control_server/` | the socket through which the MCP server works in the open project |
-| `catalog.blood`, `panel_keys.blood` | every command and key by name, for the palette and the list of shortcuts |
-| `exports.blood` | exports of audio, and audio rendered back into the project |
-| `launch.blood`, `logo.blood` | the first view, the request for a star, and the icon it shows |
-| `bar.blood` | the menu bar of macOS |
-| `overlay.blood`, `glass.blood` | the frame times on the screen, and the glass over the window |
+| `catalog.blood` | every command and key by name, for the palette and the list of shortcuts |
+| `logo.blood` | the icon that the request for a star shows |
+| `overlay.blood` | the frame times that `--debug-overlay` shows |
 | `log.blood` | warnings and errors on the standard error output |
-| `measure.blood`, `scenes.blood`, `scene_plugins.blood`, `clip_scenes.blood`, `clip_bench.blood`, `panel_bench.blood` | pictures and measurements without a window |
-| `script.blood` | poses from a text file, for pictures and frame times that always show the same |
+| `measure.blood`, `clip_scenes.blood`, `clip_bench.blood`, `panel_bench.blood` | pictures and measurements without a window |
+| `scenes.blood`, `scene_plugins.blood` | the pictures that lie beside those of the Rust app |
+| `script.blood` | uses the app as a text file says, for pictures, frame times and whole songs |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
 
@@ -51,6 +57,9 @@ export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
 
 | Argument | What it does |
 | --- | --- |
+| `--play` | plays the project at once |
+| `--song` | starts in song mode |
+| `--debug-overlay` | shows the frame times |
 | `--audible` | lets the sound out. Without it a build in the source tree plays silence, and meters and playhead are real. The window of an installed app always sounds, see [docs/releasing.md](../../docs/releasing.md#packages-from-the-blood-sources) |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
@@ -58,20 +67,29 @@ export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--bench-panels SOUNDS FOLDER` | prints frame times of the browser with this folder of sounds and of the settings, and puts a picture of each into the folder. No window |
 | `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
-| `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
+| `--script FILE` | carries out the steps in the file. No window. The dialogs of the system get their answers from the script |
 
-A script has one step in each line. `301.1` is the middle of the canvas with that family and index, and `301.1+4+8` is 4 across and 8 down from its corner.
+A script has one step in each line. `301.1` is the middle of the canvas with that family and index, `301.1+4+8` is 4 across and 8 down from its corner, and `400,300` is a place in the window. [song.txt](song.txt) makes a song from an empty project and exports it: drums, notes, mixer, effect, automation and arrangement.
 
 | Step | What it does |
 | --- | --- |
+| `size W H` | the window has this size, and not 1600 x 1000 points |
 | `open FILE` | opens a project |
+| `live` | starts the engine and the workers. Without it, levels and playhead stay as `play` and `bench` pose them |
+| `wait MS` | lets the app run for that long |
+| `answer PATH` | the next file dialog of the system answers with this file |
+| `finish` | waits until the project is saved and the export is done |
 | `click POINT [MODS]`, `right POINT`, `double POINT`, `hover POINT` | uses the pointer |
-| `hold POINT DX DY` | presses and drags, and does not let go |
+| `hold POINT DX DY`, `drag POINT DX DY` | presses and drags. `drag` lets go |
+| `write TEXT` | types |
 | `wheel POINT DX DY` | scrolls the content by that much |
 | `key CODE [MODS]` | presses a key |
 | `play` | shows the levels and the place of a song that plays |
 | `shot FILE` | saves a picture |
+| `window FILE` | saves a picture of the plugin editor that was opened last |
+| `crowd` | opens the four large panels and the lane with the most notes |
 | `bench FRAMES` | measures frames in which every level and the playhead move, then frames drawn after Stop |
+| `wheels FRAMES` | measures frames in which the wheel scrolls the playlist as well, then zooms it |
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
@@ -79,31 +97,27 @@ The status is 1 when the app could not start, 2 for wrong arguments, 127 when th
 
 ## Measured
 
-A release build on an Apple Silicon Mac that other programs were using, `night-drive` with 13 channels, a window of then 1280 x 800 points at two pixels each, without a screen. Playing means 900 frames through the real CoreAudio device with silence going out. The times of a turn and a frame are what the thread of the window spent on a core.
+Release builds on an Apple Silicon Mac that was busy with other builds (a load of 35 to 44), December 2026. The window has 1440 x 900 points. `black-ice` is the demo song. The large project is made up, with 100 channels and 4,000 clips. Each row is 1250 frames.
 
-| What | Time |
-| --- | ---: |
-| Start of the process to the first frame, five runs | 32 to 77 ms |
-| The same, first run after a build | 375 ms |
-| First frame to the project in the engine | 13 to 20 ms |
-| Turn and frame while playing, median of two runs | 0.21 and 0.24 ms |
-| The same, 95th percentile | 0.30 and 0.29 ms |
-| Of that the turn alone, median | 7 to 8 us |
-| The same frame on the clock, with the graphics card, median and 95th percentile | 2.7 and 5.4 ms |
-| Frames drawn in 3 s at rest | 0 |
-| Processor time in these 3 s | 0 to 1 ms |
+| Milliseconds per frame | Rust p50 | p95 | p99 | Blood p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `black-ice`, playing | 4.59 | 15.8 | 34.1 | 0.053 | 0.060 | 0.175 |
+| `black-ice`, scrolling | 4.84 | 23.0 | 54 | 1.64 | 5.2 | 16.8 |
+| `black-ice`, zooming | 4.34 | 42.5 | 73 | 1.68 | 4.3 | 6.7 |
+| Large project, playing | 53.6 | 134 | 180 | 0.062 | 0.067 | 0.153 |
+| Large project, scrolling | 25.4 | 90 | 151 | 1.82 | 2.65 | 9.4 |
+| Large project, zooming | 24.0 | 54.5 | 70 | 1.81 | 5.3 | 11.0 |
 
-The two longest frames on the clock were 12.6 and 65 ms. The window counts as at rest when the tail of the reverb is over, about 6 s after Stop in this song.
+Both columns are a turn of the app with layout and paint, without the graphics card: `frame_bench` of `crates/app` has none in it (`FRAME_BENCH_PROJECT` names the song). With the graphics card on the clock, Blood played `black-ice` at 5.0 ms (p95 12.0) and the large project at 5.6 ms (p95 8.0). There is no Rust number for that. At rest none of 1250 frames was drawn.
 
-100 channels, all 33 mixer tracks and 24 of them with four sends, rack and mixer open, a window of 1600 x 1000 points, 1250 frames in which every level and the playhead move, on a Mac busy with other builds:
+| `black-ice` | Rust | Blood |
+| --- | ---: | ---: |
+| Start of the process to a window | 241 to 267 ms | 253 to 279 ms |
+| The same, first run after a build | 2295 ms | 344 ms |
+| Memory after 3 s | 131 MB | 150 MB |
+| Largest amount of memory | 165 MB | 184 MB |
 
-| | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: |
-| Rust, one tick with layout and paint, the quietest of six runs | 5.9 ms | 10.9 ms | 13.6 ms |
-| Blood, turn, layout and paint, median of three runs | 0.10 ms | 0.11 ms | 0.13 ms |
-| Blood with the graphics card, on the clock, the same three runs | 3.9 ms | 8.4 ms | 14.6 ms |
-
-The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so compare the first two rows. The third row depends on what else the Mac does: two quieter runs had 3.6 and 4.0 ms for the 95th percentile. No frame is drawn after Stop once the marks of the meters have fallen.
+A song made with `--script` from an empty project (drums, notes, mixer, reverb, automation, arrangement) and exported as 32-bit float has the same bits as the file that the Rust engine renders from the saved project.
 
 [docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
 
@@ -128,9 +142,9 @@ A request of a client goes through `control.apply` and `Studio.apply`, as a clic
 
 ## Limits
 
-- The theme "System" is dark, because nothing tells the app yet whether the system is light.
+- "Wait for input", "Blend recording" and "Step editing" say "Not available yet", as in the Rust app.
+- The theme "System" follows macOS and Windows. On Linux it is always dark, because only the desktop portal knows and the app does not ask it.
 - On Linux and Windows CI only starts it from its package and lets it draw one picture, without a window.
 - Double-clicking a project on macOS starts the app without it: `ui` does not pass on the event that names the file.
 - Recording, live input and keyboards were tested with made-up devices only. No real microphone or keyboard was opened.
 - The control server needs a Unix socket, so there is none on Windows. The Rust app has none there either.
-- A client of the control server is told the look that is shown. With the theme "System" that is always the dark one.

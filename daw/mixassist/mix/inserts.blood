@@ -1,0 +1,133 @@
+/// The mixer inserts of a song: which channels feed them, what they sound like and where they are panned.
+namespace mixassist
+
+/// One insert as measured solo.
+struct Insert {
+    index: core.MixerTrackIndex
+    name: str
+    class: SoundClass
+    level: LevelView
+    analysis: Option<analysis.features.Analysis>
+    volume: f32
+    pan: f32
+}
+
+priv fn audible(kind: core.ChannelKind) -> bool { !(kind is .Sampler { sample: .None, .. }) }
+
+/// Sends every audible channel that feeds master to its own free insert, so each can be measured and
+/// processed alone.
+fn route_unrouted(mut recorder: Recorder, machine: Machine, mut notes: Vec<str>)
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let unrouted = [
+        (channel.id, channel.name.clone())
+        for channel in recorder.sim().channels
+        if channel.mixer_track == core.MixerTrackIndex.MASTER && audible(channel.kind)
+    ]
+    let free = free_inserts(recorder.sim())
+    let taken: u64 = 0
+    for (channel, name) in unrouted {
+        if taken == free.len() {
+            notes.push("No free insert left for channel $name; it stays on master.")
+            continue
+        }
+        let insert = free[taken]
+        taken += 1
+        let _ = recorder.run(machine, .SetChannel { channel, setting: .MixerTrack(insert) })?
+        let _ = recorder.run(machine, .SetMixerTrack { track: insert, setting: .Name(name.clone()) })?
+    }
+}
+
+/// Kick or bass, when the insert or every channel that feeds it is named so.
+priv fn named_class(model: core.Project, index: core.MixerTrackIndex) -> Option<SoundClass> {
+    let insert = model.mixer_track(index)?
+    if low_end_by_name(insert.name) is .Some(class) { return .Some(class) }
+    let classes = [
+        low_end_by_name(channel.name)
+        for channel in model.channels
+        if channel.mixer_track == index && audible(channel.kind)
+    ]
+    if classes.is_empty() || classes.any({ class => class != classes[0] }) { return .None }
+    classes[0]
+}
+
+/// The class of the one sample feeding an insert, if exactly one does.
+priv fn sample_class(model: core.Project, index: core.MixerTrackIndex) -> Option<SoundClass> needs { std.sys.Fs } {
+    let samples: Vec<Option<core.SampleId>> = [
+        match channel.kind {
+            .Sampler { sample, .. } => sample,
+            .AudioClip { sample } => .Some(sample),
+            _ => .None,
+        }
+        for channel in model.channels
+        if channel.mixer_track == index && audible(channel.kind)
+    ]
+    if samples.len() != 1 { return .None }
+    let path = model.sample(samples[0]?)?.path.clone()
+    let found: Result<analysis.features.Analysis, analysis.AnalysisError> = try analysis.analyze_file(path)
+    match move found { .Ok(all) => .Some(sound_class(all.class)), .Err(_) => .None }
+}
+
+/// Renders every insert that audible channels feed, soloed.
+fn measure_inserts(studio: Studio, model: core.Project) -> Vec<Insert>
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } fails { MixError } {
+    let fed: Set<u16> = Set.new()
+    for channel in model.channels {
+        if audible(channel.kind) && channel.mixer_track != core.MixerTrackIndex.MASTER {
+            let _ = fed.insert(channel.mixer_track.raw)
+        }
+    }
+    // A muted insert is left out, and so is one that the mixer does not have.
+    let indices = [
+        core.MixerTrackIndex { raw: at.to_u16() }
+        for at in 0..model.mixer.tracks.len()
+        if fed.contains(at.to_u16()) && !model.mixer.tracks[at].muted
+    ]
+    let copies = [measurement_copy(model, .Solo(index)) for index in indices]
+    let heard = studio.hear(copies, Ear { gain_db: master_gain_db(), analyze: true })?
+    let inserts: Vec<Insert> = Vec.with_capacity(indices.len())
+    for one in move heard {
+        let index = indices[inserts.len()]
+        let track = model.mixer.tracks[index.raw.to_u64()]
+        inserts.push(Insert {
+            index,
+            name: track.name.clone(),
+            class: insert_class(model, index, one),
+            level: one.level,
+            analysis: one.analysis,
+            volume: track.volume,
+            pan: track.pan,
+        })
+    }
+    inserts
+}
+
+/// A name wins over the sample, and that over the sound of the insert.
+priv fn insert_class(model: core.Project, index: core.MixerTrackIndex, heard: Heard) -> SoundClass
+    needs { std.sys.Fs } {
+    if heard.level.peak_dbfs <= SILENT_DBFS { return .Silent }
+    if named_class(model, index) is .Some(class) { return class }
+    if sample_class(model, index) is .Some(class) { return class }
+    if heard.analysis is .Some(all) { sound_class(all.class) } else { .Tonal }
+}
+
+/// Whether an insert or a channel feeding it is named as a rap core part.
+priv fn core_part(model: core.Project, insert: Insert) -> bool {
+    centered_by_name(insert.name)
+        || model.channels.any { channel => channel.mixer_track == insert.index && centered_by_name(channel.name) }
+}
+
+fn suggest_pan(mut recorder: Recorder, machine: Machine, mut inserts: Vec<Insert>, center_core: bool)
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let given: u64 = 0
+    for insert in mut inserts {
+        let centered = center_core && core_part(recorder.sim(), insert)
+        let pan: f32 = 0.0
+        if spread(insert.class) && !centered {
+            pan = PAN_SPREAD[given % PAN_SPREAD.len()]
+            given += 1
+        }
+        if (pan - insert.pan).abs() <= SAME_LEVEL { continue }
+        let _ = recorder.run(machine, .SetMixerTrack { track: insert.index, setting: .Pan(pan) })?
+        insert.pan = pan
+    }
+}

@@ -1,0 +1,147 @@
+/// `mix_analyze` with and without a genre: rap core parts stay centered, faders keep their level, the master
+/// aims at the genre's loudness, and an existing duck silences the kick and 808 masking hint.
+namespace mixassist
+
+const KICK: u16 = 1
+const BASS: u16 = 2
+const SNAP: u16 = 3
+const HAT: u16 = 4
+const KEYS: u16 = 5
+
+/// A quieter loudness than jerk's, given explicitly.
+const EXPLICIT_LUFS: f32 = -16.0
+
+test "mix assistant tames a clipping project" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let model = core.Project.new_default()
+        loud_channel(mut model, .None, kick_sound()?, .None, 4)?
+        loud_channel(mut model, .None, hat_sound()?, .None, 2)?
+        loud_channel(mut model, .None, tone_sound()?, .None, 8)?
+        place_bars(mut model, 2)?
+        let machine = Machine.builtin(.None)
+        let analyzed = mix_analyze(model, machine, MixAnalyzeRequest {})?
+        let report = analyzed.report
+        assert report.master_before.clipping
+        assert report.tracks.len() == 3
+        let pre = report.master_pre_limiter_after.peak_dbfs
+        assert pre <= TARGET_MASTER_PEAK_DBFS && pre > TARGET_MASTER_PEAK_DBFS - 1.0
+
+        let _ = mix_apply_suggestions(mut model, machine, MixApplyRequest { plan: analyzed.plan.clone() })?
+        // Every channel now has its own insert.
+        assert [channel.id for channel in model.channels if channel.mixer_track.raw != 0].len() == 3
+
+        let request = SetRenderRequest { path: "/work/mixed.wav", sample_rate: .Some(TEST_RATE) }
+        let rendered = set_render(model, machine, request)?
+        assert !rendered.clipping
+        assert rendered.peak_dbfs < -0.5
+        assert (rendered.peak_dbfs - report.master_after.peak_dbfs).abs() < 1.0
+    }
+}
+
+/// Kick, 808, a snap made of noise (it classes as a hat or perc), a hat and keys on every step, each on its
+/// own insert, optionally with the 808 ducking under the kick.
+priv fn beat(sidechain: bool) -> core.Project needs { std.sys.Clock, std.sys.Fs }
+    fails { control.ControlError, codec.Error, std.sys.IoError } {
+    let model = core.Project.new_default()
+    let hat = hat_sound()?
+    loud_channel(mut model, .Some("Kick"), kick_sound()?, .Some(insert(KICK)), 4)?
+    loud_channel(mut model, .Some("808"), bass_sound()?, .Some(insert(BASS)), 8)?
+    loud_channel(mut model, .Some("Snap"), hat, .Some(insert(SNAP)), 8)?
+    loud_channel(mut model, .Some("Hat"), hat, .Some(insert(HAT)), 2)?
+    loud_channel(mut model, .Some("Keys"), tone_sound()?, .Some(insert(KEYS)), 1)?
+    if sidechain {
+        let track = insert(BASS)
+        let _ = run(mut model, .AddEffect { track, processor: plugin.COMPRESSOR_ID, index: .None })?
+        let _ = run(mut model, .SetMixerSend {
+            track: insert(KICK),
+            to: track,
+            level: 1.0,
+            sidechain: .Some(true),
+        })?
+    }
+    place_bars(mut model, 4)?
+    model
+}
+
+priv fn heard(model: core.Project, genre: Option<compose.Genre>, target_lufs: Option<f32>) -> MixAnalyzeResponse
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { MixError } {
+    let request = MixAnalyzeRequest { genre, target_lufs, measure_sample_rate: .Some(TEST_RATE) }
+    mix_analyze(model, Machine.builtin(.None), request)?
+}
+
+priv fn pan_of(analyzed: MixAnalyzeResponse, track: u16) -> f32 {
+    [one.pan_after for one in analyzed.report.tracks if one.track == track][0]
+}
+
+priv fn low_hint(analyzed: MixAnalyzeResponse) -> bool {
+    analyzed.report.masking.any { hint => hint.band == .Low && hint.tracks == [KICK, BASS] }
+}
+
+test "jerk keeps the snap centered and aims at its loudness" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let model = beat(false)?
+        let generic = heard(model, .None, .None)?
+        // The generic rules spread the snap, and kick and 808 mask without a duck.
+        assert pan_of(generic, SNAP) != 0.0
+        assert low_hint(generic)
+
+        let jerk = heard(model, .Some(.Jerk), .None)?
+        for track in [SNAP, KICK, BASS] { assert pan_of(jerk, track) == 0.0 }
+        assert pan_of(jerk, HAT) != 0.0
+        for track in jerk.report.tracks { assert track.volume_after >= GENRE_FADER_FLOOR - std.f32.EPSILON }
+        let target = compose.Genre.Jerk.mix_target().loudness_lufs
+        let reached = jerk.report.master_after.loudness_lufs ?? 0.0
+        assert (reached - target).abs() <= 1.5
+        assert reached > (generic.report.master_after.loudness_lufs ?? 0.0) + 2.0
+        assert !jerk.report.master_after.clipping
+
+        // An explicit target wins, and the genre still centers the snap.
+        let quieter = heard(model, .Some(.Jerk), .Some(EXPLICIT_LUFS))?
+        assert (quieter.report.master_after.loudness_lufs ?? 0.0) < reached - 2.0
+        assert pan_of(quieter, SNAP) == 0.0
+    }
+}
+
+test "an existing sidechain duck silences kick and 808 masking" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let model = beat(true)?
+        let genres: [Option<compose.Genre>; 2] = [.None, .Some(.Jerk)]
+        for genre in genres {
+            let analyzed = heard(model, genre, .None)?
+            assert !low_hint(analyzed)
+            assert analyzed.report.notes.any { note => note.contains("ducks") }
+        }
+    }
+}
+
+/// A peak controller from the kick on the Output of a Floorline on the 808 ducks it too, so the masking hint
+/// goes.
+test "a peak controller duck silences kick and 808 masking" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let model = beat(false)?
+        let slot = model.allocate_effect_slot_id()
+        let config = plugin.ProcessorConfig.new(plugin.FLOORLINE_ID)
+        model.mixer.tracks[BASS.to_u64()].effects.push(core.EffectSlot.new(slot, config))
+        duck_with_peak(mut model, insert(KICK), slot)
+        assert !low_hint(heard(model, .None, .None)?)
+    }
+}

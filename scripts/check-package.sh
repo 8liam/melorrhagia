@@ -104,8 +104,12 @@ run "$helper" --scan-plugin clap "$(native "$work/none.clap")" "$(native "$work/
 [[ -s $work/scan.json ]] || fail "the plugin helper wrote no result"
 
 if [[ -e $programs/melorrhagia-mcp$exe ]]; then
-    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' |
-        run "$programs/melorrhagia-mcp$exe" | tee "$work/mcp" | head -c 400
+    # The call needs the second process that runs the tools.
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' \
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_info","arguments":{}}}' |
+        run "$programs/melorrhagia-mcp$exe" > "$work/mcp"
+    head -c 400 "$work/mcp"
     grep -q '"serverInfo"' "$work/mcp" || fail "the MCP server did not answer"
+    grep -q 'tempo_bpm' "$work/mcp" || fail "the MCP server did not run a tool"
 fi
 echo "check-package: $(basename -- "$package") starts"

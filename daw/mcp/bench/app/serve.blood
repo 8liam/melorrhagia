@@ -1,0 +1,93 @@
+/// The fake app: it answers one client over a socket with a project of its own, as the real app does.
+namespace studio_mcp.bench
+
+/// What the fake app may use. A task of a test gets no more than this.
+pub layer AppWorld = {
+    engine.Guests, project.processors.Plugins,
+    std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks,
+}
+
+/// The kinds of the requests that the app got, in order.
+pub struct Seen { labels: Vec<str> }
+
+/// How a request shows in `Seen`: `command:set_tempo`, `live:play`, `batch`.
+priv fn label_of(payload: control.RequestPayload) -> str {
+    match payload {
+        .Hello { .. } => "hello",
+        .Status => "status",
+        .Command(command) => "command:${op_of(serde.to_value(command))}",
+        .Batch { .. } => "batch",
+        .Query(_) => "query",
+        .Catalog(_) => "catalog",
+        .Library(_) => "library",
+        .Session(_) => "session",
+        .Live(live) => "live:${op_of(serde.to_value(live))}",
+    }
+}
+
+priv fn op_of(value: serde.Value) -> str { Json { value: value.clone() }.text("op") }
+
+/// The next line of the client, or nothing when it hung up.
+priv fn next_line(fd: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    let looked: u64 = 0
+    loop {
+        for at in looked..inbox.len() {
+            if inbox.byte(at) == '\n' {
+                let all = std.mem.replace(mut inbox, std.bytes.Bytes.new())
+                inbox.push_bytes(all.view_of()[at + 1..all.len()])
+                return .Some(std.text.from_utf8_lossy(all.view_of()[0..at]))
+            }
+        }
+        looked = inbox.len()
+        if (std.sys.Net.recv_upto(fd, mut inbox, 65_536) ?? 0) == 0 { return .None }
+    }
+}
+
+priv fn send_all(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let sent: u64 = 0
+    while sent < bytes.len() { sent += std.sys.Net.send_from(fd, bytes, sent)? }
+}
+
+/// Answers the client until it hangs up or stops the playback, which makes this app quit. `version` is the
+/// protocol that it claims to speak, and `seen` gets the label of every request.
+pub fn serve_client(fd: std.os.Fd, version: u32, seen: (str) -> ()) needs { AppWorld }
+    fails { control.ControlError, std.sys.IoError } {
+    let session = control.session.Session.new(.None, [])
+    let ui = FakeUi.new()
+    let inbox = std.bytes.Bytes.new()
+    loop {
+        let .Some(line) = next_line(fd, mut inbox) else { return }
+        let request = control.decode_request(line)?
+        let label = label_of(request.payload)
+        seen(label)
+        let result = answer(mut session, mut ui, version, request.payload)
+        send_all(fd, control.encode_line(control.ResponseEnvelope { id: request.id, result })?)?
+        if label == "live:stop" { return }
+    }
+}
+
+priv fn answer(
+    mut session: control.session.Session,
+    mut ui: FakeUi,
+    version: u32,
+    payload: control.RequestPayload,
+) -> control.Outcome needs { AppWorld } {
+    let handled: Result<control.Response, control.ControlError> = match payload {
+        .Hello { .. } => .Ok(.Hello { protocol_version: version, live: true }),
+        .Live(live) => .Ok(ui.handle(live)),
+        _ => try session.handle(payload),
+    }
+    match handled {
+        // The app reports its engine with the status.
+        .Ok(.Status(status)) => .Ok(Box.new(control.Response.Status(control.SessionStatus {
+            path: status.path.clone(),
+            dirty: status.dirty,
+            undo_steps: status.undo_steps,
+            live: true,
+            engine: .Some(fake_health()),
+        }))),
+        .Ok(response) => .Ok(Box.new(response.clone())),
+        .Err(error) => .Error(error.on_wire()),
+    }
+}

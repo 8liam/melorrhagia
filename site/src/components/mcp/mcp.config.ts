@@ -4,7 +4,7 @@ export const mcpSection = {
   id: "mcp",
   headline: "Your AI client can work in the project too.",
   intro:
-    "Melorrhagia has its own MCP server with 177 tools. Claude Code, Claude Desktop or another MCP client can write notes, add channels with your samples, arrange clips, mix, automate and render.",
+    "Melorrhagia has its own MCP server with 178 tools. Claude Code, Claude Desktop or another MCP client can write notes, add channels with your samples, arrange clips, mix, automate and render.",
 };
 
 export const setup = {

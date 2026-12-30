@@ -1,0 +1,168 @@
+/// Round trip: a known song built from plain commands is rendered, analyzed as a reference, rebuilt in a
+/// fresh project from its profile, rendered again and compared.
+namespace reference
+
+/// A rebuild keeps tempo, key, loop, groove and structure but uses other presets, voicings, a new melody
+/// and its own master chain (it scored 91 when written). 70 sits above a song that shares the groove and
+/// structure but has another tempo, key and loop (it scored 41; asserted at or under 60) and under the
+/// reference against itself (100; asserted at or over 95).
+const REBUILD_MIN_SCORE: f32 = 70.0
+const SELF_MIN_SCORE: f32 = 95.0
+const OTHER_MAX_SCORE: f32 = 60.0
+const REFERENCE: str = "/work/reference.wav"
+
+priv fn write_wav(model: core.Project, machine: mixassist.Machine, path: str)
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work")?
+    let options = control.render.RenderOptions { sample_rate: RENDER_RATE, bit_depth: .Pcm24 }
+    let settings = control.render.RenderSettings { path: path.clone(), options }
+    let _ = control.render.render_wav(model, settings, machine.files)?
+}
+
+/// Plans in a fresh project and holds the plan, applied for real, against the project it predicted.
+priv fn rebuild(profile: StyleProfile, machine: mixassist.Machine, options: PlanOptions) -> Planned
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { ReferenceError, mixassist.MixError } {
+    let fresh = core.Project.new_default()
+    let planned = plan_from_reference(fresh, machine, profile, options)?
+    let _ = mixassist.apply_plan(mut fresh, planned.plan, machine.files)?
+    assert fresh == planned.project
+    planned
+}
+
+test "hears a known song and scores it against itself" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let machine = mixassist.Machine.builtin(.None)
+        write_wav(reference_project(DROP_BARS)?, machine, REFERENCE)?
+        let analyses = Analyses.new()
+        let heard = analyze_reference(mut analyses, REFERENCE, Overrides {})?
+        let profile = heard.profile
+        assert (profile.tempo.value - FIXTURE_BPM.to_f32()).abs() <= 1.0
+        assert key_name(profile.key.value) == "A minor"
+        assert profile.progression.value.numerals == "i-VI-III-VII"
+        assert profile.progression.value.beats_per_chord == 4
+        for step in 0..16u64 { assert (profile.drums.value.kick[step] > 0.5) == (step % 4 == 0) }
+        assert profile.drums.value.four_on_the_floor
+        let intro = INTRO_BARS.to_u32()
+        assert profile.arrangement.value.any({ section => section.start_bar + 1 >= intro && section.start_bar <= intro + 1 })
+        assert heard.analysis.duration_secs > 40.0
+
+        let itself = compare_to_reference(mut analyses, REFERENCE, Overrides {}, .File(REFERENCE), Targets {})?
+        assert itself.score >= SELF_MIN_SCORE
+
+    }
+}
+
+test "rebuilds a known song and scores it" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let machine = mixassist.Machine.builtin(.None)
+        write_wav(reference_project(SHORT_DROP_BARS)?, machine, REFERENCE)?
+        let analyses = Analyses.new()
+        let profile = analyze_reference(mut analyses, REFERENCE, Overrides {})?.profile
+        let rebuilt = rebuild(profile, machine, PlanOptions {})?
+        // A default rebuild carries a new melody, and the reference never enters the project.
+        assert rebuilt.project.channels.any({ channel => channel.name == "Lead" })
+        assert !serde.json_text(rebuilt.plan).contains(REFERENCE)
+        let found = targets(rebuilt.project, machine)?
+        assert found.limiter_gain.is_some() && !found.eq_gains.any({ gain => gain.is_none() })
+        let audio = render(rebuilt.project, machine, RENDER_SAMPLE_RATE)?
+        let compared = compare_to_reference(mut analyses, REFERENCE, Overrides {}, .Audio(audio), found)?
+        assert compared.diffs.tempo_bpm.abs() <= 1.0
+        assert key_name(compared.rendered.key.value) == "A minor"
+        assert compared.rendered.key.source != .Default
+        assert compared.rendered.progression.value.numerals == "i-VI-III-VII"
+        assert compared.score >= REBUILD_MIN_SCORE
+    }
+}
+
+test "another song in the same groove scores low" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let machine = mixassist.Machine.builtin(.None)
+        write_wav(reference_project(SHORT_DROP_BARS)?, machine, REFERENCE)?
+        let analyses = Analyses.new()
+        let elsewhere = Overrides {
+            bpm: .Some(96.0),
+            key: .Some(compose.Key.new(compose.PitchClass.parse("E")?, .Major)),
+            progression: .Some("I-V-vi-IV"),
+        }
+        let turned = analyze_reference(mut analyses, REFERENCE, elsewhere)?.profile
+        // Without the master chain, which has no say in this and takes time.
+        let short = PlanOptions { master: .Some(false) }
+        let other = render(rebuild(turned, machine, short)?.project, machine, RENDER_SAMPLE_RATE)?
+        let contrast = compare_to_reference(mut analyses, REFERENCE, Overrides {}, .Audio(other), Targets {})?
+        assert contrast.score <= OTHER_MAX_SCORE
+    }
+}
+
+/// Loose similarity, half time and a 3/4 meter each plan and apply cleanly (no master chain, so no
+/// measuring render). The mix assistant's stages, appended as `build_from_reference` does with
+/// `mix: true`, apply cleanly and reuse the rebuild's master limiter.
+test "other options and the mix assistant fit the plan" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let machine = mixassist.Machine.builtin(.None)
+        write_wav(reference_project(SHORT_DROP_BARS)?, machine, REFERENCE)?
+        let analyses = Analyses.new()
+        let short = PlanOptions { bars: .Some(8), master: .Some(false) }
+        let plain = analyze_reference(mut analyses, REFERENCE, Overrides {})?.profile
+        let halved = analyze_reference(mut analyses, REFERENCE, Overrides { half_time: .Some(true) })?.profile
+        let waltz = Overrides { time_signature: .Some(Meter { numerator: 3, denominator: 4 }) }
+        let turning = analyze_reference(mut analyses, REFERENCE, waltz)?.profile
+        let _ = rebuild(plain, machine, PlanOptions { similarity: .Loose, ..short.clone() })?
+        let _ = rebuild(halved, machine, short)?
+        let _ = rebuild(turning, machine, short)?
+
+        let planned = rebuild(plain, machine, PlanOptions { bars: .Some(4) })?
+        let wanted = mixassist.MixAnalyzeRequest { target_lufs: plain.mix.value.integrated_lufs }
+        let suggested = mixassist.mix_analyze(planned.project, machine, wanted)?
+        let applied = core.Project.new_default()
+        let _ = mixassist.apply_plan(mut applied, planned.plan, machine.files)?
+        let _ = mixassist.apply_plan(mut applied, suggested.plan, machine.files)?
+        let limiters: u64 = 0
+        for effect in applied.mixer.tracks[0].effects {
+            if effect.processor.processor.text == plugin.LIMITER_ID { limiters += 1 }
+        }
+        assert limiters == 1
+    }
+}
+
+test "an unchanged file is analyzed once" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let machine = mixassist.Machine.builtin(.None)
+        write_wav(core.Project.new_default(), machine, REFERENCE)?
+        let analyses = Analyses.new()
+        assert !analyses.song(REFERENCE)?.1
+        assert analyses.song(REFERENCE)?.1
+        write_wav(reference_project(SHORT_DROP_BARS)?, machine, REFERENCE)?
+        assert !analyses.song(REFERENCE)?.1
+        let missing = try analyses.song("/work/missing.wav")
+        assert missing is .Err(error) && "$error" == "io: No such file or directory (os error 2)"
+    }
+}

@@ -1,0 +1,131 @@
+/// The protocol over the standard streams, spoken by a client in memory.
+namespace studio_mcp
+
+const HELLO: str = "{'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'t','version':'1'}}}"
+
+/// What the server sends when a client writes these lines, with single quotes, and leaves.
+priv fn session(lines: [str]) -> (Vec<serde.Value>, Option<str>)
+    needs { World, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    for line in lines { std.sys.Stdio.Capture.feed_text("${std.text.replace(line, "'", "\"")}\n") }
+    let studio = Studio.new()
+    let registry = all_tools()
+    let trouble = serve({ call => run_tool(registry, mut studio, call.name, call.arguments) })
+    studio.close()
+    let written = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes())
+    let answers = [parsed(line) for line in std.text.split(written, "\n") if line != ""]
+    (answers, trouble)
+}
+
+layer Desk = { Nowhere, std.sys.SystemProcess, std.sys.Stdio.Capture }
+
+test "a client introduces itself, lists the tools and calls one" {
+    provide { Desk } {
+        let (answers, trouble) = session([
+            HELLO, "{'jsonrpc':'2.0','method':'notifications/initialized'}",
+            "{'jsonrpc':'2.0','id':'list','method':'tools/list'}",
+            "{'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'project_info','arguments':{}}}",
+            "{'jsonrpc':'2.0','id':4,'method':'tools/call','params':{'name':'set_tempo','arguments':{'bpm':1}}}",
+        ])
+        assert trouble is .None
+        assert answers.len() == 4
+        assert inside(answers[0], "result.protocolVersion") == .Str("2025-06-18")
+        assert inside(answers[0], "result.serverInfo.name") == .Str(SERVER_NAME)
+        assert answers[1].get("id") == .Some(.Str("list"))
+        assert items_of(inside(answers[1], "result.tools")).len() == all_tools().entries.len()
+        assert inside(answers[2], "result.isError") == .Bool(false)
+        let .Str(text) = inside(answers[2], "result.content.0.text") else { assert false }
+        assert serde.Value.parse(text)?.get("ppq") == .Some(.Number("96"))
+        assert inside(answers[3], "result.isError") == .Bool(true)
+    }
+}
+
+test "a client that leaves without a word is told of" {
+    provide { Desk } {
+        assert session([]).1 == .Some(CLOSED_EARLY)
+        assert session(["{'jsonrpc':'2.0','id':1,'result':{}}"]).1 == .Some(ANSWER_FIRST)
+    }
+}
+
+test "lines that are no requests do not end the session" {
+    provide { Desk } {
+        let (answers, trouble) = session([
+            HELLO, "not json", "", "[1]", "{'jsonrpc':'1.0','id':2,'method':'ping'}",
+            "{'jsonrpc':'2.0','id':5,'method':'prompts/list'}", "{'jsonrpc':'2.0','id':6,'method':'ping'}",
+        ])
+        assert trouble is .None
+        let codes = [inside(answer, "error.code") for answer in answers]
+        let refused = serde.Value.Number("$INVALID_REQUEST")
+        assert codes == [.Null, refused.clone(), refused, .Number("$METHOD_NOT_FOUND"), .Null]
+        assert answers[4].get("result") == .Some(.Object([]))
+    }
+}
+
+test "a tool call says what is wrong with its parameters" {
+    let cases: Vec<(str, str)> = [
+        ("null", "missing params object for tools/call"),
+        ("{'name':5}", "invalid type: integer `5`, expected a string"),
+        ("{'arguments':{}}", "missing field `name`"),
+        ("{'name':'x','arguments':[]}", "invalid type: sequence, expected a map"),
+        ("{'name':'x','arguments':null}", "null value not allowed for field `arguments`"),
+    ]
+    let dialogue = Dialogue { phase: .Handshake }
+    for (params, why) in cases {
+        let .Say(line) = dialogue.take(.Number("1"), "tools/call", .Some(json(params)), "[]") else { assert false }
+        assert inside(parsed(line), "error.data.detail") == .Str(why.clone())
+    }
+}
+
+test "a request without a handshake carries its own introduction" {
+    let dialogue = Dialogue {}
+    let .Say(bare) = dialogue.take(.Number("1"), "tools/list", .None, "[]") else { assert false }
+    assert inside(parsed(bare), "error.code") == .Number("$INVALID_PARAMS")
+    let meta = "'$META_VERSION':'$INLINE_VERSION','$META_CAPABILITIES':{}"
+    let .Say(list) = dialogue.take(.Number("2"), "tools/list", .Some(json("{'_meta':{$meta}}")), "[]") else {
+        assert false
+    }
+    assert inside(parsed(list), "result.resultType") == .Str("complete")
+    let unknown = json("{'_meta':{'$META_VERSION':'1999-01-01','$META_CAPABILITIES':{}}}")
+    let .Say(refused) = dialogue.take(.Number("3"), "tools/list", .Some(unknown), "[]") else { assert false }
+    assert inside(parsed(refused), "error.code") == .Number("$UNSUPPORTED_VERSION")
+}
+
+test "a cancelled call gets no answer" {
+    provide { Desk } {
+        let flight = std.sync.Mutex.new(Flight { waiting: [.Number("1"), .Number("2")], cancelled: [.Number("1")] })
+        for id in ["1", "2"] { finish(flight, .Number(id.clone()), "answer $id") }
+        let left = flight.into_inner()
+        assert std.sys.Stdio.Capture.stdout_text()? == "answer 2\n"
+        assert left.waiting.is_empty() && left.cancelled.is_empty()
+    }
+}
+
+/// Input that arrives in small parts, as from a pipe.
+layer Sips: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, 65_536)?
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, max_bytes)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}
+
+test "a line that is too long is refused with its id" {
+    provide { std.sys.Stdio.Capture } {
+        let start = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":\""
+        std.sys.Stdio.Capture.feed_text(start)
+        std.sys.Stdio.Capture.feed([97u8 for _ in 0..MAX_LINE_BYTES + 200_000])
+        std.sys.Stdio.Capture.feed_text("\"}\nnext\r\nlost")
+        provide { Sips } {
+            let reader = LineReader {}
+            let .Some(.Long(prefix)) = reader.next() else { assert false }
+            assert id_in_prefix(prefix) == .Some(.Number("7"))
+            assert reader.next() == .Some(.Text("next"))
+            assert reader.next() is .None
+        }
+    }
+}

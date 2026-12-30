@@ -1,0 +1,204 @@
+/// `list_presets`: the factory sound bank, filtered and ranked from the palette tables of the program, plus
+/// the user's saved presets and favourites read from the config folder. It needs no app round trip.
+namespace studio_mcp
+
+/// Presets returned when the caller gives no limit.
+priv const DEFAULT_PRESET_LIMIT: u64 = 40
+
+/// Arguments of `list_presets`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct ListPresetsArgs {
+    /// Only presets for this processor id, such as "openstudio.triosc".
+    processor: Option<str> = .None
+    /// Only instrument presets for this sound role: kick, snare, clap, hat,
+    /// perc, sub_bass, bass, pad, keys, pluck, lead, arp, bell, stab or fx.
+    /// With a role, results are ranked best first and the role's insert
+    /// effect recipe is returned.
+    role: Option<str> = .None
+    /// Any genre_profile genre, such as lofi, jerk or rage. Without a role it
+    /// filters; with a role it ranks presets tagged with it first.
+    genre: Option<str> = .None
+    /// Wanted brightness, 0 (dark) to 1 (bright); ranks within a role.
+    brightness: Option<f32> = .None
+    /// Words that must all appear in the preset id, ignoring case.
+    text: Option<str> = .None
+    /// Most presets to return; defaults to 40.
+    @serde.Json(rust: "usize")
+    limit: Option<u64> = .None
+    /// factory (default), user (saved with save_preset) or all.
+    source: Option<SourceArg> = .None
+    /// Only starred presets.
+    favourites: bool = false
+    /// Only presets with this tag, such as bass or dark.
+    tag: Option<str> = .None
+}
+
+/// Which presets `list_presets` returns.
+@derive(Copy, Eq, Default, serde.Json)
+@serde.Json(rename_all: "snake_case")
+enum SourceArg {
+    /// The factory bank.
+    @std.Default(default)
+    Factory,
+    /// The user's saved presets.
+    User,
+    /// Both, factory first.
+    All,
+}
+
+/// What a preset must be, read from the arguments.
+priv struct PresetFilter {
+    processor: Option<str>
+    /// Lowercase words that the id or name must hold.
+    words: Vec<str>
+    only_favourites: bool
+    favourites: Vec<str>
+    tag: Option<str>
+}
+
+priv fn PresetFilter.takes(filter: PresetFilter, processor: str, text: str, starred: bool) -> bool {
+    if filter.processor is .Some(wanted) { if wanted != processor { return false } }
+    if filter.only_favourites && !starred { return false }
+    let lower = std.text.lower(text)
+    !filter.words.any({ word => !lower.contains(word) })
+}
+
+priv fn PresetFilter.is_starred(filter: PresetFilter, id: str) -> bool {
+    filter.favourites.contains(project.presets.factory_preset_key(id))
+}
+
+priv fn PresetFilter.takes_factory(filter: PresetFilter, preset: plugin.preset.factory.FactoryPreset) -> bool {
+    let id = preset.id()
+    if !filter.takes(preset.processor, id, filter.is_starred(id)) { return false }
+    let .Some(tag) = filter.tag else { return true }
+    plugin.preset.factory.factory_tags(id).contains(tag)
+}
+
+priv fn parse_role(name: str) -> plugin.preset.factory.SoundRole fails { ToolError } {
+    if plugin.preset.factory.SoundRole.parse(name) is .Some(role) { return role }
+    let all: Vec<str> = [role.as_str() for role in plugin.preset.factory.SOUND_ROLES]
+    fail .Arguments("unknown role ${serde.debug_text(name)}; valid roles: ${std.text.join(all, ", ")}")
+}
+
+priv fn parse_genre(name: str) -> plugin.preset.factory.Genre fails { ToolError } {
+    if plugin.preset.factory.Genre.parse(name) is .Some(genre) { return genre }
+    let all: Vec<str> = [genre.as_str() for genre in plugin.preset.factory.GENRES]
+    fail .Arguments("unknown genre ${serde.debug_text(name)}; valid genres: ${std.text.join(all, ", ")}")
+}
+
+priv fn genre_names(genres: Vec<plugin.preset.factory.Genre>) -> serde.Value {
+    .List([.Str(genre.as_str()) for genre in genres])
+}
+
+priv fn factory_view(
+    preset: plugin.preset.factory.FactoryPreset,
+    tags: Option<plugin.preset.factory.SoundTags>,
+    starred: bool,
+) -> serde.Value {
+    let id = preset.id()
+    let view = object([
+        ("id", .Str(id.clone())),
+        ("name", .Str(preset.name.clone())),
+        ("processor", .Str(preset.processor.clone())),
+    ])
+    if starred { view.set("favourite", .Bool(true)) }
+    if tags is .Some(row) {
+        view.set("role", .Str(row.role.as_str()))
+        view.set("genres", genre_names(row.genres))
+        view.set("brightness", serde.to_value(row.brightness))
+        if row.key is .Some(key) { view.set("key", serde.to_value(key)) }
+        return view
+    }
+    let genres = plugin.preset.factory.genres_of(id)
+    if genres.len() > 0 { view.set("genres", genre_names(genres)) }
+    view
+}
+
+priv fn user_view(entry: project.presets.PresetEntry) -> serde.Value {
+    let view = object([
+        ("path", .Str(entry.path.clone())),
+        ("name", .Str(entry.name.clone())),
+        ("processor", .Str(entry.processor.text.clone())),
+        ("source", .Str("user")),
+    ])
+    if entry.tags.len() > 0 { view.set("tags", serde.to_value(entry.tags)) }
+    if entry.is_favourite { view.set("favourite", .Bool(true)) }
+    view
+}
+
+/// The insert effects recommended for a role.
+priv fn recipe_view(
+    role: plugin.preset.factory.SoundRole,
+    genre: Option<plugin.preset.factory.Genre>,
+) -> serde.Value {
+    let .Some(recipe) = plugin.preset.factory.fx_recipe_for(role, genre) else { return .List([]) }
+    let steps: Vec<serde.Value> = []
+    for step in recipe.steps {
+        let params: Vec<(str, serde.Value)> = [(name.clone(), serde.to_value(value)) for (name, value) in step.values]
+        steps.push(object([("processor", .Str(step.processor.clone())), ("params", .Object(params))]))
+    }
+    .List(steps)
+}
+
+/// The factory presets that pass, the best for the role first.
+priv fn factory_views(
+    filter: PresetFilter,
+    role: Option<plugin.preset.factory.SoundRole>,
+    genre: Option<plugin.preset.factory.Genre>,
+    brightness: Option<f32>,
+) -> Vec<serde.Value> {
+    let found: Vec<serde.Value> = []
+    if role is .Some(part) {
+        let hint: Option<str> = if genre is .Some(style) { .Some(style.as_str()) } else { .None }
+        for row in plugin.preset.factory.ranked(part, hint, brightness) {
+            if !filter.takes_factory(row.preset) { continue }
+            found.push(factory_view(row.preset, .Some(row.tags.clone()), filter.is_starred(row.preset.id())))
+        }
+        return found
+    }
+    for preset in plugin.preset.factory.factory_entries() {
+        if !filter.takes_factory(preset) { continue }
+        let id = preset.id()
+        if genre is .Some(style) {
+            if !plugin.preset.factory.genres_of(id).contains(style) { continue }
+        }
+        found.push(factory_view(preset, plugin.preset.factory.tags_of(id), filter.is_starred(id)))
+    }
+    found
+}
+
+fn list_presets(args: ListPresetsArgs) -> serde.Value needs { World } fails { ToolError } {
+    let role: Option<plugin.preset.factory.SoundRole> =
+        if args.role is .Some(name) { .Some(parse_role(name)?) } else { .None }
+    let genre: Option<plugin.preset.factory.Genre> =
+        if args.genre is .Some(name) { .Some(parse_genre(name)?) } else { .None }
+    if args.brightness is .Some(brightness) {
+        if !(brightness >= 0.0 && brightness <= 1.0) {
+            fail .Arguments("brightness ${utils.plain_f32(brightness)} is outside 0..=1")
+        }
+    }
+    let filter = PresetFilter {
+        processor: args.processor.clone(),
+        words: std.text.split_whitespace(std.text.lower(args.text ?? "")),
+        only_favourites: args.favourites,
+        favourites: project.presets.load_favourites(),
+        tag: if args.tag is .Some(tag) { .Some(std.text.lower(std.text.trim(tag))) } else { .None },
+    }
+    let source = args.source ?? .Factory
+    let found: Vec<serde.Value> = if source == .User { [] } else { factory_views(filter, role, genre, args.brightness) }
+    // Roles and genres come from the factory palette, so they only filter factory presets.
+    if source != .Factory && role.is_none() && genre.is_none() {
+        let presets = project.presets.PresetLibrary.new(.None)
+        for entry in presets.list_user() {
+            if !filter.takes(entry.processor.text, entry.name, entry.is_favourite) { continue }
+            if filter.tag is .Some(tag) { if !entry.tags.contains(tag) { continue } }
+            found.push(user_view(entry))
+        }
+    }
+    let total = found.len()
+    found.truncate(args.limit ?? DEFAULT_PRESET_LIMIT)
+    let result = object([("presets", .List(found)), ("total", serde.to_value(total))])
+    if role is .Some(part) { result.set("fx_chain", recipe_view(part, genre)) }
+    result
+}
