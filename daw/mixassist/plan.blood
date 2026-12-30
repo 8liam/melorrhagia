@@ -1,0 +1,114 @@
+/// Building plans by running commands on a copy of the project, and applying plans.
+namespace mixassist
+
+/// Runs commands on a copy of the project as they are planned, so later commands can use the ids earlier
+/// ones create. Other planners, such as `reference`, build their plans with it too. Ids come from the
+/// project's counter, so the same commands on the same project give the same ids when the plan is applied
+/// for real.
+pub struct Recorder {
+    priv sim: core.Project
+    /// The project before the current stage, which processor checks use.
+    priv base: core.Project
+    priv stages: Vec<PlanStage>
+    priv label: str
+    priv current: Vec<control.Command>
+}
+
+/// A recorder whose first stage is labelled `label`.
+pub fn Recorder.new(model: core.Project, label: str) -> Recorder {
+    Recorder { sim: model.clone(), base: model.clone(), stages: [], label: label.clone(), current: [] }
+}
+
+/// The project with every recorded command applied.
+pub fn Recorder.sim(recorder: Recorder) -> view core.Project from { recorder } { recorder.sim }
+
+/// Checks, applies and records one command.
+///
+/// Processors are checked against the project before the current stage, as the headless session does, so a
+/// stage cannot set a parameter of an effect it adds.
+pub fn Recorder.run(mut recorder: Recorder, machine: Machine, move command: control.Command) -> control.Response
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let applied = try {
+        control.catalog.check_processors(machine.known, recorder.base, command, machine.files)?
+        control.apply.apply(mut recorder.sim, command, machine.files)?
+    } catch { error => fail .Control(error.clone()) }
+    recorder.current.push(command)
+    applied.response
+}
+
+/// Closes the current stage and starts one labelled `label`.
+pub fn Recorder.next_stage(mut recorder: Recorder, label: str) {
+    let commands = std.mem.take(mut recorder.current)
+    let finished = std.mem.replace(mut recorder.label, label.clone())
+    if commands.is_empty() { return }
+    recorder.stages.push(PlanStage { label: finished, commands })
+    recorder.base = recorder.sim.clone()
+}
+
+/// Closes the last stage and returns the plan with the project it leads to.
+pub fn Recorder.finish(move recorder: Recorder) -> (CommandPlan, core.Project) {
+    recorder.next_stage("")
+    let Recorder { sim, stages, .. } = move recorder
+    (CommandPlan { stages }, sim)
+}
+
+/// Applies a plan, one undo step per stage. If a stage fails, the stages before it are rolled back and the
+/// project is unchanged. Returns each stage's `Applied` so a caller with a history can record the steps.
+pub fn apply_plan(mut model: core.Project, plan: CommandPlan, files: control.apply.Files)
+    -> Vec<control.apply.Applied> needs { std.Log, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let done: Vec<control.apply.Applied> = Vec.with_capacity(plan.stages.len())
+    for stage in plan.stages {
+        let applied = control.apply.apply_batch(mut model, .Some(stage.label.clone()), stage.commands, files) catch {
+            error => {
+                roll_back_stages(mut model, done)
+                fail .Control(error.clone())
+            }
+        }
+        done.push(applied)
+    }
+    done
+}
+
+priv fn roll_back_stages(mut model: core.Project, done: [control.apply.Applied]) {
+    for i in 0..done.len() {
+        if done[done.len() - 1 - i].undo is .Some(undo) {
+            // The inverse of a stage that just applied fits the same state.
+            let _ = try core.apply(mut model, undo.inverse.clone())
+        }
+    }
+}
+
+/// Applies a plan through a headless session, so each stage lands in its undo history. If a stage fails,
+/// the stages before it are undone.
+pub fn apply_plan_in_session(mut session: control.session.Session, plan: CommandPlan) -> ApplyResponse
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { MixError } {
+    let stages: Vec<control.Response> = Vec.with_capacity(plan.stages.len())
+    for stage in plan.stages {
+        let payload: control.RequestPayload =
+            .Batch { label: .Some(stage.label.clone()), commands: stage.commands.clone() }
+        let answer = try session.handle(payload)
+        match move answer {
+            .Ok(response) => stages.push(response),
+            .Err(error) => {
+                for _ in stages {
+                    let _ = session.handle(.Session(.Undo)) catch { undoing => fail .Control(undoing.clone()) }
+                }
+                fail .Control(error)
+            }
+        }
+    }
+    ApplyResponse { stages }
+}
+
+/// Responses of applied stages.
+fn responses(applied: [control.apply.Applied]) -> ApplyResponse {
+    ApplyResponse { stages: [one.response.clone() for one in applied] }
+}

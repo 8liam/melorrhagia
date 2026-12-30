@@ -9,7 +9,8 @@ After the removal the last commit with `crates/` still builds. Check it out in a
 `daw/parity.sh frozen` repeats the comparison without Rust. What the Rust program wrote is in `daw/parity/frozen/data`, and the Blood code has to give the same answers from it.
 
 ```sh
-daw/parity.sh frozen                  # all parts
+daw/parity.sh frozen                  # all parts but mcp
+daw/parity.sh frozen mcp              # the MCP server, which needs two more programs
 daw/parity.sh frozen audio session    # some of them
 daw/parity.sh record audio            # after a change of sound or behaviour that was meant
 ```
@@ -19,9 +20,9 @@ Each part has two files:
 - `<part>.tar.zst` holds what Rust read and what it answered: projects, edits, requests, input sounds, and every answer that is text. `zstd -dc --long=23 FILE | tar x` opens it. It does not change again.
 - `<part>.txt` has one line for each result that is not in the archive: a name, a tab and the answer. For a sound that is a digest of its samples, its length, peak and RMS level, and how close it was to Rust's when it was frozen. Text answers are there only where Blood and Rust differ, such as a value that the other maths library rounds up.
 
-The part `live` has `live.jsonl` alone, the answers of the control server.
+The parts `live` and `mcp` have a `.jsonl` alone, the answers of the control server and of the MCP server.
 
-The check is stricter than the comparison with Rust. That one allows -120 dBFS and 1e-5 in a measured number, because two maths libraries are at work. Here everything has to be bit equal, on every system. Only `live` keeps its limit of 1e-5. A part runs in a file system in memory, at the path the Rust checkout had, so no answer depends on the machine and nothing touches the settings of the user. `live` needs a real socket and works in a temporary folder. It does not run on Windows.
+The check is stricter than the comparison with Rust. That one allows -120 dBFS and 1e-5 in a measured number, because two maths libraries are at work. Here everything has to be bit equal, on every system. Only `live` and `mcp` keep their limit of 1e-5. A part runs in a file system in memory, at the path the Rust checkout had, so no answer depends on the machine and nothing touches the settings of the user. `live` needs a real socket and `mcp` starts the server, so both work in a temporary folder. They do not run on Windows.
 
 | Part | Size in KB | Results | What is left out against the comparison with Rust |
 | --- | ---: | ---: | --- |
@@ -42,7 +43,8 @@ The check is stricter than the comparison with Rust. That one allows -120 dBFS a
 | `control` | 1,095 | 46,992 | |
 | `session` | 1,510 | 2,484 | The contents of one zip package. `files` reads packages |
 | `live` | 147 | 563 | |
-| Total | 16,079 | | `maths` only prints a report |
+| `mcp` | 509 | 542 | The comparison inside two running apps, `daw/parity.sh mcp-live` |
+| Total | 16,588 | | `maths` only prints a report |
 
 All parts together take SECONDS_HERE on an Apple Silicon Mac, builds included. The Blood workflow runs them on Linux, macOS and Windows.
 
@@ -121,8 +123,7 @@ The script stops where a file no longer looks as it expects. Afterwards:
 
 ### Before it
 
-- [ ] The app, the panels and the MCP server in Blood are on `main`, with their tests (#52, #57, #59, #63, #64).
-- [ ] The part `mcp` of #57 compares with a Rust build of the server. Freeze its answers, as those of `live` are, or it goes with Rust.
+- [ ] The app, the panels and the MCP server in Blood are on `main`, with their tests (open: #52, #59, #67, #68).
 - [ ] A release was built with `PACKAGE_FROM: blood` and tried on all three systems.
 - [ ] `daw/parity.sh` passes in full one last time, and the frozen files are from that state. Run `files` in a call without `session`: in one call the Rust program saves the preset "Session bell" where `files` then lists it, and one preset list differs.
 - [ ] `scripts/blood/build-sprites.py` writes the Blood table.

@@ -34,6 +34,9 @@ for step in check lint "test --show-output"; do
     # shellcheck disable=SC2086 # The step holds a flag.
     blood $step || failed+=("$step")
 done
+# The MCP server as a program, which no test of a package can start.
+echo "== daw/mcp/prove.sh"
+daw/mcp/prove.sh || failed+=("proof")
 if ((${#failed[@]})); then
     echo "failed: ${failed[*]}" >&2
     exit 1

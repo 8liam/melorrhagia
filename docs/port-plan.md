@@ -38,11 +38,14 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | The rest of `crates/library` | `daw/library`, `daw/library/presets` | Done |
 | `builtin/{wavetable,xenology,atlas,stack}` | `daw/plugin/{wavetable,xenology,atlas,stack}`, the files of Atlas in `daw/plugin/files` | Done. What instances share is in [porting.md](porting.md#what-instances-share) |
 | `crates/host-common`, `host-clap`, `host-vst3`, `host-au` | `daw/host-{abi,native,cocoa,window,common,clap,vst3,au}` | Done. Only macOS hosted real plugins |
-| `crates/compose` | `daw/compose` | Done, without the JSON schemas of the request types, which only the MCP server reads (E7) |
+| `crates/compose` | `daw/compose` | Done |
 | `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `control` has no capabilities, so the conversions to types of `engine.export` and `analysis` are in `control.render` and `control.chop` |
 | `apply` of `crates/control`, with the cutting of slices that `chop` shares | `daw/control/apply` | Done. The tests compare whole projects where Rust compared snapshots |
 | `session`, `render`, `chop`, `query` and `catalog` of `crates/control` | `daw/control/{session,render,chop,query,catalog}` | Done. The ignored timing tests of `tests/stems.rs` are left out: `daw/parity.sh session-speed` times a render |
-| `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
+| `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done. The two ignored timing tests are `daw/parity.sh analysis-speed` |
+| `crates/mixassist`, `crates/reference` | `daw/mixassist`, `daw/reference` | Done |
+| `crates/mcp` | `daw/mcp`, the program in `daw/mcp/server` | Done. The tools run in a process of their own, so the server outlives a trap: [mcp.md](mcp.md#the-server-in-blood) |
+| `crates/mcp/tests` | `daw/mcp/bench`, `daw/mcp/client` | All files are done |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
 | `crates/editors/src` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits) |
 | `crates/hosting` | `daw/hosting` | Done. `daw/engine/hosted` plays its processors in the engine. `tests/export_render.rs` is `daw/project/hosted/real_plugin_tests.blood` |
@@ -276,9 +279,9 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 | E3, done | `panels/param_editor` | 12,255 | 42 | B17, D1, A4 |
 | E4, done | `panels/channel_rack`, `mixer` | 10,528 | 60 | B17, D1 |
 | E5 | `panels`: browser, toolbar, controllers, performance, presets, dialogs | 9,600 | 36 | B17, D1 |
-| E6 | `mixassist`, `reference` | 7,791 | 33 | D3, D4 |
-| E7 | `mcp`: backend, config, server, paths and `tools` | 10,439 | 32 | D3, D4, E6 |
-| E8 | `mcp/tests` | 14,446 | 233 | E7 |
+| E6, done | `mixassist`, `reference` | 7,791 | 33 | D3, D4 |
+| E7, done | `mcp`: backend, config, server, paths and `tools` | 10,439 | 32 | D3, D4, E6 |
+| E8, done | `mcp/tests` | 14,446 | 233 | E7 |
 
 ### Wave F: the app
 

@@ -136,7 +136,7 @@ def change_release():
 def change_scripts():
     path = ROOT / "daw/parity.sh"
     text = path.read_text()
-    start, end = text.index("# Lays out the files that"), text.index("# The answers of the app come from a test")
+    start, end = text.index("# Lays out the files that"), text.index("# The servers compare each other")
     body = text[start:end].rstrip() + "\n"
     # Only Rust could write new archives.
     body = re.sub(r"    if \[\[ \$order == pack \]\]( &&.*)?; then\n(?:     .*\n)+    fi\n", "", body)
