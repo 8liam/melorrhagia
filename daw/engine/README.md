@@ -71,7 +71,8 @@ handle.close()
 - To change the device, the rate or the buffer size, take a `resume_point`, close the engine, start another, load the song into it and call `resume`. Do the same when `news.fault` names a fault. `Restarts` tells when a stream failed too often to try again.
 - A stream stays on its device when the system's default changes. `news.default_moved` says so.
 - Rust catches a panic in the callback. A trap ends a Blood executable, see [Traps](../audio-io/README.md#traps). `RendererFailed` reports a callback that gave up, which is how a trap in a dynamic library looks.
-- `open_monitor` plays an input, `capture_input` records one and `capture_track` records a mixer track. A `TakeWriter` writes the file from a thread of its own.
+- `start_monitor` asks for an input to play and `start_capture` for one to record. Both return at once: on a Mac the first input waits until the user has answered about the microphone. Ask `ready` in each turn, then call `finish`, or `give_up` when nobody wants it any more.
+- `capture_track` records a mixer track. A `TakeWriter` writes the file from a thread of its own.
 - Played notes, controller links and recording into the project belong to the app: `daw/app/live`.
 
 `daw/parity.sh device black-ice` plays a demo through the default output for a minute. The callback renders the song and then clears the buffer, so nothing is heard. Six rounds on a Mac mini, both demos at once, in buffers of 64 frames (1,333 µs):
