@@ -1,0 +1,205 @@
+/// Pictures of any state of the window, from a script of what a person does. `scenes.txt` is the script of
+/// the pictures that lie beside those of the Rust app. No audio device is opened.
+namespace app
+
+/// The window of the pictures of the Rust app.
+const SCENE_W: f32 = 1600.0
+const SCENE_H: f32 = 1000.0
+/// Time for the workers to read samples and folders.
+const SCENE_LOAD_NS: u64 = 1_500_000_000
+const SCENE_STEP_NS: u64 = 60_000_000
+const SCENE_COMMENT: str = "#"
+const SCENE_LIVE_NS: u64 = 600_000_000
+/// Bar 22, beat 3 of the reference song at 124 BPM.
+const SCENE_PLAYHEAD: u64 = 21 * 384 + 2 * 96
+const SCENE_SECONDS: f64 = 41.613
+const SCENE_BAR: u64 = 384
+
+/// Draws the scenes of the script whose names hold one of the words of `wanted`, or all of them.
+fn capture_scenes(move a: App, mut rig: state.rig.Rig, lanes: state.rig.Lanes, folder: str, script: str, wanted: str)
+    needs {
+        ui.WindowHost, audio_io.AudioHost, engine.Guests, midi_io.MidiHost, project.processors.Plugins, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+    } fails { bloodkit.KitError } {
+    let text = std.sys.Fs.read_text(script) catch { _ => {
+        std.sys.Stdio.eprintln("cannot read $script")
+        return
+    } }
+    let host = bloodkit.Host.open<Msg, App>(APP_TITLE, SCENE_W, SCENE_H, .Headless { scale: .Retina2x }, move a)?
+    defer host.window.close()
+    rig.open_library(mut host.app.studio, lanes)
+    pass(mut host, mut rig, lanes, SCENE_LOAD_NS)
+    let song: core.Project = host.app.studio.project().to_owned()
+    let name = ""
+    let words: Vec<str> = [word.clone() for word in wanted.split(" ") if !word.is_empty()]
+    for line in text.split("\n") {
+        let step = line.trim()
+        if step.is_empty() || step.starts_with(SCENE_COMMENT) { continue }
+        let parts: Vec<str> = [part.clone() for part in step.split(" ") if !part.is_empty()]
+        if parts[0] == "scene" {
+            keep_scene(mut host, folder, name)
+            name = if words.is_empty() || words.view_of().any({ word => parts[1].contains(word) }) { parts[1].clone() } else { "" }
+            if !name.is_empty() {
+                host.app.begin_scene(song.clone())
+                // What a step points at has to lie there.
+                pass(mut host, mut rig, lanes, SCENE_STEP_NS)
+            }
+        } else if !name.is_empty() {
+            act_out(mut host, parts)
+            if parts[0] != "play" && parts[0] != "launch" { pass(mut host, mut rig, lanes, SCENE_STEP_NS) }
+        }
+    }
+    keep_scene(mut host, folder, name)
+}
+
+priv fn keep_scene(mut host: bloodkit.Host<Msg, App>, folder: str, name: str)
+    needs { ui.WindowHost, std.Log, std.sys.Stdio } {
+    if name.is_empty() { return }
+    // The load of the engine is read a few times a second.
+    let until = std.perf.now_ns() + if host.app.studio.engine.state.playing { SCENE_LIVE_NS } else { 0 }
+    while std.perf.now_ns() < until { let _ = host.frame() }
+    // The second frame knows how large the canvases of the first were.
+    for _ in 0..3 {
+        let _ = host.app.settle()
+        host.scene.invalidate()
+        let _ = host.frame()
+    }
+    if !host.capture("$folder/$name.png") { std.sys.Stdio.eprintln("no picture of $name") }
+}
+
+/// Goes back to the song as it was opened, with nothing open but the playlist and the browser.
+priv fn App.begin_scene(mut a: App, move song: core.Project) {
+    a.panels = Panels {}
+    a.panels.toolbar.keys = chords()
+    a.touch = bloodkit.Touch.new()
+    a.asking = .None
+    a.machine = .Some(scene_machine())
+    a.studio.stop_carrying()
+    a.studio.open_untitled(move song)
+    for kind in CYCLE { a.studio.set_panel_visible(kind, kind == .Playlist) }
+    a.studio.set_panel_visible(.Browser, true)
+    a.studio.follow(core.EngineState {}, 0)
+}
+
+/// A whole number of the script, or 0.
+priv fn amount(parts: [str], at: u64) -> f32 {
+    if at >= parts.len { return 0.0 }
+    let value = std.text.parse_u64(parts[at]) catch { std.Malformed | std.Overflow => 0u64 }
+    value.to_f32()
+}
+
+/// One step of a script.
+priv fn act_out(mut host: bloodkit.Host<Msg, App>, parts: [str]) needs { ui.WindowHost, std.Log, std.sys.Clock, std.sys.Stdio } {
+    let at: [f32; 2] = [amount(parts, 1), amount(parts, 2)]
+    match parts[0] {
+        "show" => for word in parts[1..] {
+            for kind in core.DEFAULT_PANELS { if "${kind.kind}".ends_with(word) { host.app.studio.show_panel(kind.kind) } }
+        }
+        "ask" => {
+            let wish = std.text.join(parts[1..].to_vec(), " ")
+            for row in state.MAIN_MENU { if row is .Item { command, .. } && "$command" == wish { return host.app.studio.ask(command) } }
+            std.sys.Stdio.eprintln("no command $wish")
+        }
+        "click" => press_at(mut host, at, 0)
+        "right" => press_at(mut host, at, bloodkit.RIGHT_BUTTON)
+        "move" => {
+            send_at(mut host, ui.engine.EV_MOVE, at, 0)
+            linger(mut host)
+        }
+        "down" => send_at(mut host, ui.engine.EV_DOWN, at, 0)
+        "on" | "menu" => {
+            let id = ui.CanvasId { family: at[0].to_u32(), index: at[1].to_u32() }
+            if host.place_of(id) is .Some(place) {
+                press_at(mut host, [place.x + place.w * 0.5, place.y + place.h * 0.5], if parts[0] == "menu" { bloodkit.RIGHT_BUTTON } else { 0 })
+            } else { std.sys.Stdio.eprintln("no canvas ${id.family} ${id.index}") }
+        }
+        "key" => {
+            let code = at[0].to_u32()
+            let _ = host.route(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: at[1].to_u32(), a: code.cast_signed(), b: 0, t_ns: 0 })
+        }
+        "write" => for i in 0..parts[1].len() {
+            let _ = host.route(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: parts[1].byte(i).to_i32(), t_ns: 0 })
+        }
+        "open" => host.app.open_scene(parts)
+        "say" => host.app.notice_scene(parts[1], std.text.join(parts[2..].to_vec(), " "))
+        "play" => host.app.play_scene()
+        "launch" => host.app.launch_scene()
+        _ => std.sys.Stdio.eprintln("no step ${parts[0]}")
+    }
+}
+
+priv fn send_at(mut host: bloodkit.Host<Msg, App>, kind: u32, at: [f32; 2], mods: u32) needs { ui.WindowHost } {
+    let _ = host.route(ui.engine.HostEvent { kind, mods, a: (at[0] * 16.0).to_i32(), b: (at[1] * 16.0).to_i32(), t_ns: 0 })
+}
+
+priv fn press_at(mut host: bloodkit.Host<Msg, App>, at: [f32; 2], mods: u32) needs { ui.WindowHost } {
+    send_at(mut host, ui.engine.EV_MOVE, at, 0)
+    send_at(mut host, ui.engine.EV_DOWN, at, mods)
+    send_at(mut host, ui.engine.EV_UP, at, mods)
+}
+
+/// The devices of the pictures of the Rust app.
+priv fn scene_machine() -> dialogs.Machine {
+    dialogs.Machine {
+        outputs: ["Interface", "Speakers"], inputs: ["Interface", "Microphone"]
+        backups: .Some("config/autosave")
+        ports: [dialogs.Port { id: "keys", name: "Keys" }, dialogs.Port { id: "pads", name: "Pads" }]
+    }
+}
+
+/// Opens a dialog that no menu opens in this state.
+priv fn App.open_scene(mut a: App, parts: [str]) needs { std.sys.Stdio } {
+    match parts[1] {
+        "settings" => for tab in state.SettingsTab.ALL {
+            if tab.label() == parts[2] { a.panels.dialogs.open_settings(tab, scene_machine(), a.studio) }
+        }
+        "unsaved" => a.panels.dialogs.ask_unsaved()
+        "recovery" => a.panels.dialogs.offer_backup()
+        "rename" => a.run(.RenamePattern)
+        _ => std.sys.Stdio.eprintln("no dialog ${parts[1]}")
+    }
+}
+
+priv fn App.notice_scene(mut a: App, mood: str, text: str) {
+    match mood {
+        "info" => a.panels.dialogs.inform(text)
+        "success" => a.panels.dialogs.succeed(text)
+        "warning" => a.panels.dialogs.warn(text)
+        "error" => a.panels.dialogs.error(text)
+        _ => a.audio_failed(text)
+    }
+}
+
+/// The song plays, with levels that differ from track to track.
+priv fn App.play_scene(mut a: App) {
+    let next = a.studio.engine.state
+    next.playing = true
+    next.mode = .Song
+    next.tempo = a.studio.project().tempo
+    next.position_seconds = SCENE_SECONDS
+    next.playhead = core.Tick { raw: SCENE_PLAYHEAD }
+    next.cpu_load = 0.23
+    next.loudness = .Some(-11.5)
+    for i in 0..next.meters.len { next.meters[i] = core.StereoPeak { left: scene_level(i), right: scene_level(i + 1) } }
+    for i in 0..next.rms.len { next.rms[i] = core.StereoPeak { left: scene_level(i) / 2.0, right: scene_level(i + 1) / 2.0 } }
+    for i in 0..next.channel_activity.len { next.channel_activity[i] = scene_level(i) }
+    a.studio.set_mode({ mut w => w.play_mode = .Song })
+    a.studio.follow(next, 0)
+}
+
+priv fn scene_level(index: u64) -> f32 { 0.9 - (index.to_f32() * 0.13) % 0.6 }
+
+/// Two clips that play and one that waits for its bar.
+priv fn App.launch_scene(mut a: App) {
+    let next = a.studio.engine.state
+    let began = core.Tick { raw: 20 * SCENE_BAR }
+    for i in 0u64..3u64 {
+        let playing = core.LaunchPlaying { scene: i.to_u8(), start: began, pass: began, length: core.Tick { raw: 4 * SCENE_BAR } }
+        let queued = core.LaunchQueued { scene: .Some(1), at: core.Tick { raw: 22 * SCENE_BAR } }
+        next.launch.lanes[i] = .Some(core.LaunchLane {
+            track: a.studio.project().playlist.tracks[i].id
+            playing: if i < 2 { .Some(playing) } else { .None }, queued: if i == 2 { .Some(queued) } else { .None }
+        })
+    }
+    a.studio.follow(next, 0)
+}

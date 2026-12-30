@@ -1557,25 +1557,29 @@ static bool verify_color_emoji(void) {
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_test_glyph_uploads(m) == up1;
 
-    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): 0 new uploads, ASCII changes hue, emoji stay intact.
+    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): ASCII changes hue, emoji stay intact. An ink of
+    //    another lightness has a weight of its own, so each of the 10 letters may upload once, and no emoji does.
+    enum { LETTERS = 10 };
     tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 255u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
-         ui_metal_read_pixels(m, px_orange, N) == N &&
-         ui_metal_test_glyph_uploads(m) == up1;
+         ui_metal_read_pixels(m, px_orange, N) == N;
+    uint64_t up2 = ui_metal_test_glyph_uploads(m);
+    ok = ok && up2 <= up1 + LETTERS;
 
     tr.rgba[0] = 0u; tr.rgba[1] = 220u; tr.rgba[2] = 64u; tr.rgba[3] = 255u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
-         ui_metal_read_pixels(m, px_green, N) == N &&
-         ui_metal_test_glyph_uploads(m) == up1;
+         ui_metal_read_pixels(m, px_green, N) == N;
+    uint64_t up3 = ui_metal_test_glyph_uploads(m);
+    ok = ok && up3 <= up2 + LETTERS;
 
     // 4. Half-opacity run (rgba[3] = 128): 0 new uploads, scales emoji alpha linearly.
     tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 128u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_read_pixels(m, px_half, N) == N &&
-         ui_metal_test_glyph_uploads(m) == up1;
+         ui_metal_test_glyph_uploads(m) == up3;
 
     if (ok) {
         // Pixel X bands at 2x: [16, 116) = "orange", [122, 318) = "😀 👍🏽 🇫🇷 🍎", [322, 420) = "text".
@@ -1646,7 +1650,7 @@ static bool verify_color_emoji(void) {
              ui_metal_read_pixels(m, px_green, N) == N &&
              ui_metal_test_large_glyph_count(m) == 1u;
         uint64_t up_big = ui_metal_test_glyph_uploads(m);
-        ok = ok && up_big == up1 + 1u &&
+        ok = ok && up_big == up3 + 1u &&
              ui_metal_render(m, NULL, 0, &big, 1, (const uint8_t *)flag_s, sizeof(flag_s) - 1u, NULL, 0, NULL, 0, false, 0) > 0 &&
              ui_metal_test_glyph_uploads(m) == up_big;
         size_t big_blue = 0, big_red = 0;
