@@ -1,55 +1,39 @@
 # Building and releasing Melorrhagia
 
-CI runs on pushes to `main` and on pull requests. It checks formatting, then
-runs clippy with warnings denied and the whole test suite on Ubuntu 24.04,
-macOS 15 (arm64) and Windows Server 2025. A few tests that assert wall-clock
-CPU budgets are skipped there, because shared runners vary too much. They
-still run with a plain `cargo test`. A pull request that only touches docs or
-the site skips the Rust jobs. The ruleset on `main` requires the "CI passed"
-job, which fails if any other job does.
+## CI
 
-Releases are manual. Nothing is published by pushing a tag.
+CI runs on pushes to `main` and on pull requests.
 
-1. Bump `version` under `[workspace.package]` in `Cargo.toml`, run
-   `cargo check` to refresh `Cargo.lock`, set the same `version` in
-   `daw/app/launcher/package.blood`, and merge that to `main`.
-2. Open Actions > Release > Run workflow on `main`. Leave "prerelease" on
-   for alpha and beta builds.
-3. The run refuses a version whose `v<version>` tag already exists. It builds
-   macOS arm64, Windows x64 and Linux x64 archives with SHA-256 sidecars,
-   checks the checksums, then creates the `v<version>` tag on the commit it
-   built and publishes a GitHub release with generated notes. The notes are
-   grouped by pull request label, as set in `.github/release.yml`.
+| Job | Does |
+| --- | --- |
+| Blood | On Ubuntu 24.04, macOS 15 and Windows Server 2025: compares sounds, files and answers with [the frozen ones](parity.md), then checks, lints and tests every package |
+| Check dependencies | Fails when a package takes something new from outside the repository |
+| Lint installers | Checks `install.sh` and `install.ps1` |
+| Build site | Type check and build of the website, when `site/` changed |
+| CI passed | Fails if any other job does. The ruleset on `main` requires this one |
 
-A published release is final. Its tag cannot be moved or deleted and its files
-cannot be replaced, so fix a bad release by bumping the version.
+A pull request that only touches docs or the site skips the Blood job. On `main` the Blood workflow also builds the packages for users on all three systems, starts each from its archive, and keeps the archives for five days. To try a branch, run that workflow by hand with "only_installers" on.
 
-Turn "publish" off to build the archives as Actions artifacts without making
-a release. `install.sh` and `install.ps1` pick the newest release that has a
-build for the machine, prereleases included.
+## Make a release
 
-All release builds require the icons in `assets/icons/`. The macOS bundle
-uses `melorrhagia.icns`, Windows embeds `melorrhagia.ico` in the executable,
-and the Linux archive installs `melorrhagia-256.png` and `melorrhagia-512.png`
-into the matching icon theme directories. Local Cargo builds and Unix
-packaging work with an incomplete icon checkout.
+Releases are manual. Pushing a tag publishes nothing.
+
+1. Set the new `version` in `daw/app/launcher/package.blood` and merge that to `main`.
+2. Open Actions > Release > Run workflow on `main`. Leave "prerelease" on for alpha and beta builds.
+3. The run refuses a version whose `v<version>` tag exists. It builds the archives for macOS on Apple Silicon, Windows x64 and Linux x64 with SHA-256 files beside them, checks the sums, creates the tag on the commit it built, and publishes a GitHub release. The notes are grouped by pull request label, as set in `.github/release.yml`.
+
+A published release is final. Its tag cannot be moved or deleted and its files cannot be replaced, so fix a bad release with a new version.
+
+Turn "publish" off to build the archives without making a release. `install.sh` and `install.ps1` pick the newest release that has a build for the machine, prereleases included.
 
 ## Packages from the Blood sources
 
-One command builds the port in `daw/` and packs it for the system it runs on.
-Nothing in the package comes from `crates/`.
+One command builds the app and packs it for the system it runs on. [development.md](development.md#requirements) lists what it needs.
 
 ```sh
 scripts/package-blood.sh                    # into target/blood/packages
 scripts/check-package.sh target/blood/packages/melorrhagia-*-macos-arm64.zip
 ```
-
-It needs `blood`, and on Windows it runs in Git's bash. Linux also needs
-clang 23 with its lld and the libraries that
-`.github/actions/setup-blood/action.yml` installs. The script fetches
-wgpu-native, which draws the window there, checks its SHA-256 and links it
-into the library. wgpu-native is itself written in Rust. It is the one part of
-the Linux package that is, and Blood's `ui` has no other renderer on Linux.
 
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
@@ -60,89 +44,28 @@ the Linux package that is, and Blood's `ui` has no other renderer on Linux.
 | `packs`, `presets`, `demo`, `licenses` | `Contents/Resources` | `share/melorrhagia` | beside the program |
 | Oldest system | macOS 15 on Apple Silicon | glibc 2.38, x64 with AVX2 | Windows 10, x64 with AVX2 |
 
-The Rust packages run on x64 processors without AVX2. Blood builds for
-x86-64-v3 by default. `BLOOD_CPU=x86-64 scripts/package-blood.sh` builds for
-all of them.
+Blood builds for x86-64-v3 by default, which needs AVX2. `BLOOD_CPU=x86-64 scripts/package-blood.sh` builds for every x64 processor.
 
-The window of an installed app makes sound. A build that has no `packs` where
-a package keeps them, and `--capture`, `--bench` and `--script` everywhere,
-stay silent unless `--audible` is given.
+On Linux the script fetches wgpu-native, which draws the window, checks its SHA-256 and links it into the library. wgpu-native is written in Rust. Blood's `ui` has no other renderer on Linux.
 
-On macOS the package declares the file type `.osp`, on Linux the archive has
-its description and icon, and on Windows `install.ps1` registers it.
+The window of an installed app makes sound. A build that has no `packs` where a package keeps them stays silent unless `--audible` is given, and so do `--capture`, `--bench` and `--script` everywhere.
 
-`check-package.sh` unpacks the archive into a folder with spaces and letters
-of other alphabets, takes away the right to write there, and lets the app draw
-the demo song. On macOS a sandbox also denies it the source tree. It opens no
-window and no sound device. The workflow `blood.yml` does both steps on the
-three systems for each push to `main` and keeps the packages for five days. To
-try a branch, run it by hand with "only_installers" on.
+On macOS the package declares the file type `.osp`, on Linux the archive has its description and icon, and on Windows `install.ps1` registers it.
 
-To release these packages, change `PACKAGE_FROM: rust` to `blood` in
-`.github/workflows/release.yml`.
+`check-package.sh` unpacks the archive into a folder with spaces and letters of other alphabets, takes away the right to write there, and lets the app draw the demo song. On macOS a sandbox also denies it the source tree. It opens no window and no sound device.
 
-`packaging/blood/licenses/NOTICE.md` lists what the packages contain. Add a
-line when a part of `daw/` follows the code of others. Write
-`wgpu-native.txt` anew when `scripts/install-wgpu-native.sh` gets another
-version.
+The icons are in `assets/icons/`. The macOS bundle uses `melorrhagia.icns`, Windows embeds `melorrhagia.ico` in the program, and the Linux archive installs `melorrhagia-256.png` and `melorrhagia-512.png` into the matching folders of the icon theme.
 
-## Local builds
-
-Rustup uses the version in `rust-toolchain.toml`.
-
-- macOS requires Xcode with Metal support.
-- Windows requires the MSVC C++ build tools and Windows SDK with `rc.exe`
-  and `fxc.exe`. A Windows release build uses the GUI subsystem.
-- Ubuntu 24.04 build dependencies include ALSA, Fontconfig, FreeType, X11/XCB,
-  Wayland and XKB. Install them with
-  `sudo bash scripts/install-linux-build-deps.sh`.
-
-```sh
-cargo fmt --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-cargo build --locked --release -p melorrhagia
-```
-
-Cmd on macOS maps to Ctrl on Windows and Linux. Stop All Sound uses Ctrl+Shift+H
-on Windows and Linux so Ctrl+H remains available for text replacement. The
-Linux Browser shortcut uses F8 because desktop window managers can reserve
-Alt+F8. F1 shows the shortcuts for the running platform.
-
-Config and cache directories can be overridden with
-`MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR`. Default locations follow
-the host conventions.
-
-| Platform | Config | Cache |
-| --- | --- | --- |
-| macOS | `~/Library/Application Support/melorrhagia` | `~/Library/Caches/melorrhagia` |
-| Windows | `%APPDATA%\melorrhagia` | `%LOCALAPPDATA%\melorrhagia` |
-| Linux | `$XDG_CONFIG_HOME/melorrhagia` or `~/.config/melorrhagia` | `$XDG_CACHE_HOME/melorrhagia` or `~/.cache/melorrhagia` |
-
-On first launch without a `melorrhagia` settings folder, the app and the MCP
-server copy the one named `featherdaw`, if FeatherDAW is installed. That folder
-stays as it is, and the cache is rebuilt.
+`packaging/blood/licenses/NOTICE.md` lists what the packages contain. Add a line when a part of `daw/` follows the code of others. Write `wgpu-native.txt` anew when `scripts/install-wgpu-native.sh` gets another version.
 
 ## Release archives
 
-- **macOS**. Extract the ZIP and move `Melorrhagia.app` to Applications. The
-  bundle is ad-hoc signed. Gatekeeper may require approval on first launch.
-- **Windows**. Extract the ZIP and start `melorrhagia.exe`.
-- **Linux**. Extract the tarball on Ubuntu 24.04 or a compatible distribution,
-  then run `bin/melorrhagia`. For a desktop launcher, copy the extracted
-  `bin` and `share` trees into `~/.local`. Run
-  `mkdir -p ~/.local && cp -r bin share ~/.local/` from the archive's
-  top-level directory. The session needs `~/.local/bin` on its PATH.
+No release has been published yet. Once there is one, `install.sh` and `install.ps1` do these steps for you.
 
-Linux needs a Wayland or X11 session, a working GPU driver, ALSA and the
-matching desktop libraries. On minimal Ubuntu installations, install
-`libasound2t64 libfontconfig1 libfreetype6 libwayland-client0
-libwayland-cursor0 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1
-fonts-dejavu-core`. The Blood package also needs `libharfbuzz0b
-libxcb-randr0 libatomic1`. Install the XDG Desktop Portal backend for your desktop
-for native file dialogs.
+- **macOS**: extract the ZIP and move `Melorrhagia.app` to Applications. The bundle is ad-hoc signed, so Gatekeeper may ask for approval on first launch.
+- **Windows**: extract the ZIP and start `melorrhagia.exe`.
+- **Linux**: extract the tarball and run `bin/melorrhagia`. For a desktop launcher, run `mkdir -p ~/.local && cp -r bin lib share ~/.local/` from the top folder of the archive. The session needs `~/.local/bin` on its PATH.
 
-Verify an archive in the same directory as its checksum with
-`sha256sum -c <archive>.sha256` on Linux or
-`shasum -a 256 -c <archive>.sha256` on macOS. On Windows, compare
-`Get-FileHash -Algorithm SHA256 <archive>` with the hash in the sidecar.
+Linux needs a Wayland or X11 session, a working GPU driver, ALSA and the matching desktop libraries. On minimal Ubuntu installations, install `libasound2t64 libatomic1 libfontconfig1 libfreetype6 libharfbuzz0b libwayland-client0 libwayland-cursor0 libxcb1 libxcb-randr0 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 fonts-dejavu-core`. File dialogs need the XDG Desktop Portal backend for your desktop.
+
+Verify an archive in the folder of its checksum with `sha256sum -c <archive>.sha256` on Linux or `shasum -a 256 -c <archive>.sha256` on macOS. On Windows, compare `Get-FileHash -Algorithm SHA256 <archive>` with the hash in the file beside it.
