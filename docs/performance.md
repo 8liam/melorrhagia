@@ -6,7 +6,7 @@ Measure first, change one thing, measure again the same way. All numbers here ar
 
 ## How to measure
 
-- A function: write `pub fn bench_name(mut b: std.perf.Bencher) -> u64` and run `blood bench PACKAGE`. `daw/plugin/dsp/fft_tests.blood` has an example.
+- A function: write `pub fn bench_name(mut b: std.perf.Bencher) -> u64` and run `blood bench FOLDER` with the folder of the package. `daw/plugin/dsp/fft_tests.blood` has an example.
 - The window: `melorrhagia --bench SONG.osp` prints frame times, `--bench-panels` and `--bench-clips` those of single panels. [daw/app/README.md](../daw/app/README.md#build-and-run) has the arguments.
 - Steps in between: `std.perf.now_ns()`.
 

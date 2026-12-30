@@ -117,7 +117,7 @@ Build and test in one checkout at a time.
 ## Speed
 
 ```sh
-blood bench dsp                                        # functions of one package
+blood bench daw/plugin/dsp                             # functions of one package
 target/blood/melorrhagia --bench assets/demo/black-ice.osp   # frames of the window
 daw/parity.sh engine                                   # whole songs, against the frozen answers
 ```
