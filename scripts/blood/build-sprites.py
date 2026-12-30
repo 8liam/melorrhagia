@@ -20,13 +20,13 @@ tension leaves it. Light on the field gives the channels of a sprite:
 The app maps the channels to a color, so one sheet serves every shade.
 
 A smear can have any length. Its pieces all share one cross-section at their
-ends, so they join in any order. `crates/ui/src/blood/sheet.rs` is written
-along with the pictures and says where each piece lies.
+ends, so they join in any order. `daw/blood-kit/sheet.blood` is written along
+with the pictures and says where each piece lies. After a change, run
+`blood run bloodkit.pack` to put the pictures into the atlas of the app.
 """
 
 from __future__ import annotations
 
-import subprocess
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,11 +38,13 @@ from scipy.spatial import cKDTree
 
 ROOT = Path(__file__).resolve().parents[2]
 SPRITES = ROOT / "assets" / "blood"
-TABLE = ROOT / "crates" / "ui" / "src" / "blood" / "sheet.rs"
+TABLE = ROOT / "daw" / "blood-kit" / "sheet.blood"
 
 SEED = 0xB100D
 # Pages drawn at once.
 WORKERS = 5
+# Names on one line of the list of sheets.
+SHEETS_PER_LINE = 8
 # Samples per picture pixel along each side.
 OVERSAMPLE = 3
 # Channels keep this many levels, which halves the size of the files.
@@ -609,37 +611,47 @@ def save(name, channels):
     return path.stat().st_size
 
 
-def cell(box):
-    return "Cell::new({}, {}, {}, {})".format(*box)
+class Cells:
+    """Every piece of the sheets, one after the other. The tables name runs of them."""
+
+    def __init__(self):
+        self.boxes = []
+
+    def span(self, boxes):
+        start = len(self.boxes)
+        self.boxes += boxes
+        return f".{{ from: {start}, count: {len(boxes)} }}"
 
 
-def cells(boxes):
-    return "&[" + ", ".join(cell(box) for box in boxes) + "]"
+def variant(name):
+    """`smear-h4` as the name of its case in `Sheet`."""
+    return "".join(part.capitalize() for part in name.split("-"))
+
+
+def table(name, kind, rows):
+    return [f"pub const {name}: [{kind}; {len(rows)}] = ["] + [f"    {kind} {{ {row} }}," for row in rows] + ["]", ""]
+
+
+def sheets(names):
+    """The enum of the pictures and what is known about each."""
+    out = ["/// The pictures.", "@derive(Copy, Eq)", "pub enum Sheet {"]
+    out += [f"    {variant(name)}" for name in names]
+    out += ["}", "", "/// The place of a sheet in `SHEETS`.", "fn Sheet.index(sheet: Sheet) -> u64 {", "    match sheet {"]
+    out += [f"        .{variant(name)} => {index}" for index, name in enumerate(names)]
+    out += ["    }", "}", "", "/// Every sheet, in the order of their places.", f"pub const SHEETS: [Sheet; {len(names)}] = ["]
+    for start in range(0, len(names), SHEETS_PER_LINE):
+        out.append("    " + " ".join(f".{variant(name)}," for name in names[start : start + SHEETS_PER_LINE]))
+    out += ["]", "", "/// The name of its picture in assets/blood.", "pub fn Sheet.file(sheet: Sheet) -> str {", "    match sheet {"]
+    out += [f'        .{variant(name)} => "{name}"' for name in names]
+    return out + ["    }", "}", ""]
 
 
 def main():
     SPRITES.mkdir(parents=True, exist_ok=True)
     total = 0
-    out = [
-        "//! Where each piece lies on the sprite sheets. Written by",
-        "//! `scripts/blood/build-sprites.py`, so change it there.",
-        "",
-        "use super::types::{Cell, DripSheet, SmearSheet, SplatSheet};",
-        "",
-        "/// Side of a tile that repeats, in picture pixels, without its border of 1.",
-        f"pub(super) const TILE: f32 = {TILE}.0;",
-        "/// Side of a pool in logical pixels.",
-        f"pub(super) const POOL_SIDE: f32 = {POOL_SIDE}.0;",
-        "/// Side of a corner piece of a pool in logical pixels.",
-        f"pub(super) const POOL_CORNER: f32 = {POOL_CORNER}.0;",
-        "/// Picture pixels per logical pixel of a pool.",
-        f"pub(super) const POOL_SCALE: f32 = {POOL_SCALE};",
-        "/// Pools side by side on their sheet, and the gap between two.",
-        f"pub(super) const POOL_VARIANTS: u32 = {POOL_VARIANTS};",
-        "pub(super) const POOL_GAP: f32 = 4.0;",
-        "",
-    ]
-    tables = {False: [], True: []}
+    cells = Cells()
+    names = []
+    smear_rows = {False: [], True: []}
     pages = ProcessPoolExecutor(WORKERS)
     smears = [pages.submit(smear_page, size, index) for index, size in enumerate(SMEARS)]
     drawn = [pages.submit(draw) for draw in (splat_page, drip_page, pool_page, wet_tile, stain_tile)]
@@ -647,46 +659,41 @@ def main():
     for size, smear in zip(SMEARS, smears):
         page, places = smear.result()
         name = f"smear-{'v' if size.vertical else 'h'}{size.thickness}"
+        names.append(name)
         total += save(name, page)
-        by_kind = {kind: [box for k, box in places if k == kind] for kind in ("start", "short", "long", "end", "dab")}
-        tables[size.vertical].append(
-            f"SmearSheet {{ sheet: Sheet::Smear{'V' if size.vertical else 'H'}{size.thickness}, thickness: {size.thickness}.0, "
-            + ", ".join(f"{kind}: {cells(boxes)}" for kind, boxes in by_kind.items())
-            + " }"
+        spans = ", ".join(
+            f"{kind}: {cells.span([box for k, box in places if k == kind])}" for kind in ("start", "short", "long", "end", "dab")
         )
-    for vertical, name, words in ((False, "ACROSS", "Smears dragged to the right"), (True, "UPRIGHT", "Smears dragged upward")):
-        out += [f"/// {words}, thinnest first.", f"pub(super) const {name}: &[SmearSheet] = &[" + ", ".join(tables[vertical]) + "];", ""]
+        smear_rows[size.vertical].append(f"sheet: .{variant(name)}, thickness: {size.thickness}.0, {spans}")
 
     page, places = splats.result()
     total += save("splat", page)
-    out += ["/// Splats, smallest first.", "pub(super) const SPLATS: &[SplatSheet] = &["]
-    for side, _ in SPLATS:
-        out.append(f"SplatSheet {{ side: {side}.0, cells: {cells([box for s, box in places if s == side])} }},")
-    out += ["];", ""]
+    splat_rows = [f"side: {side}.0, cells: {cells.span([box for s, box in places if s == side])}" for side, _ in SPLATS]
 
     page, places = drips.result()
     total += save("drip", page)
-    out += ["/// Drips, narrowest first.", "pub(super) const DRIPS: &[DripSheet] = &["]
+    drip_rows = []
     for width in DRIP_WIDTHS:
-        parts = ", ".join(f"{kind}: {cells([box for k, w, box in places if w == width and k == kind])}" for kind in ("foot", "trail", "head"))
-        out.append(f"DripSheet {{ width: {width}.0, {parts} }},")
-    out += ["];", ""]
+        spans = ", ".join(
+            f"{kind}: {cells.span([box for k, w, box in places if w == width and k == kind])}" for kind in ("foot", "trail", "head")
+        )
+        drip_rows.append(f"width: {width}.0, {spans}")
 
     total += save("pool", pools.result())
     total += save("wet", wet.result())
     total += save("stain", stain.result())
 
-    names = [f"smear-{'v' if s.vertical else 'h'}{s.thickness}" for s in SMEARS] + ["splat", "drip", "pool", "wet", "stain"]
-    variant = lambda name: "".join(part.capitalize() for part in name.split("-"))
-    out += ["/// The pictures.", "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]", "pub(super) enum Sheet {"]
-    out += [f"/// `{name}.png`\n{variant(name)}," for name in names]
-    out += ["}", "", "impl Sheet {", "#[cfg(test)]", f"pub(super) const ALL: [Self; {len(names)}] = ["]
-    out += [f"Self::{variant(name)}," for name in names] + ["];", "", "pub(super) const fn png(self) -> &'static [u8] {", "match self {"]
-    out += [f'Self::{variant(name)} => include_bytes!("../../../../assets/blood/{name}.png"),' for name in names]
-    out += ["}", "}", "}", ""]
-    TABLE.parent.mkdir(parents=True, exist_ok=True)
+    out = [
+        "/// Written by scripts/blood/build-sprites.py, so change it there. The sheets of assets/blood and the pieces on them.",
+        "namespace bloodkit",
+        "",
+    ]
+    out += sheets(names + ["pool", "splat", "drip", "wet", "stain"])
+    boxes = ["x: {}.0, y: {}.0, w: {}.0, h: {}.0".format(*box) for box in cells.boxes]
+    out += ["/// Every piece, in picture pixels of its sheet."] + table("CELLS", "Cell", boxes)
+    out += table("ACROSS", "SmearSheet", smear_rows[False]) + table("UPRIGHT", "SmearSheet", smear_rows[True])
+    out += table("SPLATS", "SplatSheet", splat_rows) + table("DRIPS", "DripSheet", drip_rows)
     TABLE.write_text("\n".join(out))
-    subprocess.run(["rustfmt", "--edition", "2024", str(TABLE)], check=True)
     print(f"total {total / 1024:.0f} KB")
 
 

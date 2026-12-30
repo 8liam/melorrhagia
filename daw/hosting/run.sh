@@ -3,14 +3,12 @@
 # what can be done without a display and installed plugins.
 #
 #   daw/hosting/run.sh            plays, saves, scans and crashes plugins, and opens windows for a moment
-#   daw/hosting/run.sh compare    compares results, catalog and speed with the Rust hosts, which it builds
 #
 # HOSTING_PLUGINS  Folder with .clap and .vst3 files to host, read only. Without one the proof runs on the
 #                  CLAP plugin in fixtures/ and on Apple's Audio Units, and hosts no VST3.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-root=$(cd ../.. && pwd)
 tone=$PWD/build/ClapTone.clap
 units=("aufx:dely:appl" "aufx:lpas:appl" "aumu:0x646c7320:appl")
 
@@ -40,14 +38,8 @@ case ${1:-} in
     build/proof crash "$tone"
     build/proof window "${files[@]}" "${units[@]}"
     ;;
-compare)
-    build
-    export CARGO_TARGET_DIR=$root/target
-    "$root/scripts/cargo-slot.sh" build --offline --locked --release --manifest-path rust-bench/Cargo.toml
-    python3 compare.py "$CARGO_TARGET_DIR/release/rust-bench" build/proof "${files[@]}" "${units[@]}"
-    ;;
 *)
-    echo "usage: $0 [compare]" >&2
+    echo "usage: $0" >&2
     exit 2
     ;;
 esac

@@ -17,7 +17,7 @@ fix(mixer): keep solo state after undo
 
 ## Checklist
 
-- [ ] `cargo fmt`, clippy and the tests pass for the crates I changed
+- [ ] `blood check`, `blood lint` and the tests pass for the packages I changed, and `daw/parity.sh` does too
 - [ ] I added or updated tests, or explained above why not
 - [ ] Old projects still open and sound the same
 - [ ] A change to what users can do in a project has matching MCP support ([AGENTS.md](https://github.com/8liam/melorrhagia/blob/main/AGENTS.md)), or I explained above why not

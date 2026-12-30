@@ -77,6 +77,14 @@ The two versions use different maths libraries, whose answers differ in the last
 | Stereo, Grit | -114.4, -115.6 | sine and `tanh` |
 | Strand, faint notes at the highest settings | -119.8 | its feedback |
 
+Some things differ on purpose:
+
+- The Delay with its feedback resonance turned far up grew without end. Its loop now bends what is above twice full scale. Songs that stay below that sound as before.
+- CLAP and VST3 plugins with a second input get the sidechain. The Rust hosts gave them silence.
+- `play`, `stop`, `set_position` and the `launch` actions of the control server answer `unavailable` while the app has no audio engine. The Rust app answered that it was done.
+- A render of a clip whose file lies in the packs or in a folder that cannot be written goes to the settings folder. It went beside its source, into the app itself for a packaged one.
+- A project whose recorded takes hold a note out of range is refused when it opens. It opened, and could not be opened again after the next save.
+
 Beyond sound:
 
 - MP3 and Ogg files are not the same bytes, because the encoders are other programs. FLAC files hold the same samples in other bytes.
