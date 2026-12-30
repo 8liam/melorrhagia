@@ -33,6 +33,9 @@ The numbers are nanoseconds per frame on an Apple M6, before and after that chan
 | Do not make one frame wait for the one before it | oversampler | 71.5 | 39.0 |
 | Give loops slices, not a `Vec` inside a `mut` struct | pitch detector | 102.7 | 84.8 |
 | Write wide sums with `std.simd` | oversampler | 39.5 | 31.8 |
+| Take the jumps out of a loop, or the compiler finds no vectors in it. `f64.clamp` with bounds it does not know, a test for infinity and an array it cannot prove long enough are jumps | soft clipper, no oversampling | 5.0 | 3.3 |
+| Run the left and the right channel in one vector, `dsp.StereoBiquad` and `kit.StereoFilterState` | distortion | 24.5 | 15.3 |
+| Let loops that wait for their last frame share one loop: levels and gains, three phases, the ladders of two voices | Stack | 126.8 | 96.3 |
 | Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
 
 The codecs follow the same rules, and their output kept every bit. These numbers are milliseconds for a file of 33 seconds in stereo, so 1 ms is 0.7 ns per frame:
@@ -51,6 +54,8 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | Step | Function |
 |---|---|
 | Levels to decibels, decibels to gains | `dsp.levels_to_db`, `dsp.gains_to_lin` |
+| `tanh` of samples | `dsp.tanhs` |
+| A smoothed gain, a smoothed dry and wet mix | `SmoothedParam.scale_from`, `SmoothedParam.blend` |
 | Phases of low-frequency oscillators to sines | `dsp.sines`. Step the phases in one loop before it |
 | The peak of a block | `dsp.loudest` |
 | A delay line at one delay | `DelayLine.run`. For one frame, `DelayLine.delayed` does a push and a read with one look at the buffer |
@@ -141,36 +146,36 @@ One processor with its defaults, in nanoseconds for each stereo frame. A frame a
 | Bass Drum, struck | 6.0 | Plate | 26.1 |
 | Bellwood, four struck | 25.4 | Prism, four notes | 62.9 |
 | Chorus | 11.3 | Reelcut | 10.4 |
-| Compressor | 6.0 | Reverb | 20.6 |
+| Compressor | 5.2 | Reverb | 20.6 |
 | Convolver | 50.8 | Rotary | 19.6 |
-| Crusher | 1.8 | Sampler, four struck | 13.2 |
+| Crusher | 1.5 | Sampler, four struck | 13.2 |
 | De-esser | 10.9 | Shift | 10.0 |
 | Delay | 2.8 | Shimmer | 66.4 |
 | Descant | 223.3 | Slackline | 4.7 |
-| Distortion | 24.5 | Soft Clipper | 16.2 |
+| Distortion | 15.3 | Soft Clipper | 16.2 |
 | Doubler | 10.5 | Spectrum, Visualizer | 2.0 |
 | Drawbar, four notes | 41.8 | Spring | 155.4 |
-| Drum Pads, four struck | 10.7 | Stack, four notes | 128.4 |
+| Drum Pads, four struck | 10.7 | Stack, four notes | 96.3 |
 | Drum Synth, four struck | 21.0 | Step Bass | 24.6 |
 | Ducker | 2.9 | Stereo | 0.9 |
 | Dust Deck | 39.2 | Strand, four struck | 23.1 |
 | Equalizer | 10.0 | Synth, four notes | 11.9 |
 | Filament | 85.2 | Tape | 23.9 |
-| Filter | 5.6 | Thump, struck | 10.2 |
-| Flanger | 7.3 | Tideline | 2.1 |
+| Filter | 5.6 | Thump, struck | 9.6 |
+| Flanger | 6.0 | Tideline | 2.1 |
 | Floorline | 35.2 | Tines, four struck | 75.9 |
 | FM, four notes | 19.9 | Transient | 9.1 |
 | Formant Shifter | 23.9 | Tremolo | 5.2 |
-| Gate | 2.9 | Tri Osc, four notes | 60.8 |
+| Gate | 2.9 | Tri Osc, four notes | 48.1 |
 | Grain Cloud, four notes | 45.2 | Trisquash | 32.6 |
 | Grain Haze, four notes | 12.8 | Tuner | 22.0 |
 | Grit | 20.2 | Undertow | 33.8 |
-| Hex FM, four notes | 58.4 | Vocal Rider | 5.6 |
+| Hex FM, four notes | 58.4 | Vocal Rider | 4.7 |
 | Limiter | 5.7 | Vocoder | 52.4 |
 | Loop Slicer, four slices | 11.4 | Waveshaper | 23.8 |
-| Maximizer | 42.7 | Wavetable, four notes | 40.9 |
+| Maximizer | 42.7 | Wavetable, four notes | 35.5 |
 | Multiband | 41.8 | Weave | 1.3 |
-| Phaser | 21.2 | Weave Synth, four notes | 13.8 |
+| Phaser | 13.1 | Weave Synth, four notes | 13.8 |
 | Pitch Corrector | 190.7 | Xenology, four notes | 39.4 |
 
 Whole songs, rendered in callbacks of 64 frames, which last 1,333 µs. The callback columns are µs.
