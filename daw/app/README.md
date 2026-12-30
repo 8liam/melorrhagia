@@ -1,6 +1,6 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack and the mixer. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view and the dialogs. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
@@ -39,6 +39,7 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | --- | --- |
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
+| `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
 
