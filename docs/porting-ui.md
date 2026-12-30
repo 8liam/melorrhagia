@@ -51,7 +51,8 @@ The app owns the `Studio` and passes it down: `view` to a panel that draws, `mut
 | waveforms and lengths of samples | `s.samples`. The audio itself is in the rig |
 | playhead, meters, parameters, health, crashed plugins | `s.engine` |
 | the open menu, tooltip and focus | the one `bloodkit.Touch` of the window, in the app |
-| dialogs | the app. A panel asks for one with `s.ask(command)` or `News` |
+| dialogs | the package `dialogs`. A panel asks for one with `s.ask(command)` or `News` |
+| what is dragged between panels | `s.carried`, see [Drags between panels](#6-keys-menus-dialogs-drags-tooltips-and-windows) |
 | scroll, zoom, a drag that is under way, what is folded | the panel |
 
 A panel keeps nothing that the project knows. Example: the name of a channel.
@@ -77,7 +78,7 @@ pub fn Toolbar.new() -> Toolbar { Toolbar {} }
 fn sent(e: bloodkit.Event) -> Msg { .Touch(e) }
 
 /// The boxes. `touch` belongs to the window.
-pub fn Toolbar.view(t: Toolbar, mut v: ui.View<Msg>, s: state.Studio, touch: bloodkit.Touch) { .. }
+pub fn Toolbar.view(t: Toolbar, mut v: ui.View<Msg>, s: state.Studio, touch: bloodkit.Touch, theme: bloodkit.Theme) { .. }
 
 /// One canvas. The app calls it for the families of this panel.
 pub fn Toolbar.paint(
@@ -109,7 +110,7 @@ pub enum Msg { .., Toolbar(toolbar.Msg) }                          // one varian
 struct Panels { .., toolbar: toolbar.Toolbar = toolbar.Toolbar.new() }  // one field
 
 // in `view`
-v.scope("toolbar", { move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v, s, touch) }
+v.scope("toolbar", { move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v, s, touch, theme) }
 // in `paint` and `tip`
 1 => p.toolbar.paint(mut b, spot, s, touch, theme)
 1 => p.toolbar.tip(at, s)
@@ -122,7 +123,7 @@ v.scope("toolbar", { move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v
 }
 ```
 
-`told`, `follow` and `advance` get a line too, if the panel has them. The last place is the manifest of the app: `Dep { name: "toolbar", caps: [.Env, .Fs], allow_ffi: true }`. Without `allow_ffi: true` the tests of the panel itself are refused with "package does not declare capability `.Ffi`", because they open a window.
+`told`, `follow` and `advance` get a line too, if the panel has them. So do `placed(spot)`, which tells a panel after the layout how large a canvas of its own became, and `dropped(what, mut s)`, which hands it something that was dragged there. The last place is the manifest of the app: `Dep { name: "toolbar", caps: [.Env, .Fs], allow_ffi: true }`. Without `allow_ffi: true` the tests of the panel itself are refused with "package does not declare capability `.Ffi`", because they open a window.
 
 [daw/panels/toolbar](../daw/panels/toolbar/toolbar.blood) is the smallest complete panel. [daw/panels/channel_rack](../daw/panels/channel_rack/rack.blood) is one with rows, menus, fields and a dialog.
 
@@ -141,8 +142,9 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 | 300 | channel rack | 800 | performance |
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
+| 960 | the frame times | | |
 
-The editors of a clip share the hundred from 0, ten families each.
+The editors of a clip share the hundred from 0, ten families each. The browser takes 701 for its menu. In the hundred of the dialogs, 900 to 908 are the controls of the forms (907 a list, 908 its rows, with the index `list * 100_000 + row`), 910 to 912 belong to "Convert to MIDI", 920 to 923 to the pictures of a controller, 930 to 933 to notices and the request for a star, 950 to the edge of the browser. Of the kit, 1004 is `ICONS` and 1005 `DIALOGS`.
 
 An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
 
@@ -242,11 +244,11 @@ if touch.press(e) { s.ask(.PlayStop) }
 
 A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
 
-- **Keys.** The app puts the table into `v.key`. The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
+- **Keys.** The app puts the table `KEYS` into `v.key`. What a panel hears by itself is listed in `PANEL_KEYS` of [catalogue.blood](../daw/app/catalogue.blood), so that the list of shortcuts has it. A key that has to be heard when it goes up, as for the typing keyboard, comes through `heard` of the [painter](#a-panel-from-start-to-end). The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
 - **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. `App.menu_view` draws the one open menu, which `touch.menu` keeps, and gives the pick to the panel that the hundred of its canvas names. `editors.Editor.menu` is an example with submenus.
-- **Dialogs.** The app draws a dialog last, over everything, and it is the only one that hears input. [unsaved.blood](../daw/app/unsaved.blood) is the example. A panel asks through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
+- **Dialogs.** They all live in [daw/panels/dialogs](../daw/panels/dialogs/dialogs.blood), one open at a time, drawn over the panels, and nothing below hears input. [rename.blood](../daw/panels/dialogs/rename.blood) is a short one, [settings_view.blood](../daw/panels/dialogs/settings_view.blood) has every control of a form. The kit has the parts: `Dialog`, `FormButton`, `Check`, `Selector`, `LineTab`, `field_spec` and `icon_view`. What a dialog wants of the app it leaves in `asks`, and `App` carries it out after the message. The first control gets the keyboard with `Dialogs.take_first`. A panel asks for a dialog through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
-- **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app keeps `carried`, the payload and where the pointer is, and draws its name there. The panel under the pointer gets it with the `Up`: `Editor.drop(payload, at, s)`. A panel that starts a drag answers `carries()`. The playlist does that for its patterns, the browser is to do the same.
+- **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The panel it starts in calls `s.carry(..)` with each move and `s.drop_carried()` at the end. The app draws the name at the pointer, looks for the panel on top under it, and calls `dropped(what, mut s)` of that panel. Files from another program take the same way.
 - **Tooltips.** Each panel answers `tip(id, s)` for its canvases. The app draws the one tip.
 - **A second window** is another `Host` with its own app struct, for a plugin editor or the settings. All hosts share one `Studio` in the loop, see [Several windows](#several-windows).
 
@@ -299,6 +301,10 @@ A trap on the UI thread ends the app: the launcher sees that the library did not
 ### Several windows
 
 `Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. `bloodkit.Rounds.lift` takes the `Host` of a window out of its rounds for that, and `lower` puts it back. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
+
+## Round and wet
+
+In the Rust app only the playlist, the levels and some marks have blood drawn on them. Dialogs, menus, lists, tabs and buttons are flat boxes with round corners. Draw those with boxes of `ui` or with `Brush.plate` and `Brush.edged`, and signs and icons with `Brush.sign` and `icon_view`. Lit rows are `theme.hover`.
 
 ## Port one panel
 
@@ -393,6 +399,8 @@ impl bloodkit.Painter for Mixer {
     }
 }
 ```
+
+Two more functions of `Painter` have a default. `heard(event, writing)` gets each event of the window before the view does and answers true to keep it. `writing` says that a text field has the keyboard. `drew(cost, now_ns)` hears after each frame what it cost.
 
 `paper` must change with everything that no `rev` tells of: the theme and the accent.
 
@@ -493,6 +501,8 @@ Do not test colors with numbers from a picture. Compare inks from the theme, or 
 
 For a panel of the app, `melorrhagia --capture FOLDER PROJECT.osp` opens a project, plays it without sound for three seconds and saves the window in all four themes. No window appears.
 
+`melorrhagia --scenes FOLDER daw/app/scenes.txt WORDS SONG.osp` saves any state of the window: [scenes.txt](../daw/app/scenes.txt) lists clicks, keys and dialogs for each picture. Its names are those of `scenes.rs` in the Rust app (`WINDOW_SCENES`), so the two can lie side by side. Add a scene for whatever your panel can show.
+
 Look at the picture in all four themes. Then run `python3 scripts/blood/check-hue.py` on each.
 
 ## Windows, files and the system
@@ -548,7 +558,9 @@ Things that cost us time.
 18. **A function that calls itself inside a block for a generic** makes the compiler run forever or say `bad_callback`. A menu in a menu in a menu is such a case. Write the levels out.
 19. **`v.key` below a dialog that blocks input is not heard.** The keys of a dialog belong inside its own stack.
 20. **Padding cannot be negative.** `pad: ui.Insets { left: -8.0, .. }` lays the content at 0.
-21. **A box in a row is as wide as it can be** unless you say `w: .Hug`. Small columns side by side spread over the whole row.
+21. **Tab stops only at what hears keys.** A canvas with `listen` and `tab: false`, or a box that only hears the pointer, is passed over. Upstream `ui` stops at both, and our copy does not.
+22. **A block over the window hides the hover below it only for `ui`.** A canvas that was lit when the menu opened stays lit. Ask for `touch.menu is .None` before you light a row up.
+23. **A box in a row is as wide as it can be** unless you say `w: .Hug`. Small columns side by side spread over the whole row.
 
 ## Accessibility
 
