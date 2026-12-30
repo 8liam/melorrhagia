@@ -89,6 +89,8 @@ daw/control/render    songs, stems and bounces as files, and mixes in memory
 daw/control/session   one open project without a window, which answers every request but the live ones
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
+daw/host-system       light or dark, files to open, and on Linux the portal for dialogs and links (package system)
+daw/dbus              a client of the session bus of Linux
 daw/panels/*          one package for each panel: `browser`, `toolbar`, `performance`, `channel_rack`, `mixer`, `dialogs`, and `parts` for what they share
 daw/panels/param_editor  the window of a plugin: controls, pictures, presets
 daw/editors           the playlist and the piano roll, and the timeline they share
