@@ -36,22 +36,22 @@ The window of Melorrhagia, with every panel, dialog and editor of the app. [docs
 | `overlay.blood` | the frame times that `--debug-overlay` shows |
 | `log.blood` | warnings and errors on the standard error output |
 | `measure.blood`, `clip_scenes.blood`, `clip_bench.blood`, `panel_bench.blood` | pictures and measurements without a window |
-| `scenes.blood`, `scene_plugins.blood` | the pictures that lie beside those of the Rust app |
+| `scenes.blood`, `scene_plugins.blood` | what the pictures of `--scenes` show, such as made-up plugins |
 | `script.blood` | uses the app as a text file says, for pictures, frame times and whole songs |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
 
 ## Build and run
 
-From `daw/`, with the settings in a folder of your own so that a trial does not touch the real ones:
+From the root of the repository, with the settings in a folder of your own so that a trial does not touch the real ones:
 
 ```sh
-mkdir -p ../target/blood
-blood build app --release --emit cdylib -o ../target/blood/libmelorrhagia.dylib
-blood build app.launcher.main --release -o ../target/blood/melorrhagia
+mkdir -p target/blood
+blood build app --release --emit cdylib -o target/blood/libmelorrhagia.dylib
+blood build app.launcher.main --release -o target/blood/melorrhagia
 
 export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
-../target/blood/melorrhagia song.osp
+target/blood/melorrhagia song.osp
 ```
 
 `scripts/package-blood.sh` makes the package for users. The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
@@ -101,6 +101,8 @@ The status is 1 when the app could not start, 2 for wrong arguments, 127 when th
 
 ## Measured
 
+Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`.
+
 Release builds on an Apple M6 with little else to do (a load of 3), December 2026. The window has 1440 x 900 points and `black-ice`, the demo song. Playing is 1250 frames, scrolling and zooming 312 each.
 
 | Milliseconds per frame | Rust p50 | p95 | p99 | Blood p50 | p95 | p99 |
@@ -109,7 +111,7 @@ Release builds on an Apple M6 with little else to do (a load of 3), December 202
 | `black-ice`, scrolling | 2.24 | 2.54 | 2.76 | 0.49 | 1.27 | 2.39 |
 | `black-ice`, zooming | 1.58 | 2.42 | 2.62 | 0.49 | 0.62 | 0.62 |
 
-Both columns are layout and paint without the graphics card, and Blood's has the turn of the app as well: the bench of the Rust app never reaches a graphics card. With the card on the clock, Blood took 4.1 ms (p95 4.1, p99 4.2). There is no Rust number for that. At rest none of 1250 frames was drawn.
+Both columns are layout and paint without the graphics card, and Blood's has the turn of the app as well: the bench of the Rust app never reached a graphics card. With the card on the clock, Blood took 4.1 ms (p95 4.1, p99 4.2). There is no Rust number for that. At rest none of 1250 frames was drawn.
 
 A made-up project with 100 channels and 4,000 clips was only measured on a busy Mac (a load of 35 to 44), where a frame while playing had a p95 of 134 ms in Rust and 0.067 ms in Blood, and 8.0 ms with the graphics card.
 
@@ -120,7 +122,7 @@ A made-up project with 100 channels and 4,000 clips was only measured on a busy 
 | Memory after 3 s | 131 MB | 150 MB |
 | Largest amount of memory | 165 MB | 184 MB |
 
-A song made with `--script` from an empty project (drums, notes, mixer, reverb, automation, arrangement) and exported as 32-bit float has the same bits as the file that the Rust engine renders from the saved project.
+A song made with `--script` from an empty project (drums, notes, mixer, reverb, automation, arrangement) and exported as 32-bit float has the same bits as the file that the Rust engine rendered from the saved project.
 
 [docs/performance.md](../../docs/performance.md#what-it-costs-today) has the time from an edit to the engine.
 
@@ -141,7 +143,7 @@ What saves or replaces the project ends a running take first, with `Cue.Finish`.
 
 The audio thread writes the input into a ring that has its memory beforehand. A worker writes it to the file, and the window reads the levels from it to draw the clip that grows. A test calls the callbacks and fails when one allocates.
 
-A request of a client goes through `control.apply` and `Studio.apply`, as a click does. `daw/parity.sh live` sends 563 requests to this server and compares the answers with the [frozen ones](../../docs/parity.md).
+A request of a client goes through `control.apply` and `Studio.apply`, as a click does. `daw/parity.sh live` sends 557 requests to this server and compares the answers with the [frozen ones](../../docs/parity.md).
 
 ## The system around the window
 

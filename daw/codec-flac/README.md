@@ -15,9 +15,9 @@ let file = flac_file.encode(samples, flac_file.Format { sample_rate: 48000, chan
 - **Damage.** A frame with a wrong checksum is left out and the reader looks for the next one. `fault` says that something is missing.
 - **Writing.** 8 to 24 bits, one to eight channels, blocks of 4096 sample frames, stereo in the smallest of four layouts, fixed predictors and linear ones up to order 12.
 
-The app exports 16 and 24 bits, as the Rust version does.
+The app exports 16 and 24 bits.
 
-Each file carries the MD5 of its samples, the same one flacenc writes for them. The Rust version writes no tags, and flacenc stops at 24 bits, so neither is here.
+Each file carries the MD5 of its samples, the same one flacenc writes for them. Tags are not written.
 
 ## Missing
 
@@ -34,7 +34,7 @@ Blood 0.0.26 comes with a FLAC package. A check against symphonia 0.6.1 and flac
 |---|---|
 | reading 16 bit files of flacenc, 16 and 24 bit files of Apple, 5.1 | right |
 | writing 16, 20, 24 and 32 bits with 1, 2, 6 and 8 channels | right |
-| reading the 24 bit files the app exports today through flacenc | the whole file is refused as `Malformed` |
+| reading the 24 bit files that the app exported through flacenc before | the whole file is refused as `Malformed` |
 | one damaged frame, a cut file, a wrong count of samples | the whole file is refused |
 | a tag in front, FLAC in Ogg, MP4 or CAF, samples as `f32` | not there |
 

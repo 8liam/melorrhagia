@@ -9,7 +9,7 @@ daw/parity.sh audio session           # some of them
 daw/parity.sh record audio            # after a change of sound or behaviour that was meant
 ```
 
-The last commit with the Rust sources still builds. Check it out in a second worktree when you want to hear or read the original.
+The Rust code came from FeatherDAW. The last commit that has it is `43238920`, which still builds. Check it out in a second worktree when you want to hear or read the original.
 
 ## The parts
 
@@ -31,7 +31,7 @@ The last commit with the Rust sources still builds. Check it out in a second wor
 | `preset-sound` | every factory preset played for half a second |
 | `control` | the JSON Schemas, request and response lines, and 6,000 random scripts of commands |
 | `session` | 14 sessions without a window with 1,971 requests, and the files they leave |
-| `live` | 563 requests through the socket of the app |
+| `live` | 557 requests through the socket of the app |
 | `mcp` | 542 calls of the MCP server's tools |
 
 Everything has to be bit equal, on Linux, macOS and Windows. Only `live` and `mcp` allow a difference, of 1e-5 in a measured number. A part runs in a file system in memory, so nothing touches your settings. `live` needs a real socket and `mcp` starts the server, so both work in a temporary folder. They do not run on Windows.

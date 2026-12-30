@@ -18,7 +18,12 @@ A pull request that only touches docs or the site skips the Blood job. On `main`
 
 Releases are manual. Pushing a tag publishes nothing.
 
-1. Set the new `version` in `daw/app/launcher/package.blood` and merge that to `main`.
+1. Set the new version in these five files and merge that to `main`. `scripts/package-blood.sh` stops when one of them differs from the first.
+   - `daw/app/launcher/package.blood`, the program
+   - `daw/hosting/helper/package.blood`, the plugin helper
+   - `daw/panels/dialogs/settings_view.blood`, what the settings show
+   - `daw/host-common/config.blood`, what plugins are told
+   - `daw/mcp/config.blood`, what MCP clients are told
 2. Open Actions > Release > Run workflow on `main`. Leave "prerelease" on for alpha and beta builds.
 3. The run refuses a version whose `v<version>` tag exists. It builds the archives for macOS on Apple Silicon, Windows x64 and Linux x64 with SHA-256 files beside them, checks the sums, creates the tag on the commit it built, and publishes a GitHub release. The notes are grouped by pull request label, as set in `.github/release.yml`.
 

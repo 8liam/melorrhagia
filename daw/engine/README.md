@@ -40,7 +40,7 @@ provide { engine.NoGuests } {
 
 ## Two threads
 
-Rust shares songs and samples through `Arc` and swaps them. Here a song, a processor or a sample travels in a shared box from `std.hot`. A command carries only the number of the box, in a message of four words. The audio thread trades the content with what it had and sends the box back through the garbage queue, where the interface thread frees it. When that queue is full, a command that would free something waits. Nothing is freed on the audio thread.
+A song, a processor or a sample travels in a shared box from `std.hot`. A command carries only the number of the box, in a message of four words. The audio thread trades the content with what it had and sends the box back through the garbage queue, where the interface thread frees it. When that queue is full, a command that would free something waits. Nothing is freed on the audio thread.
 
 State comes back as one snapshot of words through `realtime.LatestBlock`.
 
@@ -70,7 +70,7 @@ handle.close()
 
 - To change the device, the rate or the buffer size, take a `resume_point`, close the engine, start another, load the song into it and call `resume`. Do the same when `news.fault` names a fault. `Restarts` tells when a stream failed too often to try again.
 - A stream stays on its device when the system's default changes. `news.default_moved` says so.
-- Rust catches a panic in the callback. A trap ends a Blood executable, see [Traps](../audio-io/README.md#traps). `RendererFailed` reports a callback that gave up, which is how a trap in a dynamic library looks.
+- A trap ends a Blood executable, see [Traps](../audio-io/README.md#traps). `RendererFailed` reports a callback that gave up, which is how a trap in a dynamic library looks.
 - `start_monitor` asks for an input to play and `start_capture` for one to record. Both return at once: on a Mac the first input waits until the user has answered about the microphone. Ask `ready` in each turn, then call `finish`, or `give_up` when nobody wants it any more.
 - `capture_track` records a mixer track. A `TakeWriter` writes the file from a thread of its own.
 - Played notes, controller links and recording into the project belong to the app: `daw/app/live`.
@@ -86,7 +86,7 @@ No callback started more than 0.11 ms late. The first five rounds ran before the
 
 ## Export
 
-`engine.export.export_song` renders a compiled song to one file, and `render_files` renders several at once, such as the stems. Bit depth, dither, the tail, a range and normalising are options. Two faults of the Rust export are not in it: 24-bit FLAC frames of about 470 MB, and the wrong channel order in 5.1 Ogg files.
+`engine.export.export_song` renders a compiled song to one file, and `render_files` renders several at once, such as the stems. Bit depth, dither, the tail, a range and normalising are options.
 
 ## Check it
 

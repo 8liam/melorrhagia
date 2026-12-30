@@ -1,6 +1,6 @@
 # Plugin hosting
 
-Hosts CLAP, VST3 and Audio Unit plugins from Blood, without C. Project files, plugin ids, state and the scan cache are those of the first version of the app, which was written in Rust.
+Hosts CLAP, VST3 and Audio Unit plugins from Blood, without C. Project files, plugin ids, state and the scan cache are those that the Rust version of the app wrote. Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`.
 
 | Folder | Package | Holds |
 |---|---|---|
@@ -77,7 +77,7 @@ One block through AULowpass in a helper. "Back to back" asks for the next block 
 | paced, p99 | 8791 | 9834 | +12% |
 | paced, longest | 23500 | 15917 | -32% |
 
-The spike before this port had a worse p99 than Rust: 79 against 31 µs in its worst run. The time was split into steps in both languages, in two runs each:
+The first try of these hosts had a worse p99 than Rust: 79 against 31 µs in its worst run. The time was split into steps in both languages, in two runs each:
 
 | Step of a paced block, µs | Rust median | Blood median | Rust p99 | Blood p99 |
 |---|---:|---:|---:|---:|
@@ -94,7 +94,7 @@ The spike before this port had a worse p99 than Rust: 79 against 31 µs in its w
 
 ## Different from the Rust hosts
 
-- CLAP and VST3 plugins with a second input get the sidechain. The Rust hosts give them silence.
+- CLAP and VST3 plugins with a second input get the sidechain. The Rust hosts gave them silence.
 - VST3 windows open on Windows and Linux too, and CLAP plugins can be embedded there. Not tried with a real plugin.
 - `Processor.tail` answers how long a plugin sounds after its input ends. The sandbox asks once, when the plugin loads.
 - The channel to a helper is its standard input and output instead of a socket, with JSON instead of postcard. Both ends are always the same program.
@@ -106,10 +106,10 @@ The spike before this port had a worse p99 than Rust: 79 against 31 µs in its w
 
 - On Linux a crashed helper or scanner leaves no memory dump. The app waits for the process to end, and its channels stay open until a dump is written.
 - Linux and Windows are compiled and tested in CI with the fixtures only. No plugin file was loaded there, no window opened, and nothing was timed. CI has no display and no installed plugins.
-- The sandbox is off on Windows, as in Rust. Its parts are there: named memory, events, handles.
+- The sandbox is off on Windows. Its parts are there: named memory, events, handles.
 - The atomics of `native` are plain accesses with a fence on Windows, see `atomics.blood`.
 - No commercial plugin was tried.
-- Audio Units get no sidechain. Loop points are not reported to plugins. Neither does the Rust version.
+- Audio Units get no sidechain. Loop points are not reported to plugins.
 
 ## What Blood 0.0.26 cannot do here
 
