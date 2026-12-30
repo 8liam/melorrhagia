@@ -12,6 +12,8 @@ The window of Melorrhagia, with every panel, dialog and editor of the app. [docs
 | `bar.blood` | the menu bar of macOS. Other systems have the one in the toolbar |
 | `desk.blood` | the playlist behind the others, and the messages of the editors and the rack |
 | `floating.blood` | the panels that float, their order and who has the keyboard |
+| `snap.blood` | where a dragged panel goes: the magnet, the guides, halves and quarters. Plain rectangles only |
+| `dragging.blood` | a panel in the hand: from the pointer to `snap.blood` and into the project |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
 | `controls.blood` | the keys that walk through the controls, and the way back from a dialog |
@@ -94,6 +96,7 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 | `crowd` | opens the four large panels and the lane with the most notes |
 | `bench FRAMES` | measures frames in which every level and the playhead move, then frames drawn after Stop |
 | `wheels FRAMES` | measures frames in which the wheel scrolls the playlist as well, then zooms it |
+| `drags FRAMES` | measures frames in which the channel rack is dragged past the edges of the others, then sized |
 
 `--capture` and `--bench` still need a graphics card and an output device.
 

@@ -52,6 +52,8 @@ From left to right:
 4. A 48 px empty drag area.
 5. Minimize, maximize and close: 16 px each at a 20 px pitch, the last one ending 6 px from the panel edge.
 
+The gaps between the controls of the header drag the panel too. The outer 4 px of an open panel size it, and 7 px at three corners. The fourth has the 14 px grip.
+
 A panel that wants controls left of its title passes an empty title and draws the title in its header, as the piano roll and the playlist do. A title that changes, such as the name of the mixer's track, belongs in the header too.
 
 ### Panels of a new project
