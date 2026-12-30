@@ -5,7 +5,7 @@
 #   daw/mcp/prove.sh          both
 #   daw/mcp/prove.sh crash    or `app`, one of them
 #
-# Everything is written below target/mcp. The settings and projects of the user are not touched.
+# The programs go to target/mcp, and what they write to a temporary folder. The settings and projects of the user are not touched.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -15,6 +15,12 @@ folder=$PWD/target/mcp
 mkdir -p "$folder"
 end=
 case "$(uname -s)" in MINGW* | MSYS*) end=.exe folder=$(cygpath -m "$folder") ;; esac
+
+# The path of a socket has room for about a hundred bytes.
+work=$(mktemp -d /tmp/mcp.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+place=$work
+if [[ -n $end ]]; then place=$(cygpath -m "$work"); fi
 
 # Two at a time, because each takes several gigabytes.
 programs=("studio_mcp.proof proof" "studio_mcp.trapping trapping")
@@ -32,8 +38,8 @@ done
 
 for part in "${parts[@]}"; do
     case $part in
-        crash) "$folder/proof$end" crash "$folder/trapping$end" "$folder/crash" ;;
-        app) "$folder/proof$end" app "$folder/server$end" "$folder/app$end" "$folder/song" ;;
+        crash) "$folder/proof$end" crash "$folder/trapping$end" "$place/crash" ;;
+        app) "$folder/proof$end" app "$folder/server$end" "$folder/app$end" "$place/song" ;;
         *) echo "unknown part $part" >&2; exit 2 ;;
     esac
 done
