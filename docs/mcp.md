@@ -91,7 +91,7 @@ The server sends the shared conventions once, in the `instructions` of its `init
 
 - Time is in ticks: 96 per quarter note, 24 per step (a sixteenth), 384 per bar in 4/4. `project_info` returns `ppq`, `ticks_per_step` and `ticks_per_bar` for the current time signature.
 - Where a time counts from: note starts and `clear_notes` ranges from the pattern start, clip starts from the song start, automation point times from the envelope's clip start, or from the pattern start for a pattern envelope.
-- Every song position ends by tick 3 839 616, 9 999 bars of 4/4 (`MAX_SONG_TICKS` in `crates/control`): note and clip ends, automation points and clip placements, fixed pattern lengths, the loop region and render ranges. Past it a command fails with `invalid_argument` and the tick it would reach, so a mistyped tick never starts a render that runs for years. Renders, stems and bounces take a `sample_rate` from 8000 to 384000.
+- Every song position ends by tick 3 839 616, 9 999 bars of 4/4 (`MAX_SONG_TICKS` in `crates/control`): note and clip ends (also those that `transform_notes`, `chop_pattern` and `import_midi` make), automation points and clip placements, fixed pattern lengths, the loop region and render ranges. Past it a command fails with `invalid_argument` and the tick it would reach, so a mistyped tick never starts a render that runs for years. Renders, stems and bounces take a `sample_rate` from 8000 to 384000.
 - Ids of built-in processors start with `openstudio.`, the first name of FeatherDAW, which Melorrhagia is a fork of. Every saved project and preset holds them, so they stay.
 - Ids are never guessed. Every id field says where its value comes from: `project_snapshot` or the result of the tool that created the item. An unknown id fails with `not_found` and lists valid ids.
 - Volumes are linear gain. Channels go from 0 to 1.25, mixer tracks from 0 to 2 (about +6 dB). Pan goes from -1 (left) to 1 (right).
@@ -168,6 +168,8 @@ The MCP server exposes one tool per row. Tool input schemas come from `command_s
 `open_package` unpacks into `dir`, or into a folder named after the zip beside it, and then opens the project like `open_project`. The folder must be missing or empty.
 
 In live mode the user can go on working while the app carries out a request in the background. Work that ends in the project belongs to the project it was asked for: when another one was opened meanwhile, `chop_audio`, `audio_to_midi`, `edit_pitch`, `resample`, `consolidate_clips`, `bounce_pattern`, an `edit_audio_file` that places or replaces, and an edit that waits for the analysis of a file fail with `another project is open now`, change nothing and remove the file they made. `open_package` and `import_flp` look for unsaved changes again before they replace the project, and fail with `unavailable` when there are some and `discard_unsaved` was not set.
+
+A recording that runs when a request replaces the project (`new_project`, `open_project`, `new_from_template`, `open_package`, `import_flp`) is finished first and goes into the project that leaves. So it counts as an unsaved change. A recording that began while `open_package` or `import_flp` read their file wins: the call fails with `unavailable` and the open project stays.
 
 `import_flp` reads an FL Studio project (absolute `.flp` path, which may be outside the library folders) into a new, untitled project; save it with `save_project` and a `.osp` path. It replies with `channels`, `patterns`, `clips`, `missing_samples` and `warnings`, one line for each plugin replaced or kept as a silent `flp:<name>` placeholder and for each thing dropped. An FL factory drum sample that is not on this computer plays a bundled stand-in of the same kind: it is not in `missing_samples`, and its warning names the stand-in. Like `new_from_template` it takes `discard_unsaved` and fails without it when there are unsaved changes. In live mode the app opens the result untitled, as File > Open of a `.flp` does. What maps is in [flp-import.md](flp-import.md).
 
@@ -511,6 +513,8 @@ With `feedback` on (off by default, refused for transport targets) the running a
 | `stop` | Stop playback | `LiveCommand::Stop` |
 | `set_play_mode` | Pattern or song playback | `LiveCommand::SetPlayMode` |
 | `set_position` | Move the playhead | `LiveCommand::SetPosition` |
+
+`play`, `stop`, `set_position` and the `launch` actions that need a running song (`release`, `stop`, `record`) fail with `unavailable` while the app has no audio engine, for example because no output device is chosen. `describe_ui` shows it under `engine.running`.
 
 ### Navigation (live)
 
