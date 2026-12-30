@@ -46,7 +46,7 @@ The check is stricter than the comparison with Rust. That one allows -120 dBFS a
 | `mcp` | 504 | 542 | The plugins of the system. The comparison inside two running apps, `daw/parity.sh mcp-live` |
 | Total | 16,582 | | `maths` only prints a report |
 
-All parts but `mcp` take about half a minute on an Apple Silicon Mac, after one to two minutes for a build from nothing. In the Blood workflow the build and the parts took 2:43 minutes on Linux and 2:35 on Windows. `mcp` is a step of its own and took 1:50 on Linux.
+All parts but `mcp` take about half a minute on an Apple Silicon Mac, after one to two minutes for a build from nothing. In the Blood workflow the build and the parts took 2:12 minutes on Linux, 2:44 on Windows and 3:17 on macOS, each time from nothing. Runs on macOS start from the build of `main`. `mcp` is a step of its own and took 1:29 on Linux and 2:19 on macOS.
 
 ### What it catches
 
