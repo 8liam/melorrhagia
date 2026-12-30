@@ -278,7 +278,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 | E2, done | `editors`: playlist, pitch_editor, piano_roll, audio_editor, automation | 11,200 | 81 | E1 |
 | E3, done | `panels/param_editor` | 12,255 | 42 | B17, D1, A4 |
 | E4, done | `panels/channel_rack`, `mixer` | 10,528 | 60 | B17, D1 |
-| E5 | `panels`: browser, toolbar, controllers, performance, presets, dialogs | 9,600 | 36 | B17, D1 |
+| E5, done | `panels`: browser, toolbar, controllers, performance, presets, dialogs | 9,600 | 36 | B17, D1 |
 | E6, done | `mixassist`, `reference` | 7,791 | 33 | D3, D4 |
 | E7, done | `mcp`: backend, config, server, paths and `tools` | 10,439 | 32 | D3, D4, E6 |
 | E8, done | `mcp/tests` | 14,446 | 233 | E7 |

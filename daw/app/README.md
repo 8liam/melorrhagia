@@ -31,8 +31,11 @@ The window of Melorrhagia in Blood, with every panel, dialog and editor of the a
 | `system.blood` | the look of the system, and files it asks the app to open |
 | `live/` | recording of sound and notes, MIDI keyboards, monitoring, and devices that come and go |
 | `control_server/` | the socket through which the MCP server works in the open project |
+| `catalog.blood` | every command and key by name, for the palette and the list of shortcuts |
+| `logo.blood` | the icon that the request for a star shows |
 | `overlay.blood` | the frame times that `--debug-overlay` shows |
-| `measure.blood`, `clip_scenes.blood`, `clip_bench.blood` | pictures and measurements without a window |
+| `log.blood` | warnings and errors on the standard error output |
+| `measure.blood`, `clip_scenes.blood`, `clip_bench.blood`, `panel_bench.blood` | pictures and measurements without a window |
 | `scenes.blood`, `scene_plugins.blood` | the pictures that lie beside those of the Rust app |
 | `script.blood` | uses the app as a text file says, for pictures, frame times and whole songs |
 | `main.blood` | services, workers, the way in for the launcher |
@@ -63,6 +66,7 @@ export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
+| `--bench-panels SOUNDS FOLDER` | prints frame times of the browser with this folder of sounds and of the settings, and puts a picture of each into the folder. No window |
 | `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
 | `--script FILE` | carries out the steps in the file. No window. The dialogs of the system get their answers from the script |
 
