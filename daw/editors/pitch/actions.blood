@@ -1,0 +1,191 @@
+/// Opening a file and editing its notes.
+namespace editors.pitch
+
+/// Takes over what the workspace asks for, and notes that the project brought back. True when the view
+/// has to be built again.
+pub fn PitchEditor.follow(mut p: PitchEditor, mut s: state.Studio) -> bool {
+    let before = p.shown
+    if s.workspace.pitch_editor_request != p.request {
+        p.request = s.workspace.pitch_editor_request
+        if s.workspace.pitch_editor_source is .Some(source) { p.load(source.clone(), s) }
+    }
+    let held = p.voice is .Some(voice) && voice.held is .Some(_)
+    if s.revs.info != p.info && !held {
+        p.info = s.revs.info
+        p.project_changed(s)
+    }
+    p.shown != before
+}
+
+/// Hears what happened. Another project has other clips.
+pub fn PitchEditor.told(mut p: PitchEditor, news: state.News) {
+    if !(news is .Loaded) { return }
+    if p.voice is .Some(_) { p.voice = p.voice.map({ move voice => Voice { clip: .None, ..voice } }) }
+}
+
+/// Opens `source`. A later request wins over one that still runs.
+priv fn PitchEditor.load(mut p: PitchEditor, move source: state.PitchSource, s: state.Studio) {
+    p.status = "$LOADING ${file_name(source.path)}..."
+    let saved: Option<core.PitchSheet> = .None
+    if source.clip is .Some(clip) && s.project().pitch_edit(clip) is .Some((edit, recording))
+        && recording.path == source.path { saved = .Some(edit.sheet.clone()) }
+    p.jobs.push(.Open { number: p.request, path: source.path.clone() })
+    p.opening = .Some(Opening { number: p.request, source, saved })
+    p.redraw()
+}
+
+/// Takes in what the worker finished.
+pub fn PitchEditor.done(mut p: PitchEditor, move answer: Done, mut s: state.Studio) {
+    match move answer {
+        .Opened { number, doc } => p.opened(number, doc, s)
+        .Listened { audio } => p.listened(audio, mut s)
+        .Rendered { number, sheet, file } => p.rendered(number, sheet, file, mut s)
+    }
+    p.redraw()
+}
+
+priv fn PitchEditor.opened(mut p: PitchEditor, number: u64, move doc: Result<media.pitch.PitchDoc, str>, s: state.Studio) {
+    let wanted = p.opening is .Some(own) && own.number == number
+    if !wanted { return }
+    let Opening { source, saved, .. } = std.mem.replace(mut p.opening, .None) ?? return
+    match move doc {
+        .Ok(found) => {
+            let voice = Voice.new(number, source.path, source.clip, found)
+            let restored = try voice.adopt(saved)
+            voice.undo = []
+            p.show(move voice)
+            p.info = s.revs.info
+            if restored.is_err() { p.status = SAVED_NOT_FITTING }
+        }
+        .Err(why) => p.status = "$OPEN_FAILED ${file_name(source.path)}: $why"
+    }
+}
+
+/// Shows a newly opened voice with all its notes in view.
+priv fn PitchEditor.show(mut p: PitchEditor, move voice: Voice) {
+    let low = std.f32.MAX
+    let high = std.f32.MIN
+    for note in voice.doc.notes {
+        low = std.f32.min(low, note.center)
+        high = std.f32.max(high, note.center)
+    }
+    let silent = voice.doc.notes.is_empty()
+    let middle = if silent { MIDDLE_KEY } else { (low + high) / 2.0 }
+    let height = p.canvas.get().h - RULER_HEIGHT
+    let rows = if height > 0.0 { height / ROW_HEIGHT } else { ROWS_SHOWN }
+    p.span = Span { frames: std.num.max(voice.doc.out_frames(), 1).to_f64(), top: middle + rows / 2.0 }
+    p.status = if silent { NO_NOTES } else { HELP }
+    p.selection = []
+    p.drag = .None
+    p.voice = .Some(move voice)
+}
+
+/// Saves the notes with the clip after an edit.
+fn PitchEditor.keep(mut p: PitchEditor, mut s: state.Studio) {
+    let voice = std.mem.replace(mut p.voice, .None) ?? return
+    let sheet = voice.doc.sheet()
+    if voice.clip is .Some(clip) && sheet != voice.kept {
+        voice.kept = sheet
+        if core.keep_pitch_edit(s.project(), clip, voice.path, voice.kept) is .Some(edit) {
+            s.apply(edit) catch { why => p.status = "$SAVE_FAILED: $why" }
+        }
+    }
+    p.voice = .Some(move voice)
+}
+
+/// Follows the project: an undo there may bring back other notes.
+priv fn PitchEditor.project_changed(mut p: PitchEditor, s: state.Studio) {
+    let voice = std.mem.replace(mut p.voice, .None) ?? return
+    if p.saved_notes(voice, s) is .Some(saved) {
+        let before = voice.doc.sheet()
+        voice.adopt(saved) catch { why => p.status = "$why" }
+        if voice.doc.sheet() != before { p.redraw() }
+        p.selection = [index for index in p.selection if index < voice.doc.notes.len()]
+    }
+    p.voice = .Some(move voice)
+}
+
+/// The notes that the project has for the open voice, or that it has none. `.None` when the clip plays
+/// something else now.
+priv fn PitchEditor.saved_notes(_p: PitchEditor, voice: Voice, s: state.Studio) -> Option<Option<core.PitchSheet>> {
+    let clip = voice.clip?
+    if s.project().pitch_edit(clip) is .Some((edit, source)) {
+        return if source.path == voice.path { .Some(.Some(edit.sheet.clone())) } else { .None }
+    }
+    let (_, file) = core.clip_file(s.project(), clip) ?? return .None
+    if file == voice.path { .Some(.None) } else { .None }
+}
+
+/// Makes `change` to the notes as one undo step, or says why not.
+fn PitchEditor.edit(
+    mut p: PitchEditor, mut s: state.Studio, change: |mut media.pitch.PitchDoc| -> Result<(), media.pitch.PitchError>,
+) -> bool {
+    let voice = std.mem.replace(mut p.voice, .None) ?? return false
+    let outcome = try voice.edit(change)
+    p.voice = .Some(move voice)
+    p.status = match outcome { .Ok(_) => HELP, .Err(why) => "$why" }
+    p.keep(mut s)
+    p.redraw()
+    outcome.is_ok()
+}
+
+/// Makes `change` while a knob turns. `commit` ends the turn as one undo step.
+fn PitchEditor.turn(
+    mut p: PitchEditor, commit: bool, mut s: state.Studio,
+    change: |mut media.pitch.PitchDoc| -> Result<(), media.pitch.PitchError>,
+) {
+    let voice = std.mem.replace(mut p.voice, .None) ?? return
+    voice.drag(change) catch { why => p.status = "$why" }
+    if commit { voice.commit() }
+    p.voice = .Some(move voice)
+    if commit { p.keep(mut s) }
+    p.redraw()
+}
+
+/// Changes the selected notes while a knob turns.
+fn PitchEditor.turn_notes(mut p: PitchEditor, change: media.pitch.NoteChange, commit: bool, mut s: state.Studio) {
+    let notes = p.selection.clone()
+    p.turn(commit, mut s, { mut doc => (try change_notes(mut doc, notes, change)) })
+}
+
+fn PitchEditor.settings(p: PitchEditor) -> core.PitchSettings {
+    if p.voice is .Some(voice) { voice.doc.settings } else { std.Default.default() }
+}
+
+fn PitchEditor.step_history(mut p: PitchEditor, forth: bool, mut s: state.Studio) {
+    p.drag = .None
+    let voice = std.mem.replace(mut p.voice, .None) ?? return
+    let moved = if forth { voice.redo_step() } else { voice.undo_step() }
+    if moved { p.selection = [index for index in p.selection if index < voice.doc.notes.len()] }
+    p.voice = .Some(move voice)
+    if moved { p.keep(mut s) }
+    p.redraw()
+}
+
+fn PitchEditor.select_all(mut p: PitchEditor) {
+    let notes = if p.voice is .Some(voice) { voice.doc.notes.len() } else { 0 }
+    p.selection = [index for index in 0..notes]
+    p.redraw()
+}
+
+/// Cuts the note `index` at `frame`, or in half.
+fn PitchEditor.split(mut p: PitchEditor, index: u64, frame: Option<u64>, mut s: state.Studio) {
+    let split = p.edit(mut s, { mut doc =>
+        let half = if index < doc.notes.len() { (doc.notes[index].out_start + doc.notes[index].out_end) / 2 } else { 0 }
+        (try doc.split(index, frame ?? half))
+    })
+    if split { p.selection = [index, index + 1] }
+}
+
+/// Joins the selected notes, and one selected note with the next.
+fn PitchEditor.join(mut p: PitchEditor, mut s: state.Studio) {
+    if p.selection.is_empty() { return }
+    let first = p.selection[0]
+    let joins = std.num.max(p.selection[p.selection.len() - 1] - first, 1)
+    if p.edit(mut s, { mut doc => (try join_notes(mut doc, first, joins)) }) { p.selection = [first] }
+}
+
+fn PitchEditor.reset(mut p: PitchEditor, mut s: state.Studio) {
+    let notes = p.selection.clone()
+    let _ = p.edit(mut s, { mut doc => (try reset_notes(mut doc, notes)) })
+}

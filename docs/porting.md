@@ -92,6 +92,10 @@ daw/state/rig         the engine, device, files and workers behind `state`
 daw/panels/*          one package for each panel: `browser`, `toolbar`, `performance`, `channel_rack`, `mixer`, `dialogs`, and `parts` for what they share
 daw/panels/param_editor  the window of a plugin: controls, pictures, presets
 daw/editors           the playlist and the piano roll, and the timeline they share
+daw/editors/pitch     the pitch editor, and the worker that detects and renders
+daw/editors/audio     the audio editor, and the worker that edits and saves
+daw/editors/automation  the dialog with the envelope of an automation clip
+daw/editors/strip     the small buttons and knobs of the clip editors' toolbars
 daw/editors/bench     pictures of both, and what their frames cost in a long song
 daw/app               the window, the loop, the keys and the commands
 daw/app/launcher      the small program that opens the library of the app
