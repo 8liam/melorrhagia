@@ -600,7 +600,7 @@ No commercial plugin has been tested in this repository, since none can be insta
 - A track has one sidechain key, the sum of its sidechain sends. FL lets each plugin pick which sidechain input it listens to; Melorrhagia feeds the same key to every keyed effect on the track.
 - Windows of third-party plugins float over the main window instead of sitting inside it. The editors of the built-ins are panels.
 - The typing keyboard plays in the windows of third-party plugins on macOS only. On Windows and Linux every key goes to the plugin.
-- A plugin that draws its text fields itself, such as one made with a web view, may not say that one has the keyboard. While the typing keyboard is on, such a field misses the letters that play notes. Turn it off with Cmd+T to type there.
+- A page in a web view does not say whether one of its text fields has the keyboard, so a plugin made with one keeps all its keys and the typing keyboard does not play there. Another plugin that draws its text fields itself may not say it either. Such a field misses the letters that play notes while the typing keyboard is on. Turn it off with Cmd+T to type there.
 - A CLAP plugin that opens a floating window of its own keeps its keys and its place among other windows.
 - No MIDI CC is sent to plugins, Audio Units and MIDI-only CLAP plugins play notes without their fine pitch or expression curves, VST3 plugins bend only if they map MIDI pitch bend to a parameter, and plugin output events other than parameter changes are dropped.
 - Plugins are tested on macOS only. On Windows and Linux only our own test plugins were loaded, in CI.
