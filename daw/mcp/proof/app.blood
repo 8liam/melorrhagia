@@ -1,0 +1,126 @@
+/// The server in the real app: a small song with tools of every family, read back, undone, saved and opened.
+namespace studio_mcp.proof
+
+/// The app closes when its input does.
+priv const APP_LEAVES_NS: u64 = 10_000_000_000
+priv const APP_STARTS_NS: u64 = 60_000_000_000
+priv const SONG_BPM: f64 = 124.0
+
+fn prove_app(program: str, app: str, folder: str) -> str
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Wrong } {
+    if std.os.target() is .Windows { return "the app has no control socket on Windows, so there is nothing to prove" }
+    let place = lay_out(folder)?
+    let host = open_app(app, place)?
+    let started: Result<Talk, Wrong> = try Talk.start(program, place)
+    let went: Result<(), Wrong> = match move started {
+        .Ok(talk) => {
+            let made: Result<(), Wrong> = try make_song(mut talk, place)
+            talk.close()
+            made
+        },
+        .Err(wrong) => .Err(wrong),
+    }
+    host.close_stdin()
+    let left: Option<Option<std.sys.Exit>> = try host.wait_within(APP_LEAVES_NS)
+    host.abort()
+    went?
+    expect(left is .Some(.Some(_)), "the app did not end")?
+    check_file(place)?
+    "a song made in the app through the tools"
+}
+
+/// Starts the app and waits for its socket.
+priv fn open_app(app: str, folder: str) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process } fails { Wrong } {
+    let command = std.sys.command(app)
+    command.args = ["host"]
+    let environment = ["$name=$value" for (name, value) in variables(folder)]
+    for name in ["HOME", "PATH", "TMPDIR"] {
+        if std.sys.Env.var(name) is .Some(value) { environment.push("$name=$value") }
+    }
+    command.env = .Some(environment)
+    let host = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }) catch { error => fail Wrong { why: "cannot start $app: $error" } }
+    let said = std.bytes.Bytes.new()
+    let got: Option<u64> = try host.read_stdout_within(mut said, APP_STARTS_NS)
+    if (got ?? 0) == 0 {
+        host.abort()
+        fail Wrong { why: "the app did not start" }
+    }
+    host
+}
+
+priv fn make_song(mut talk: Talk, folder: str) fails { Wrong } {
+    let status = talk.ask("connection_status")?
+    expect(text(status, "mode")? == "live", "the server did not find the app: ${serde.json_text(status)}")?
+
+    // Channels, patterns and notes.
+    let _ = talk.ask("set_tempo", "{'bpm':$SONG_BPM}")?
+    let kick = id(talk.ask("add_sampler_channel", "{'sample':'$folder/lib/Kick 01.wav','name':'Boom','mixer_track':1}")?, "channel")?
+    let lead = id(talk.ask(
+        "add_instrument_channel",
+        "{'processor':'openstudio.synth','preset':'Instruments/Synth/Pluck Lead','name':'Lead','mixer_track':2}",
+    )?, "channel")?
+    let beat = id(talk.ask("create_pattern", "{'name':'Beat'}")?, "pattern")?
+    let steps = "true,false,false,false,true,false,false,false,true,false,false,false,true,false,false,false"
+    let _ = talk.ask("set_steps", "{'pattern':$beat,'channel':$kick,'steps':[$steps]}")?
+    let _ = talk.ask("write_notes", "{'pattern':$beat,'channel':$lead,'notes':[{'start':0,'length':96,'key':60},{'start':192,'length':96,'key':67}]}")?
+
+    // Playlist, mixer, effects, presets and automation.
+    let track = id(talk.ask("add_playlist_track", "{'name':'Song','index':0}")?, "track")?
+    let _ = talk.ask("place_pattern_clips", "{'clips':[{'track':$track,'pattern':$beat,'start':0},{'track':$track,'pattern':$beat,'start':384}]}")?
+    let _ = talk.ask("set_mixer_track", "{'track':1,'setting':{'setting':'volume','value':0.7}}")?
+    let delay = id(talk.ask("add_effect", "{'track':2,'processor':'openstudio.delay'}")?, "slot")?
+    let owner = "{'owner':'effect','slot':$delay}"
+    let _ = talk.ask("set_processor_params", "{'owner':$owner,'params':{'Feedback':0.3,'Mix':0.2}}")?
+    let voice = "{'owner':'channel','channel':$lead}"
+    let _ = talk.ask("save_preset", "{'name':'Proof','owner':$voice}")?
+    let presets = talk.ask("list_presets", "{'source':'user'}")?
+    expect(std.text.contains(serde.json_text(presets), "Proof"), "the saved preset is not listed")?
+    let _ = talk.ask("load_preset", "{'owner':$voice,'preset':{'kind':'factory','id':'Instruments/Synth/Sub Bass'}}")?
+    let sweep = "'points':[{'time':0,'value':0},{'time':384,'value':1}],'place':{'track':$track,'start':768}"
+    let _ = talk.ask("create_automation", "{'target':{'target':'channel_pan','channel':$lead},$sweep}")?
+
+    // Transport. The app has no engine here, so a call has to arrive and the state is what the window shows.
+    let _ = talk.ask("set_play_mode", "{'mode':'song'}")?
+    let _ = talk.ask("select_pattern", "{'pattern':$beat}")?
+    let shown = talk.ask("describe_ui")?
+    expect(std.text.contains(serde.json_text(shown), "Beat"), "the app does not show the pattern")?
+
+    // Undo and redo.
+    let before = talk.ask("project_snapshot")?
+    let _ = talk.ask("set_tempo", "{'bpm':77}")?
+    expect(number(talk.ask("project_info")?, "tempo_bpm")? == 77.0, "the tempo did not change")?
+    let _ = talk.ask("undo")?
+    expect(talk.ask("project_snapshot")? == before, "undo did not bring the song back")?
+
+    // Files.
+    let _ = talk.ask("save_project", "{'path':'$folder/song.osp'}")?
+    let saved = talk.ask("project_snapshot")?
+    let _ = talk.ask("render_wav", "{'path':'$folder/song.wav'}")?
+    let _ = talk.ask("export_midi", "{'path':'$folder/song.mid'}")?
+    let mix = talk.ask("mix_analyze")?
+    expect(part(mix, "plan") != .Null, "the mix assistant has no plan")?
+    let _ = talk.ask("new_project")?
+    expect(talk.ask("project_snapshot")? != saved, "the new project is the old one")?
+    let _ = talk.ask("open_project", "{'path':'$folder/song.osp'}")?
+    expect(talk.ask("project_snapshot")? == saved, "the opened song is not the saved one")?
+}
+
+/// Reads the files without any server.
+priv fn check_file(folder: str) needs { std.Log, std.sys.Fs } fails { Wrong } {
+    let loaded = project.load_project("$folder/song.osp", .None) catch { error => fail Wrong { why: "$error" } }
+    let song = loaded.project
+    expect(song.tempo.raw == SONG_BPM && loaded.missing_samples.is_empty(), "the file has another tempo or misses a sample")?
+    expect(song.channels.any({ channel => channel.name == "Boom" }), "the file misses the channel")?
+    expect(song.playlist.clips.len() == 3, "the file has ${song.playlist.clips.len()} clips and not 3")?
+    expect(song.automation.len() == 1, "the file has ${song.automation.len()} envelopes and not one")?
+    let notes: u64 = 0
+    for pattern in song.patterns { if pattern.name == "Beat" { for lane in pattern.lanes { notes += lane.notes.len() } } }
+    expect(notes == 6, "the pattern has $notes notes and not 6")?
+    for (name, least) in [("song.wav", 100_000u64), ("song.mid", 60)] {
+        let stat = std.sys.Fs.stat("$folder/$name") catch { error => fail Wrong { why: "$name: $error" } }
+        expect(stat.len > least, "$name has only ${stat.len} bytes")?
+    }
+}
