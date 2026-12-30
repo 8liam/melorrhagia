@@ -1137,6 +1137,9 @@ The tests that touch files or devices run every time, which is most of the last 
 - `"$x"` allocates a string for each number. `serde` writes whole numbers straight into its buffer, which made the snapshot of a large project 16 % faster.
 - A generic type that a `quote` builds is a borrowed view until it has a name: `let made = quote { .. }` first.
 - The machine is shared. Never raise `BLOOD_JOBS`, and run cargo through `scripts/cargo-slot.sh`.
+- Blood keeps atomics at an address for its own library, and Windows has no function to link to for them. `native.add` and `native.swap` are two steps there. Count owners with `native.count_up` and `count_down`, and lock with `native.try_lock`.
+- A feedback loop with a resonant filter in it gains at the cutoff. The Delay at full resonance reached infinity in Rust and Blood alike. Its loop now bends what is above twice full scale, so there Blood differs from Rust.
+- Entries of a file that point at others may overlap. Check the sum of the work, not just each entry: 2,000 zones that each play the same 2,000 zones fit in a SoundFont of 50 KB.
 
 ## Finish gate
 

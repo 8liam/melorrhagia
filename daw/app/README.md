@@ -85,6 +85,8 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 | `write TEXT` | types |
 | `wheel POINT DX DY` | scrolls the content by that much |
 | `key CODE [MODS]` | presses a key |
+| `up CODE [MODS]` | lets go of a key, for the typing keyboard |
+| `places WORD` | prints where each canvas lies, and what a screen reader says of each control. Only lines that hold the word |
 | `play` | shows the levels and the place of a song that plays |
 | `shot FILE` | saves a picture |
 | `window FILE` | saves a picture of the plugin editor that was opened last |
