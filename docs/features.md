@@ -87,4 +87,4 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Open FL Studio `.flp` projects as new projects. FL plugins become the nearest built-in, and a notification lists what did not carry over. See [docs/flp-import.md](flp-import.md).
 - Undo and redo up to 500 steps.
 - Export to a 16-bit or 24-bit stereo WAV, in the background with a progress bar.
-- An edited project is backed up every 5 minutes to the `autosave` folder in the config directory, which keeps the last 10. Your own file is never touched. After a crash, Melorrhagia offers to open the latest backup.
+- An edited project is backed up every 5 minutes to the `autosave` folder in the config directory, which keeps the last 10. Your own file is never touched. After a crash, Melorrhagia offers to open the latest backup. It opens as an unsaved copy, so quitting asks whether to save it.
