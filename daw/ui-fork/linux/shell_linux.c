@@ -823,6 +823,10 @@ static xkb_keysym_t linux_latin_sym(struct xkb_state *st, struct xkb_keymap *map
     return us != XKB_KEY_NoSymbol ? us : sym;
 }
 
+static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
+    return is_repeat ? (mods | MOD_REPEAT) : mods;
+}
+
 // The letter of a key in shortcuts and on key-up: named, or unshifted, lowercase and Latin.
 static int32_t linux_base_key(struct xkb_state *st, uint32_t key) {
     if (!st) return 0;
@@ -841,10 +845,6 @@ static int32_t linux_base_key(struct xkb_state *st, uint32_t key) {
     uint32_t ch = xkb_keysym_to_utf32(sym);
     if (ch >= 'A' && ch <= 'Z') ch += 32u;
     return linux_is_chord_scalar(ch) ? (int32_t)ch : 0;
-}
-
-static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
-    return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
 
 // Typed text: a character that is not text on the wire is dropped.
