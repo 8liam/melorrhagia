@@ -1,0 +1,111 @@
+/// The slow work of the pitch editor. One thread does it, in the order in which it was asked for. It keeps
+/// the audio, so the editor holds only the notes and hands over a sheet of them.
+namespace editors.pitch
+
+/// Voices that the worker keeps: the open one, and the one before it while another is being opened.
+const VOICES_KEPT: u64 = 2
+
+pub enum Job {
+    /// Decode a file and find its notes.
+    Open { number: u64, path: str },
+    /// Make the frames `part` of the result.
+    Listen { number: u64, path: str, sheet: core.PitchSheet, part: media.edit.FrameRange },
+    /// Write the result into a new file in `folder`.
+    Render { number: u64, path: str, sheet: core.PitchSheet, folder: str },
+    /// Remove a render that no clip plays.
+    Discard(str),
+}
+
+/// A render in its file.
+pub struct Written {
+    path: str
+    report: media.edit.EditReport
+}
+
+/// What came out, with the reason in words when it failed.
+pub enum Done {
+    Opened { number: u64, doc: Result<media.pitch.PitchDoc, str> },
+    Listened { audio: Result<core.SampleBuffer, str> },
+    /// `sheet` is what was rendered.
+    Rendered { number: u64, sheet: core.PitchSheet, file: Result<Written, str> },
+}
+
+/// A voice with its audio.
+struct Held {
+    number: u64
+    audio: media.edit.AudioDoc
+    doc: media.pitch.PitchDoc
+    /// The periods of `audio`, found by the first job that needs them.
+    marks: Option<media.pitch.VoiceMarks> = .None
+}
+
+/// The voices that the worker has open.
+pub struct Shelf { priv held: Vec<Held> = [] }
+
+pub fn Shelf.new() -> Shelf { Shelf {} }
+
+/// The place of a voice on the shelf. Reads the file again when it is no longer there.
+priv fn Shelf.bring(mut shelf: Shelf, number: u64, path: str) -> u64 needs { std.sys.Fs } fails { media.AudioFileError } {
+    for i in 0..shelf.held.len() { if shelf.held[i].number == number { return i } }
+    let (audio, doc) = media.open_voice(path)?
+    if shelf.held.len() >= VOICES_KEPT { let _ = shelf.held.try_remove(0) }
+    shelf.held.push(Held { number, audio, doc })
+    shelf.held.len() - 1
+}
+
+/// Does one job. `.None` when nobody waits for an answer.
+pub fn Shelf.run(mut shelf: Shelf, move job: Job) -> Option<Done> needs { std.sys.Fs } {
+    match move job {
+        .Open { number, path } => {
+            let at = shelf.bring(number, path) catch { why => return .Some(.Opened { number, doc: .Err("$why") }) }
+            .Some(.Opened { number, doc: .Ok(shelf.held[at].doc.clone()) })
+        }
+        .Listen { number, path, sheet, part } => {
+            let at = shelf.bring(number, path) catch { why => return .Some(.Listened { audio: .Err("$why") }) }
+            let doc = shelf.held[at].doc.clone()
+            doc.restore(sheet) catch { why => return .Some(.Listened { audio: .Err("$why") }) }
+            if shelf.held[at].marks is .None {
+                shelf.held[at].marks = .Some(media.pitch.VoiceMarks.find(shelf.held[at].audio, doc))
+            }
+            let .Some(marks) = shelf.held[at].marks else { return .None }
+            let result = media.pitch.render_part(shelf.held[at].audio, doc, marks, part)
+            .Some(.Listened { audio: .Ok(result.to_buffer()) })
+        }
+        .Render { number, path, sheet, folder } => {
+            let file = match try shelf.write(number, path, sheet, folder) {
+                .Ok(written) => Result<Written, str>.Ok(written)
+                .Err(why) => Result<Written, str>.Err(why.words)
+            }
+            .Some(.Rendered { number, sheet, file })
+        }
+        .Discard(path) => {
+            // Nothing plays it, so a file that stays is only in the way.
+            std.sys.Fs.remove(path) ?? ()
+            .None
+        }
+    }
+}
+
+/// Why no file was written, in words.
+struct Unwritten { words: str }
+
+priv fn Shelf.write(mut shelf: Shelf, number: u64, path: str, sheet: core.PitchSheet, folder: str) -> Written
+    needs { std.sys.Fs } fails { Unwritten } {
+    let at = shelf.bring(number, path) catch { why => fail Unwritten { words: "$why" } }
+    let doc = shelf.held[at].doc.clone()
+    doc.restore(sheet) catch { why => fail Unwritten { words: "$why" } }
+    std.sys.Fs.make_dir_all(folder) catch { why => fail Unwritten { words: "$why" } }
+    let output = media.free_output(folder, path) ?? fail Unwritten { words: "no free file name in $folder" }
+    let report = media.save_render(shelf.held[at].audio, doc, path, output) catch { why =>
+        fail Unwritten { words: "$why" }
+    }
+    Written { path: output, report }
+}
+
+/// The loop of the worker.
+pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Fs } {
+    let shelf = Shelf.new()
+    while state.rig.next(jobs) is .Some(job) {
+        if shelf.run(job) is .Some(answer) { let _ = done.send(answer) }
+    }
+}

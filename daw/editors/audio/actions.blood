@@ -1,0 +1,205 @@
+/// Edits, the selection, and the part of the audio on screen.
+namespace editors.audio
+
+/// Frames in the open audio.
+fn AudioEditor.frames(a: AudioEditor) -> u64 { if a.file is .Some(file) { file.frames } else { 0 } }
+
+fn AudioEditor.whole(a: AudioEditor) -> media.edit.FrameRange { media.edit.FrameRange.new(0, a.frames()) }
+
+/// Where a paste goes.
+fn AudioEditor.place(a: AudioEditor) -> u64 { if a.selection is .Some(range) { range.start } else { a.cursor } }
+
+/// Turns an action into an edit of the selection, the whole file or the cursor, and applies it.
+fn AudioEditor.act(mut a: AudioEditor, action: Action) {
+    if a.session is .None { return }
+    let rate: u32 = if a.file is .Some(file) { file.sample_rate } else { return }
+    let selected = a.selection
+    let needs_selection = action is .Cut | .Copy | .Delete | .Trim | .LearnNoise
+    if needs_selection && selected is .None {
+        a.status = NEED_SELECTION
+        return
+    }
+    let range = selected ?? a.whole()
+    let at = a.place()
+    let op: media.edit.EditOp = match action {
+        .Cut => .Cut { range }
+        .Copy => .Copy { range }
+        .Delete => .Delete { range }
+        .Trim => .Trim { range }
+        .LearnNoise => .LearnNoise { range }
+        .Paste => .Paste { at }
+        .Silence => .Silence { range }
+        .Normalize(.Peak(db)) => .Normalize { range, peak_db: .Some(db) }
+        .Normalize(.Loudness(lufs)) => .NormalizeLoudness { range, lufs }
+        .RemoveDc => .RemoveDc { range }
+        .Loop(seconds) => .CrossfadeLoop { range, fade: frames_in(seconds, rate) }
+        .ReduceNoise => .ReduceNoise { range, amount: a.noise_amount }
+        .Reverse => .Reverse { range }
+        .FadeIn => .FadeIn { range, curve: a.curve }
+        .FadeOut => .FadeOut { range, curve: a.curve }
+        .Gain(db) => .Gain { range, db }
+        .InsertSilence => .InsertSilence {
+            at, frames: if selected is .Some(own) { own.len() } else { frames_in(INSERT_SECONDS, rate) }
+        }
+    }
+    a.run(op_name(op), .Apply(op))
+}
+
+priv fn frames_in(seconds: f64, rate: u32) -> u64 { std.f64.round(seconds * rate.to_f64()).to_u64() }
+
+fn AudioEditor.step(mut a: AudioEditor, forward: bool) {
+    a.run(CHIPS[if forward { REDO } else { UNDO }].label, if forward { .Redo } else { .Undo })
+}
+
+/// Moves the selection, the cursor and the view to where `op` left the audio.
+fn AudioEditor.follow_edit(mut a: AudioEditor, op: media.edit.EditOp, before: u64) {
+    let after = a.frames()
+    match op {
+        .Cut { range } | .Delete { range } => {
+            a.selection = .None
+            a.cursor = range.start
+        }
+        .Trim { .. } => {
+            a.selection = .None
+            a.cursor = 0
+            a.view_start = 0
+            a.view_frames = after
+        }
+        .Paste { at } => a.select_inserted(at, after.saturating_sub(before))
+        .InsertSilence { at, .. } => a.select_inserted(at, after.saturating_sub(before))
+        .CrossfadeLoop { range, .. } => {
+            let shorter = before.saturating_sub(after)
+            a.selection = .Some(media.edit.FrameRange.new(range.start, range.end - shorter))
+        }
+        _ => {}
+    }
+    if op.changes_audio() { a.saved = .None }
+}
+
+fn AudioEditor.select_inserted(mut a: AudioEditor, at: u64, frames: u64) {
+    a.selection = if frames > 0 { .Some(media.edit.FrameRange.new(at, at + frames)) } else { .None }
+}
+
+/// Keeps the view, the cursor and the selection inside the audio.
+fn AudioEditor.keep_inside(mut a: AudioEditor) {
+    let frames = a.frames()
+    a.cursor = std.num.min(a.cursor, frames)
+    if a.selection is .Some(range) {
+        let inside = media.edit.FrameRange.new(std.num.min(range.start, frames), std.num.min(range.end, frames))
+        a.selection = if inside.is_empty() { .None } else { .Some(inside) }
+    }
+    a.view_frames = std.num.clamp(a.view_frames, MIN_VIEW_FRAMES, std.num.max(frames, MIN_VIEW_FRAMES))
+    a.view_start = std.num.min(a.view_start, frames.saturating_sub(a.view_frames))
+}
+
+/// Moves a finished selection or cursor to zero crossings, when that is on.
+fn AudioEditor.snap_selection(mut a: AudioEditor) {
+    if !a.snap { return }
+    let .Some(session) = a.session else { return }
+    let selected: Option<media.edit.FrameRange> = .None
+    if a.selection is .Some(range) { selected = .Some(session.doc().snap_range(range)) }
+    let cursor = if selected is .Some(range) { range.start } else { session.doc().zero_crossing(a.cursor) }
+    a.selection = selected
+    a.cursor = cursor
+}
+
+/// Zooms around the middle of the view; a factor below 1 zooms in.
+fn AudioEditor.zoom(mut a: AudioEditor, factor: f64) {
+    let frames = std.num.max(a.frames(), MIN_VIEW_FRAMES)
+    let middle = a.view_start + a.view_frames / 2
+    let wanted = std.f64.round(a.view_frames.to_f64() * factor).to_u64()
+    a.view_frames = std.num.clamp(wanted, MIN_VIEW_FRAMES, frames)
+    a.view_start = std.num.min(middle.saturating_sub(a.view_frames / 2), frames - a.view_frames)
+}
+
+fn AudioEditor.zoom_fit(mut a: AudioEditor) {
+    a.view_start = 0
+    a.view_frames = std.num.max(a.frames(), MIN_VIEW_FRAMES)
+}
+
+/// Fills the view with the selection.
+fn AudioEditor.zoom_selection(mut a: AudioEditor) {
+    let range = a.selection ?? return
+    a.view_start = range.start
+    a.view_frames = range.len()
+    a.keep_inside()
+}
+
+/// Scrolls by `views` widths of the view; negative goes earlier.
+fn AudioEditor.scroll(mut a: AudioEditor, views: f32) {
+    let frames = std.num.max(a.frames(), MIN_VIEW_FRAMES)
+    let start = std.f64.max(a.view_start.to_f64() + std.f64.round(views.to_f64() * a.view_frames.to_f64()), 0.0).to_u64()
+    a.view_start = std.num.min(start, frames.saturating_sub(a.view_frames))
+}
+
+/// The frame under `x` of a canvas `width` points wide, inside the audio.
+fn AudioEditor.frame_at(a: AudioEditor, x: f32, width: f32) -> u64 {
+    let share = x / std.f32.max(width, 1.0)
+    let frame = a.view_start.to_f64() + share.to_f64() * a.view_frames.to_f64()
+    std.num.min(std.f64.max(std.f64.round(frame), 0.0).to_u64(), a.frames())
+}
+
+fn AudioEditor.wave_heard(mut a: AudioEditor, e: bloodkit.Event, mut touch: bloodkit.Touch) {
+    let frame = a.frame_at(e.x, e.box.w)
+    match e.act {
+        .Down { .. } => {
+            if e.mods.shift && a.selection is .Some(range) {
+                a.anchor = .Some(if frame < range.start { range.end } else { range.start })
+                a.extend(frame)
+            } else {
+                a.anchor = .Some(frame)
+                a.cursor = frame
+                a.selection = .None
+            }
+        }
+        .Drag => a.extend(frame)
+        .Up | .Cancel => {
+            let _ = touch.press(e)
+            if std.mem.replace(mut a.anchor, .None) is .Some(_) { a.snap_selection() }
+        }
+        .Scroll { dx, dy } => a.wheel(dx, dy, e.mods)
+        _ => {}
+    }
+}
+
+/// Selects from where the drag started to `frame`.
+priv fn AudioEditor.extend(mut a: AudioEditor, frame: u64) {
+    let anchor = a.anchor ?? return
+    let range = media.edit.FrameRange.new(std.num.min(anchor, frame), std.num.max(anchor, frame))
+    a.selection = if range.is_empty() { .None } else { .Some(range) }
+    a.cursor = range.start
+}
+
+/// The wheel in points, positive to the right and down.
+fn AudioEditor.wheel(mut a: AudioEditor, dx: f32, dy: f32, mods: ui.Mods) {
+    if mods.cmd {
+        if dy != 0.0 { a.zoom(if dy < 0.0 { ZOOM_FACTOR } else { 1.0 / ZOOM_FACTOR }) }
+        return
+    }
+    a.scroll((if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }) / SCROLL_PER_VIEW)
+}
+
+/// The name of an edit in the status line.
+fn op_name(op: media.edit.EditOp) -> str {
+    let chip = match op {
+        .Cut { .. } => CUT
+        .Copy { .. } => COPY
+        .Paste { .. } => PASTE
+        .Delete { .. } => DELETE
+        .Trim { .. } => TRIM
+        .Silence { .. } => SILENCE
+        .Normalize { .. } | .NormalizeLoudness { .. } => NORMALIZE
+        .RemoveDc { .. } => REMOVE_DC
+        .CrossfadeLoop { .. } => return CHIPS[LOOP].tip.clone()
+        .LearnNoise { .. } => LEARN_NOISE
+        .ReduceNoise { .. } => REDUCE_NOISE
+        .Reverse { .. } => REVERSE
+        .FadeIn { .. } => FADE_IN
+        .FadeOut { .. } => FADE_OUT
+        .Gain { db, .. } => if db >= 0.0 { GAIN_UP } else { GAIN_DOWN }
+        .InsertSilence { .. } => INSERT_SILENCE
+        // It has no button, since it is slow on a long file.
+        .Isolate { .. } => return "Isolate"
+    }
+    CHIPS[chip].label.clone()
+}

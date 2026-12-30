@@ -17,9 +17,13 @@ Left out of the copy: `android/`, `app/`, `examples/`, `terminal/`, `web/` and `
 | Eight more cursors | `host/abi.blood`, `ui_host_abi.h`, `mac/shell_mac.m`, `linux/{shell,x11,wayland}_linux.c`, `linux/shell_linux.h`, `win/shell_win.c`, `win/ui_win.h` | Cross, move, open and closed hand, diagonal, forbidden, pencil, scissors |
 | Focus of canvases | `routing/projection.blood`, `routing/routes.blood` | A canvas that hears the pointer and no keys was a stop of Tab, and a focused one got a ring over its own focus line |
 | Selected text in the color of the caret | `slab/field.blood` | It was always blue. A field that sets `Style.caret_ink` now selects in that color |
+| Text as heavy as in other Mac programs | `mac/metal_mac.m` | CoreGraphics thickens glyphs by the lightness of their ink (font smoothing), and gpui does the same. `ui` had it switched off, so light text on dark looked thin. A glyph is now cached once for each of the five weights in use. `defaults write -g AppleFontSmoothing -int 0` turns it off, as everywhere |
+| A focus ring in the ink of the app | `style.blood`, `gpu/encode.blood` | gpui-component draws a glow of three points at half the strength of the focus color right around a field. `Style.focus_glow` gives that ring in the color of the caret, with the opacity it says. The control draws it itself, without `focus_for`. Without it the ring of `ui` stays |
+| A picture before a menu item | `menu.blood` | Some items have a glyph. `Menu.picture` keeps its number for the app that draws the menu. It is not in the wire format |
 | Menu bar, dropped files, plugin views | `native.blood`, `native.h`, `mac/native_mac.m`, `linux/native_linux.c`, `win/native_win.c`, `package.blood` | `ui` builds menus and encodes them, but no host shows them. The other two do not exist |
 
 | Four tests end early on Windows | `win_shell_tests.blood`, `gpu/rounded_clip_tests.blood` | The two smoke programs and the drawn part of the rounded clip fail on GitHub's machines, which have no display, with Blood's own files too. A Windows PC still runs them. The fourth checks a build script of the Mac |
+| Three checks of text on the Mac | `mac/smoke_mac.m`, `mac_smoke_tests.blood`, `quick_wins_tests.blood` | They expected glyphs without font smoothing: one upload for each letter in every ink, capitals centered to half a point, and a semibold that is at most 6 % darker than CoreText's own. Smoothing makes up to five pictures of a letter, adds a pixel on top and darkens thin strokes |
 | Tints in the snapping test | `win/smoke_win.c` | It used the flag bits 6 and 7 as "reserved". They are marks now |
 
 New tests are in `painting_tests.blood`, `native_tests.blood` and `host/pointer_cursor_tests.blood`. `mac/smoke_mac.m` checks the new cursors as well.
@@ -30,11 +34,14 @@ New tests are in `painting_tests.blood`, `native_tests.blood` and `host/pointer_
 |---|---|---|---|
 | Marks | drawn and tested | compiled, never run | checked with naga, never run |
 | Pencil and scissors | drawn here | pen of the system, cross | pencil on X11, else a cross |
+| Weight of text | as gpui | thinner than gpui | thinner than gpui |
 | Menu bar | yes | returns false, draw it in the window | returns false, draw it in the window |
 | Dropped files | hover and drop | drop only, never run | returns false |
 | Plugin view | `NSView` | declared, returns none | declared, returns none |
 
 A window that is resized by hand on macOS runs a loop of AppKit in which `poll` does not return. `ui` redraws by itself there, unless the view has a canvas, which it cannot paint. A program with canvases uses `Window.poll_live` and a callback of its own. `daw/blood-kit/README.md` shows it.
+
+On Windows and Linux gpui raises the contrast of a glyph and corrects its gamma in the shader. The shaders of `ui` use the coverage as it is, so light text on dark is thinner there than in the Rust app. This was found by reading both sources, no PC was at hand. The size, tracking and width of text follow the same font on all three systems.
 
 ## Build the shaders
 
