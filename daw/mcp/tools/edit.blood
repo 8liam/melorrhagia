@@ -1,0 +1,159 @@
+/// The processor catalog and parameters by id or name.
+namespace studio_mcp
+
+/// Arguments of `list_processors`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct ListProcessorsArgs {
+    /// Only instruments or only effects; omit for both.
+    kind: Option<control.ProcessorKindSpec> = .None
+}
+
+/// A parameter value: plain units, or a label from `choices`.
+@derive(serde.Json)
+@serde.Json(untagged: true)
+enum ParamInput {
+    /// Value in the parameter's plain units.
+    Number(f64),
+    /// One of the parameter's `choices`, ignoring case, such as "sine".
+    Label(str),
+}
+
+/// Arguments of `set_processor_param`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct SetParamArgs {
+    /// Instrument channel, sampler channel or effect slot.
+    owner: control.ProcessorOwner
+    /// Parameter id from get_processor_params.
+    param: u32
+    /// A number inside the min..max that get_processor_params lists, or one
+    /// of its choices for a choice or on/off parameter; omitted returns it
+    /// to the default.
+    value: Option<ParamInput> = .None
+}
+
+/// Arguments of `set_processor_params`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct SetParamsArgs {
+    /// Instrument channel, sampler channel or effect slot.
+    owner: control.ProcessorOwner
+    /// Values by parameter name, such as {"Mix": 0.3, "Sync": "1/8D"}.
+    params: serde.Table<ParamInput>
+}
+
+/// Arguments of `get_processor_params`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct ProcessorParamsArgs {
+    /// A processor id, for its parameters at their defaults.
+    processor: Option<str> = .None
+    /// An instrument channel or effect slot, for its current values.
+    owner: Option<control.ProcessorOwner> = .None
+}
+
+fn call_edit(mut studio: Studio, name: str, args: serde.Value) -> serde.Value
+    needs { World } fails { ToolError } {
+    match name {
+        "set_processor_param" => set_param(mut studio, parse<SetParamArgs>(args)?)?,
+        "set_processor_params" => set_params(mut studio, parse<SetParamsArgs>(args)?)?,
+        "list_processors" =>
+            ask(mut studio, .Catalog(.Processors { kind: parse<ListProcessorsArgs>(args)?.kind }))?,
+        "get_processor_params" => {
+            let ProcessorParamsArgs { processor, owner } = parse<ProcessorParamsArgs>(args)?
+            let read: control.CatalogQuery = if processor is .Some(id) && owner.is_none() {
+                .ProcessorParams { processor: id.clone() }
+            } else if owner is .Some(place) && processor.is_none() {
+                .OwnerParams { owner: place }
+            } else {
+                fail .Arguments("give exactly one of processor or owner")
+            }
+            ask(mut studio, .Catalog(read))?
+        },
+        _ => fail no_code(name),
+    }
+}
+
+/// The index of a choice, ignoring case and the spaces around the label.
+fn choice_index(view: control.ParamView, label: str) -> Option<u64> {
+    let wanted = std.text.trim(label)
+    view.choices.find_index { choice => choice.eq_ignore_ascii_case(wanted) }
+}
+
+/// The value a label stands for: the index of the matching choice from `min`.
+priv fn label_value(view: control.ParamView, label: str) -> f64 fails { ToolError } {
+    if choice_index(view, label) is .Some(index) { return view.min + index.to_f64() }
+    if view.choices.len() == 0 {
+        fail .Arguments(
+            "${view.name} takes a number from ${utils.plain(view.min)} to ${utils.plain(view.max)}, not \"$label\"",
+        )
+    }
+    fail .Arguments("${view.name} has no choice \"$label\"; choices: ${std.text.join(view.choices, ", ")}")
+}
+
+priv fn input_value(view: control.ParamView, input: ParamInput) -> f64 fails { ToolError } {
+    match input {
+        .Number(value) => value,
+        .Label(label) => label_value(view, label)?,
+    }
+}
+
+priv fn set_param(mut studio: Studio, args: SetParamArgs) -> serde.Value needs { World } fails { ToolError } {
+    let value: Option<f64> = .None
+    if args.value is .Some(input) {
+        match input {
+            .Number(number) => value = .Some(number),
+            .Label(label) => {
+                let views = owner_params(mut studio, args.owner)?
+                let .Some(at) = views.find_index({ view => view.id == args.param }) else {
+                    fail .Arguments("parameter ${args.param} not found")
+                }
+                value = .Some(label_value(views[at], label)?)
+            },
+        }
+    }
+    run_payload(mut studio, .Command(.SetProcessorParam { owner: args.owner, param: args.param, value }))?
+}
+
+priv fn set_params(mut studio: Studio, args: SetParamsArgs) -> serde.Value needs { World } fails { ToolError } {
+    if args.params.entries.len() == 0 { fail .Arguments("params names no parameter") }
+    let views = owner_params(mut studio, args.owner)?
+    let commands: Vec<control.Command> = []
+    let changed: Vec<u32> = []
+    for (name, input) in args.params.entries {
+        let wanted = std.text.trim(name)
+        let .Some(at) = views.find_index({ view => view.name.eq_ignore_ascii_case(wanted) }) else {
+            fail unknown_param(views, wanted)
+        }
+        let value = input_value(views[at], input)?
+        changed.push(views[at].id)
+        commands.push(.SetProcessorParam { owner: args.owner, param: views[at].id, value: .Some(value) })
+    }
+    let _ = studio.request(.Batch { label: .Some(SET_PARAMS_UNDO_LABEL), commands })?
+    let now: Vec<serde.Value> = []
+    for view in owner_params(mut studio, args.owner)? {
+        if !changed.contains(view.id) { continue }
+        now.push(object([
+            ("name", .Str(view.name.clone())),
+            ("display", serde.to_value(view.display)),
+            ("value", serde.to_value(view.value)),
+        ]))
+    }
+    object([("owner", serde.to_value(args.owner)), ("params", .List(now))])
+}
+
+/// Names the parameters that share a word with `wanted`, else the first few.
+priv fn unknown_param(views: Vec<control.ParamView>, wanted: str) -> ToolError {
+    let words = std.text.split_whitespace(std.text.ascii_lower_str(wanted))
+    let close: Vec<str> = []
+    for view in views {
+        let name = std.text.ascii_lower_str(view.name)
+        if words.any({ word => name.contains(word) }) { close.push(view.name.clone()) }
+    }
+    if close.len() == 0 { close = [view.name.clone() for view in views] }
+    close.truncate(PARAM_NAMES_LISTED)
+    .Arguments(
+        "no parameter \"$wanted\"; there is ${std.text.join(close, ", ")}. get_processor_params lists them all",
+    )
+}

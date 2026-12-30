@@ -1,0 +1,153 @@
+/// Readback: after an edit, the tool result gains a `state` key with the resulting state of what the command
+/// changed, so the client needs no follow-up query. It is read with the same queries a client would send, so
+/// it is the same in live and headless mode.
+///
+/// A failed readback never fails the tool: the edit is already applied and a retry would apply it twice. The
+/// result then carries `state: null` and a `state_error` message instead.
+namespace studio_mcp
+
+/// The mixer track that holds the slot a `remove_effect` removes, read before the slot is gone. A failure
+/// only costs the readback, never the edit.
+fn track_before(mut studio: Studio, command: control.Command) -> Option<core.MixerTrackIndex> needs { World } {
+    let .RemoveEffect { slot } = command else { return .None }
+    let read: Result<control.Snapshot, ToolError> = try read_snapshot(mut studio)
+    if read is .Ok(snapshot) { track_of_slot(snapshot, slot) } else { .None }
+}
+
+/// The mixer track whose chain has this slot.
+fn track_of_slot(snapshot: control.Snapshot, slot: core.EffectSlotId) -> Option<core.MixerTrackIndex> {
+    for track in snapshot.mixer {
+        if track.effects.any({ effect => effect.slot == slot }) { return .Some(track.index) }
+    }
+    .None
+}
+
+/// Whether a live command changes what the app shows in a way `describe_ui` reports at once. Transport
+/// commands are left out: the engine reports play state and playhead only at its next poll.
+fn shows_ui(command: control.LiveCommand) -> bool {
+    match command {
+        .SetPlayMode { .. } | .SelectPattern { .. } | .ShowPanel { .. } | .SelectChannel { .. }
+            | .OpenPianoRoll { .. } | .EditPattern { .. } | .SetTheme { .. } | .SetBleeding { .. }
+            | .ReloadPlugin { .. } | .SetSandboxDefault { .. } => true,
+        _ => false,
+    }
+}
+
+/// Adds the app's `describe_ui` view as `state` after a navigation command.
+fn attach_ui(mut studio: Studio, mut result: serde.Value) needs { World } {
+    let read: Result<serde.Value, ToolError> = try read_ui(mut studio)
+    insert_state(mut result, read, "ui readback failed after a navigation command")
+}
+
+priv fn read_ui(mut studio: Studio) -> serde.Value needs { World } fails { ToolError } {
+    match studio.request(.Live(.DescribeUi))? {
+        .Ui(ui) => serde.to_value(ui),
+        other => fail unexpected(other),
+    }
+}
+
+/// Adds the state of a sliced channel, a pattern of notes or an audio clip that a session request left.
+fn attach_audio(mut studio: Studio, response: control.Response, mut result: serde.Value) needs { World } {
+    match response {
+        .AudioChopped { .. } | .AudioToMidi { .. } | .Resampled { clip: .Some(_), .. } => {},
+        _ => return,
+    }
+    let read: Result<serde.Value, ToolError> = try audio_state(mut studio, response)
+    insert_state(mut result, read, "readback failed after an applied edit")
+}
+
+priv fn audio_state(mut studio: Studio, response: control.Response) -> serde.Value
+    needs { World } fails { ToolError } {
+    let snapshot = read_snapshot(mut studio)?
+    match response {
+        .AudioChopped { channel, .. } => channel_state(snapshot, channel),
+        .AudioToMidi { pattern, .. } => pattern_state(snapshot, pattern),
+        .Resampled { clip: .Some(clip), .. } => clips_state(snapshot, [clip]),
+        _ => .Null,
+    }
+}
+
+/// Adds the state that `command` left to `result`, its answer as JSON.
+fn attach_state(
+    mut studio: Studio,
+    command: control.Command,
+    effect_track: Option<core.MixerTrackIndex>,
+    response: control.Response,
+    mut result: serde.Value,
+) needs { World } {
+    let read: Result<Option<serde.Value>, ToolError> = try state_after(mut studio, command, effect_track, response)
+    match move read {
+        .Ok(.Some(state)) => insert_state(mut result, .Ok(state), ""),
+        .Ok(.None) => {},
+        .Err(error) => insert_state(mut result, .Err(error), "readback failed after an applied edit"),
+    }
+}
+
+/// Adds the state, or why there is none.
+priv fn insert_state(mut result: serde.Value, read: Result<serde.Value, ToolError>, warning: str)
+    needs { std.Log } {
+    match read {
+        .Ok(state) => result.set(STATE_KEY, state.clone()),
+        .Err(error) => {
+            std.Log.warn("$warning error=$error")
+            report_failure(mut result, error)
+        },
+    }
+}
+
+fn report_failure(mut result: serde.Value, error: ToolError) {
+    result.set(STATE_KEY, .Null)
+    result.set(STATE_ERROR_KEY, .Str("the edit was applied, but reading back its state failed: $error"))
+}
+
+fn read_snapshot(mut studio: Studio) -> control.Snapshot needs { World } fails { ToolError } {
+    match studio.request(.Query(.Snapshot))? {
+        .Snapshot(snapshot) => snapshot,
+        other => fail unexpected(other),
+    }
+}
+
+/// An object with these fields.
+fn object(move fields: Vec<(str, serde.Value)>) -> serde.Value { .Object(fields) }
+
+fn channel_state(snapshot: control.Snapshot, channel: core.ChannelId) -> serde.Value {
+    for one in snapshot.channels { if one.id == channel { return serde.to_value(one) } }
+    .Null
+}
+
+fn pattern_state(snapshot: control.Snapshot, pattern: core.PatternId) -> serde.Value {
+    for one in snapshot.patterns { if one.id == pattern { return serde.to_value(one) } }
+    .Null
+}
+
+/// The pattern's id and length plus the one lane the command touched; `lane` is null when the lane has no
+/// notes left.
+fn lane_state(snapshot: control.Snapshot, pattern: core.PatternId, channel: core.ChannelId) -> serde.Value {
+    for one in snapshot.patterns {
+        if one.id != pattern { continue }
+        let found: serde.Value = .Null
+        for lane in one.lanes { if lane.channel == channel { found = serde.to_value(lane) } }
+        return object([
+            ("pattern", serde.to_value(one.id)), ("length", serde.to_value(one.length)), ("lane", found),
+        ])
+    }
+    .Null
+}
+
+fn clip_state(snapshot: control.Snapshot, clip: core.ClipId) -> serde.Value {
+    for one in snapshot.clips { if one.id == clip { return serde.to_value(one) } }
+    .Null
+}
+
+/// The clips of `clips` that exist.
+fn clips_state(snapshot: control.Snapshot, clips: Vec<core.ClipId>) -> serde.Value {
+    let found = [clip_state(snapshot, clip) for clip in clips]
+    object([("clips", .List([one.clone() for one in found if one != .Null]))])
+}
+
+fn mixer_state(mut studio: Studio, track: core.MixerTrackIndex) -> serde.Value needs { World } fails { ToolError } {
+    match studio.request(.Query(.MixerTrack { track }))? {
+        .MixerTrack(detail) => serde.to_value(detail),
+        other => fail unexpected(other),
+    }
+}

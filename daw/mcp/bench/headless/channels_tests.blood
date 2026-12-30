@@ -1,0 +1,122 @@
+/// Channels, notes and steps.
+namespace studio_mcp.bench
+
+test "the icon of a channel round trips through the snapshot" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let fresh = c.call("project_snapshot")?
+        let channel = fresh.id("channels.0.id")
+        assert !fresh.has("channels.0.icon")
+        c.call("set_channel", "{'channel':$channel,'setting':{'setting':'icon','value':'drums'}}")?
+        assert c.call("project_snapshot")?.is("channels.0.icon", "'drums'")
+        c.call("set_channel", "{'channel':$channel,'setting':{'setting':'icon','value':'none'}}")?
+        assert !c.call("project_snapshot")?.has("channels.0.icon")
+        c.call("set_channel", "{'channel':$channel,'setting':{'setting':'mute_locked','value':true}}")?
+        assert c.call("project_snapshot")?.is("channels.0.mute_locked", "true")
+        let _ = c.refused("set_channel", "{'channel':$channel,'setting':{'setting':'icon','value':'tuba'}}")
+    }
+}
+
+test "note expression round trips through write_notes and get_pattern" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let snapshot = c.call("project_snapshot")?
+        let (channel, pattern) = (snapshot.id("channels.0.id"), snapshot.id("patterns.0.id"))
+        c.call("write_notes", "{'pattern':$pattern,'channel':$channel,'notes':[
+            {'start':0,'length':96,'key':60,'release':0.25,'mod_x':0.1,'mod_y':0.9,'glide':'slide','color':3,
+             'fine_pitch':-35.0,'group':4,'bend':[[0,0.0],[48,2.0]],'pressure':[[0,0.5]]},
+            {'start':96,'length':96,'key':62,'glide':'portamento'}]}")?
+        let notes = c.call("get_pattern", "{'pattern':$pattern}")?.at("lanes.0.notes")
+        for (path, wanted) in [
+            ("0.glide", "'slide'"), ("0.release", "0.25"), ("0.color", "3"), ("0.fine_pitch", "-35"),
+            ("1.fine_pitch", "0"), ("0.bend", "[[0,0],[48,2]]"), ("0.pressure", "[[0,0.5]]"), ("0.group", "4"),
+            ("1.glide", "'portamento'"), ("1.release", "0.5"),
+        ] { assert notes.is(path, wanted) }
+        // Empty curves and the group of an ungrouped note are left out.
+        assert !notes.has("0.timbre") && !notes.has("1.group")
+        for (field, why) in [
+            ("'color':16", "note color"), ("'fine_pitch':121.0", "fine pitch"),
+            ("'bend':[[9,0.0],[3,1.0]]", "rising tick order"),
+        ] {
+            let note = "{'start':0,'length':24,'key':60,$field}"
+            let error = c.refused("write_notes", "{'pattern':$pattern,'channel':$channel,'notes':[$note]}")
+            assert std.text.contains(error, why)
+        }
+    }
+}
+
+/// One step is a fifth up and one starts a quarter of a step late, as in the graph editor.
+test "pitched and shifted steps stay steps in the snapshot" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let fresh = c.call("project_snapshot")?
+        let (channel, pattern) = (fresh.id("channels.0.id"), fresh.id("patterns.0.id"))
+        c.call("write_notes", "{'pattern':$pattern,'channel':$channel,'notes':[
+            {'start':0,'length':24,'key':60},{'start':24,'length':24,'key':67},{'start':102,'length':24,'key':60}]}")?
+        assert c.call("project_snapshot")?.text("patterns.0.lanes.0.steps").starts_with("xx..x.")
+        // set_steps turns the pitched step off, and the shifted one stays where it is.
+        c.call("set_steps", "{'pattern':$pattern,'channel':$channel,'steps':[true,false,false,false,true]}")?
+        let lane = c.call("project_snapshot")?.at("patterns.0.lanes.0")
+        assert lane.id("notes") == 2 && lane.text("steps").starts_with("x...x.")
+    }
+}
+
+priv fn starts_in_steps(mut c: Client, pattern: u64, channel: u64) -> Vec<u64>
+    needs { studio_mcp.World } fails { Refused } {
+    let lane = c.call("get_pattern", "{'pattern':$pattern}")?.row("lanes", "channel", "$channel")
+    [note.id("start") / 24 for note in lane.rows("notes")]
+}
+
+test "reference grooves and 808 glides reach the pattern" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let kick = tone("Kick 01.wav", 55.0, 0.4, 12.0)?
+        let bass = tone("Bass C.wav", 65.41, 1.5, 1.0)?
+        register_library()?
+        let kick_channel = c.make("add_sampler_channel", "{'sample':'$kick'}", "channel")?
+        let bass_channel = c.make("add_sampler_channel", "{'sample':'$bass'}", "channel")?
+        let pattern = c.make("create_pattern", "{'name':'Ref','length_steps':64}", "pattern")?
+        let written = c.call("write_drum_groove", "{'pattern':$pattern,'genre':'trap','steps':64,'fills':false,
+            'humanize':{'timing_ticks':0,'velocity':0},
+            'grid':[{'lane':'kick','steps':[1,0,0,0,0,0,0,1,0,0,1,0,0,0,0,0]}],
+            'channels':[{'lane':'kick','channel':$kick_channel}]}")?
+        assert written.id("written.0.notes") == 12
+        let wanted: Vec<u64> = []
+        for bar in 0u64..4 { for step in [0u64, 7, 10] { wanted.push(bar * 16 + step) } }
+        assert starts_in_steps(mut c, pattern, kick_channel)? == wanted
+
+        // A crash channel in the map gets crashes without the flag.
+        let crash = c.call("write_drum_groove", "{'pattern':$pattern,'genre':'trap','steps':64,
+            'channels':[{'lane':'crash','channel':$bass_channel}]}")?
+        assert crash.is("written.0.lane", "'crash'")
+        assert starts_in_steps(mut c, pattern, bass_channel)?[0] == 0
+
+        // One Drum Synth channel takes every lane, each on its key of General MIDI.
+        let kit = c.make("add_instrument_channel", "{'processor':'openstudio.drums'}", "channel")?
+        let lanes = ["{'lane':'$lane','channel':$kit}" for lane in ["kick", "snare", "closed_hat", "open_hat", "perc"]]
+        let groove = c.call("write_drum_groove", "{'pattern':$pattern,'genre':'jerk','steps':64,
+            'channels':[${std.text.join(lanes, ",")}]}")?
+        assert groove.column("written", "key").is("", "[36,38,42,46,37]")
+        let detail = c.call("get_pattern", "{'pattern':$pattern}")?
+        let played = [note.id("key") for note in detail.row("lanes", "channel", "$kit").rows("notes")]
+        for key in [36u64, 37, 38, 42, 46] { assert played.contains(key) }
+        assert played.all({ key => [36u64, 37, 38, 42, 46].any({ known => known == key }) })
+        let overridden = c.call("write_drum_groove", "{'pattern':$pattern,'genre':'jerk',
+            'channels':[{'lane':'kick','channel':$kit,'key':35}]}")?
+        assert overridden.id("written.0.key") == 35
+        let no_crash = c.refused("write_drum_groove", "{'pattern':$pattern,'genre':'jerk',
+            'channels':[{'lane':'crash','channel':$kit}]}")
+        assert std.text.contains(no_crash, "no Crash sound")
+        c.call("delete_channel", "{'channel':$kit}")?
+
+        let line = c.call("bassline", "{'chords':[{'root':'A','quality':'minor'},{'root':'F','quality':'major'},
+            {'root':'C','quality':'major'},{'root':'G','quality':'major'}],'genre':'trap'}")?
+        c.call("write_notes", "{'pattern':$pattern,'channel':$bass_channel,'notes':${line.at("notes")}}")?
+        let lane = c.call("get_pattern", "{'pattern':$pattern}")?.row("lanes", "channel", "$bass_channel")
+        assert lane.rows("notes").any({ note => note.is("glide", "'portamento'") })
+    }
+}

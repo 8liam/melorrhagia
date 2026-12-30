@@ -9,32 +9,34 @@ An MCP server lets an AI client edit Melorrhagia projects. The client composes m
 
 ## Contents
 
-1. Crates
+1. Parts
 2. Live and headless modes
 3. Conventions for clients
 4. MCP tools
 5. Wire protocol
 6. Undo
 7. Security
-8. Work for later delegates
+8. Notes on tools and processors
 9. Known limits
 10. Using melorrhagia-mcp (with "Reference songs")
 
-## 1. Crates
+## 1. Parts
 
-```
-crates/control  studio-control   commands, queries, apply, headless session, protocol types (done)
-crates/mcp      melorrhagia-mcp   MCP server binary over stdio (later)
-crates/app      melorrhagia       the app, with the control socket server (in Blood: daw/app/control_server)
-crates/mixassist studio-mixassist mix assistant and set builder plans; also exports Recorder and Params
-crates/reference studio-reference reference song analysis, style profile, rebuild plan and comparison
-```
+The app and the server exist in Rust and in Blood, with the same protocol, tools and answers. This page names the Rust files. The Blood code has the same parts:
+
+| Part | Rust | Blood |
+| --- | --- | --- |
+| Commands, queries, their application, headless session, protocol types | `crates/control` | `daw/control` |
+| MCP server over stdio, the program `melorrhagia-mcp` | `crates/mcp` | `daw/mcp`, the program in `daw/mcp/server` |
+| Control socket of the app | `crates/app/src/control_server` | `daw/app/control_server` |
+| Mix assistant and set builder plans, also `Recorder` and `Params` | `crates/mixassist` | `daw/mixassist` |
+| Reference song analysis, style profile, rebuild plan and comparison | `crates/reference` | `daw/reference` |
 
 Dependency graph:
 
 ```
 mcp     -> control
-app     -> control (new edge), state, ...
+app     -> control, state, ...
 control -> project, engine, library, media, plugin, core, utils
 ```
 
@@ -622,30 +624,9 @@ In the app, one command becomes one undo step, labelled like "Undo: Add channel"
 - `load_preset` file paths must be absolute paths to existing `.ospreset` files; the command checks this in `apply`, so live and headless agree. They may be outside the library folders, since a preset holds parameters, and a preset whose processor differs from the target's is refused before any edit.
 - No API keys, accounts or online sources.
 
-## 8. Work for later delegates
+## 8. Notes on tools and processors
 
-### a. `crates/mcp` (binary `melorrhagia-mcp`)
-
-- New crate depending on `studio-control`. Add an MCP server library with stdio transport to the workspace, pinned like every other dependency.
-- One tool per row in section 4. Build input schemas from `command_schema()` and the other schema functions, one variant per tool. Descriptions repeat the conventions in section 3.
-- Mode selection per section 2. Headless mode owns a `Session` with `Registry::with_builtins()`; the library is scanned on the first library tool call.
-- Live client: connect, `hello`, then one request per tool call, matched by id. Reconnect once on a broken pipe, then follow the fallback rule.
-- Enforce the path rules in section 7 before a request leaves the server.
-- Long work (render, library scan) runs off the stdio reader so the server keeps answering cancellation.
-- Tests: tool list matches section 4; headless end-to-end over an in-memory stdio pair; live mode against a fake socket server that answers with `Session`.
-
-### b. App socket server (`crates/app`, plus a small `crates/state` addition)
-
-- Start a listener at `socket_path()` with the permissions in section 7, on a background thread. Remove the socket on exit.
-- Read lines with a bounded reader (`MAX_LINE_BYTES`), decode with `decode_request`, and hand each request to the UI thread. Answer with `ResponseEnvelope::new` and `encode_line`.
-- Commands: add a `ProjectStore` method that runs `studio_control::plan` (or `apply_batch` for batches) on its project, applies the edit through its normal path so `History` records it and `ProjectEvent::Changed` fires, and returns the `Response`. Call `check_processors` first with the app's registry, which includes hosted plugins.
-- Queries and catalog reads use the store's project and the app's registry. Library reads use `LibraryStore`'s config and index through `Library { config, index }`.
-- Session commands map to the app's existing file, export and history paths, including the unsaved-changes prompt for `new` and `open`. Prefer refusing with an error over a modal dialog the client cannot answer.
-- Live commands map to the transport actions and `WorkspaceState::current_pattern`.
-- `hello` replies with `live: true`.
-- Tests: a scenario test that sends lines through the handler and checks the UI state and undo.
-
-### c. Mix assistant and set builder tools
+### Mix assistant and set builder tools
 
 Done in `crates/mixassist` with other tool names; see "Mix assistant and set builder" in section 10. The plan below is the original design.
 
@@ -677,7 +658,7 @@ Set builder:
 
 ## 9. Known limits
 
-- Headless sessions host plugins too: every Audio Unit, plus the CLAP and VST3 plugins in the app's scan cache (`plugin-cache.json` in the config directory). They do not scan, so a plugin the app has not scanned yet is missing until the app runs. Hosted plugins load in the server's process, so one that crashes takes the server down.
+- Headless sessions host plugins too: every Audio Unit, plus the CLAP and VST3 plugins in the app's scan cache (`plugin-cache.json` in the config directory). They do not scan, so a plugin the app has not scanned yet is missing until the app runs. Hosted plugins load in the server's process. In Rust one that crashes takes the server down. In Blood they load in the worker, so it costs one call, see "[The server in Blood](#the-server-in-blood)".
 - `add_instrument_channel` takes only instruments, and `add_effect` and `replace_effect` take only effects. The wrong kind fails with `invalid_argument`.
 - Commands in one batch cannot refer to ids created earlier in the same batch, since the client does not know them yet. Clients run the creating command first, then batch the rest.
 - The project name can be set only when a project is created (`new_project`).
@@ -689,15 +670,31 @@ Set builder:
 
 ### Build and register
 
+Build the server from the repository with Blood. "[Set up](porting.md#set-up)" says how to install it.
+
+```sh
+blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp
+```
+
+Linux needs `ld.lld` for `--lto thin`. The Rust server has the same tools, answers and command line:
+
 ```sh
 cargo build --release -p studio-mcp
 # binary: target/release/melorrhagia-mcp
 ```
 
-Claude Code:
+A package made with `scripts/package-blood.sh` has the server built already:
+
+| System | Path |
+| --- | --- |
+| macOS | `Melorrhagia.app/Contents/MacOS/melorrhagia-mcp` |
+| Linux | `bin/melorrhagia-mcp` in the unpacked folder |
+| Windows | `melorrhagia-mcp.exe` beside `melorrhagia.exe` |
+
+Claude Code, with the full path of the program:
 
 ```sh
-claude mcp add melorrhagia -- /path/to/melorrhagia/target/release/melorrhagia-mcp
+claude mcp add melorrhagia -- /path/to/melorrhagia/target/mcp/melorrhagia-mcp
 ```
 
 Claude Desktop, in `claude_desktop_config.json`:
@@ -706,15 +703,46 @@ Claude Desktop, in `claude_desktop_config.json`:
 {
   "mcpServers": {
     "melorrhagia": {
-      "command": "/path/to/melorrhagia/target/release/melorrhagia-mcp"
+      "command": "/path/to/melorrhagia/target/mcp/melorrhagia-mcp"
     }
   }
 }
 ```
 
-The server speaks MCP over stdio through the official Rust SDK (`rmcp`). Logs go to stderr only; set `MELORRHAGIA_MCP_LOG=debug` for more. `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` move the config dir (library folders, control socket) and the cache dir (analysis results), as they do for the app.
+The app has no settings page for this. It opens its control socket when it starts, unless the variable `MELORRHAGIA_CONTROL` is `0`, and the server finds it there. App and server have to be of the same version, because the server refuses an app that speaks another version of the protocol.
+
+The Rust server speaks MCP over stdio through the official Rust SDK (`rmcp`), the one in Blood with code of its own. Logs go to stderr only; set `MELORRHAGIA_MCP_LOG=debug` for more. `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` move the config dir (library folders, control socket) and the cache dir (analysis results), as they do for the app.
 
 Before the first session, add at least one sample folder in the Melorrhagia browser. Sample paths outside the library folders are refused.
+
+### The server in Blood
+
+`daw/mcp` is the package `studio_mcp`, and `daw/mcp/server` makes the program from it.
+
+- `transport/` speaks JSON-RPC over the standard streams. Blood has a package for that, `pkg/mcp`, but its answers are not the bytes of `rmcp`: the order of the fields, the errors for bad requests and the handling of cancelled calls differ. So the transport is our own, and an agent cannot tell the servers apart.
+- `backend/` picks the mode and carries requests, `tools/` has one file for each group of tools.
+- The mix assistant is `daw/mixassist` and the analysis of reference songs is `daw/reference`.
+
+The program runs as two processes. The one that the client starts speaks the protocol. With the first tool call it starts itself once more, as a worker that runs the tools. Blood cannot catch a trap inside a process, and this way a bug in a tool, or a crash of a hosted plugin, ends the worker alone. The client gets the error that the Rust server gives after a panic, `unexpected reply from the app: the tool call panicked; the server keeps running`. Calls that waited behind it are answered by a new worker.
+
+The worker owns the open project in headless mode. After each call that changed something, and before it answers, it hands the project, its file and the whole undo history to the server, and a new worker goes on from there. In live mode the app holds the project, and the new worker connects to it again. Compared with Rust this is lost:
+
+- What the call that trapped had already changed in headless mode. Rust keeps the half of a tool's work that was done, here the project is as it was before the call.
+- Caches: the scanned library, analyses of reference songs and the connection to the app. The next call that needs one makes it again, which takes as long as the first time.
+- When the app quits in the moment between the crash and the next call, that call says that the connection was lost, as it does without a crash.
+
+The second process costs time once, at the first tool call: about 23 ms, where Rust needs 4. The start up to the answer of `tools/list` does not wait for it. Handing over `black-ice.osp`, the largest demo, takes less than a millisecond for each edit, also with 250 steps in the undo history. Measured on a Mac with other work running.
+
+No worker stays behind. It ends when its input closes, which happens too when the server is killed, and a call that still runs then is cut off after a second.
+
+The log that `MELORRHAGIA_MCP_LOG=debug` turns on words some lines differently on stderr. stdout is the same.
+
+These check it:
+
+- `daw/parity.sh mcp` starts both servers, sends them the calls of `daw/parity/mcp/calls.txt` and compares the answers. Every tool has a call that works, or is one that only the app answers, and a call that is refused, unless it takes no arguments. Text and structure have to be equal, numbers from audio within 0.00001. `daw/parity.sh mcp-speed` times both.
+- `daw/mcp/bench` has the tests of the tools. They call them on a computer in memory. `on_app` in it runs a test with a fake app in a task: a real session behind a real socket. A new tool gets a test there, and a line in `calls.txt` for as long as the Rust server exists.
+- `daw/mcp/prove.sh` builds the programs and drives them from outside through `daw/mcp/client`. `crash` calls a tool that really traps, in a server that has one for this purpose, and checks that the song, its undo history and the waiting calls survive and that no process stays behind. `app` starts the app without a window and makes, reads back, undoes, saves and opens a song through its socket. CI runs both on macOS and Linux, and `crash` on Windows.
+- `daw/parity.sh mcp-live` plays `daw/parity/mcp/live.txt` to the Rust server in the Rust app and to the Blood server in the Blood app, and compares the answers.
 
 ### One tool from a shell
 
@@ -1008,3 +1036,5 @@ A client asked for "a dark 4-bar house groove" might call:
 ### Extension point
 
 `crates/mcp/src/extension.rs` defines `ToolProvider` and `registered()`. The mix assistant and set builder (`crates/mixassist`) and the reference song tools (`crates/reference`) expose pure functions over `studio-control` types. An adapter in `crates/mcp` implements `ToolProvider` for them and is added to `registered()`. `studio-mcp` depends on `mixassist`, never the reverse, so there is no package cycle.
+
+In Blood a group of tools is a file in `daw/mcp/tools`: its table is filled in `all_tools()`, and `Group` in `registry.blood` names the function that runs it.

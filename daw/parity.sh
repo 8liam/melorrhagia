@@ -5,7 +5,9 @@
 #   daw/parity.sh            every comparison
 #   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, compile,
 #                            project, edits, files, media, compose, analysis, flp, presets,
-#                            preset-sound, control, session or live (the control server of the app)
+#                            preset-sound, control, session, live (the control server of the app)
+#                            or mcp
+#   daw/parity.sh mcp-live   the MCP servers in their running apps, which show no window
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -15,6 +17,8 @@
 #                            and MIDI files
 #   daw/parity.sh flp-speed  milliseconds for the import of a large FL Studio project
 #   daw/parity.sh session-speed  milliseconds for snapshots, the catalog, an analysis and a render
+#   daw/parity.sh mcp-speed  milliseconds from the start of the MCP server to its list of tools, for a
+#                            mix analysis and for the analysis of a reference song. SONG names the project
 #   daw/parity.sh engine-speed  whole songs in callbacks of 64 frames: milliseconds in all, then the
 #                            median, 99th percentile and longest callback in microseconds
 #   daw/parity.sh instances  milliseconds for the first and the second instance of the processors with
@@ -42,8 +46,91 @@ export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/conf
 
 # Blood wants a lock file at the root, which the repository does not have. Make it for this run only.
 if [[ ! -e package.lock ]]; then
+    made_lock=yes
     trap 'rm -f package.lock' EXIT
     cp daw/audio-io/examples/player/package.lock package.lock
+fi
+
+# The servers compare each other and need no golden data.
+if [[ $* =~ ^mcp(-speed)?$ ]]; then
+    scripts/cargo-slot.sh build --quiet --release -p studio-mcp
+    mkdir -p target/mcp "$goldens/mcp"
+    blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp
+    blood build parity.mcp.main --release -o "$blood-mcp"
+    servers=(target/release/melorrhagia-mcp target/mcp/melorrhagia-mcp)
+    # Real paths, because the servers resolve links in the paths they answer with.
+    folder=$(cd "$goldens/mcp" && pwd -P)
+    if [[ $1 == mcp-speed ]]; then
+        export SONG=${SONG:-$PWD/assets/demo/night-drive.osp}
+        "$blood-mcp" --speed "${servers[@]}" "$folder/speed"
+    else
+        "$blood-mcp" "${servers[@]}" daw/parity/mcp/calls.txt "$folder/calls"
+    fi
+    exit
+fi
+
+# The Rust server in the Rust app next to the Blood server in the Blood app, both without a window.
+if [[ $* == mcp-live ]]; then
+    scripts/cargo-slot.sh build --quiet --release -p studio-mcp
+    # The app of Rust is the test that answers the requests of `live`. It serves whoever comes meanwhile.
+    rust_app=$(scripts/cargo-slot.sh test --no-run -p melorrhagia --bin melorrhagia 2>&1 |
+        sed -n 's/.*Executable.*(\(.*\)).*/\1/p' | tail -1)
+    [[ -x $rust_app ]] || { echo "no test program of the Rust app" >&2; exit 1; }
+    mkdir -p target/mcp
+    blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp &
+    server=$!
+    blood build parity.live.main --release -o "$blood-live"
+    wait "$server"
+    blood build parity.mcp.main --release -o "$blood-mcp"
+
+    # The path of a socket has room for about a hundred bytes.
+    folder=$(mktemp -d /tmp/mcp.XXXXXX)
+    apps=()
+    leave() {
+        exec 9>&- || true
+        for app in ${apps[@]+"${apps[@]}"}; do kill "$app" 2> /dev/null || true; done
+        wait 2> /dev/null
+        rm -rf "$folder"
+        if [[ -n ${made_lock:-} ]]; then rm -f package.lock; fi
+    }
+    trap leave EXIT
+    "$blood-mcp" --lay-out "$folder"
+
+    # Questions about the status keep the test at work until it is stopped.
+    mkdir "$folder/play" "$folder/one/tmp"
+    yes '{"id":1,"payload":"status"}' | head -n 1000000 > "$folder/play/script.jsonl" || true
+    TMPDIR=$folder/one/tmp MELORRHAGIA_LIVE_PARITY=$folder/play MELORRHAGIA_CONFIG_DIR=$folder/one/config \
+        MELORRHAGIA_CACHE_DIR=$folder/one/cache "$rust_app" --quiet control_server::parity &
+    apps+=("$!")
+    # The test picks folders of its own for the settings and the socket.
+    for ((tries = 0; tries < 600; tries++)); do
+        socket=$(find "$folder/one/tmp" -name control.sock)
+        if [[ -n $socket ]]; then break; fi
+        sleep 0.1
+    done
+    [[ -n $socket ]] || { echo "the Rust app did not start" >&2; exit 1; }
+    # Both sides use that name, so that the answers name the same paths.
+    settings=$(cd "$folder/one" && echo tmp/melorrhagia-test-config-*)
+    [[ -d $folder/one/$settings ]] || { echo "no settings folder of the Rust app" >&2; exit 1; }
+    ln -s "$socket" "$folder/one/$settings/control.sock"
+    mkdir -p "$folder/two/$settings"
+    for side in one two; do
+        mv "$folder/$side/config/library.json" "$folder/$side/$settings/"
+        rmdir "$folder/$side/config"
+        ln -s "$settings" "$folder/$side/config"
+    done
+    # Its input stays open for as long as the descriptor 9.
+    mkfifo "$folder/end"
+    MELORRHAGIA_CONFIG_DIR=$folder/two/$settings MELORRHAGIA_CACHE_DIR=$folder/two/cache \
+        "$blood-live" host < "$folder/end" > "$folder/said" &
+    apps+=("$!")
+    exec 9> "$folder/end"
+    for ((tries = 0; tries < 600; tries++)); do
+        if [[ -s $folder/said ]]; then break; fi
+        sleep 0.1
+    done
+    "$blood-mcp" --live target/release/melorrhagia-mcp target/mcp/melorrhagia-mcp daw/parity/mcp/live.txt "$folder"
+    exit
 fi
 
 # The answers of the app come from a test of the app itself, not from the example.
@@ -130,10 +217,11 @@ fi
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
     set -- maths kit audio engine export compile project edits files media compose analysis flp \
-        presets preset-sound control session live
+        presets preset-sound control session live mcp
 fi
+# The example knows nothing of `live` and `mcp`.
 examples=()
-for part in "$@"; do if [[ $part != live ]]; then examples+=("$part"); fi; done
+for part in "$@"; do if [[ $part != live && $part != mcp ]]; then examples+=("$part"); fi; done
 if ((${#examples[@]})); then "$rust" "$goldens" "${examples[@]}"; fi
 
 # Lays out the files that the requests to the app work on. Both programs start from the same ones.
@@ -150,7 +238,9 @@ lay_out_live() {
 
 failed=0
 for part in "$@"; do
-    if [[ $part == control ]]; then
+    if [[ $part == mcp ]]; then
+        daw/parity.sh mcp || failed=1
+    elif [[ $part == control ]]; then
         blood build parity.control.main --release -o "$blood-control"
         "$blood-control" "$goldens/control" || failed=1
     elif [[ $part == session ]]; then

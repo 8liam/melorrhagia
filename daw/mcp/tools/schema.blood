@@ -1,0 +1,195 @@
+/// Input schemas: JSON Schemas cut down to what a client needs.
+namespace studio_mcp
+
+/// Key of a schema's shared definitions.
+const DEFS_KEY: str = "$$defs"
+/// Start of a `$ref` into `DEFS_KEY`.
+const DEFS_REF_PREFIX: str = "#/$$defs/"
+/// Schema keywords whose values are data, not schemas.
+priv const DATA_KEYWORDS: [str; 4] = ["const", "default", "enum", "examples"]
+/// Key of a schema's description text.
+priv const DESCRIPTION_KEY: str = "description"
+/// Key of a schema's exclusive alternatives.
+priv const ONE_OF_KEY: str = "oneOf"
+
+/// The fields of an object, or none for another kind of value.
+fn fields_of(value: serde.Value) -> Vec<(str, serde.Value)> {
+    if value is .Object(fields) { fields.clone() } else { [] }
+}
+
+/// The items of a list, or none for another kind of value.
+fn items_of(value: serde.Value) -> Vec<serde.Value> { if value is .List(items) { items.clone() } else { [] } }
+
+/// The text of a field.
+fn text_at(value: serde.Value, name: str) -> Option<str> {
+    let found = value.get(name)
+    if found is .Some(.Str(text)) { .Some(text.clone()) } else { .None }
+}
+
+/// The name of the definition that a `$ref` points at.
+fn ref_name(value: serde.Value) -> Option<str> {
+    let .Some(target) = text_at(value, "$$ref") else { return .None }
+    if !target.starts_with(DEFS_REF_PREFIX) { return .None }
+    .Some(target[DEFS_REF_PREFIX.len()..target.len()].clone())
+}
+
+/// Collects the definition names that the `$ref`s under `value` point at.
+priv fn referenced(value: serde.Value, mut found: Vec<str>) {
+    match value {
+        .Object(fields) => {
+            if ref_name(value) is .Some(name) { found.push(name) }
+            for (_, child) in fields { referenced(child, mut found) }
+        },
+        .List(items) => for child in items { referenced(child, mut found) },
+        _ => {},
+    }
+}
+
+/// The definitions that `fields` reach through `$ref`, directly or through other definitions.
+priv fn reached(fields: Vec<(str, serde.Value)>, defs: Vec<(str, serde.Value)>) -> Vec<(str, serde.Value)> {
+    let pending: Vec<str> = []
+    for (_, child) in fields { referenced(child, mut pending) }
+    let kept: Vec<(str, serde.Value)> = []
+    let at: u64 = 0
+    while at < pending.len() {
+        let name = pending[at].clone()
+        at += 1
+        if kept.any({ one => one.0 == name }) { continue }
+        for (known, def) in defs {
+            if known != name { continue }
+            referenced(def, mut pending)
+            kept.push((known.clone(), def.clone()))
+        }
+    }
+    kept
+}
+
+/// Removes the description texts from every schema under `value`.
+priv fn without_descriptions(value: serde.Value) -> serde.Value {
+    match value {
+        .Object(fields) => {
+            let kept: Vec<(str, serde.Value)> = []
+            for (key, child) in fields {
+                if key == DESCRIPTION_KEY && child is .Str(_) { continue }
+                kept.push((key.clone(), if is_data(key) { child.clone() } else { without_descriptions(child) }))
+            }
+            .Object(kept)
+        },
+        .List(items) => .List([without_descriptions(item) for item in items]),
+        _ => value.clone(),
+    }
+}
+
+priv fn is_data(key: str) -> bool { DATA_KEYWORDS.any({ word => word == key }) }
+
+/// Removes the descriptions inside the definitions of a schema, not those of its own properties. For tools
+/// that take the arguments of other tools, such as `apply_batch`, whose own schemas already describe each
+/// field.
+fn strip_def_descriptions(mut schema: serde.Value) {
+    if schema.get(DEFS_KEY) is .Some(defs) { schema.set(DEFS_KEY, without_descriptions(defs)) }
+}
+
+/// Replaces the shared definition `name`, for a tool whose client passes the value back as another tool
+/// returned it. Call it before registration, which drops the definitions this leaves unused.
+fn replace_def(mut schema: serde.Value, name: str, move with: serde.Value) {
+    let .Some(defs) = schema.get(DEFS_KEY) else { return }
+    if defs.get(name).is_none() { return }
+    defs.set(name, with)
+    schema.set(DEFS_KEY, defs)
+}
+
+/// The constants of `variants` when each is only `{type: string, const}`, with no description to lose.
+priv fn string_constants(variants: serde.Value) -> Option<serde.Value> {
+    let .List(items) = variants else { return .None }
+    let names: Vec<serde.Value> = []
+    for item in items {
+        let fields = fields_of(item)
+        if fields.len() != 2 || text_at(item, "type") != .Some("string") { return .None }
+        let .Some(name) = text_at(item, "const") else { return .None }
+        names.push(.Str(name))
+    }
+    .Some(.List(names))
+}
+
+/// Shortens a schema without changing what it accepts:
+///
+/// - drops `format`, which holds Rust number widths (`uint32`, `float`) that JSON Schema does not define;
+///   `type`, `minimum` and `maximum` stay
+/// - drops `default: null`, which an optional field already means
+/// - turns a `oneOf` of bare string constants into one `enum`
+fn compact_schema(value: serde.Value) -> serde.Value {
+    match value {
+        .Object(fields) => {
+            let choices = value.get(ONE_OF_KEY)
+            let names: Option<serde.Value> = if choices is .Some(variants) { string_constants(variants) } else { .None }
+            let kept: Vec<(str, serde.Value)> = []
+            for (key, child) in fields {
+                if key == "format" && child is .Str(_) || key == "default" && child is .Null { continue }
+                if names.is_some() && (key == ONE_OF_KEY || key == "type" || key == "enum") { continue }
+                kept.push((key.clone(), if is_data(key) { child.clone() } else { compact_schema(child) }))
+            }
+            if names is .Some(all) {
+                kept.push(("type", .Str("string")))
+                kept.push(("enum", all.clone()))
+            }
+            .Object(kept)
+        },
+        .List(items) => .List([compact_schema(item) for item in items]),
+        _ => value.clone(),
+    }
+}
+
+/// The schema a client gets: an object schema without the name and description of the type it was made from,
+/// with only the definitions it reaches.
+fn input_schema(schema: serde.Value) -> serde.Value { finish_schema(fields_of(schema), fields_of(schema.get(DEFS_KEY) ?? .Null)) }
+
+priv fn finish_schema(fields: Vec<(str, serde.Value)>, defs: Vec<(str, serde.Value)>) -> serde.Value {
+    let kept: Vec<(str, serde.Value)> = []
+    for (key, child) in fields {
+        if key == DEFS_KEY || key == "$$schema" || key == "title" || key == DESCRIPTION_KEY { continue }
+        kept.push((key.clone(), child.clone()))
+    }
+    let used = reached(kept, defs)
+    let out: Vec<(str, serde.Value)> = [(key.clone(), compact_schema(child)) for (key, child) in kept]
+    if !fields.any({ field => field.0 == "type" }) { out.push(("type", .Str("object"))) }
+    if used.len() > 0 { out.push((DEFS_KEY, compact_schema(.Object(used)))) }
+    serde.Value.Object(out).sorted()
+}
+
+/// Schema of a tool without arguments.
+fn empty_schema() -> serde.Value {
+    .Object([("additionalProperties", .Bool(false)), ("properties", .Object([])), ("type", .Str("object"))])
+}
+
+/// The schemas of an enum's variants, taken apart once, because most tools are one variant of a large enum.
+struct Variants {
+    /// The name of each variant and the fields of its schema, without the tag.
+    known: Vec<(str, Vec<(str, serde.Value)>)>
+    defs: Vec<(str, serde.Value)>
+}
+
+/// Takes the schema of an enum apart. The property `tag` names the variant.
+fn variants_of(root: serde.Value, tag: str) -> Variants {
+    let known: Vec<(str, Vec<(str, serde.Value)>)> = []
+    for variant in items_of(root.get(ONE_OF_KEY) ?? root.get("anyOf") ?? .Null) {
+        let properties = fields_of(variant.get("properties") ?? .Null)
+        let .Some(at) = properties.find_index({ one => one.0 == tag }) else { continue }
+        let .Some(name) = text_at(properties[at].1, "const") else { continue }
+        let kept: Vec<(str, serde.Value)> = []
+        for (key, child) in fields_of(variant) {
+            kept.push((key.clone(), match key {
+                "properties" => .Object([field.clone() for field in properties if field.0 != tag]),
+                "required" => .List([one.clone() for one in items_of(child) if one != .Str(tag.clone())]),
+                _ => child.clone(),
+            }))
+        }
+        known.push((name, kept))
+    }
+    Variants { known, defs: fields_of(root.get(DEFS_KEY) ?? .Null) }
+}
+
+/// The input schema for the variant `name`.
+fn Variants.schema(variants: Variants, name: str) -> Option<serde.Value> {
+    for (known, fields) in variants.known { if known == name { return .Some(finish_schema(fields, variants.defs)) } }
+    .None
+}

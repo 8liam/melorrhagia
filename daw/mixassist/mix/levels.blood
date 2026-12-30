@@ -1,0 +1,113 @@
+/// Fader levels and the gain of the master limiter, found by rendering.
+namespace mixassist
+
+/// The master limiter's input gain parameter.
+@derive(Copy)
+struct LimiterTarget {
+    slot: core.EffectSlotId
+    param: u32
+}
+
+/// Input gain that brings the output to the target loudness, found by rendering copies of `model`. The
+/// limiter holds peaks back, so the first guess (target minus input loudness) usually falls short.
+fn LimiterTarget.gain(
+    limiter: LimiterTarget,
+    studio: Studio,
+    machine: Machine,
+    model: core.Project,
+    settings: MixSettings,
+    input: LevelView,
+    mut notes: Vec<str>,
+) -> f32
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { MixError } {
+    let .Some(lufs) = input.loudness_lufs else { return 0.0 }
+    let max = settings.limiter_max_gain
+    let gain = (settings.target_lufs - lufs).clamp(0.0, max)
+    for _ in 0..settings.limiter_passes {
+        let copy = model.clone()
+        let command: control.Command = .SetProcessorParam {
+            owner: .Effect { slot: limiter.slot },
+            param: limiter.param,
+            value: .Some(gain.to_f64()),
+        }
+        let _ = control.apply.apply(mut copy, command, machine.files) catch { error => fail .Control(error.clone()) }
+        let .Some(reached) = studio.output_level(copy)?.loudness_lufs else { break }
+        let delta = settings.target_lufs - reached
+        if delta.abs() < GAIN_STAGING_TOLERANCE_DB { return gain }
+        let next = (gain + delta).clamp(0.0, max)
+        if (next - gain).abs() < SAME_LEVEL {
+            notes.push(
+                "Limiter gain stops at ${fixed32(gain, 1)} dB; the output reaches about ${fixed32(reached, 1)} LUFS.",
+            )
+            return gain
+        }
+        gain = next
+    }
+    gain
+}
+
+/// A copy of `model` with insert faders set.
+priv fn with_volumes(model: core.Project, inserts: [Insert]) -> core.Project {
+    let copy = model.clone()
+    for insert in inserts { copy.mixer.tracks[insert.index.raw.to_u64()].volume = insert.volume }
+    copy
+}
+
+/// Scales every audible insert fader by one shared amount until the master input peaks just under the
+/// target, then records the faders. Returns the master input level at the chosen faders.
+fn stage_gain(
+    mut recorder: Recorder,
+    machine: Machine,
+    studio: Studio,
+    mut inserts: Vec<Insert>,
+    settings: MixSettings,
+    mut notes: Vec<str>,
+) -> LevelView
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { MixError } {
+    let level = studio.input_level(with_volumes(recorder.sim(), inserts))?
+    let held = false
+    for _ in 0..GAIN_STAGING_PASSES {
+        // Accept a peak just under the target, never over it.
+        let reached = level.peak_dbfs <= settings.target_peak
+            && level.peak_dbfs > settings.target_peak - GAIN_STAGING_TOLERANCE_DB
+        if level.peak_dbfs <= SILENT_DBFS || reached { break }
+        let gain = from_db(settings.target_peak - GAIN_STAGING_TOLERANCE_DB / 2.0 - level.peak_dbfs)
+        let limited = false
+        for insert in mut inserts {
+            if insert.class == .Silent { continue }
+            let wanted = insert.volume * gain
+            let floor = settings.fader_floor.min(insert.volume)
+            if wanted > project.MIXER_VOLUME_MAX { limited = true }
+            if wanted < floor { held = true }
+            insert.volume = wanted.clamp(floor, project.MIXER_VOLUME_MAX)
+        }
+        if limited { notes.push("Some faders hit their maximum; the master peak may stay below target.") }
+        level = studio.input_level(with_volumes(recorder.sim(), inserts))?
+    }
+    if held {
+        let floor = utils.plain_f32(settings.fader_floor)
+        notes.push(
+            "Faders stay at $floor or above so the mix keeps its level; the master limiter catches the peaks.",
+        )
+    }
+    for insert in inserts {
+        let current = recorder.sim().mixer.tracks[insert.index.raw.to_u64()].volume
+        if (current - insert.volume).abs() <= SAME_LEVEL { continue }
+        let _ = recorder.run(machine, .SetMixerTrack { track: insert.index, setting: .Volume(insert.volume) })?
+    }
+    level
+}
