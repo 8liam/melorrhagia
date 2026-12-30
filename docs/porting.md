@@ -529,8 +529,8 @@ What brought the engine from 20% behind to this:
 | Project | Load, Rust ms | Blood ms | Compile, Rust µs | Blood µs |
 |---|---:|---:|---:|---:|
 | 5,000 notes in 50 patterns | 1.05 | 0.94 | 48 | 33 |
-| 4,000 audio clips, half of them stretched | 1.35 | 1.18 | 281 | 335 |
-| Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
+| 4,000 audio clips, half of them stretched | 1.23 | 1.24 | 291 | 317 |
+| Eight envelopes of 1,000 points, 100 clips each | 0.94 | 1.06 | 22 | 18 |
 | `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
 
 The same command times an edit on its way to the engine in the project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback of 64 frames that takes the song. Rust needs 55 µs and Blood 48 µs, the fastest of three runs each. The Rust side leaves out what gpui adds in the app. The Blood side is all the app does, `Studio.change` and `Rig.serve`.
@@ -544,7 +544,7 @@ The same command times presets and MIDI files, in ms:
 | Write `night-drive` as a MIDI file, 50 times | 1.52 | 1.35 |
 | Read that file, 50 times | 1.78 | 1.74 |
 
-The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. Envelopes are slower because Rust shares the points of an envelope between its clips, and here each clip gets a copy, 19 MB in this project.
+The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. A lane keeps the points of each envelope once, and its clips name them by their place. Before that every clip had a copy, 19 MB in the project with envelopes, and compiling it took 221 µs.
 
 `daw/parity.sh flp-speed` imports an FL Studio project of 400,000 notes, measured the same way: Rust takes 36.9 ms, Blood 29.1 ms, 21 % less.
 
