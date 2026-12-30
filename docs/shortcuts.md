@@ -48,9 +48,50 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Cmd+C, Cmd+X, Cmd+V | Copy, cut, paste |
 | Shift+arrows | Move the selection |
 | Cmd+scroll, Page Up, Page Down | Zoom |
-| Cmd+Opt+Q, Shift+Q | Quantize notes, quantize note starts (piano roll) |
-| Cmd+L | Legato (piano roll) |
-| Cmd+Up, Cmd+Down | Octave up, down (piano roll) |
+| Shift+0 | Center on the playhead |
+| Shift+1 to Shift+3 | Three zoom levels |
+| Shift+4, Shift+5 | Show all, zoom to the selection |
+| Opt+M, Opt+Shift+M | Mute, unmute the selection |
+| Shift+I | Invert the selection |
+| Home | Playhead to the start |
+
+While typing keyboard to piano is on, single letters need Shift, because the letters play notes.
+
+## Playlist only
+
+| Keys | Action |
+| --- | --- |
+| S | Slip tool |
+| Cmd+Up, Cmd+Down | Select the track above, below |
+| Cmd+Shift+V | Make the clip unique |
+| Opt+T | Add a time marker |
+| Opt+P | Show or hide the picker |
+| F2 | Clip properties |
+
+## Piano roll only
+
+| Keys | Action |
+| --- | --- |
+| Cmd+Up, Cmd+Down | Octave up, down |
+| Opt+Left, Opt+Right | Move by one tick |
+| Cmd+L | Legato |
+| Cmd+Opt+Q, Shift+Q | Quantize notes, quantize note starts |
+| Opt+Q | Quantize with settings |
+| Cmd+U, Opt+U | Chop to the grid, chop to the 3-3-2 figure |
+| Cmd+G | Glue notes |
+| Opt+S, Opt+A, Opt+R | Strum, arpeggiate, humanize |
+| Opt+Y, Opt+Shift+Y | Flip in time, flip in pitch |
+| Opt+X | Snap notes to the scale |
+| Opt+K | Limit keys and velocities |
+| Opt+Shift+K, Opt+Shift+V | Select the same keys, the same velocities |
+| Opt+O, Opt+E | Select odd, even notes |
+| Shift+G, Opt+G | Group, ungroup |
+| S, O | Draw slides, draw portamento |
+| G, K | Select the channel above, below |
+| H, J | Select the channel with notes above, below |
+| Opt+V | Ghost notes on or off |
+| Shift+Enter, Shift+F | Show or hide the event lane, change what it shows |
+| Shift+6 | Show all notes |
 
 ## Channel rack, mixer and browser
 
@@ -60,7 +101,15 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Opt+C, Opt+Delete (Opt+fn+Delete on a Mac) | Clone, delete channels |
 | Cmd+L | Rack: route to free mixer tracks. Mixer: link selected channels to this track |
 | Cmd+K | Rack: show or hide the graph editor |
+| Up, Down | Rack: select the channel above, below. Add Opt to move the selected channels |
+| Cmd+C, Cmd+X, Cmd+V | Rack: copy, cut, paste steps |
+| Cmd+Shift+Left, Cmd+Shift+Right | Rack: shift the steps |
+| Left, Right, then Enter | Rack: move a cursor over the steps, turn the step on or off |
+| Page Up, Page Down | Rack: change the display filter |
+| Left, Right | Mixer: select the track beside it. Add Opt to move the track |
 | Shift+scroll | Rack: move the selected channels. Over the rack title bar: change pattern |
 | S | Solo the mixer track |
 | Cmd+F | Search samples |
 | Shift+Up, Shift+Down | Step through samples and preview |
+| Enter | Browser: load the sample into the selected channel |
+| F3, Cmd+Up | Browser: next match, close all folders |

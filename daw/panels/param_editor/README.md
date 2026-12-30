@@ -1,12 +1,12 @@
 # Plugin editors
 
-The window of a plugin: every knob, picture and meter of a built-in processor drawn from its layout, the preset bar and browser, the pages of Prism, Tideline and Weave, and the parameter list of a hosted plugin. It ports `crates/panels/src/param_editor`.
+The window of a plugin: every knob, picture and meter of a built-in processor drawn from its layout, the preset bar and browser, the pages of Prism, Tideline and Weave, and the parameter list of a hosted plugin.
 
 An editor is a window of its own and not a panel, so it has no line in `daw/app/panels.blood`. Its canvas families start at 1.
 
 ## Put an editor into the app
 
-The loop of the app keeps an `EditorWindow` in a `bloodkit.Host` for each open plugin, and lends it the `Studio` as "Several windows" in [docs/porting-ui.md](../../../docs/porting-ui.md) describes. [windows.blood](../../app/windows.blood) does it.
+The loop of the app keeps an `EditorWindow` in a `bloodkit.Host` for each open plugin, and lends it the `Studio` as "Several windows" in [docs/interface.md](../../../docs/interface.md#several-windows) describes. [windows.blood](../../app/windows.blood) does it.
 
 1. Make one `Shelf.new(program)` for all editors. It holds the presets and the installed packs. Give it the hosted plugins with `shelf.install(infos)`, where `infos` is `project.hosted.Session.infos`.
 2. Make the editor with `ParamEditor.new(key, title)` and call `follow(s)` once. The window is `editor_width(processor, params)` wide and `full_height()` high. A lower window scrolls.

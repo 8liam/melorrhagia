@@ -73,7 +73,7 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Right-click a control and choose "Link to controller..." to drive it from a MIDI knob, fader, note or pitch bend.
 - Arm recording to capture MIDI and typing-keyboard notes into the current pattern, with an optional one-bar count-in and note quantization.
 - Record audio input as a WAV take on the playlist.
-- Choose the output, input, sample rate, buffer size and MIDI ports in Options > Audio settings and Options > MIDI settings.
+- Choose the output, input, sample rate, buffer size and MIDI ports in Options > Audio and MIDI settings.
 
 ## Transport
 
@@ -86,5 +86,5 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Projects point to your samples instead of copying them. A moved sample is looked for next to the project and in your browser folders.
 - Open FL Studio `.flp` projects as new projects. FL plugins become the nearest built-in, and a notification lists what did not carry over. See [docs/flp-import.md](flp-import.md).
 - Undo and redo up to 500 steps.
-- Export to a 16-bit or 24-bit stereo WAV, in the background with a progress bar.
+- Export the song, a selection or one file for each mixer track to WAV (16-bit, 24-bit or 32-bit float), FLAC, MP3 or Ogg, in the background with a progress bar. Export notes to a MIDI file, or the project with its samples to a zip package.
 - An edited project is backed up every 5 minutes to the `autosave` folder in the config directory, which keeps the last 10. Your own file is never touched. After a crash, Melorrhagia offers to open the latest backup. It opens as an unsaved copy, so quitting asks whether to save it.

@@ -25,7 +25,7 @@ Only `media` touches files. The other three have no capabilities.
 | MP3, Vorbis | yes | yes |
 | AAC, Apple Lossless (ADTS, MP4, CAF) | yes | no |
 
-Matroska and WebM are not read. symphonia, which the Rust code uses, reads them.
+Matroska and WebM are not read.
 
 ## Resampling
 
@@ -43,7 +43,9 @@ The resampler works on blocks in the frequency domain, as `rubato` does. The pac
 
 ## Speed
 
-30 seconds of stereo audio on an Apple Silicon Mac, `daw/parity.sh media-speed` for both languages three times in turn, the fastest run of each. Other work ran on the machine.
+30 seconds of stereo audio on an Apple Silicon Mac, both languages three times in turn, the fastest run of each. Other work ran on the machine.
+
+Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`.
 
 | Part | Rust | Blood | Change |
 |---|---|---|---|
@@ -68,9 +70,9 @@ The resampler works on blocks in the frequency domain, as `rubato` does. The pac
 What is slower, and why:
 
 - FLAC, Vorbis and AAC spend their time in `daw/codec-flac`, `daw/codec-vorbis` and `daw/codec-aac`. Reading the file and taking the channels apart is the same as for WAV, which takes less than 4 ms in all. Making the codecs faster is work of its own.
-- Noise reduction runs on one thread. Rust uses one for each channel. `media.edit` has no access to threads.
+- Noise reduction runs on one thread. `media.edit` has no access to threads.
 - WAV and normalizing differ by less than a millisecond. The likely reason is memory: `codec-pcm` fills its buffer with zeros first, and the measurement of normalizing includes a copy of the audio.
 
-## Files the Rust version shares
+## Files of older versions
 
-The peak cache, the folder list and the favorites keep their names, their place and their bytes. `daw/parity.sh media` proves it. The same script compares the audio with the Rust code, and `daw/parity.sh media-speed` the time.
+The peak cache, the folder list and the favorites keep their names, their place and their bytes. `daw/parity.sh media` proves it, and compares the audio with the frozen answers.

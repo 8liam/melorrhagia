@@ -1,6 +1,6 @@
 # Editors
 
-The playlist and the piano roll in Blood, and the timeline they share. They port `crates/editors/src/shared`, `playlist` and `piano_roll`. The pitch editor is the package `editors.pitch` in `pitch/`, and the audio editor `editors.audio` in `audio/`. The automation editor, a dialog, is `editors.automation` in `automation/`.
+The playlist and the piano roll in Blood, and the timeline they share. The pitch editor is the package `editors.pitch` in `pitch/`, and the audio editor `editors.audio` in `audio/`. The automation editor, a dialog, is `editors.automation` in `automation/`.
 
 An `Editor` keeps what is its own: scroll, zoom, tool, selection, a drag in progress. The project and the transport it reads from `state.Studio`, and it changes them only through `state`.
 
@@ -14,7 +14,7 @@ An `Editor` keeps what is its own: scroll, zoom, tool, selection, a drag in prog
 
 ## Put an editor into the app
 
-[docs/porting-ui.md](../../docs/porting-ui.md) has the contract for every panel. An editor adds this to it:
+[docs/interface.md](../../docs/interface.md) has the contract for every panel. An editor adds this to it:
 
 - `Editor.new(.Playlist)` or `Editor.new(.PianoRoll)` makes one. Its canvases are the families 400 and 500.
 - `follow(mut s)` before each frame reads what changed. It answers whether something has to be drawn again.
@@ -45,6 +45,8 @@ Time of the main thread for a whole frame in ms, night-drive at 1920 x 1080 on a
 | Piano roll, zoom | 0.11 | 0.18 | 0.22 |
 | Piano roll, drag 1,000 notes | 0.22 | 0.33 | 0.38 |
 
+Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`.
+
 Painting alone, against the bench of the Rust editors with the same number of things in view:
 
 | | Rust, median | Blood, p50 |
@@ -57,7 +59,7 @@ The time of the graphics card is in neither table.
 
 ### The editors of a clip
 
-Time of the main thread for an event and its frame in ms. `melorrhagia --bench-clips` and the test `clip_bench` of `crates/app` make the same moves.
+Time of the main thread for an event and its frame in ms. `melorrhagia --bench-clips` makes these moves, and a bench of the Rust app made the same ones.
 
 | | Rust, p50 / p95 / p99 | Blood, p50 / p95 / p99 |
 | --- | ---: | ---: |
@@ -75,12 +77,12 @@ A dense envelope was 7.6 ms at the median until the editor left out the handles 
 
 ## Pictures
 
-`target/blood/editors-bench capture PROJECT FOLDER PACKS` writes the scenes of the Rust app's `window_shot`, and a few more. `PACKS` is the whole path of `assets/packs`; without it the waveforms of built-in samples are missing.
+`target/blood/editors-bench capture PROJECT FOLDER PACKS` writes pictures of both editors. `PACKS` is the whole path of `assets/packs`; without it the waveforms of built-in samples are missing.
 
 ## Limits
 
 - `Editor.asks` holds what the app has to do: open the pitch editor or the automation editor, turn audio into notes, consolidate, find the tempo. `App.answer_asks` orders it from the rig. The search for a tempo gives its result to `tempo_found`.
 - A press on another panel does not close an open property popover.
 - An edit that is refused says why in the hint of the app.
-- The streaks in a clip and the smear of its caption are the same pictures as in the Rust app, but another seed picks them, so each clip has another one of them.
-- Glyphs show their whole brush edge. The Rust app cuts it off at the box of the glyph.
+- The streaks in a clip and the smear of its caption are the pictures that the Rust app had, but another seed picks them, so each clip has another one of them.
+- Glyphs show their whole brush edge. The Rust app cut it off at the box of the glyph.

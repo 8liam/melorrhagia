@@ -27,14 +27,14 @@ MPEG 1, 2 and 2.5 at all nine sample rates; constant, variable and free format b
 It differs from symphonia 0.6.1 in five places:
 
 - A file without a tag is not cut to a length estimated from its first frames, because the estimate can remove real audio.
-- Mixed blocks follow the standard. symphonia leaves lines 30 to 35 of them unscaled, so `compare.sh` checks these files against the decoder in rusty_mp3.
+- Mixed blocks follow the standard. symphonia leaves lines 30 to 35 of them unscaled, so these files were checked against the decoder in rusty_mp3.
 - Free format works. symphonia refuses it.
 - Joint stereo frames may have different block types in their two channels. symphonia drops those frames.
 - In MPEG 2 intensity stereo, the highest position of each field width means "not intensity coded", as the standard says. symphonia only takes 31 that way.
 
 ## Encoder
 
-Constant bitrate, at the legal bitrate nearest to the one asked for: 32 to 320 kbps for 32 kHz and up, 8 to 160 kbps below. These are the options `studio-media` offers. A sample rate that MP3 does not have fails with `InvalidInput`, and so does a sample that is not finite. Samples past 8 times full scale are cut to it.
+Constant bitrate, at the legal bitrate nearest to the one asked for: 32 to 320 kbps for 32 kHz and up, 8 to 160 kbps below. These are the options that the app offers. A sample rate that MP3 does not have fails with `InvalidInput`, and so does a sample that is not finite. Samples past 8 times full scale are cut to it.
 
 A frame goes through these steps:
 
@@ -52,9 +52,9 @@ There is no variable bitrate, no intensity stereo and no mixed blocks in what it
 
 ## Numbers
 
-`./compare.sh` makes the test files, runs both sides and prints everything below. It fails when a decoded file is off by more than -90 dBFS RMS. It needs the Rust workspace, and takes about 20 seconds after the build.
+These numbers come from a comparison with the Rust codecs that the app used before. They were part of the code from FeatherDAW, whose last commit here is `43238920`. It has the script for the comparison, `daw/codec-mp3/compare.sh`.
 
-Measured on an Apple Silicon Mac that was busy with other work, on 30 December 2026. Times are for 30 seconds of 44.1 kHz stereo at 192 kbps and are the best of 80 runs, with the two sides taking turns. The Rust times are for `studio-media` in the release profile and include reading or writing the file.
+Measured on an Apple Silicon Mac that was busy with other work, on 30 December 2026. Times are for 30 seconds of 44.1 kHz stereo at 192 kbps and are the best of 80 runs, with the two sides taking turns. The Rust times are for the Rust version of the app in a release build and include reading or writing the file.
 
 | | This package | Rust | Rust code |
 |---|---|---|---|
@@ -85,7 +85,7 @@ The code follows ISO/IEC 11172-3 and 13818-3. Table 3-B.7 (Huffman codes, `codeb
 
 symphonia (MPL-2.0) was read to learn how it treats tags, damaged frames and gapless trims. No code comes from it. Nothing here comes from LAME, mpg123 or ffmpeg.
 
-`golden_data.blood` is printed by `cargo run -p studio-media --example mp3_reference -- golden FOLDER`.
+`golden_data.blood` was printed by the Rust version of the app.
 
 ## Blood 0.0.26 notes
 
@@ -106,5 +106,5 @@ No compiler bug turned up. These cost time:
 - Integers have no `.min` or `.max`. Use `std.num.min(a, b)`.
 - `region`, `recur` and `test` are keywords.
 - `std.simd.f32x8.to_i32` converts lane by lane. Adding 2^23 and masking the bits is a vector operation.
-- A dependency by path needs a workspace around both packages. `compare.sh` makes a temporary one.
+- A dependency by path needs a workspace around both packages.
 - Every checkout path gets its own folder in `~/.cache/blood`, and nothing removes it. Pass `--db` for throwaway builds.

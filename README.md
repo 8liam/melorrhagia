@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="Melorrhagia" width="320">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo.svg" alt="Melorrhagia" width="320">
+</picture>
 
 **A music workstation written in blood.**
 
@@ -8,13 +11,13 @@
 
 </div>
 
-![Main window with a song open: the sample browser on the left and the playlist full of drum, bass, chord and melody clips](site/src/assets/playlist.png)
+![Main window while a song plays: the sample browser on the left and the playlist full of melody, chord, bass and drum clips](site/src/assets/playlist.png)
 
 > [!WARNING]
 > **Melorrhagia is alpha software and has no release yet.**
-> Expect bugs, and keep copies of anything you care about. It was built on macOS. The Windows and Linux builds are the least tested, and neither has loaded a plugin yet. Read the [known limitations](#known-limitations) first.
+> Expect bugs, and keep copies of anything you care about. It was built and used on macOS. On Windows and Linux only CI has built, tested and started it: nobody has used the window there yet. Read the [known limitations](#known-limitations) first.
 
-Melorrhagia is a free desktop app for making beats and songs from patterns. It is a fork of [FeatherDAW](https://github.com/8liam/featherdaw) in which everything on screen is [drawn in blood](docs/blood.md).
+Melorrhagia is a free desktop app for making beats and songs from patterns. It is written in [Blood](https://github.com/anomalyco/blood): the interface, the audio engine, every built-in instrument and effect, and the MCP server. Only the layer that opens a window on each system also has [C and Objective-C](#repository). It is a fork of [FeatherDAW](https://github.com/8liam/featherdaw), and everything on screen is [drawn in blood](docs/blood.md) too.
 
 - **Four editors, one song.** Program drums in the channel rack, write notes in the piano roll, arrange clips in the playlist, and mix on 32 inserts with 10 effect slots each.
 - **Sounds included.** [23 instruments, 48 effects and 543 presets](#batteries-included) are built in, with 30 samples to start from.
@@ -25,14 +28,17 @@ Melorrhagia is a free desktop app for making beats and songs from patterns. It i
 
 ## Get started
 
-Build it from source. You need [rustup](https://rustup.rs) and the tools in the table below.
+Build it from source with [Blood](https://github.com/anomalyco/blood) 0.0.26 and the tools in the table below.
 
 ```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
 git clone https://github.com/8liam/melorrhagia.git && cd melorrhagia
-cargo run -p melorrhagia --release
+scripts/package-blood.sh
 ```
 
-The first build takes a while, and the `target` folder grows to several GB.
+This puts the same package that a release has into `target/blood/packages`: the app, its helper for plugins, the MCP server, the sample packs and the presets. Unpack it and start the app. [docs/development.md](docs/development.md) says how to build only the app and run it from the source tree.
 
 Or paste this prompt into your coding agent:
 
@@ -42,11 +48,13 @@ for the build tools, then build and start the app. Build the MCP server too and
 register it with yourself, as section 10 of docs/mcp.md says.
 ```
 
-| Platform | Needs to build | Installs to |
+| Platform | Needs to build | A release installs to |
 | --- | --- | --- |
-| macOS, Apple Silicon | Xcode with Metal support | `~/Applications/Melorrhagia.app` |
-| Windows x64 | MSVC C++ build tools, and a Windows SDK with `rc.exe` and `fxc.exe` | `%LOCALAPPDATA%\Programs\melorrhagia` |
-| Linux x64, Ubuntu 24.04 or compatible | `sudo bash scripts/install-linux-build-deps.sh`, a Wayland or X11 session, a GPU driver | `~/.local`, binary in `~/.local/bin` |
+| macOS 15 or later, Apple Silicon | Xcode Command Line Tools | `~/Applications/Melorrhagia.app` |
+| Windows 10 or later, x64 | Git, whose bash runs the script | `%LOCALAPPDATA%\Programs\melorrhagia` |
+| Linux x64, Ubuntu 24.04 or compatible | clang 23, lld 23 and the libraries in [docs/development.md](docs/development.md#linux) | `~/.local`, program in `~/.local/bin` |
+
+On Windows and Linux the processor needs AVX2. `BLOOD_CPU=x86-64 scripts/package-blood.sh` builds for older ones.
 
 ### Install a release
 
@@ -99,14 +107,15 @@ A new project opens with Kick, Clap, Hat and Snare in the channel rack.
 1. Press P in the playlist, then click a track to place the current pattern. Click again further along to repeat it.
 2. Press Cmd+Shift+C to clone the pattern. Change a few steps and place the copy on the next track.
 3. Press L for song mode, then Space to play the arrangement.
-4. Press Cmd+R to export a WAV.
+4. Press Cmd+R to export it.
 
 ### Let an AI client edit it
 
-Build the MCP server with [Blood](docs/porting.md#set-up) and register it. This is for Claude Code; [docs/mcp.md](docs/mcp.md#10-using-melorrhagia-mcp) covers other clients and has the full tool list.
+Build the MCP server and register it. A package has it built already. This is for Claude Code; [docs/mcp.md](docs/mcp.md#10-using-melorrhagia-mcp) covers other clients and has the full tool list.
 
 ```sh
-blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp
+mkdir -p target/mcp
+blood build studio_mcp.server.main --release -o target/mcp/melorrhagia-mcp
 claude mcp add melorrhagia -- "$PWD/target/mcp/melorrhagia-mcp"
 ```
 
@@ -157,7 +166,7 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 | What | Formats |
 | --- | --- |
 | Samples | WAV, AIFF, FLAC, MP3, Ogg |
-| Export | 16-bit or 24-bit stereo WAV, MIDI, or a zip of the project with its samples |
+| Export | Stereo WAV (16, 24 or 32-bit float), FLAC (16 or 24-bit), MP3, Ogg, MIDI, or a zip of the project with its samples |
 | Import | FL Studio `.flp`, MIDI |
 | Plugins on macOS | CLAP, VST3, Audio Units |
 | Plugins on Windows and Linux | CLAP, VST3 |
@@ -167,15 +176,23 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 <details>
 <summary>What this alpha does not do yet</summary>
 
-- Plugin hosting is new and only tested on macOS. Plugin windows open on macOS. On Windows and Linux only CLAP plugins with their own floating window open one, and other plugins get the knob editor.
-- Plugin latency compensation stops at about 340 ms (16,384 frames at 48 kHz). Longer latencies are only partly compensated. Plugins get stereo audio only, with no sidechain.
+- Nobody has used the window on Windows or Linux. CI draws pictures of it there and runs the tests.
+- Plugin hosting is new. It was tested with real plugins on macOS only, and with no commercial one. VST3 windows and embedded CLAP windows are written for Windows and Linux but were never tried. Every plugin also has a knob editor.
+- CLAP and VST3 plugins get stereo audio and a sidechain. Audio Units get no sidechain.
 - A plugin that crashes while playing takes Melorrhagia down with it, unless you turn on "Run sandboxed" for it (macOS and Linux, off by default). Scanning runs in a separate process, so a crash there is safe.
-- Pitch bend from a MIDI keyboard plays live on the selected channel but is not recorded. A VST3 plugin bends only if it maps MIDI pitch bend to a parameter.
-- Automation plays in Song mode only. Pattern mode ignores it.
-- Automated plugin parameters and tempo update every 64 samples, not every sample. Mixer and channel volume and pan are smoothed between updates.
-- Pitch automation only affects sample channels.
+- Plugin latency compensation stops at 16,384 frames, about 340 ms at 48 kHz. Longer latencies are only partly compensated.
+- Recording and MIDI keyboards were tested with made-up devices, not yet with a real microphone or keyboard. When macOS asks whether the app may use the microphone, the window goes on working and the recording waits for your answer. That was not tried with the real question either.
+- Pitch bend from a MIDI keyboard plays live on the selected channel but is not recorded.
+- "Wait for input", "Blend recording" and "Step editing" are in the menus and toolbar but do nothing yet.
+- Automation plays in Song mode only. Pattern mode ignores it. Pitch automation only affects sample channels.
 - Moving or resizing a panel counts as an undo step, so Cmd+Z may move a window before it undoes your last note.
-- Melorrhagia was built on macOS, and testing so far is mostly automated. Treat the Windows and Linux builds as the least proven.
+- On Linux you cannot drop files on the window. Use the browser or File > Open.
+- On a Wayland screen scaled by a fraction, such as 125 %, the window is drawn at the next whole number and shrunk, so it can look soft.
+- On Windows an AI client cannot edit the open song. The MCP server works on project files there.
+- An AI client cannot play or stop the song while the app has no sound output. The call answers with an error.
+- Pitch edits and samples made from a sound in the built-in packs are saved in the settings folder, not beside the sound. File > Export > Zipped loop package puts them in one file with the song.
+- A screen reader reads the controls but cannot change their values. The arrow keys can.
+- Testing is mostly automated.
 
 </details>
 
@@ -183,18 +200,26 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 
 | Folder | Contents |
 | --- | --- |
-| [`crates/app`](crates/app/) | The app: menus, shortcuts, wiring |
-| [`crates/core`](crates/core/), [`crates/project`](crates/project/) | Project model and edits, then files, undo and import |
-| [`crates/engine`](crates/engine/) | Audio thread, mixer, export |
-| [`crates/plugin`](crates/plugin/), [`crates/hosting`](crates/hosting/) | Built-in instruments and effects, then CLAP, VST3 and AU hosting |
-| [`crates/ui`](crates/ui/), [`crates/panels`](crates/panels/), [`crates/editors`](crates/editors/) | Widgets, panels and editors |
-| [`daw/mcp`](daw/mcp/), [`crates/mcp`](crates/mcp/), [`crates/control`](crates/control/) | MCP server in Blood and in Rust, and its protocol |
+| [`daw/app`](daw/app/) | The app: window, loop, menus, keys, control socket |
+| [`daw/panels`](daw/panels/), [`daw/editors`](daw/editors/) | Panels, dialogs and plugin windows, then the playlist, piano roll and clip editors |
+| [`daw/state`](daw/state/) | Everything the interface reads, and every way to change it |
+| [`daw/core`](daw/core/), [`daw/project`](daw/project/) | Project model and edits, then files, undo and import |
+| [`daw/engine`](daw/engine/), [`daw/media`](daw/media/) | Audio thread, mixer and export, then audio files |
+| [`daw/plugin`](daw/plugin/), [`daw/hosting`](daw/hosting/) | Built-in instruments and effects, then CLAP, VST3 and AU hosting |
+| [`daw/mcp`](daw/mcp/), [`daw/control`](daw/control/) | MCP server and its protocol |
+| [`daw/blood-kit`](daw/blood-kit/), [`daw/ui-fork`](daw/ui-fork/) | Widgets and painted marks, then our copy of Blood's `ui` |
 | [`assets`](assets/) | Icons, logo, sample packs, presets, demo songs |
-| [`docs`](docs/) | [Architecture](docs/architecture.md), [development](docs/development.md), [the look](docs/blood.md) and the guides linked above |
+| [`docs`](docs/) | [Architecture](docs/architecture.md), [development](docs/development.md), [writing Blood](docs/writing-blood.md), [the look](docs/blood.md) and the guides linked above |
 | [`site`](site/) | Website source |
 
-## Issues and license
+Our code is 323,000 lines of Blood in 202 packages, tests included and tables of data left out, with 3,795 tests.
+
+The library that draws the window, `daw/ui-fork`, is a [changed copy](daw/ui-fork/PATCHES.md) of the `ui` that comes with Blood: 170,000 lines with 1,691 tests, most of them not ours. It has C and Objective-C for the window and the drawing on each system. On Linux it draws through [wgpu-native](https://github.com/gfx-rs/wgpu-native), a library in Rust that is linked into the package. Everything else in the app is Blood.
+
+## Credits and license
 
 Report bugs in [issues](https://github.com/8liam/melorrhagia/issues). Reports from Windows and Linux help most. To send a change, read [CONTRIBUTING.md](CONTRIBUTING.md) and open an issue before anything larger than a fix. Report security holes [privately](SECURITY.md).
+
+Melorrhagia comes from [FeatherDAW](https://github.com/8liam/featherdaw), a DAW in Rust, and still opens its projects. The language, its standard library and the `ui` package under the window are [Blood](https://github.com/anomalyco/blood), by Anomaly. [packaging/blood/licenses](packaging/blood/licenses/NOTICE.md) lists everything else that ships with the app.
 
 Melorrhagia is [MIT licensed](LICENSE). The sample packs are [CC0 1.0](assets/packs/LICENSE.txt).

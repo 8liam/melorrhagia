@@ -1,12 +1,12 @@
-# Porting a panel from gpui
+# The interface
 
-This page tells you how to port one panel or editor of `crates/panels`, `crates/editors` or `crates/app` to Blood. Read [porting.md](porting.md) first: it has the rules for packages, tests and the language. [blood.md](blood.md) says what the marks mean.
+How the window of Melorrhagia is built, and how to write a panel, an editor or a dialog for it. Read [writing-blood.md](writing-blood.md) first: it has the rules for packages, tests and the language. [blood.md](blood.md) says what the marks mean.
 
 You need three packages. `ui` is our copy of Blood's interface package ([daw/ui-fork](../daw/ui-fork/PATCHES.md)). It lays out the view, routes input and shows text and layers. `bloodkit` ([daw/blood-kit](../daw/blood-kit/README.md)) has marks, themes, glyphs and all widgets. `bloodkit.glyphs` names the glyphs. The best thing to copy from is [daw/blood-kit/desk](../daw/blood-kit/desk/desk.blood), a small studio with a playlist, a rack, a mixer, menus and tests.
 
 ## The idea
 
-A gpui view is an object that owns state, handles events in closures and paints in `render`. In Blood these are four things:
+A panel is four things:
 
 | Part | What it is | Where |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ A gpui view is an object that owns state, handles events in closures and paints 
 
 ## How the app fits together
 
-The Rust app has about 20 gpui entities that watch each other. Here there is one value and one loop.
+There is one value that everything reads and one loop that turns.
 
 | Part | Package | What it is |
 | --- | --- | --- |
@@ -241,7 +241,7 @@ if touch.press(e) { s.ask(.PlayStop) }
 .Save => a.save(.None)
 ```
 
-A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
+A command without code behind it says "Not available yet" in the hint bar. The change that writes it takes it out of that last arm.
 
 - **Keys.** The app puts the table `KEYS` into `v.key`. What a panel hears by itself is listed in `PANEL_KEYS` of [panel_keys.blood](../daw/app/panel_keys.blood), so that the list of shortcuts has it. A key that has to be heard when it goes up, as for the typing keyboard, comes through `let_go` of the [painter](#a-panel-from-start-to-end). The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope. The first one to ask for a key gets it, so the app asks last. Otherwise Enter would open the playlist instead of loading the sound the browser has selected.
 - **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas. `App.menu_view` draws it and gives the pick to its panel. `editors.Editor.menu` is an example with submenus.
@@ -292,13 +292,13 @@ A trap ends a Blood program, and there is no unwinding to catch it with. In a dy
 }
 ```
 
-A trap on the UI thread ends the app: the launcher sees that the library did not return by itself, says so and exits with 134. The autosave and the crash report are for that, and are not ported yet.
+A trap on the UI thread ends the app: the launcher sees that the library did not return by itself, says so and exits with 134. The app backs up a changed project every five minutes, or as often as the settings say. After a session that did not end well the next start offers the latest backup, see [autosave.blood](../daw/app/autosave.blood).
 
 ### Several windows
 
 `Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. `bloodkit.Rounds.lift` takes the `Host` of a window out of its rounds for that, and `lower` puts it back. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
 
-The editors of plugins use this. [windows.blood](../daw/app/windows.blood) keeps them in `Editors`, beside the `App` and not in it, because a `Host` is a resource and the `App` is plain data. `turn` hands them the news of the turn (`hear`), lends them the `Studio` and draws them (`serve`), and closes the ones whose plugin is gone. They close before the main window does. The Rust app shows the editor of a built-in plugin as a dialog inside its window, and here it is a window of the system. On macOS its picture stretches while the user drags an edge and is drawn again afterwards.
+The editors of plugins use this. [windows.blood](../daw/app/windows.blood) keeps them in `Editors`, beside the `App` and not in it, because a `Host` is a resource and the `App` is plain data. `turn` hands them the news of the turn (`hear`), lends them the `Studio` and draws them (`serve`), and closes the ones whose plugin is gone. They close before the main window does. The editor of a plugin is a window of the system. On macOS its picture stretches while the user drags an edge and is drawn again afterwards.
 
 The window of a hosted plugin belongs to the plugin. `project.processors.Plugins.open_editor` opens it on the main thread, and `turn` waits for a shorter time while one is open, because the plugin lives on the turns of this loop.
 
@@ -306,16 +306,16 @@ Three things follow from hosted plugins for work beside the main thread. A worke
 
 ## Round and wet
 
-In the Rust app only the playlist, the levels and some marks have blood drawn on them. Dialogs, menus, lists, tabs and buttons are flat boxes with round corners. Draw those with boxes of `ui` or with `Brush.plate` and `Brush.edged`, and signs and icons with `Brush.sign` and `icon_view`. Lit rows are `theme.hover`.
+Only the playlist, the levels and some marks have blood drawn on them. Dialogs, menus, lists, tabs and buttons are flat boxes with round corners. Draw those with boxes of `ui` or with `Brush.plate` and `Brush.edged`, and signs and icons with `Brush.sign` and `icon_view`. Lit rows are `theme.hover`.
 
-## Port one panel
+## Write one panel
 
-1. List what the Rust view shows, every gesture, every key and every menu. The tests of the Rust panel are part of this list.
+1. List what the panel shows, every gesture, every key and every menu.
 2. Write the state. Values that come from the project stay in the project. The panel keeps only what is its own: scroll, selection, what is open.
 3. Make a function for each family of widgets that builds the widget from the state. The view, the painter and the messages all call it, so they cannot disagree.
 4. Write `draw`, then `paint`, then `on`.
-5. Take a picture and lay it next to the one of the Rust app (`scripts/blood/capture.sh`). Sizes and places should match to the point.
-6. Port the tests as posted events.
+5. Write the tests as posted events, see [Tests](#tests).
+6. Add a scene to [scenes.txt](../daw/app/scenes.txt), take its picture in all four themes and look at it.
 
 ## A panel from start to end
 
@@ -410,42 +410,42 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 
 ## Idioms
 
-| gpui | Here |
+| You want | Write |
 | --- | --- |
-| `Entity<T>`, `cx.new` | a field of the app's state |
-| `impl Render`, `div()` | `draw` with `v.row`, `v.col`, `v.stack` |
-| `div().flex().gap_2().px_3()` | `ui.Box { gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }` |
-| `.w_full()`, `.w(px(80.))` | `w: .Fill`, `w: .Fixed { pt: 80.0 }` |
-| `.absolute().left(x).top(y)` | a `stack` whose child is a box with `pad: ui.Insets { left: x, top: y }` |
-| `.id("mute")`, `.id(("step", i))` | the key: `v.stack("mute", ..)`, `v.stack_at("step", i, ..)` |
-| `canvas(prepaint, paint)` | `v.painted(key, size, id, rev)` or `v.painted_sized`, and `paint` |
-| `window.paint_quad`, `paint_path` | `b.pool`, `b.smear`, `b.fill`, `b.stroke`, `b.follow` |
-| `ShapedLine`, `paint_text` | `b.words(text, x, y, w, h, type, ink)` |
-| `cx.theme().colors().panel` | `theme.panel`, an `Ink` |
-| `color.opacity(0.4)` | `ink.veil(0.4, face)`, see [Traps](#traps) |
-| `on_click` | `Sense.Press` in `bloodkit.listen`, `touch.press(e)` in `on` |
-| `on_drag`, `on_mouse_move` with state in the view | `Sense.Drag` or `Sense.Surface` and the acts `Down`, `Drag`, `Up`, `Cancel` |
-| `on_scroll_wheel` | `Sense.Surface` and `Act.Scroll`. Positive goes right and down |
-| `.hover(..)`, `.active(..)` | `touch.state(id)`: `hover`, `held`, `focus`, `shown` |
-| `.cursor_pointer()` | `cursor` in the `Control`, and `look()` returns `touch.cursor` |
-| `FocusHandle`, `track_focus` | `tab: true` in the `Control`. `touch.keyed()` tells whether a control has the keys |
-| `actions!`, `KeyBinding` | `v.key(key, mods, msg)`. The focused control hears a key first |
-| `cx.notify()` | nothing. A message always draws |
-| `cx.spawn`, `Timer::after` | `cmds.after(time, msg)` |
-| `cx.request_animation_frame` | `advance` returns true while something moves, and the canvas is `live` |
-| `cx.subscribe`, `cx.emit` | a message, or a return value of the function that handled the event |
-| `Tooltip` | `touch.tip_owner()` and `bloodkit.Tip` |
-| `PopupMenu`, `ContextMenu` | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control`. A glyph before a label is `m.picture(bloodkit.picture_of(glyph))` |
-| `Dropdown` | an `Lcd` with `menu: true`, and `touch.drop_down(e)` |
-| `TextInput` | `v.field` with `theme.field(..)`, and three points of room around it for the glow of the focus |
-| `FloatingPanel` | `bloodkit.Panel` |
-| `uniform_list` | one canvas that paints the rows that show, see [Speed](#speed) |
-| `overflow_y_scroll` | `v.scroll` for boxes, an offset in the state for a canvas |
-| cached views | the `rev` of a canvas |
+| something to remember | a field of the app's state |
+| boxes | `draw` with `v.row`, `v.col`, `v.stack` |
+| gaps and padding | `ui.Box { gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }` |
+| a width | `w: .Fill`, `w: .Fixed { pt: 80.0 }` |
+| a box at a place | a `stack` whose child is a box with `pad: ui.Insets { left: x, top: y }` |
+| a name for a box | the key: `v.stack("mute", ..)`, `v.stack_at("step", i, ..)` |
+| to paint by hand | `v.painted(key, size, id, rev)` or `v.painted_sized`, and `paint` |
+| marks | `b.pool`, `b.smear`, `b.fill`, `b.stroke`, `b.follow` |
+| words on a canvas | `b.words(text, x, y, w, h, type, ink)` |
+| a color of the theme | `theme.panel`, an `Ink` |
+| a paler color | `ink.veil(0.4, face)`, see [Traps](#traps) |
+| a click | `Sense.Press` in `bloodkit.listen`, `touch.press(e)` in `on` |
+| a drag | `Sense.Drag` or `Sense.Surface` and the acts `Down`, `Drag`, `Up`, `Cancel` |
+| the wheel | `Sense.Surface` and `Act.Scroll`. Positive goes right and down |
+| hover, held and focus | `touch.state(id)`: `hover`, `held`, `focus`, `shown` |
+| another cursor | `cursor` in the `Control`, and `look()` returns `touch.cursor` |
+| keyboard focus | `tab: true` in the `Control`. `touch.keyed()` tells whether a control has the keys |
+| a key | `v.key(key, mods, msg)`. The focused control hears a key first |
+| to draw again | nothing. A message always draws |
+| a timer | `cmds.after(time, msg)` |
+| something that moves | `advance` returns true while something moves, and the canvas is `live` |
+| to tell another part | a message, or a return value of the function that handled the event |
+| a tooltip | `touch.tip_owner()` and `bloodkit.Tip` |
+| a menu | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control`. A glyph before a label is `m.picture(bloodkit.picture_of(glyph))` |
+| a list to choose from | an `Lcd` with `menu: true`, and `touch.drop_down(e)` |
+| a text field | `v.field` with `theme.field(..)`, and three points of room around it for the glow of the focus |
+| a panel that floats | `bloodkit.Panel` |
+| a long list | one canvas that paints the rows that show, see [Speed](#speed) |
+| to scroll | `v.scroll` for boxes, an offset in the state for a canvas |
+| to skip painting | the `rev` of a canvas |
 
 ## Gestures
 
-`Touch` has the rules of the Rust widgets, so no panel writes them again.
+`Touch` has the rules for every control, so no panel writes them again.
 
 - A drag up turns a value up. Command makes it finer. It stops at the default, except with Shift. Option and a click go back to the default.
 - The wheel turns by one step for each notch. With `page: true` in the `Range` the wheel belongs to the page, unless the control has the focus or a modifier is held.
@@ -503,7 +503,7 @@ Do not test colors with numbers from a picture. Compare inks from the theme, or 
 
 For a panel of the app, `melorrhagia --capture FOLDER PROJECT.osp` opens a project, plays it without sound for three seconds and saves the window in all four themes. No window appears.
 
-`melorrhagia --scenes FOLDER daw/app/scenes.txt WORDS SONG.osp` saves any state of the window: [scenes.txt](../daw/app/scenes.txt) lists clicks, keys and dialogs for each picture. Its names are those of `scenes.rs` in the Rust app (`WINDOW_SCENES`), so the two can lie side by side. Add a scene for whatever your panel can show.
+`FOLDER` has to exist. `melorrhagia --scenes FOLDER daw/app/scenes.txt WORDS SONG.osp` saves any state of the window: [scenes.txt](../daw/app/scenes.txt) lists clicks, keys and dialogs for each picture. Add a scene for whatever your panel can show.
 
 Look at the picture in all four themes. Then run `python3 scripts/blood/check-hue.py` on each.
 
@@ -541,7 +541,7 @@ Measure with `blood run daw/blood-kit/desk --release -- bench`. It counts the ti
 Things that cost us time.
 
 1. **A view has one root stack.** Nodes beside the root share the window like a column. A menu laid beside the root gets no room, shows nothing and hears nothing. Call `menu_view` and `Tip.view` last, inside the root stack.
-2. **`ui` mixes colors in linear light, gpui does not.** `ink.fade(0.4)` looks too strong on a dark face and too weak on a light one. `ink.veil(0.4, face)` gives what gpui showed. Use `fade` only for marks whose ground you do not know.
+2. **`ui` mixes colors in linear light.** `ink.fade(0.4)` looks too strong on a dark face and too weak on a light one. `ink.veil(0.4, face)` looks like 40 % on both. Use `fade` only for marks whose ground you do not know.
 3. **Text lies over the marks of its layer.** The order in a layer is boxes, triangles, images, strokes, icons, text. A mark cannot cover a word of the same layer. Clip the text, or put what covers it into a node with a layer of its own, as `Panel` does.
 4. **A closure in a block cannot use the `v` of the block around it.** The compiler says `block_expand` or `view_escapes`. Open the box by hand: `let g = v.open_stack(..)`, then `v.end(move g)`. A helper that takes a block and calls `listen` is refused with a misleading `cannot_mutate_immutable_borrow`. That is why a panel is `open`, `body` and `close`.
 5. **A stored function captures nothing.** `sent` above is a plain function for this reason. A closure that captures goes straight into a call.
@@ -552,8 +552,7 @@ Things that cost us time.
 10. **`Theme` moves.** Make it again with `Theme.of(choice)`, or clone it.
 11. **`loop` and `region` are keywords.** Arrays need their length written out.
 12. **A window that is resized by hand stands still** without the callback in the README of the kit.
-13. **Project colors are stored as the user picked them** and shown as blood by `theme.project_color(stored)`. A channel button lifts it to a light tint with `Ink.lifted`, as `channel_row.rs` does.
-
+13. **Project colors are stored as the user picked them** and shown as blood by `theme.project_color(stored)`. A channel button lifts it to a light tint with `Ink.lifted`.
 14. **Each event runs the view an extra time**, to find out who wants it. Do no work in `draw` that a message could do once.
 15. **A message with a `str` cannot be `@derive(Copy)`.** Send a number and look the text up.
 16. **`host.app` replaced from outside shows nothing** until `host.scene.invalidate()`. Messages do that by themselves.

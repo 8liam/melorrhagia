@@ -7,7 +7,7 @@ Two packages that every panel, editor, the control server and the app share.
 | `state` | One value, `Studio`: the project with its history, the workspace, the browser, waveforms, and what the engine said last. Plain data, no services |
 | `state.rig` | `Rig`: the engine and its device, instances of processors, decoded audio, files, workers |
 
-[docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) says how a panel uses them and why they are cut this way.
+[docs/interface.md](../../docs/interface.md#how-the-app-fits-together) says how a panel uses them and why they are cut this way.
 
 ## Reading and changing
 
@@ -73,4 +73,4 @@ blood test state.rig
 
 - A device is opened on the thread of the window, because `audio_io.AudioHost` cannot be shared with a worker. A device that fails can hold the window up.
 - Knobs of a plugin inside a chain are heard after the edit and not during the drag: the processor host does not keep the controller of a chain yet.
-- `crates/state/tests/scan_bench.rs`, a timing of scans with 20,000 and 80,000 files, is not ported.
+- There is no timing of scans with 20,000 and more files.

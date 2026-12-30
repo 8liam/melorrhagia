@@ -1,6 +1,6 @@
 # Getting help
 
-- Questions, ideas and songs you made: [Discussions](https://github.com/8liam/melorrhagia/discussions).
+- Questions and ideas: open an [issue](https://github.com/8liam/melorrhagia/issues/new/choose).
 - Bugs: search the [open issues](https://github.com/8liam/melorrhagia/issues) first, then use the [bug report form](https://github.com/8liam/melorrhagia/issues/new?template=bug_report.yml).
 - Security holes: report them privately as described in [SECURITY.md](SECURITY.md).
 

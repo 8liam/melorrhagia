@@ -9,7 +9,7 @@ daw/parity.sh audio session           # some of them
 daw/parity.sh record audio            # after a change of sound or behaviour that was meant
 ```
 
-The last commit with the Rust sources still builds. Check it out in a second worktree when you want to hear or read the original.
+The Rust code came from FeatherDAW. The last commit that has it is `43238920`, which still builds. Check it out in a second worktree when you want to hear or read the original.
 
 ## The parts
 
@@ -31,7 +31,7 @@ The last commit with the Rust sources still builds. Check it out in a second wor
 | `preset-sound` | every factory preset played for half a second |
 | `control` | the JSON Schemas, request and response lines, and 6,000 random scripts of commands |
 | `session` | 14 sessions without a window with 1,971 requests, and the files they leave |
-| `live` | 563 requests through the socket of the app |
+| `live` | 557 requests through the socket of the app |
 | `mcp` | 542 calls of the MCP server's tools |
 
 Everything has to be bit equal, on Linux, macOS and Windows. Only `live` and `mcp` allow a difference, of 1e-5 in a measured number. A part runs in a file system in memory, so nothing touches your settings. `live` needs a real socket and `mcp` starts the server, so both work in a temporary folder. They do not run on Windows.
@@ -76,6 +76,14 @@ The two versions use different maths libraries, whose answers differ in the last
 | Loop Slicer with formants, Stack, Prism, Xenology with their effects | -102.0, -104.9, -108.1, -116.9 | the effects above, inside them |
 | Stereo, Grit | -114.4, -115.6 | sine and `tanh` |
 | Strand, faint notes at the highest settings | -119.8 | its feedback |
+
+Some things differ on purpose:
+
+- The Delay with its feedback resonance turned far up grew without end. Its loop now bends what is above twice full scale. Songs that stay below that sound as before.
+- CLAP and VST3 plugins with a second input get the sidechain. The Rust hosts gave them silence.
+- `play`, `stop`, `set_position` and the `launch` actions of the control server answer `unavailable` while the app has no audio engine. The Rust app answered that it was done.
+- A render of a clip whose file lies in the packs or in a folder that cannot be written goes to the settings folder. It went beside its source, into the app itself for a packaged one.
+- A project whose recorded takes hold a note out of range is refused when it opens. It opened, and could not be opened again after the next save.
 
 Beyond sound:
 

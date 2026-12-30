@@ -4,7 +4,7 @@ Melorrhagia opens FL Studio `.flp` files as a new, untitled project. Double-clic
 
 After the import a notification lists what did not carry over, up to eight lines. `import_flp` returns the full list as `warnings`.
 
-The reader lives in `crates/project/src/io/flp`. Event ids follow [PyFLP](https://github.com/demberto/PyFLP) and were checked against a project saved by FL Studio 9. It never panics: a file cut short keeps the part before the cut and says so in the warnings.
+The reader is the package `project.flp` in `daw/project/flp`. Event ids follow [PyFLP](https://github.com/demberto/PyFLP) and were checked against a project saved by FL Studio 9. It never stops the app: a file cut short keeps the part before the cut and says so in the warnings.
 
 ## What carries over
 
@@ -113,4 +113,4 @@ Fast Dist's pre and threshold set one Melorrhagia drive together, so automating 
 
 ## Testing
 
-`cargo test -p studio-project flp` runs the synthetic fixtures and a garbage-input test. Set `FLP_TEST_FILE` to a real `.flp` and add `-- --nocapture imports_a_real_file` to print a summary of the import.
+`blood test project.flp` runs made-up projects and damaged files. `daw/parity.sh flp` compares 26 projects and 7,384 damaged copies with [the frozen answers](parity.md). Set `FLP_TEST_FILE` to a real `.flp` and add `--show-output` to print a summary of its import.
