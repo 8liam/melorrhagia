@@ -97,6 +97,16 @@ The first try of these hosts had a worse p99 than Rust: 79 against 31 µs in its
 - After a raise each side only reads whether the other sleeps. It used to add 0 to that word, which took the line away from the core that spins on it: the mean back to back was 871 ns then, against 794 after, lowest of 8 rounds in turns.
 - The app no longer clears the output before each block, only when a block is late. A helper without a window no longer starts AppKit. Neither changed the p99 by more than the noise.
 
+## Windows
+
+`daw/host-window` makes the window around the view of a plugin. `Controller.attend_editor(stage, letters, mut out)` runs in each turn of the app. `out` gets what the window heard: keys that go down and up, and when it takes or loses the keyboard. In a helper it travels over the pipe.
+
+- macOS: the window is a subclass of `NSWindow` made at run time, because its `sendEvent:` has to see a key before the plugin does. It takes the keys in `letters`, and leaves them to the plugin when Cmd, Ctrl or Option is held or the first responder edits text. That is an editable `NSText`, or a view whose `selectedRange` has a place. A key that repeats plays once. Held notes end when the key comes up, Cmd goes down, the window loses the keyboard or `letters` is empty.
+- macOS: `Stage` says whether the app is in front, whether its window shows, and the number of that window. A window is ordered above that number, which also works for the window of another process.
+- Windows: the main window owns the window. Linux: nothing ties them together. On both the keys stay with the plugin.
+
+`daw/host-window/plugin_window_tests.blood` tests this on macOS with windows that never show, and `proof window` with real plugins.
+
 ## Different from the Rust hosts
 
 - CLAP and VST3 plugins with a second input get the sidechain. The Rust hosts gave them silence.

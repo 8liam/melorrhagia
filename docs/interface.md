@@ -145,7 +145,9 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 
 The editors of a clip share the hundred from 0, ten families each. The browser takes 701 for its menu. In the hundred of the dialogs, 900 to 908 are the controls of the forms (907 a list, 908 its rows; the right column of the plugin picker counts from `PICKER_COLUMN`), 910 to 912 belong to "Convert to MIDI", 920 to 923 to the pictures of a controller, 930 to 933 to notices and the request for a star, 950 to the edge of the browser, 951 to the glass over the window. Of the kit, 1004 is `ICONS` and 1005 `DIALOGS`.
 
-An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
+The editor of a plugin counts on its own, from 1, and several can be open. So each has a space: `ui.CanvasId.space` is 0 for the panels and the number of the editor for its canvases. The editor knows nothing of it. The app reads `v.canvas_count()`, lets the editor lay its view, and marks what came since with `v.space_canvases(first, number)`. Events of a space go to that editor as `Msg.Plugin(number, ..)`. The one `Touch` of the window keeps the full ids, `touch.inside(number)` is what a view or a painter of that space gets to see, and `touch.swap_space(number)` stands before and after its `on`. Numbers of editors only go up, or a new one would show what an old one painted.
+
+[plugin_panels.blood](../daw/app/plugin_panels.blood) does this, and [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says what the app calls in each turn.
 
 A message that holds typed text is not `Copy`, and `cmds.scope` refuses it. `pass_on` in [desk.blood](../daw/app/desk.blood) hands the commands of such a panel on instead. [daw/editors/README.md](../daw/editors/README.md) tells what an editor has beside the functions above.
 
@@ -249,7 +251,7 @@ A command without code behind it says "Not available yet" in the hint bar. The c
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
 - **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The panel it starts in calls `s.carry(..)` with each move and `s.drop_carried()` at the end. The app draws the name at the pointer, looks for the panel on top under it, and calls `dropped(what, mut s)` of that panel. Files from another program take the same way. The playlist takes it in `drop(payload, at, mut s)` with the place of the pointer, and it answers `carries()` while a pattern leaves its picker.
 - **Tooltips.** Each panel answers `tip(id, s)` for its canvases. The app draws the one tip.
-- **A second window** is another `Host` with its own app struct, for a plugin editor or the settings. All hosts share one `Studio` in the loop, see [Several windows](#several-windows).
+- **Editors of plugins** are panels too, see [Plugin panels](#plugin-panels).
 
 ### 7. The control server
 
@@ -294,13 +296,21 @@ A trap ends a Blood program, and there is no unwinding to catch it with. In a dy
 
 A trap on the UI thread ends the app: the launcher sees that the library did not return by itself, says so and exits with 134. The app backs up a changed project every five minutes, or as often as the settings say. After a session that did not end well the next start offers the latest backup, see [autosave.blood](../daw/app/autosave.blood).
 
-### Several windows
+### Plugin panels
 
-`Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. `bloodkit.Rounds.lift` takes the `Host` of a window out of its rounds for that, and `lower` puts it back. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
+The editor of a built-in processor is a panel of the main window. `core.PanelKind` is part of the project file, so an editor has no kind: the stack in [floating.blood](../daw/app/floating.blood) holds a `Pane`, which is a kind or the `core.ProcessorKey` of a plugin. Where editors lie is in `PluginPanels` in the `App`, not in the project and not in its history. It is kept for a closed editor until another project opens. An editor has the keyboard when it is the top pane and `workspace.focus` is empty.
 
-The editors of plugins use this. [windows.blood](../daw/app/windows.blood) keeps them in `Editors`, beside the `App` and not in it, because a `Host` is a resource and the `App` is plain data. `turn` hands them the news of the turn (`hear`), lends them the `Studio` and draws them (`serve`), and closes the ones whose plugin is gone. They close before the main window does. The editor of a plugin is a window of the system. On macOS its picture stretches while the user drags an edge and is drawn again afterwards.
+**A layout holds no functions.** `App` is `std.Storable`, because the callback of the system finds it in a global while a hand sizes the window, and a function cannot lie there. The layout of a plugin used to hold the functions that draw its curves, so editors stood in windows beside the `App`. Now a resolved layout has plain data only, a `layout.Sight` and a number for each picture. `plugin.builtins.editor_displays(id, params)` gives the functions back when a picture is painted. So a `ParamEditor` lies in the `App` like any other panel, and nothing outside keeps a second copy.
+
+Only the front editor that shows and is not minimized gets live values. The others stand still, and with a silent plugin nothing is drawn.
+
+A second window is still possible: another `Host` with its own app struct. A `Studio` cannot be in two of them, so swap it in with `std.mem.swap` for the turn of that window and back afterwards. The step `window` of `--script` does that for the picture of an editor.
+
+### Windows of hosted plugins
 
 The window of a hosted plugin belongs to the plugin. `project.processors.Plugins.open_editor` opens it on the main thread, and `turn` waits for a shorter time while one is open, because the plugin lives on the turns of this loop.
+
+`ProcessorHost.attend_editors(letters, mut out)` tells those windows in each turn whether the app is in front, whether its window shows, and which letters play notes now. `out` gets the keys that they took. On macOS a window floats while the app is in front, goes right above the main window when it is not, and leaves the screen while the main window is hidden or minimized. A window in a helper process does the same, and its keys come back over the pipe. `hear_plugin_windows` in [plugins.blood](../daw/app/plugins.blood) plays them. [daw/hosting/README.md](../daw/hosting/README.md#windows) has the rules for the keys.
 
 Three things follow from hosted plugins for work beside the main thread. A worker may not reach a plugin host, so the rig makes the processors of an export or a consolidated clip on the main thread, `state.rig.work_renders` renders with them, and the main thread closes them. The environment belongs to the main thread as well, so a scan first collects its folders there with `hosting.ScanPlaces.find()` and then runs on a thread. A plugin that the engine lets go of is freed by `Plugins.collect()`, once in each turn.
 

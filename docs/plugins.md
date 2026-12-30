@@ -534,7 +534,11 @@ The processor and controller of one instance share the plugin object. Plugins ar
 
 ### Plugin windows and edits from them
 
-The parameter editor has a Plugin window button when the plugin has an editor. It opens the plugin's own editor; the knobs stay as the fallback. It goes into a separate floating window owned by the host, for all formats and on all systems. On Windows and Linux that has only been tried with our own test plugins.
+The parameter editor has a Plugin window button when the plugin has an editor. It opens the plugin's own editor; the knobs stay as the fallback. It goes into a separate window owned by the host, for all formats and on all systems. On Windows and Linux that has only been tried with our own test plugins.
+
+On macOS the window floats above the main window while the app is in front, and lies right above it, under other apps, when it is not. It goes away while the app is hidden or its window minimized, and comes back after. On Windows it belongs to the main window and stays above it. On Linux it is a window like any other.
+
+With the typing keyboard on, the keys that play notes also work in these windows on macOS, unless a text field of the plugin has the keyboard or Cmd, Ctrl or Option is held. All other keys go to the plugin.
 
 While an editor is open, an idle timer runs every 16 ms (every 250 ms otherwise). It serves the plugin's timers, resize requests and closed windows, then reads the parameter changes the plugins made themselves. A change between a gesture's begin and end becomes one edit when the gesture ends. A change outside a gesture is recorded after it has been still for 300 ms. Either way the edit lands in the project and in undo. When the project changes a value, the host tells the plugin, so its editor follows undo and the knobs.
 
@@ -551,7 +555,7 @@ The helper is `melorrhagia-plugin-host`, one process per plugin instance. `daw/h
 
 When the helper ends, or finishes no block for 5 seconds, the plugin counts as crashed. It plays silence, and its mixer slot, channel row and editor show "Crashed: reload" with the reason in the tooltip. The project is not touched. The helper sends the plugin's state at most 3 seconds after it changed, and Reload starts a new helper from the last one, so at most the last few seconds of edits made in the plugin's own window are lost. Saving the project while a plugin is down saves that last state too. An export or bounce in which a sandboxed plugin crashes fails instead of writing a file with a gap.
 
-The plugin's editor is a window of the helper process, since a view cannot be embedded across processes. It opens from the same button. It can fall behind the main window like the window of any other app.
+The plugin's editor is a window of the helper process, since a view cannot be embedded across processes. It opens from the same button, and stays with the main window as described above. The helper sends the notes that are typed there to the app.
 
 Windows has no sandbox: the choice is kept in the project and the plugin runs in the app.
 
@@ -594,7 +598,10 @@ No commercial plugin has been tested in this repository, since none can be insta
 
 - Stereo only. CLAP and VST3 plugins with a second input get the sidechain. Audio Units get none.
 - A track has one sidechain key, the sum of its sidechain sends. FL lets each plugin pick which sidechain input it listens to; Melorrhagia feeds the same key to every keyed effect on the track.
-- Plugin windows float next to the main window instead of sitting inside it.
+- Windows of third-party plugins float over the main window instead of sitting inside it. The editors of the built-ins are panels.
+- The typing keyboard plays in the windows of third-party plugins on macOS only. On Windows and Linux every key goes to the plugin.
+- A plugin that draws its text fields itself, such as one made with a web view, may not say that one has the keyboard. While the typing keyboard is on, such a field misses the letters that play notes. Turn it off with Cmd+T to type there.
+- A CLAP plugin that opens a floating window of its own keeps its keys and its place among other windows.
 - No MIDI CC is sent to plugins, Audio Units and MIDI-only CLAP plugins play notes without their fine pitch or expression curves, VST3 plugins bend only if they map MIDI pitch bend to a parameter, and plugin output events other than parameter changes are dropped.
 - Plugins are tested on macOS only. On Windows and Linux only our own test plugins were loaded, in CI.
 - A plugin that crashes after it was scanned, while it plays or in its editor, takes the app down with it unless it runs sandboxed. The sandbox is off by default and missing on Windows. Audio Units are not loaded during the scan at all, so without the sandbox a unit that crashes when opened takes the app down the first time it is added.
