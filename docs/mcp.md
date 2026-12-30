@@ -697,7 +697,7 @@ cargo build --release -p studio-mcp
 The server exists in Blood too, with the same tools, answers and command line:
 
 ```sh
-blood build studio_mcp.server.main --release -o target/mcp/melorrhagia-mcp
+blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp
 ```
 
 "[The server in Blood](#the-server-in-blood)" says how the two are kept the same.

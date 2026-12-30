@@ -87,6 +87,12 @@ daw/control/catalog   lists processors and their parameters, and checks commands
 daw/control/chop      analyses, cuts and transcribes audio for the protocol
 daw/control/render    songs, stems and bounces as files, and mixes in memory
 daw/control/session   one open project without a window, which answers every request but the live ones
+daw/mixassist         measures a mix, plans gain, pan and EQ, and builds sets of songs
+daw/reference         analyses a reference song, plans a rebuild and compares
+daw/mcp               the MCP server: tools, backends and transport (package `studio_mcp`)
+daw/mcp/server        the program `melorrhagia-mcp`
+daw/mcp/client        starts the program and talks to it, for the comparison
+daw/mcp/bench         the tests of the tools, and a fake app for them
 daw/state             everything the interface reads, and every way to change it
 daw/state/rig         the engine, device, files and workers behind `state`
 daw/panels/*          one package for each panel: `browser`, `toolbar`, `performance`, `channel_rack`, `mixer`, `dialogs`, and `parts` for what they share
@@ -770,6 +776,14 @@ Decoding belongs to `media` and is 5 % of the time a song takes, so it is left a
 | Analysis of a voice | 26.1 | 8.9 | -66 % |
 | Open and render `night-drive` | 2,327 | 2,263 | -3 % |
 The next section says how to add a processor.
+
+`daw/parity.sh mcp` does without goldens: it starts the Rust server and the Blood server, sends both the calls of `daw/parity/mcp/calls.txt` and compares the answers. `daw/parity.sh mcp-speed` times them on `assets/demo/night-drive.osp`, or on the project in `SONG`. Milliseconds on a Mac with other work running; the start is the fastest of many, from the launch to the answer of `tools/list`:
+
+| | Rust | Blood |
+|---|---|---|
+| start | 26.0 | 14.3 |
+| `mix_analyze` | 20,086 | 11,919 |
+| `reference_analyze` | 421 | 443 |
 
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
 
