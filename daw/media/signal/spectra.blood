@@ -30,33 +30,177 @@ pub fn Spectra.forward(mut s: Spectra, frames: [f32], mut re: [f32], mut im: [f3
     requires frames.len() == SPECTRA_FRAMES * s.size
         && re.len() == SPECTRA_FRAMES * (s.size / 2 + 1)
         && im.len() == re.len() {
+    gather_all(frames[..LANES * s.size], mut s.re)
+    gather_all(frames[LANES * s.size..], mut s.im)
+    s.finish_forward(mut re, mut im)
+}
+
+/// `forward` for frames that start every `hop` samples of `audio`, each times `window`.
+pub fn Spectra.forward_windowed(mut s: Spectra, audio: [f32], hop: u64, window: Window, mut re: [f32], mut im: [f32])
+    requires audio.len() == (SPECTRA_FRAMES - 1) * hop + s.size && s.size % LANES == 0
+        && window.pairs.len() == 2 * s.size
+        && re.len() == SPECTRA_FRAMES * (s.size / 2 + 1)
+        && im.len() == re.len() {
+    let reach = (LANES - 1) * hop + s.size
+    gather_windowed(audio[..reach], hop, window.pairs, mut s.re)
+    gather_windowed(audio[LANES * hop..LANES * hop + reach], hop, window.pairs, mut s.im)
+    s.finish_forward(mut re, mut im)
+}
+
+/// From the frames in the lanes of `s.re` and `s.im` to their spectra.
+priv fn Spectra.finish_forward(mut s: Spectra, mut re: [f32], mut im: [f32]) {
     let size = s.size
-    let bins = size / 2 + 1
-    gather_all(frames[..LANES * size], mut s.re)
-    gather_all(frames[LANES * size..], mut s.im)
     s.fourier.run(mut s.re, mut s.im)
-    let (all_re, all_im) = (s.re[0..size], s.im[0..size])
-    // Four bins at a time, and the one at half the sample rate alone.
-    let k = 0u64
-    while k + LANES < bins {
-        let (r0, i0, u0, v0) = split(all_re, all_im, k)
-        let (r1, i1, u1, v1) = split(all_re, all_im, k + 1)
-        let (r2, i2, u2, v2) = split(all_re, all_im, k + 2)
-        let (r3, i3, u3, v3) = split(all_re, all_im, k + 3)
-        scatter_four(r0, r1, r2, r3, mut re, k, bins)
-        scatter_four(i0, i1, i2, i3, mut im, k, bins)
-        scatter_four(u0, u1, u2, u3, mut re, k + LANES * bins, bins)
-        scatter_four(v0, v1, v2, v3, mut im, k + LANES * bins, bins)
+    if size == COMMON_SIZE {
+        split_all(COMMON_SIZE, s.re, s.im, mut re, mut im)
+    } else {
+        split_all(size, s.re, s.im, mut re, mut im)
+    }
+}
+
+/// The length of nearly all transforms. The loops over sixteen rows get it as a constant, because then
+/// the compiler can prove that they stay inside. Otherwise every access checks its range, which takes
+/// longer than the work itself.
+priv const COMMON_SIZE: u64 = 2048
+
+/// The spectra of the frames in the real parts and of the ones in the imaginary parts.
+@inline(always)
+@overflow(wrap)
+priv fn split_all(size: u64, from_re: [simd<f32, 4>], from_im: [simd<f32, 4>], mut re: [f32], mut im: [f32]) {
+    let bins = size / 2 + 1
+    assert re.len() == SPECTRA_FRAMES * bins && im.len() == SPECTRA_FRAMES * bins
+    let (all_re, all_im) = (from_re[..size], from_im[..size])
+    // The one at 0 Hz alone, and then four bins at a time.
+    split_one(all_re, all_im, 0, mut re, mut im)
+    let k = 1u64
+    while k + LANES <= bins {
+        split_four(all_re, all_im, k, mut re, mut im)
         k += LANES
     }
     while k < bins {
-        let (r, i, u, v) = split(all_re, all_im, k)
-        scatter(r, mut re, k, bins)
-        scatter(i, mut im, k, bins)
-        scatter(u, mut re, k + LANES * bins, bins)
-        scatter(v, mut im, k + LANES * bins, bins)
+        split_one(all_re, all_im, k, mut re, mut im)
         k += 1
     }
+}
+
+/// Bin `k` of all eight spectra.
+@inline(always)
+priv fn split_one(all_re: [simd<f32, 4>], all_im: [simd<f32, 4>], k: u64, mut re: [f32], mut im: [f32]) {
+    let bins = all_re.len() / 2 + 1
+    let (r, i, u, v) = split(all_re, all_im, k)
+    scatter(r, mut re, k, bins)
+    scatter(i, mut im, k, bins)
+    scatter(u, mut re, k + LANES * bins, bins)
+    scatter(v, mut im, k + LANES * bins, bins)
+}
+
+/// `split_one` for four bins from `k` on, above 0 Hz. The sums come between the two steps that turn
+/// columns into rows.
+@inline(always)
+@overflow(wrap)
+priv fn split_four(all_re: [simd<f32, 4>], all_im: [simd<f32, 4>], k: u64, mut re: [f32], mut im: [f32]) {
+    let size = all_re.len()
+    let bins = size / 2 + 1
+    let ar = Halves.of(all_re[k..k + LANES], 0, 1, 2, 3)
+    let ai = Halves.of(all_im[k..k + LANES], 0, 1, 2, 3)
+    let far = size - k - (LANES - 1)
+    let br = Halves.of(all_re[far..far + LANES], 3, 2, 1, 0)
+    let bi = Halves.of(all_im[far..far + LANES], 3, 2, 1, 0)
+    let half = std.simd.f32x4.splat(0.5)
+    ar.plus(br).times(half).scatter(mut re, k, bins)
+    ai.minus(bi).times(half).scatter(mut im, k, bins)
+    ai.plus(bi).times(half).scatter(mut re, k + LANES * bins, bins)
+    br.minus(ar).times(half).scatter(mut im, k + LANES * bins, bins)
+}
+
+/// Four vectors halfway from rows to columns: two rows take turns in each.
+@derive(Copy)
+struct Halves {
+    low_ac: simd<f32, 4>
+    low_bd: simd<f32, 4>
+    high_ac: simd<f32, 4>
+    high_bd: simd<f32, 4>
+}
+
+@inline(always)
+priv fn Halves.new(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> Halves {
+    Halves { low_ac: low_pairs(a, c), low_bd: low_pairs(b, d), high_ac: high_pairs(a, c), high_bd: high_pairs(b, d) }
+}
+
+/// From four vectors of `from`, in the order given.
+@inline(always)
+priv fn Halves.of(from: [simd<f32, 4>], a: u64, b: u64, c: u64, d: u64) -> Halves {
+    Halves.new(from[a], from[b], from[c], from[d])
+}
+
+/// From four rows that lie `stride` apart.
+@inline(always)
+@overflow(wrap)
+priv fn Halves.gather(from: [f32], at: u64, stride: u64) -> Halves {
+    Halves.new(
+        std.simd.f32x4.load_slice(from, at),
+        std.simd.f32x4.load_slice(from, at + stride),
+        std.simd.f32x4.load_slice(from, at + 2 * stride),
+        std.simd.f32x4.load_slice(from, at + 3 * stride),
+    )
+}
+
+@inline(always)
+priv fn Halves.plus(x: Halves, y: Halves) -> Halves {
+    Halves {
+        low_ac: x.low_ac + y.low_ac,
+        low_bd: x.low_bd + y.low_bd,
+        high_ac: x.high_ac + y.high_ac,
+        high_bd: x.high_bd + y.high_bd,
+    }
+}
+
+@inline(always)
+priv fn Halves.minus(x: Halves, y: Halves) -> Halves {
+    Halves {
+        low_ac: x.low_ac - y.low_ac,
+        low_bd: x.low_bd - y.low_bd,
+        high_ac: x.high_ac - y.high_ac,
+        high_bd: x.high_bd - y.high_bd,
+    }
+}
+
+@inline(always)
+priv fn Halves.times(x: Halves, factor: simd<f32, 4>) -> Halves {
+    Halves {
+        low_ac: x.low_ac * factor,
+        low_bd: x.low_bd * factor,
+        high_ac: x.high_ac * factor,
+        high_bd: x.high_bd * factor,
+    }
+}
+
+/// The second step, into four rows that lie `stride` apart.
+@inline(always)
+@overflow(wrap)
+priv fn Halves.scatter(x: Halves, mut to: [f32], at: u64, stride: u64) {
+    low_pairs(x.low_ac, x.low_bd).store_slice(mut to, at)
+    high_pairs(x.low_ac, x.low_bd).store_slice(mut to, at + stride)
+    low_pairs(x.high_ac, x.high_bd).store_slice(mut to, at + 2 * stride)
+    high_pairs(x.high_ac, x.high_bd).store_slice(mut to, at + 3 * stride)
+}
+
+/// The second step, into four neighbours.
+@inline(always)
+priv fn Halves.put(x: Halves, mut to: [simd<f32, 4>]) {
+    to[0] = low_pairs(x.low_ac, x.low_bd)
+    to[1] = high_pairs(x.low_ac, x.low_bd)
+    to[2] = low_pairs(x.high_ac, x.high_bd)
+    to[3] = high_pairs(x.high_ac, x.high_bd)
+}
+
+/// `put` with the last one first.
+@inline(always)
+priv fn Halves.put_back(x: Halves, mut to: [simd<f32, 4>]) {
+    to[3] = low_pairs(x.low_ac, x.low_bd)
+    to[2] = high_pairs(x.low_ac, x.low_bd)
+    to[1] = low_pairs(x.high_ac, x.high_bd)
+    to[0] = high_pairs(x.high_ac, x.high_bd)
 }
 
 /// The frames behind `SPECTRA_FRAMES` spectra, `size` times too large. The imaginary parts at 0 Hz
@@ -66,31 +210,72 @@ pub fn Spectra.inverse(mut s: Spectra, re: [f32], im: [f32], mut frames: [f32])
         && re.len() == SPECTRA_FRAMES * (s.size / 2 + 1)
         && im.len() == re.len() {
     let size = s.size
-    join_all(re, im, mut s.re[..size], mut s.im[..size])
-    // Exchanged, so this is the way back.
-    s.fourier.run(mut s.im, mut s.re)
+    s.start_inverse(re, im)
     scatter_all(s.re, mut frames[..LANES * size])
     scatter_all(s.im, mut frames[LANES * size..])
 }
 
+/// `inverse` that adds the frames to `output`, each times `window` and then `scale`. They start every
+/// `hop` samples.
+pub fn Spectra.add_inverse(
+    mut s: Spectra,
+    re: [f32],
+    im: [f32],
+    window: Window,
+    scale: f32,
+    hop: u64,
+    mut output: [f32],
+)
+    requires output.len() == (SPECTRA_FRAMES - 1) * hop + s.size && s.size % LANES == 0
+        && window.pairs.len() == 2 * s.size
+        && re.len() == SPECTRA_FRAMES * (s.size / 2 + 1)
+        && im.len() == re.len() {
+    let reach = (LANES - 1) * hop + s.size
+    s.start_inverse(re, im)
+    add_windowed(s.re, window.pairs, scale, hop, mut output[..reach])
+    add_windowed(s.im, window.pairs, scale, hop, mut output[LANES * hop..LANES * hop + reach])
+}
+
+/// From spectra to their frames in the lanes of `s.re` and `s.im`.
+priv fn Spectra.start_inverse(mut s: Spectra, re: [f32], im: [f32]) {
+    let size = s.size
+    if size == COMMON_SIZE {
+        join_all(COMMON_SIZE, re, im, mut s.re, mut s.im)
+    } else {
+        join_all(size, re, im, mut s.re, mut s.im)
+    }
+    // Exchanged, so this is the way back.
+    s.fourier.run(mut s.im, mut s.re)
+}
+
+/// Factors for the samples of a frame.
+pub struct Window {
+    /// Each factor twice, as two lanes in a row need the same one.
+    priv pairs: Vec<f32>
+}
+
+pub fn Window.new(factors: [f32]) -> Window {
+    let pairs: Vec<f32> = Vec.with_capacity(2 * factors.len())
+    for factor in factors {
+        pairs.push(factor)
+        pairs.push(factor)
+    }
+    Window { pairs }
+}
+
 /// The way back from the spectra to the transform of all frames, `to_re` and `to_im`.
-priv fn join_all(re: [f32], im: [f32], mut to_re: [simd<f32, 4>], mut to_im: [simd<f32, 4>]) {
-    let size = to_re.len()
+@inline(always)
+@overflow(wrap)
+priv fn join_all(size: u64, re: [f32], im: [f32], mut to_re: [simd<f32, 4>], mut to_im: [simd<f32, 4>]) {
     let bins = size / 2 + 1
+    assert re.len() == SPECTRA_FRAMES * bins && im.len() == SPECTRA_FRAMES * bins
+    assert to_re.len() == size && to_im.len() == size
     let zero = std.simd.f32x4.splat(0.0)
-    let (low, high) = (LANES * bins, 2 * LANES * bins)
+    let low = LANES * bins
     join(mut to_re, mut to_im, 0, 0, gather(re, 0, bins), zero, gather(re, low, bins), zero)
     let k = 1u64
     while k + LANES < bins {
-        let (r0, r1, r2, r3) = gather_four(re[..low], k, bins)
-        let (i0, i1, i2, i3) = gather_four(im[..low], k, bins)
-        let (u0, u1, u2, u3) = gather_four(re[low..high], k, bins)
-        let (v0, v1, v2, v3) = gather_four(im[low..high], k, bins)
-        let far = size - k
-        join(mut to_re, mut to_im, k, far, r0, i0, u0, v0)
-        join(mut to_re, mut to_im, k + 1, far - 1, r1, i1, u1, v1)
-        join(mut to_re, mut to_im, k + 2, far - 2, r2, i2, u2, v2)
-        join(mut to_re, mut to_im, k + 3, far - 3, r3, i3, u3, v3)
+        join_four(re, im, k, mut to_re, mut to_im)
         k += LANES
     }
     while k < bins {
@@ -99,6 +284,20 @@ priv fn join_all(re: [f32], im: [f32], mut to_re: [simd<f32, 4>], mut to_im: [si
         join(mut to_re, mut to_im, k, size - k, gather(re, k, bins), ai, gather(re, k + low, bins), bi)
         k += 1
     }
+}
+
+/// `join` for four bins from `k` on, with the sums between the two steps that turn rows into columns.
+@inline(always)
+@overflow(wrap)
+priv fn join_four(re: [f32], im: [f32], k: u64, mut to_re: [simd<f32, 4>], mut to_im: [simd<f32, 4>]) {
+    let bins = to_re.len() / 2 + 1
+    let far = to_re.len() - k - (LANES - 1)
+    let (ar, ai) = (Halves.gather(re, k, bins), Halves.gather(im, k, bins))
+    let (br, bi) = (Halves.gather(re, k + LANES * bins, bins), Halves.gather(im, k + LANES * bins, bins))
+    ar.minus(bi).put(mut to_re[k..k + LANES])
+    ai.plus(br).put(mut to_im[k..k + LANES])
+    ar.plus(bi).put_back(mut to_re[far..far + LANES])
+    br.minus(ai).put_back(mut to_im[far..far + LANES])
 }
 
 /// The way back from `split`, which also sets the bin as `far` below the sample rate.
@@ -148,6 +347,92 @@ priv fn gather_all(frames: [f32], mut to: [simd<f32, 4>]) requires frames.len() 
         to[n] = gather(frames, n, size)
         n += 1
     }
+}
+
+/// `gather_all` for frames that start every `hop` samples of `audio`, each times the window. The
+/// factors come between the two steps that turn rows into columns.
+priv fn gather_windowed(audio: [f32], hop: u64, pairs: [f32], mut to: [simd<f32, 4>])
+    requires audio.len() == (LANES - 1) * hop + to.len() && pairs.len() == 2 * to.len() {
+    let size = to.len()
+    let (a, b) = (audio[..size], audio[hop..hop + size])
+    let (c, d) = (audio[2 * hop..2 * hop + size], audio[3 * hop..3 * hop + size])
+    let n = 0u64
+    while n + LANES <= size {
+        let (p, q) = (std.simd.f32x4.load_slice(a, n), std.simd.f32x4.load_slice(b, n))
+        let (r, s) = (std.simd.f32x4.load_slice(c, n), std.simd.f32x4.load_slice(d, n))
+        let near = std.simd.f32x4.load_slice(pairs, 2 * n)
+        let far = std.simd.f32x4.load_slice(pairs, 2 * n + LANES)
+        let x = Halves.new(p, q, r, s)
+        let loud = Halves {
+            low_ac: x.low_ac * near,
+            low_bd: x.low_bd * near,
+            high_ac: x.high_ac * far,
+            high_bd: x.high_bd * far,
+        }
+        loud.put(mut to[n..n + LANES])
+        n += LANES
+    }
+}
+
+/// Adds four frames to `output`, where they start every `hop` samples, each times the window and then
+/// `scale`. It goes from the end to the start, so that a sample gets the earlier frames first.
+@overflow(wrap)
+priv fn add_windowed(from: [simd<f32, 4>], pairs: [f32], scale: f32, hop: u64, mut output: [f32])
+    requires output.len() == (LANES - 1) * hop + from.len() && pairs.len() == 2 * from.len() && hop >= LANES {
+    let loud = std.simd.f32x4.splat(scale)
+    let block = from.len() / LANES
+    while block > 0 {
+        block -= 1
+        let n = block * LANES
+        let four = from[n..n + LANES]
+        let (a, b, c, d) = (four[0], four[1], four[2], four[3])
+        let near = std.simd.f32x4.load_slice(pairs, 2 * n)
+        let far = std.simd.f32x4.load_slice(pairs, 2 * n + LANES)
+        // Lanes 0 and 1 of the four samples, then lanes 2 and 3, two samples to a vector.
+        let (ab, cd) = (low_halves(a, b) * near, low_halves(c, d) * far)
+        let (ba, dc) = (high_halves(a, b) * near, high_halves(c, d) * far)
+        add_at(even_lanes(ab, cd) * loud, mut output, n)
+        add_at(odd_lanes(ab, cd) * loud, mut output, n + hop)
+        add_at(even_lanes(ba, dc) * loud, mut output, n + 2 * hop)
+        add_at(odd_lanes(ba, dc) * loud, mut output, n + 3 * hop)
+    }
+}
+
+@inline(always)
+priv fn add_at(values: simd<f32, 4>, mut output: [f32], at: u64) {
+    (std.simd.f32x4.load_slice(output, at) + values).store_slice(mut output, at)
+}
+
+/// The lower halves of two vectors, taking turns.
+@inline(always)
+priv fn low_pairs(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1)])
+}
+
+/// The upper halves of two vectors, taking turns.
+@inline(always)
+priv fn high_pairs(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3)])
+}
+
+@inline(always)
+priv fn low_halves(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1)])
+}
+
+@inline(always)
+priv fn high_halves(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3)])
+}
+
+@inline(always)
+priv fn even_lanes(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(0), a.lane(2), b.lane(0), b.lane(2)])
+}
+
+@inline(always)
+priv fn odd_lanes(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(1), a.lane(3), b.lane(1), b.lane(3)])
 }
 
 /// The way back from `gather_all`.

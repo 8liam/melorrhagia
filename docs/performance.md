@@ -33,7 +33,13 @@ The numbers are nanoseconds per frame on an Apple M6, before and after that chan
 | Do not make one frame wait for the one before it | oversampler | 71.5 | 39.0 |
 | Give loops slices, not a `Vec` inside a `mut` struct | pitch detector | 102.7 | 84.8 |
 | Write wide sums with `std.simd` | oversampler | 39.5 | 31.8 |
+| Take the jumps out of a loop, or the compiler finds no vectors in it. `f64.clamp` with bounds it does not know, a test for infinity and an array it cannot prove long enough are jumps | soft clipper, no oversampling | 5.0 | 3.3 |
+| Run the left and the right channel in one vector, `dsp.StereoBiquad` and `kit.StereoFilterState` | distortion | 24.5 | 15.3 |
+| Let loops that wait for their last frame share one loop: levels and gains, three phases, the ladders of two voices | Stack | 126.8 | 96.3 |
 | Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
+| Leave out the work whose input is zero or whose result nobody reads, and give the compiler ranges it can prove | formant warp | 141.8 | 93.9 |
+| Put the left and the right channel into the lanes of one vector when they run the same filters | band engine | 59.2 | 46.9 |
+| Remember which segment of a curve was read last, and search only when the phase has left it | Shift, everything high | 27.8 | 18.9 |
 
 The codecs follow the same rules, and their output kept every bit. These numbers are milliseconds for a file of 33 seconds in stereo, so 1 ms is 0.7 ns per frame:
 
@@ -44,6 +50,8 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
 | Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
 | Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+| Take three or four codewords from one look at the bits. Only the first one waits for the data, the others for a shift | FLAC file | 13.7 | 9.3 |
+| The same for residue vectors, and draw a line with one fixed point sum instead of an error that is compared in every step | Vorbis file | 15.7 | 11.8 |
 | Keep what the lines become in the codebook, not the numbers they are sent as, and make one loop of the window and the overlap | AAC file | 12.1 | 10.5 |
 
 **Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
@@ -51,6 +59,8 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | Step | Function |
 |---|---|
 | Levels to decibels, decibels to gains | `dsp.levels_to_db`, `dsp.gains_to_lin` |
+| `tanh` of samples | `dsp.tanhs` |
+| A smoothed gain, a smoothed dry and wet mix | `SmoothedParam.scale_from`, `SmoothedParam.blend` |
 | Phases of low-frequency oscillators to sines | `dsp.sines`. Step the phases in one loop before it |
 | The peak of a block | `dsp.loudest` |
 | A delay line at one delay | `DelayLine.run`. For one frame, `DelayLine.delayed` does a push and a read with one look at the buffer |
@@ -97,7 +107,13 @@ A sum that needs the result of the last frame should not share a vector with one
 
 **Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
 
-**Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread.
+**Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread. `load_slice(x, at)` and `store_slice(v, x, at)` check their place in a way that the compiler cannot prove away, also when the length is known. `x[at..at + 2]` with a place of 0 can be proven. `load` and `store` in `dsp/fft.blood` do that, and it halved the instructions of a radix 4 step.
+
+**Lengths as constants.** `media.signal.Spectra` reads and writes sixteen rows at once, and the range checks took more instructions than the sums. Its loops are inlined twice: once with the usual length of 2048 as a constant, where the compiler proves every range, and once for any other. One round of four bins went from 209 to 88 instructions. Together with a window that is applied while rows become lanes, and the last two steps of the transform in one loop, noise reduction went from 17.5 to 14.7 ms.
+
+**Sums that keep their order.** The pitch renderer adds 28 samples for each frame, one after the other, because another order would round differently. Four frames next to each other in the lanes of one vector wait together: `Sinc.read_four` in [sinc.blood](../daw/media/pitch/sinc.blood).
+
+**A slow function that must keep its bits.** The fades of the same renderer need the cosine of `std`, rounded to an `f32`. A short series runs in vectors and is off by less than a known error. Where both ends of that interval round to the same `f32`, the result is certain, and only the few others call `std`. See `Grain.fade` in [psola.blood](../daw/media/pitch/psola.blood). Both changes and four lags at a time in the search for the periods took the pitch render from 87.6 to 65.4 ms.
 
 **Transforms.** Take `dsp.RealFft` for `f32` audio: 1.6 µs there and back for 1,024 samples. `dsp.Fft` counts in `f64`. It stays for sums whose parts nearly cancel, such as Tideline in linear phase, which would lose 3 dB of its null test with the other one.
 
@@ -131,6 +147,18 @@ The interface thread makes processors, so a second one should be almost free. [W
 
 The first instance was slow for the same reasons each time: a loop over a `Vec` with a check for each value, `f32.max` for a peak, and work done twice. The first Sampler went from 3.4 to 1.5 ms.
 
+### Reading and writing JSON
+
+Project files are indented text with the same few names thousands of times. Microseconds for 100 objects with four whole numbers each, or milliseconds for a file:
+
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Compare eight bytes at a time with spaces, and take the comma, the indentation, the name and the colon of a field in one step | indented objects | 8.0 µs | 5.3 µs |
+| The same | project with 4,000 clips | 1.06 ms | 0.81 ms |
+| Write a field name with its quotes and colon in one piece, made when the program is built | answer with all of `black-ice` | 51 µs | 42 µs |
+
+Whatever is unusual, such as an escape in a name or a float with 19 digits, goes back to the slower general reader. It also words the errors.
+
 ## What it costs today
 
 One processor with its defaults, in nanoseconds for each stereo frame. A frame at 48 kHz lasts 20,833 ns.
@@ -141,44 +169,44 @@ One processor with its defaults, in nanoseconds for each stereo frame. A frame a
 | Bass Drum, struck | 6.0 | Plate | 26.1 |
 | Bellwood, four struck | 25.4 | Prism, four notes | 62.9 |
 | Chorus | 11.3 | Reelcut | 10.4 |
-| Compressor | 6.0 | Reverb | 20.6 |
-| Convolver | 50.8 | Rotary | 19.6 |
-| Crusher | 1.8 | Sampler, four struck | 13.2 |
-| De-esser | 10.9 | Shift | 10.0 |
+| Compressor | 5.2 | Reverb | 17.5 |
+| Convolver | 44.7 | Rotary | 19.6 |
+| Crusher | 1.5 | Sampler, four struck | 13.2 |
+| De-esser | 10.9 | Shift | 8.3 |
 | Delay | 2.8 | Shimmer | 66.4 |
-| Descant | 223.3 | Slackline | 4.7 |
-| Distortion | 24.5 | Soft Clipper | 16.2 |
+| Descant | 166.9 | Slackline | 4.7 |
+| Distortion | 15.3 | Soft Clipper | 16.2 |
 | Doubler | 10.5 | Spectrum, Visualizer | 2.0 |
 | Drawbar, four notes | 41.8 | Spring | 155.4 |
-| Drum Pads, four struck | 10.7 | Stack, four notes | 128.4 |
+| Drum Pads, four struck | 10.7 | Stack, four notes | 96.3 |
 | Drum Synth, four struck | 21.0 | Step Bass | 24.6 |
 | Ducker | 2.9 | Stereo | 0.9 |
 | Dust Deck | 39.2 | Strand, four struck | 23.1 |
 | Equalizer | 10.0 | Synth, four notes | 11.9 |
-| Filament | 85.2 | Tape | 23.9 |
-| Filter | 5.6 | Thump, struck | 10.2 |
-| Flanger | 7.3 | Tideline | 2.1 |
+| Filament | 76.1 | Tape | 23.9 |
+| Filter | 5.6 | Thump, struck | 9.6 |
+| Flanger | 6.0 | Tideline | 2.1 |
 | Floorline | 35.2 | Tines, four struck | 75.9 |
 | FM, four notes | 19.9 | Transient | 9.1 |
-| Formant Shifter | 23.9 | Tremolo | 5.2 |
-| Gate | 2.9 | Tri Osc, four notes | 60.8 |
+| Formant Shifter | 19.2 | Tremolo | 5.2 |
+| Gate | 2.9 | Tri Osc, four notes | 48.1 |
 | Grain Cloud, four notes | 45.2 | Trisquash | 32.6 |
-| Grain Haze, four notes | 12.8 | Tuner | 22.0 |
-| Grit | 20.2 | Undertow | 33.8 |
-| Hex FM, four notes | 58.4 | Vocal Rider | 5.6 |
+| Grain Haze, four notes | 12.8 | Tuner | 17.9 |
+| Grit | 20.2 | Undertow | 28.8 |
+| Hex FM, four notes | 58.4 | Vocal Rider | 4.7 |
 | Limiter | 5.7 | Vocoder | 52.4 |
 | Loop Slicer, four slices | 11.4 | Waveshaper | 23.8 |
-| Maximizer | 42.7 | Wavetable, four notes | 40.9 |
-| Multiband | 41.8 | Weave | 1.3 |
-| Phaser | 21.2 | Weave Synth, four notes | 13.8 |
-| Pitch Corrector | 190.7 | Xenology, four notes | 39.4 |
+| Maximizer | 37.5 | Wavetable, four notes | 35.5 |
+| Multiband | 34.6 | Weave | 1.3 |
+| Phaser | 13.1 | Weave Synth, four notes | 13.8 |
+| Pitch Corrector | 132.8 | Xenology, four notes | 39.4 |
 
 Whole songs, rendered in callbacks of 64 frames, which last 1,333 µs. The callback columns are µs.
 
 | Demo song | Render, ms | Median callback | 99th percentile | Longest |
 |---|---:|---:|---:|---:|
-| `night-drive` | 1,544 | 23.7 | 33.4 | 47.5 |
-| `black-ice` | 4,518 | 45.7 | 50.9 | 72.0 |
+| `night-drive` | 1,211 | 18.6 | 25.9 | 33.5 |
+| `black-ice` | 7,840 | 79.0 | 93.1 | 108.5 |
 
 What made the engine faster:
 
@@ -186,15 +214,18 @@ What made the engine faster:
 - When one gain moves, set the target of that gain, not of every strip.
 - Keep the end of the used part of a pool. Every loop over the voices went through all 128 slots, mostly empty ones.
 - Write a log into the snapshot of the state only when it has changed.
+- Ask once for a callback whether a mixer strip is silent. A silent strip without effects, delay or print costs nothing but the step of its faders.
+- Run the left and the right side of a fader in one vector, and add up the squares for the meter in frame order, so the readings keep their bits.
+- Work out the gains of a clip or a gliding voice for 32 frames first, then read the sample.
 
-An edit takes 48 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
+An edit takes 39 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
 
 | Work | Time |
 |---|---:|
-| Open a project with 5,000 notes in 50 patterns | 0.94 ms |
-| Compile it, as after every edit | 33 µs |
-| Compile 4,000 audio clips, half of them stretched | 317 µs |
-| Compile eight envelopes of 1,000 points with 100 clips each | 18 µs |
-| Read the 543 factory presets | 9.4 ms |
-| Import an FL Studio project with 400,000 notes | 29 ms |
-| Decode 33 s of stereo from FLAC, Vorbis, AAC | 13.1, 15.2, 10.5 ms |
+| Open a project with 5,000 notes in 50 patterns | 0.66 ms |
+| Compile it, as after every edit | 31 µs |
+| Compile 4,000 audio clips, half of them stretched | 199 µs |
+| Compile eight envelopes of 1,000 points with 100 clips each | 17 µs |
+| Read the 543 factory presets | 6.7 ms |
+| Import an FL Studio project with 400,000 notes | 18 ms |
+| Decode 33 s of stereo from FLAC, Vorbis, AAC | 9.3, 11.8, 10.5 ms |

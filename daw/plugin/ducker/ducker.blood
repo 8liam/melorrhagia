@@ -38,6 +38,19 @@ pub fn params() -> Vec<plugin.ParamDescriptor> {
     list
 }
 
+/// What Sidechain mode follows. A value of its own, so that the loop over the frames works on a copy.
+@derive(Copy)
+struct Trigger {
+    /// Phase of the running cycle, or `None` when idle.
+    phase: Option<f64> = .None
+    armed: bool = true
+    key: f32 = 0.0
+    release: f32 = 0.0
+    threshold: f32 = 0.0
+    /// The key has to fall under this before it can trigger again.
+    rearm: f32 = 0.0
+}
+
 pub struct Ducker {
     priv rate: f64 = kit.DEFAULT_RATE
     priv sidechain: bool = false
@@ -49,8 +62,6 @@ pub struct Ducker {
     priv attack: f32 = 0.0
     priv release: f32 = 0.0
     priv threshold: f32
-    /// The key has to fall under this before it can trigger again.
-    priv rearm: f32 = 0.0
     priv shape: u64 = SHAPE_PUMP
     priv tension: f32
     /// Custom points as set, before sorting.
@@ -60,11 +71,7 @@ pub struct Ducker {
     priv beat: f64 = 0.0
     priv last_position: f64 = 0.0
     priv was_playing: bool = false
-    /// Phase of the running cycle in Sidechain mode, or `None` when idle.
-    priv triggered: Option<f64> = .None
-    priv armed: bool = true
-    priv key_release: f32 = 0.0
-    priv key: f32 = 0.0
+    priv trigger: Trigger = Trigger {}
     /// Smoothed volume.
     priv gain: f32 = 1.0
     priv shown: kit.GainMeters
@@ -92,8 +99,9 @@ priv fn glide(ms: f64, rate: f64) -> f32 { if ms > 0.0 { dsp.time_coef(ms, rate)
 priv fn Ducker.update(mut e: Ducker) {
     e.attack = glide(e.attack_ms, e.rate)
     e.release = glide(e.release_ms, e.rate)
-    e.key_release = dsp.time_coef(KEY_RELEASE_MS, e.rate)
-    e.rearm = e.threshold * dsp.db_to_lin(-REARM_DB)
+    e.trigger.release = dsp.time_coef(KEY_RELEASE_MS, e.rate)
+    e.trigger.threshold = e.threshold
+    e.trigger.rearm = e.threshold * dsp.db_to_lin(-REARM_DB)
     e.curve = .new(e.shape, e.tension, e.points)
 }
 
@@ -111,25 +119,27 @@ priv fn Ducker.tempo_phase(e: Ducker, beat: f64) -> f64 { dsp.part_of_turn(beat 
 
 /// Cycle phase now, or `None` when Sidechain mode is idle.
 priv fn Ducker.phase(e: Ducker) -> Option<f64> {
-    if e.sidechain { e.triggered } else { .Some(e.tempo_phase(e.beat)) }
+    if e.sidechain { e.trigger.phase } else { .Some(e.tempo_phase(e.beat)) }
 }
 
-/// Sidechain mode: follows the key and starts a cycle on a new hit.
-priv fn Ducker.listen(mut e: Ducker, key: f32) {
-    e.key = if key > e.key { key } else { key + (e.key - key) * e.key_release }
-    if e.armed && e.key >= e.threshold {
-        e.armed = false
-        e.triggered = .Some(e.offset)
-    } else if e.key < e.rearm {
-        e.armed = true
+/// Follows the key and starts a cycle at `offset` on a new hit.
+@inline(always)
+priv fn Trigger.listen(mut t: Trigger, key: f32, offset: f64) {
+    t.key = if key > t.key { key } else { key + (t.key - key) * t.release }
+    if t.armed && t.key >= t.threshold {
+        t.armed = false
+        t.phase = .Some(offset)
+    } else if t.key < t.rearm {
+        t.armed = true
     }
 }
 
 /// Moves a triggered cycle one frame on.
-priv fn Ducker.advance(mut e: Ducker, cycles_per_frame: f64) {
-    if e.triggered is .Some(phase) {
+@inline(always)
+priv fn Trigger.advance(mut t: Trigger, cycles_per_frame: f64) {
+    if t.phase is .Some(phase) {
         let next = phase + cycles_per_frame
-        e.triggered = if next < 1.0 { .Some(next) } else { .None }
+        t.phase = if next < 1.0 { .Some(next) } else { .None }
     }
 }
 
@@ -141,9 +151,9 @@ impl kit.Effect for Ducker {
     }
 
     fn reset(mut e: Self) {
-        e.triggered = .None
-        e.armed = true
-        e.key = 0.0
+        e.trigger.phase = .None
+        e.trigger.armed = true
+        e.trigger.key = 0.0
         e.gain = 1.0
         e.shown = .new()
     }
@@ -152,7 +162,7 @@ impl kit.Effect for Ducker {
         match id {
             MODE => {
                 e.sidechain = kit.is_external(value, MODE_SIDECHAIN)
-                e.triggered = .None
+                e.trigger.phase = .None
             }
             RATE => e.cycle_beats = RATE_BEATS[kit.choice_of(value, RATE_LABELS.len())],
             SHAPE => e.shape = kit.choice_of(value, SHAPE_LABELS.len()),
@@ -180,25 +190,27 @@ impl kit.Effect for Ducker {
         let cycles_per_frame = beats_per_frame / e.cycle_beats
         let (curve, depth, attack, release) = (e.curve, e.depth, e.attack, e.release)
         let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
-        let (gain, lowest, beat) = (e.gain, 1.0f32, e.beat)
+        let (gain, lowest, beat, trigger) = (e.gain, 1.0f32, e.beat, e.trigger)
+        let (sidechain, offset) = (e.sidechain, e.offset)
         for frame in 0..block.frames {
             let level: f32 = 1.0
-            if e.sidechain {
-                e.listen(kit.detector_level(true, block, frame))
-                if e.triggered is .Some(phase) { level = curve.level(phase.to_f32()) }
+            if sidechain {
+                trigger.listen(kit.detector_level(true, block, frame), offset)
+                if trigger.phase is .Some(phase) { level = curve.level(phase.to_f32()) }
             } else {
                 level = curve.level(e.tempo_phase(beat).to_f32())
             }
             beat += beats_per_frame
-            e.advance(cycles_per_frame)
+            trigger.advance(cycles_per_frame)
             let target = 1.0 - depth * (1.0 - level)
             gain = target + (gain - target) * (if target < gain { attack } else { release })
-            lowest = lowest.min(gain)
+            if gain < lowest { lowest = gain }
             left[frame] = in_left[frame] * gain
             right[frame] = in_right[frame] * gain
         }
         e.gain = gain
         e.beat = beat
+        e.trigger = trigger
         e.shown.set(0, dsp.lin_to_db(lowest))
         e.shown.set_cycle(match e.phase() {
             .Some(phase) => .Some(phase.to_f32()),

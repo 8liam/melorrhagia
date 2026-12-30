@@ -4,6 +4,11 @@ namespace serde
 /// Deepest nesting a text may have, serde_json's limit.
 pub const MAX_DEPTH: u64 = 128
 
+/// Digits, with a decimal point among them or not, that fit in a `u64` whatever they are.
+const SHORT_DIGITS: u64 = 18
+
+const EIGHT_SPACES: u64 = 0x2020_2020_2020_2020
+
 /// Why a text could not be read.
 @derive(Eq)
 pub struct Error {
@@ -18,6 +23,22 @@ impl Show for Error {
         // A value that did not come from a text has no place in it.
         if x.line > 0 { s.push(" at line ${x.line} column ${x.column}") }
     }
+}
+
+/// Where the token after a line end and its indentation starts, or after any other white space.
+priv fn token_at(src: [u8], from: u64) -> u64 {
+    let at = from
+    if byte_at(src, at) > ' ' { return at }
+    if byte_at(src, at) == '\n' { at += 1 }
+    while at + 8 <= src.len() {
+        let other = std.bytes.load_u64_le(src, at) ^ EIGHT_SPACES
+        if other != 0 {
+            at += other.trailing_zeros() / 8
+            break
+        }
+        at += 8
+    }
+    if byte_at(src, at) > ' ' { at } else { std.json.skip_ws(src, at) }
 }
 
 /// Reads values one after the other from a text. It owns a copy of the text, because the compiler
@@ -41,6 +62,15 @@ pub struct Reader {
 }
 
 pub fn Reader.new(src: [u8]) -> Reader { Reader { src: src.to_vec() } }
+
+/// Like `new`, without a copy of the text.
+pub fn Reader.over(move src: Vec<u8>) -> Reader { Reader { src } }
+
+/// The text it read from.
+pub fn Reader.into_source(move r: Reader) -> Vec<u8> {
+    let Reader { src, .. } = move r
+    src
+}
 
 /// A reader that takes every number for the value serde_json gives it: a text with 17 digits may
 /// end one step from the closest float, and one too large for 32 bits becomes infinite.
@@ -68,7 +98,7 @@ pub fn Reader.peek(r: Reader) -> u8 {
 
 /// Moves to the next token, so that its white space is skipped once, and answers its first byte.
 priv fn Reader.settle(mut r: Reader) -> u8 {
-    r.at = r.position()
+    if byte_at(r.src, r.at) <= ' ' { r.at = token_at(r.src, r.at) }
     if r.at < r.src.len() { r.src[r.at] } else { 0 }
 }
 
@@ -144,9 +174,30 @@ pub fn Reader.open_object(mut r: Reader) fails { Error } { r.open('{', "invalid 
 
 /// Moves to the next field's value, or past the end of the object.
 pub fn Reader.next_key(mut r: Reader) -> bool fails { Error } {
+    if r.plain_key() { return true }
     if !r.more('}')? { return false }
     r.read_name()?
     r.expect(':', "expected `:`")?
+    true
+}
+
+/// Moves over the next key when nothing about it is special: a comma if one is due, a name without
+/// escapes and a colon. Otherwise the reader stays, and `next_key` finds out what is there.
+@inline(always)
+priv fn Reader.plain_key(mut r: Reader) -> bool {
+    let at = token_at(r.src, r.at)
+    if r.started {
+        if byte_at(r.src, at) != ',' { return false }
+        at = token_at(r.src, at + 1)
+    }
+    if byte_at(r.src, at) != '"' { return false }
+    let stop = std.json.stop_at(r.src, at + 1)
+    if byte_at(r.src, stop) != '"' || byte_at(r.src, stop + 1) != ':' { return false }
+    r.name_from = at + 1
+    r.name_to = stop
+    r.name_plain = true
+    r.started = true
+    r.at = if byte_at(r.src, stop + 2) == ' ' { stop + 3 } else { stop + 2 }
     true
 }
 
@@ -167,11 +218,66 @@ pub fn Reader.name_text(r: Reader) -> str fails { Error } {
     }
 }
 
-/// Whether the key or variant name read last is `name`.
+/// Whether the key or variant name read last is `name`. A struct asks this for each of its fields, and
+/// the length alone answers it for most.
+@inline(always)
 pub fn Reader.is_name(r: Reader, name: str) -> bool {
-    let raw = r.src[r.name_from..r.name_to]
-    if r.name_plain { return raw.eq(name) }
+    if r.name_plain && r.name_to - r.name_from != name.len() { return false }
+    r.has_name(name)
+}
+
+@inline(never)
+priv fn Reader.has_name(r: Reader, name: str) -> bool {
+    if r.name_plain { return r.src[r.name_from..r.name_to].eq(name) }
     (r.name_text() ?? "") == name
+}
+
+/// Reads a plain whole number of up to `most`. Any other text stays for `scalar`, which also knows
+/// what to say about it.
+pub fn Reader.short_whole(mut r: Reader, most: u64) -> Option<u64> {
+    let from = r.position()
+    let (value, end) = digits_at(r.src, from, 0)
+    if end == from || end - from > SHORT_DIGITS || value > most { return .None }
+    if end - from > 1 && r.src[from] == '0' { return .None }
+    let after = byte_at(r.src, end)
+    if after == '.' || after == 'e' || after == 'E' { return .None }
+    r.at = end
+    .Some(value)
+}
+
+/// Reads a decimal number of few digits, as `(digits, places, negative)`: its value is the digits over
+/// ten to the power of `places`. Any other text stays for `scalar`.
+pub fn Reader.short_decimal(mut r: Reader) -> Option<(u64, u64, bool)> {
+    let start = r.position()
+    let negative = byte_at(r.src, start) == '-'
+    let from = if negative { start + 1 } else { start }
+    let (whole, point) = digits_at(r.src, from, 0)
+    if point == from || point - from > SHORT_DIGITS { return .None }
+    if point - from > 1 && r.src[from] == '0' { return .None }
+    let (digits, end) = (whole, point)
+    if byte_at(r.src, point) == '.' {
+        let (all, last) = digits_at(r.src, point + 1, whole)
+        if last == point + 1 || last - from > SHORT_DIGITS { return .None }
+        digits = all
+        end = last
+    }
+    let after = byte_at(r.src, end)
+    if after == 'e' || after == 'E' { return .None }
+    r.at = end
+    .Some((digits, if end > point { end - point - 1 } else { 0 }, negative))
+}
+
+/// Appends the digits from `at` on to `value` and answers where they end. The value of more than
+/// `SHORT_DIGITS` digits is meaningless.
+@inline(always)
+@overflow(wrap)
+priv fn digits_at(src: [u8], at: u64, value: u64) -> (u64, u64) {
+    let (sum, end) = (value, at)
+    while end < src.len() && is_digit(src[end]) {
+        sum = sum * 10 + (src[end] - '0').to_u64()
+        end += 1
+    }
+    (sum, end)
 }
 
 pub fn Reader.unknown_field(r: Reader) -> Error {

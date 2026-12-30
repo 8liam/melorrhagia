@@ -97,27 +97,86 @@ fn Voice.release(mut voice: Voice) {
 
 fn Voice.active(voice: Voice) -> bool { voice.envs[0].active() }
 
-/// Adds this voice into `left` and `right`. Returns whether it still sounds.
-fn Voice.render(mut voice: Voice, patch: Patch, mut left: [f32], mut right: [f32]) -> bool {
-    let velocity = 1.0 + patch.velocity * (voice.velocity - 1.0)
-    let start = 0
+/// One control period of a voice, before and after its filters.
+struct Period {
+    levels: [f64; 16] = [0.0; 16]
+    /// Frames until the voice ends, or all of them.
+    sounding: u64 = 0
+    left: [f64; 16] = [0.0; 16]
+    right: [f64; 16] = [0.0; 16]
+}
+
+/// Adds this voice into `left` and `right` from frame `from` on. Returns whether it still sounds.
+fn Voice.render(mut voice: Voice, patch: Patch, from: u64, mut left: [f32], mut right: [f32]) -> bool {
+    let start = from
+    let period = Period {}
     while start < left.len() {
         let count = std.num.min(CONTROL_FRAMES, left.len() - start)
-        voice.glide(patch, count.to_f64())
-        let (mods, filter_env) = voice.modulation(patch, start, count.to_f64())
-        let tick = Tick.new(voice, patch, mods, filter_env)
-        let gain = velocity * patch.gain * (1.0 + mods[DEST_AMP]).clamp(0.0, 2.0) * voice.copy.gain
-        let levels: [f64; 16] = [0.0; 16]
-        let sounding = voice.levels(patch.envs[0], gain, mut levels[..count])
-        let (one, two): ([f64; 16], [f64; 16]) = ([0.0; 16], [0.0; 16])
-        voice.oscillate(patch, tick, mut one[..sounding], mut two[..sounding])
-        voice.filter(patch, tick, mut one[..sounding], mut two[..sounding])
-        add(one, levels, tick.pan.0, mut left[start..start + sounding])
-        add(two, levels, tick.pan.1, mut right[start..start + sounding])
+        let tick = voice.play_period(patch, start, count, mut period)
+        voice.filter(patch, tick, mut period.left[..period.sounding], mut period.right[..period.sounding])
+        period.add_to(tick.pan, mut left[start..start + period.sounding], mut right[start..start + period.sounding])
         if !voice.active() { return false }
         start += count
     }
     true
+}
+
+/// Writes the next `count` frames, at most `CONTROL_FRAMES`, to `period`, without the filters.
+/// Inlined, because a tick is large and would be copied on its way out.
+@inline(always)
+priv fn Voice.play_period(mut voice: Voice, patch: Patch, start: u64, count: u64, mut period: Period) -> Tick {
+    voice.glide(patch, count.to_f64())
+    let (mods, filter_env) = voice.modulation(patch, start, count.to_f64())
+    let tick = Tick.new(voice, patch, mods, filter_env)
+    let velocity = 1.0 + patch.velocity * (voice.velocity - 1.0)
+    let gain = velocity * patch.gain * (1.0 + mods[DEST_AMP]).clamp(0.0, 2.0) * voice.copy.gain
+    period.sounding = voice.levels(patch.envs[0], gain, mut period.levels[..count])
+    period.left = [0.0; 16]
+    period.right = [0.0; 16]
+    voice.oscillate(patch, tick, mut period.left[..period.sounding], mut period.right[..period.sounding])
+    tick
+}
+
+priv fn Period.add_to(period: Period, pan: (f64, f64), mut left: [f32], mut right: [f32]) {
+    add(period.left, period.levels, pan.0, mut left)
+    add(period.right, period.levels, pan.1, mut right)
+}
+
+/// Whether the filters of a patch are one ladder, which `climb_apart` runs for two voices at a time.
+fn Patch.is_one_ladder(patch: Patch) -> bool {
+    patch.filters[0].kind == FILTER_LADDER && patch.filters[1].kind == FILTER_OFF && patch.filters[1].drive <= 0.0
+}
+
+/// Adds the next `count` frames of two voices whose patch is one ladder, `one` before `two`. Every frame of
+/// a ladder waits for the one before, and meanwhile the processor works on the other voice.
+fn render_two(
+    mut one: Voice,
+    mut two: Voice,
+    patch: Patch,
+    start: u64,
+    count: u64,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let (first, second) = (Period {}, Period {})
+    let first_tick = one.play_period(patch, start, count, mut first)
+    let second_tick = two.play_period(patch, start, count, mut second)
+    if first.sounding == count && second.sounding == count {
+        climb_apart(
+            mut one.memory[0],
+            mut two.memory[0],
+            [first_tick.filters[0], second_tick.filters[0]],
+            mut first.left[..count],
+            mut first.right[..count],
+            mut second.left[..count],
+            mut second.right[..count],
+        )
+    } else {
+        one.filter(patch, first_tick, mut first.left[..first.sounding], mut first.right[..first.sounding])
+        two.filter(patch, second_tick, mut second.left[..second.sounding], mut second.right[..second.sounding])
+    }
+    first.add_to(first_tick.pan, mut left[..first.sounding], mut right[..first.sounding])
+    second.add_to(second_tick.pan, mut left[..second.sounding], mut right[..second.sounding])
 }
 
 @inline(always)
@@ -258,7 +317,9 @@ priv fn Voice.play(
         for n in 0..count { gains[n] = 1.0 - how.amount + how.amount * partner.first[n] }
     }
     let own = Modulator {}
+    let done = 0u64
     for saw in 0..osc.count {
+        if saw < done { continue }
         let step = tick.steps[index][saw]
         let heard_only = saw > 0 || index % 2 == 1 || patch.pairs[index / 2].mode == PAIR_OFF
         let start = voice.phases[index][saw]
@@ -266,6 +327,23 @@ priv fn Voice.play(
         let straight = osc.wave == WAVE_SAW && start >= step && start + step * EDGE_FRAMES < 1.0
         if straight && heard_only && osc.on && how.mode == PAIR_OFF {
             let sides = (osc.saws.left[saw], osc.saws.right[saw])
+            let other = saw + 1
+            if other < osc.count {
+                let (other_start, other_step) = (voice.phases[index][other], tick.steps[index][other])
+                if other_start >= other_step && other_start + other_step * EDGE_FRAMES < 1.0 {
+                    let saws = SawPair {
+                        phases: .from_array([start, other_start]),
+                        steps: .from_array([step, other_step]),
+                        left: .from_array([sides.0, osc.saws.left[other]]),
+                        right: .from_array([sides.1, osc.saws.right[other]]),
+                    }
+                    let ends = saws.ramp(level, mut left, mut right)
+                    voice.phases[index][saw] = ends.lane(0)
+                    voice.phases[index][other] = ends.lane(1)
+                    done = other + 1
+                    continue
+                }
+            }
             voice.phases[index][saw] = ramp(start, step, level, sides, mut left, mut right)
             continue
         }
@@ -303,6 +381,33 @@ priv fn ramp(start: f64, step: f64, level: f64, gains: (f64, f64), mut left: [f6
         phase += step
     }
     phase
+}
+
+/// Two saws side by side in each vector.
+@derive(Copy)
+struct SawPair {
+    phases: simd<f64, 2>
+    steps: simd<f64, 2>
+    left: simd<f64, 2>
+    right: simd<f64, 2>
+}
+
+/// `ramp` for both saws, added up in the order of one after the other. Returns their phases after it.
+@inline(always)
+priv fn SawPair.ramp(saws: SawPair, level: f64, mut left: [f64], mut right: [f64]) -> simd<f64, 2>
+    requires left.len() == right.len()
+{
+    let phases = saws.phases
+    let (two, one) = (std.simd.f64x2.splat(2.0), std.simd.f64x2.splat(1.0))
+    let levels = std.simd.f64x2.splat(level)
+    for n in 0..left.len() {
+        let samples = (two * phases - one) * levels
+        let (near, far) = (samples * saws.left, samples * saws.right)
+        left[n] = left[n] + near.lane(0) + near.lane(1)
+        right[n] = right[n] + far.lane(0) + far.lane(1)
+        phases += saws.steps
+    }
+    phases
 }
 
 /// Writes the phase of each frame and moves on by `step` a frame.

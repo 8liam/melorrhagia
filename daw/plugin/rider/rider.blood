@@ -22,15 +22,25 @@ pub fn params() -> Vec<plugin.ParamDescriptor> {
     ]
 }
 
-/// The gain move, in dB, that brings `level_db` to the target within the
-/// range, or `None` under the gate (hold the gain).
+/// The gain move, in dB, that brings `level_db` to the target within the range. Under the gate the
+/// gain holds instead.
 @inline(always)
-priv fn ride_db(level_db: f64, target: f64, range: f64, gate: f64) -> Option<f64> {
-    if level_db > gate { .Some((target - level_db).clamp(-range, range)) } else { .None }
+priv fn ride_db(level_db: f64, target: f64, range: f64) -> f64 {
+    let wanted = target - level_db
+    // Compares instead of `clamp`, whose check of the range would keep the loop out of vectors.
+    let held = if wanted < -range { -range } else { wanted }
+    if held > range { range } else { held }
 }
 
 /// Frames worked on at a time: the decibel conversions get loops of their own.
 priv const STAGE: u64 = 32
+
+/// The mean square of both sides, frame by frame.
+priv fn mean_squares(left: [f32], right: [f32], mut out: [f32])
+    requires left.len() == out.len() && right.len() == out.len()
+{
+    for n in 0..out.len() { out[n] = 0.5 * (left[n] * left[n] + right[n] * right[n]) }
+}
 
 pub struct Rider {
     priv rate: f64 = kit.DEFAULT_RATE
@@ -103,35 +113,49 @@ impl kit.Effect for Rider {
         let (power, gain_db, cut) = (e.power, e.gain_db, e.cut_db)
         let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
         // The level, then the gain, of each frame of a stage.
-        let moves: [f32; 32] = [1.0; 32]
+        let (moves, next): ([f32; 32], [f32; 32]) = ([1.0; 32], [1.0; 32])
         let (rides, holds): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+        // A level waits for the one before, and so does a gain. The levels stay a stage ahead, so that one
+        // loop does both while either waits.
+        let first = std.num.min(STAGE, block.frames)
+        mean_squares(in_left[0..first], in_right[0..first], mut moves[0..first])
+        for n in 0..first {
+            power = moves[n] + (power - moves[n]) * window
+            moves[n] = power
+        }
         let start = 0
         while start < block.frames {
             let end = std.num.min(start + STAGE, block.frames)
-            for frame in start..end {
-                let square = 0.5 * (in_left[frame] * in_left[frame] + in_right[frame] * in_right[frame])
-                power = square + (power - square) * window
-                moves[frame - start] = power
-            }
+            let count = end - start
             dsp.levels_to_db(mut moves)
             for n in 0..STAGE {
                 // Half, because the detector holds a power and not an amplitude.
-                let ride = ride_db((0.5 * moves[n]).to_f64(), target, range, gate)
-                rides[n] = (ride ?? 0.0).to_f32()
+                let level_db = (0.5 * moves[n]).to_f64()
+                let open = level_db > gate
+                rides[n] = if open { ride_db(level_db, target, range).to_f32() } else { 0.0 }
                 // Under the gate the gain keeps all of itself.
-                holds[n] = if ride is .Some(_) { glide } else { 1.0 }
+                holds[n] = if open { glide } else { 1.0 }
             }
-            for n in 0..end - start {
+            // The gains of this stage, and the levels of the next.
+            let ahead = std.num.min(end + STAGE, block.frames)
+            mean_squares(in_left[end..ahead], in_right[end..ahead], mut next[0..ahead - end])
+            for n in 0..ahead - end {
+                gain_db = rides[n] + (gain_db - rides[n]) * holds[n]
+                cut = dsp.larger(cut, -gain_db)
+                moves[n] = gain_db
+                power = next[n] + (power - next[n]) * window
+                next[n] = power
+            }
+            for n in ahead - end..count {
                 gain_db = rides[n] + (gain_db - rides[n]) * holds[n]
                 cut = dsp.larger(cut, -gain_db)
                 moves[n] = gain_db
             }
             dsp.gains_to_lin(mut moves)
-            for frame in start..end {
-                let gain = moves[frame - start] * output.peek(frame)
-                left[frame] = in_left[frame] * gain
-                right[frame] = in_right[frame] * gain
-            }
+            output.scale_from(start, mut moves[0..count])
+            dsp.amplify(in_left[start..end], moves[0..count], mut left[start..end])
+            dsp.amplify(in_right[start..end], moves[0..count], mut right[start..end])
+            moves = next
             start = end
         }
         e.output.advance(block.frames)
