@@ -4,48 +4,216 @@ namespace media.pitch
 /// A windowed sinc table. Reading slower than one frame per frame would
 /// need no filter; reading faster lowers the cutoff so nothing folds back.
 struct Sinc {
+    /// Each value, and beside it the way to the next one.
     table: Vec<f32>
 }
 
 fn Sinc.new() -> Sinc {
     let last = SINC_CROSSINGS * SINC_STEPS
-    // One spare entry, so interpolating at the end stays inside.
-    let table: Vec<f32> = Vec.with_capacity(last + 2)
-    table.push(1.0)
+    let values: Vec<f32> = Vec.with_capacity(last)
+    values.push(1.0)
     for index in 1..last {
         let x = std.f64.PI * (index.to_f64() / SINC_STEPS.to_f64())
         // A Blackman window over the whole kernel.
         let w = std.f64.PI * index.to_f64() / last.to_f64()
         let window = 0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos()
-        table.push((x.sin() / x * window).to_f32())
+        values.push((x.sin() / x * window).to_f32())
     }
-    table.push(0.0)
-    table.push(0.0)
+    values.push(0.0)
+    // The kernel is silent past its end.
+    let table: Vec<f32> = Vec.filled(2 * PLACES, 0.0)
+    for index in 0..last {
+        table[2 * index] = values[index]
+        table[2 * index + 1] = values[index + 1] - values[index]
+    }
     Sinc { table }
 }
 
-/// The kernel at `x` crossings from its middle.
-@inline priv fn kernel(table: [f32], x: f64) -> f32 {
-    let position = x.abs() * SINC_STEPS.to_f64()
-    let index = position.to_u64()
-    if index + 1 >= table.len() { return 0.0 }
-    table[index] + (table[index + 1] - table[index]) * (position - index.to_f64()).to_f32()
+/// Entries of the table, a power of two above `SINC_CROSSINGS * SINC_STEPS`. An index cut to it
+/// needs no range check.
+priv const PLACES: u64 = 8192
+/// Samples that `Sinc.read_four` takes at a time.
+priv const TAPS: u64 = 4
+
+/// The entry at `whole` steps from the middle: the value, and the way to the next one.
+@inline(always)
+@overflow(wrap)
+priv fn entry(table: [f32], whole: f64) -> simd<f32, 2> {
+    std.simd.f32x2.load_slice(table, 2 * (whole.to_u64() & (PLACES - 1)))
+}
+
+/// The kernel at four places, given in steps from its middle.
+@inline(always)
+priv fn kernel(table: [f32], near: simd<f64, 2>, far: simd<f64, 2>) -> simd<f32, 4> {
+    let places = [near.lane(0), near.lane(1), far.lane(0), far.lane(1)]
+    let wholes = [places[0].floor(), places[1].floor(), places[2].floor(), places[3].floor()]
+    let (a, b) = (entry(table, wholes[0]), entry(table, wholes[1]))
+    let (c, d) = (entry(table, wholes[2]), entry(table, wholes[3]))
+    let parts = std.simd.f32x4.from_array([
+        (places[0] - wholes[0]).to_f32(),
+        (places[1] - wholes[1]).to_f32(),
+        (places[2] - wholes[2]).to_f32(),
+        (places[3] - wholes[3]).to_f32(),
+    ])
+    let values = std.simd.f32x4.from_array([a.lane(0), b.lane(0), c.lane(0), d.lane(0)])
+    let ways = std.simd.f32x4.from_array([a.lane(1), b.lane(1), c.lane(1), d.lane(1)])
+    values + ways * parts
+}
+
+/// The frames that the kernel around frame `at` covers.
+@inline(always)
+priv fn covered(at: f64, reach: f64, frames: u64) -> media.edit.FrameRange {
+    media.edit.FrameRange.new(
+        (at - reach).ceil().max(0.0).to_u64(),
+        std.num.min(((at + reach).floor() + 1.0).max(0.0).to_u64(), frames),
+    )
+}
+
+/// The sample at frame `at` when it lies on a frame and nothing has to be filtered.
+@inline(always)
+priv fn on_frame(samples: [f32], at: f64, speed: f64) -> Option<f32> {
+    let nearest = at.round()
+    if speed > 1.0 || (at - nearest).abs() >= ON_FRAME { return .None }
+    .Some(if nearest < 0.0 || nearest >= samples.len().to_f64() { 0.0 } else { samples[nearest.to_u64()] })
 }
 
 /// `samples` at the fractional frame `at`, band-limited for reading
 /// `speed` frames per frame. Silence lies outside the samples.
 fn Sinc.read(sinc: Sinc, samples: [f32], at: f64, speed: f64) -> f32 {
-    let nearest = at.round()
-    if speed <= 1.0 && (at - nearest).abs() < ON_FRAME {
-        return if nearest < 0.0 || nearest >= samples.len().to_f64() { 0.0 } else { samples[nearest.to_u64()] }
+    if on_frame(samples, at, speed) is .Some(sample) { return sample }
+    let cutoff = 1.0 / speed.max(1.0)
+    let taps = covered(at, SINC_CROSSINGS.to_f64() / cutoff, samples.len())
+    let steps = SINC_STEPS.to_f64()
+    let table = sinc.table[..2 * PLACES]
+    let sum: f32 = 0.0
+    for frame in taps.start..taps.end {
+        let place = ((at - frame.to_f64()) * cutoff).abs() * steps
+        let found = entry(table, place.floor())
+        sum += samples[frame] * (found.lane(0) + found.lane(1) * (place - place.floor()).to_f32())
     }
+    sum * cutoff.to_f32()
+}
+
+/// What `read_four` keeps for one of its frames.
+@derive(Copy)
+struct Reading {
+    at: simd<f64, 2>
+    heard: [f32]
+    /// Samples of `heard` that count.
+    count: u64
+    /// The frames of the next four samples.
+    near: simd<f64, 2>
+    far: simd<f64, 2>
+}
+
+/// The next four samples of `reading`, from `n` on, each times the kernel.
+@inline(always)
+@overflow(wrap)
+priv fn Reading.parts(
+    reading: Reading,
+    table: [f32],
+    n: u64,
+    narrow: simd<f64, 2>,
+    steps: simd<f64, 2>,
+) -> simd<f32, 4> {
+    let near = ((reading.at - reading.near) * narrow).abs() * steps
+    let far = ((reading.at - reading.far) * narrow).abs() * steps
+    let parts = std.simd.f32x4.load_slice(reading.heard, n) * kernel(table, near, far)
+    if n + TAPS <= reading.count { return parts }
+    // The last four may reach past the kernel, into audio that must not count.
+    let left = std.simd.f32x4.splat(reading.count.to_f32() - n.to_f32())
+    let lanes = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+    std.simd.f32x4.select(left > lanes, parts, std.simd.f32x4.splat(0.0))
+}
+
+/// `Sinc.read` at four frames. The samples of one frame have to be added in their order, and each
+/// addition waits for the one before. Four frames wait together, one in each lane.
+fn Sinc.read_four(sinc: Sinc, samples: [f32], at: [f64; 4], speed: f64) -> [f32; 4] {
     let cutoff = 1.0 / speed.max(1.0)
     let reach = SINC_CROSSINGS.to_f64() / cutoff
-    let first = (at - reach).ceil().max(0.0).to_u64()
-    let last = std.num.min(((at + reach).floor() + 1.0).max(0.0).to_u64(), samples.len())
-    if first >= last { return 0.0 }
-    let table = sinc.table.view_of()
-    let sum: f32 = 0.0
-    for frame in first..last { sum += samples[frame] * kernel(table, (at - frame.to_f64()) * cutoff) }
-    sum * cutoff.to_f32()
+    let taps = [
+        covered(at[0], reach, samples.len()),
+        covered(at[1], reach, samples.len()),
+        covered(at[2], reach, samples.len()),
+        covered(at[3], reach, samples.len()),
+    ]
+    let most = 0u64
+    let plain = false
+    for n in 0..4u64 {
+        most = std.num.max(most, taps[n].end.saturating_sub(taps[n].start))
+        if on_frame(samples, at[n], speed) is .Some(_) { plain = true }
+    }
+    let length = (most + TAPS - 1) / TAPS * TAPS
+    for n in 0..4u64 { if taps[n].start >= taps[n].end || taps[n].start + length > samples.len() { plain = true } }
+    // Next to the ends of the audio, and where a sample needs no kernel.
+    if plain {
+        return [
+            sinc.read(samples, at[0], speed),
+            sinc.read(samples, at[1], speed),
+            sinc.read(samples, at[2], speed),
+            sinc.read(samples, at[3], speed),
+        ]
+    }
+    let sums = add_taps(
+        sinc.table[..2 * PLACES],
+        length,
+        cutoff,
+        Reading.new(samples, at[0], taps[0], length),
+        Reading.new(samples, at[1], taps[1], length),
+        Reading.new(samples, at[2], taps[2], length),
+        Reading.new(samples, at[3], taps[3], length),
+    )
+    (sums * std.simd.f32x4.splat(cutoff.to_f32())).to_array()
+}
+
+@inline(always)
+priv fn Reading.new(samples: [f32], at: f64, taps: media.edit.FrameRange, length: u64) -> Reading {
+    let first = taps.start.to_f64()
+    Reading {
+        at: std.simd.f64x2.splat(at),
+        heard: samples[taps.start..taps.start + length],
+        count: taps.end - taps.start,
+        near: std.simd.f64x2.from_array([first, first + 1.0]),
+        far: std.simd.f64x2.from_array([first + 2.0, first + 3.0]),
+    }
+}
+
+@inline(always)
+priv fn Reading.step(mut reading: Reading, next: simd<f64, 2>) {
+    reading.near = reading.near + next
+    reading.far = reading.far + next
+}
+
+/// The sums of four readings of `length` samples, a multiple of `TAPS`.
+@overflow(wrap)
+priv fn add_taps(
+    table: [f32],
+    length: u64,
+    cutoff: f64,
+    first: Reading,
+    second: Reading,
+    third: Reading,
+    fourth: Reading,
+) -> simd<f32, 4>
+    requires table.len() == 2 * PLACES && first.heard.len() == length && second.heard.len() == length
+        && third.heard.len() == length && fourth.heard.len() == length {
+    let (a, b, c, d) = (first, second, third, fourth)
+    let (narrow, steps) = (std.simd.f64x2.splat(cutoff), std.simd.f64x2.splat(SINC_STEPS.to_f64()))
+    let next = std.simd.f64x2.splat(TAPS.to_f64())
+    let sums = std.simd.f32x4.splat(0.0)
+    let n = 0u64
+    while n + TAPS <= length {
+        let (p, q) = (a.parts(table, n, narrow, steps), b.parts(table, n, narrow, steps))
+        let (r, s) = (c.parts(table, n, narrow, steps), d.parts(table, n, narrow, steps))
+        sums = sums + std.simd.f32x4.from_array([p.lane(0), q.lane(0), r.lane(0), s.lane(0)])
+        sums = sums + std.simd.f32x4.from_array([p.lane(1), q.lane(1), r.lane(1), s.lane(1)])
+        sums = sums + std.simd.f32x4.from_array([p.lane(2), q.lane(2), r.lane(2), s.lane(2)])
+        sums = sums + std.simd.f32x4.from_array([p.lane(3), q.lane(3), r.lane(3), s.lane(3)])
+        a.step(next)
+        b.step(next)
+        c.step(next)
+        d.step(next)
+        n += TAPS
+    }
+    sums
 }
