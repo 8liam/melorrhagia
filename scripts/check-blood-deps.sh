@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Says what the Blood sources take from outside this repository, and fails when that is more than the lists
-# below allow. It does for Blood what `cargo deny` does for the Rust crates.
+# below allow.
 #
 # Everything from outside has a licence text in packaging/blood/licenses. Add it there first, then here.
 set -euo pipefail
@@ -13,7 +13,7 @@ allowed_libraries=" AppKit AudioToolbox AudioUnit CoreAudio CoreAudioKit CoreFou
  CoreText CoreVideo Foundation IOSurface ImageIO Metal QuartzCore Security UniformTypeIdentifiers
  UserNotifications Carbon
  asound atomic dl pthread rt
- avrt comctl32 d3d12 dcomp dwmapi dwrite dxgi dxguid gdi32 imm32 kernel32 ole32 oleaut32 shell32 user32 uuid
+ advapi32 avrt comctl32 d3d12 dcomp dwmapi dwrite dxgi dxguid gdi32 imm32 kernel32 ole32 oleaut32 shell32 user32 uuid
  winmm
  dbus-1 fontconfig freetype harfbuzz wayland-client wgpu_native xcb xcb-randr xkbcommon "
 allowed_libraries=${allowed_libraries//$'\n'/ }

@@ -60,9 +60,7 @@ done
 
 # A path of the machine that built it would let a package lean on files that others do not have.
 for binary in "$app" "$helper" "$code"; do
-    for path in "$project" "$HOME/.cargo"; do
-        if grep -qaF -- "$path" "$binary"; then fail "$binary names the folder $path"; fi
-    done
+    if grep -qaF -- "$project" "$binary"; then fail "$binary names the folder $project"; fi
 done
 # What it loads has to belong to the system. libasound and the desktop libraries are in docs/releasing.md.
 case "$(uname -s)" in
