@@ -120,6 +120,8 @@ struct ImageVOut {
     float3 dark     [[flat]];
     float3 base     [[flat]];
     float3 light    [[flat]];
+    float  alpha    [[flat]];
+    uint   flags    [[flat]];
 };
 
 // Abramowitz & Stegun 7.1.26 polynomial erf (max error < 1.5e-7) for Wallace analytical box shadows.
@@ -970,8 +972,8 @@ static inline float3 mark_linear(float3 c) {
     return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
 }
 
-static inline float3 mark_srgb(float3 c) {
-    return select(1.055f * pow(c, 1.0f / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);
+static inline float mark_srgb(float c) {
+    return c <= 0.0031308f ? c * 12.92f : 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
 }
 
 // One image instance is its rect as two triangles, its texture coordinates spread across it.
@@ -997,9 +999,13 @@ vertex ImageVOut image_vs(
     out.pt = pt;
     out.uv = mix(m.uv.xy, m.uv.zw, o);
     out.iid = iid;
+    out.alpha = float(m.tint.a);
+    out.flags = m.flags;
     out.base = float3(m.tint.rgb);
     out.dark = out.base;
     out.light = out.base;
+    // One ink for the whole mark, so its powers are taken here and not for every pixel.
+    if ((m.flags & MARK_MASK) != 0u) out.base = mark_linear(out.base);
     if ((m.flags & (MARK_WET | MARK_DRY)) != 0u) {
         float3 hsl = mark_hsl(out.base);
         if ((m.flags & MARK_DRY) != 0u) {
@@ -1026,35 +1032,31 @@ fragment float4 image_fs(
     constant float2 &target_px     [[buffer(4)]],
     texture2d<float> tex           [[texture(0)]]
 ) {
-    device const ImageInst &m = images[in.iid];
     float clip_cov = 1.0f;
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
-    if ((m.flags & 32u) != 0u) {
-        uint cslot = m.flags >> 16u;
+    if ((in.flags & 32u) != 0u) {
+        uint cslot = in.flags >> 16u;
         if (cslot >= 16384u) discard_fragment();
         clip_cov = clip_coverage(clips[cslot], pt, 0.5f / max(u.scale, 1.0f));
         if (clip_cov <= 0.0005f) discard_fragment();
-    } else if (clip_reject(m.clip, pt)) {
+    } else if (clip_reject(images[in.iid].clip, pt)) {
         discard_fragment();
     }
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 c = tex.sample(s, in.uv);
-    if ((m.flags & MARK_ANY) != 0u) {
-        float alpha = c.a * float(m.tint.a) * clip_cov;
+    if ((in.flags & MARK_ANY) != 0u) {
+        float alpha = c.a * in.alpha * clip_cov;
         if (alpha <= 0.0005f) discard_fragment();
-        float3 ink = in.base;
-        if ((m.flags & MARK_MASK) == 0u) {
-            float3 channels = mark_srgb(c.rgb);
-            bool wet = (m.flags & MARK_WET) != 0u;
-            float2 keep = (m.flags & MARK_CALM) != 0u ? MARK_CALM_SHARE : float2(1.0f);
-            float tone = mix(0.5f, wet ? channels.r : channels.b, keep.x);
-            ink = tone < 0.5f ? mix(in.dark, in.base, tone * 2.0f) : mix(in.base, in.light, tone * 2.0f - 1.0f);
-            if (wet) ink = mix(ink, mark_rgb(MARK_GLOSS_HSL), channels.g * MARK_GLOSS_COVER * keep.y);
-        }
+        if ((in.flags & MARK_MASK) != 0u) return float4(in.base * alpha, alpha);
+        bool wet = (in.flags & MARK_WET) != 0u;
+        float2 keep = (in.flags & MARK_CALM) != 0u ? MARK_CALM_SHARE : float2(1.0f);
+        float tone = mix(0.5f, mark_srgb(wet ? c.r : c.b), keep.x);
+        float3 ink = tone < 0.5f ? mix(in.dark, in.base, tone * 2.0f) : mix(in.base, in.light, tone * 2.0f - 1.0f);
+        if (wet) ink = mix(ink, mark_rgb(MARK_GLOSS_HSL), mark_srgb(c.g) * MARK_GLOSS_COVER * keep.y);
         return float4(mark_linear(ink) * alpha, alpha);
     }
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
-    float4 out_col = pm * float4(m.tint) * clip_cov;
+    float4 out_col = pm * float4(images[in.iid].tint) * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     return out_col;
 }
