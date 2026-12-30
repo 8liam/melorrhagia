@@ -41,7 +41,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/compose` | `daw/compose` | Done |
 | `command`, `view`, `model`, `query` and `session` types, `protocol`, `error`, `hints`, `schema` and `library` of `crates/control` | `daw/control`, `daw/control/outside`, `daw/control/library` | Done. `control` has no capabilities, so the conversions to types of `engine.export` and `analysis` are in `control.render` and `control.chop` |
 | `apply` of `crates/control`, with the cutting of slices that `chop` shares | `daw/control/apply` | Done. The tests compare whole projects where Rust compared snapshots |
-| `session`, `render`, `chop`, `query` and `catalog` of `crates/control` | `daw/control/{session,render,chop,query,catalog}` | Done. The ignored timing tests of `tests/stems.rs` are left out: `daw/parity.sh session-speed` times a render |
+| `session`, `render`, `chop`, `query` and `catalog` of `crates/control` | `daw/control/{session,render,chop,query,catalog}` | Done. The ignored timing tests of `tests/stems.rs` are `daw/parity.sh stems-speed` |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done. The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/mixassist`, `crates/reference` | `daw/mixassist`, `daw/reference` | Done |
 | `crates/mcp` | `daw/mcp`, the program in `daw/mcp/server` | Done. The tools run in a process of their own, so the server outlives a trap: [mcp.md](mcp.md#the-server-in-blood) |

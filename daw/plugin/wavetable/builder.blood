@@ -80,8 +80,7 @@ priv fn Builder.fill(mut builder: Builder, mut table: Wavetable, frame: u64) {
     builder.synthesize(mut table.dense, frame)
     builder.fold()
     builder.synthesize(mut table.folded, frame)
-    let peak = 0.0f32
-    for sample in table.plain.level(frame, 0) { peak = peak.max(sample.abs()) }
+    let peak = dsp.loudest(table.plain.level(frame, 0))
     if peak > std.f32.EPSILON {
         table.plain.divide(frame, peak)
         table.dense.divide(frame, peak)
@@ -99,15 +98,26 @@ priv fn Chains.level(chains: Chains, frame: u64, level: u64) -> [f32] from { cha
 /// Divides every sample of `frame` by `peak`.
 priv fn Chains.divide(mut chains: Chains, frame: u64, peak: f32) {
     let stride = chains.mips.stride
-    for n in frame * stride..(frame + 1) * stride { chains.data[n] /= peak }
+    divide(mut chains.data[frame * stride..(frame + 1) * stride], peak)
 }
+
+priv fn divide(mut samples: [f32], by: f32) { for n in 0..samples.len() { samples[n] /= by } }
 
 /// Steepest slope of `copy`, a plain one, over that of a full sine.
 priv fn steepest(copy: [f32]) -> f64 {
-    let rise = 0.0f32
-    for n in 0..copy.len() {
+    // Four steps at a time, then the last ones and the one back to the start.
+    let steps = std.simd.f32x4.splat(0.0)
+    let n = 0u64
+    while n + 4 < copy.len() {
+        let step = std.simd.f32x4.load_slice(copy, n + 1) - std.simd.f32x4.load_slice(copy, n)
+        steps = std.simd.f32x4.max(steps, std.simd.f32x4.abs(step))
+        n += 4
+    }
+    let rise = std.simd.f32x4.reduce_max(steps)
+    while n < copy.len() {
         let next = if n + 1 < copy.len() { copy[n + 1] } else { copy[0] }
-        rise = rise.max((next - copy[n]).abs())
+        rise = dsp.larger(rise, (next - copy[n]).abs())
+        n += 1
     }
     rise.to_f64() * copy.len().to_f64() / std.f64.TAU
 }
@@ -116,7 +126,10 @@ priv fn steepest(copy: [f32]) -> f64 {
 fn Builder.spectrum(mut builder: Builder, table: u64, t: f64) {
     if is_shape(table) {
         let len = ANALYSIS_SIZE.to_f64()
-        for n in 0..ANALYSIS_SIZE { builder.time[n] = shape_at(table, t, n.to_f64() / len) }
+        let setting = shape_setting(table, t)
+        let time = std.mem.take(mut builder.time)
+        for n in 0..ANALYSIS_SIZE { time[n] = shape_at(table, setting, n.to_f64() / len) }
+        builder.time = time
         builder.analyze(ANALYSIS_SIZE)
         return
     }
@@ -137,10 +150,13 @@ priv fn Builder.analyze(mut builder: Builder, len: u64) {
         mut builder.bins_im[..bins],
     )
     let scale = 2.0 / len.to_f64()
-    for k in 1..TOP_HARMONIC + 1 {
-        builder.re[k] = builder.bins_re[k] * scale
-        builder.im[k] = builder.bins_im[k] * scale
-    }
+    scale_into(builder.bins_re[1..TOP_HARMONIC + 1], scale, mut builder.re[1..])
+    scale_into(builder.bins_im[1..TOP_HARMONIC + 1], scale, mut builder.im[1..])
+}
+
+/// `from` times `scale`.
+priv fn scale_into(from: [f64], scale: f64, mut to: [f64]) requires to.len() == from.len() {
+    for k in 0..from.len() { to[k] = from[k] * scale }
 }
 
 /// Replaces the harmonics with those of their cycle read forwards then backwards at twice the speed.
@@ -148,8 +164,13 @@ priv fn Builder.fold(mut builder: Builder) {
     let half = ANALYSIS_SIZE / 2
     builder.cycle(TOP_HARMONIC, half)
     builder.time[half] = builder.time[0]
-    for n in 1..half { builder.time[half + n] = builder.time[half - n] }
+    mirror(mut builder.time[..2 * half], half)
     builder.analyze(ANALYSIS_SIZE)
+}
+
+/// Writes the samples before `half` behind it, the nearest first.
+priv fn mirror(mut time: [f64], half: u64) requires time.len() == 2 * half {
+    for n in 1..half { time[half + n] = time[half - n] }
 }
 
 /// Writes every band-limited copy that `chains` holds of `frame`.
@@ -159,8 +180,12 @@ priv fn Builder.synthesize(mut builder: Builder, mut chains: Chains, frame: u64)
         if len == 0 { continue }
         builder.cycle(harmonics(level), len)
         let start = frame * chains.mips.stride + chains.mips.offsets[level]
-        for n in 0..len { chains.data[start + n] = builder.time[n].to_f32() }
+        narrow(builder.time[..len], mut chains.data[start..start + len])
     }
+}
+
+priv fn narrow(from: [f64], mut to: [f32]) requires to.len() == from.len() {
+    for n in 0..from.len() { to[n] = from[n].to_f32() }
 }
 
 /// Writes one cycle of `len` samples with harmonics up to `top` to the start of `time`.
@@ -168,14 +193,10 @@ priv fn Builder.cycle(mut builder: Builder, top: u64, len: u64) {
     let last = std.num.min(top, len / 2 - 1)
     builder.bins_re[0] = 0.0
     builder.bins_im[0] = 0.0
-    for k in 1..last + 1 {
-        builder.bins_re[k] = builder.re[k] * 0.5
-        builder.bins_im[k] = builder.im[k] * 0.5
-    }
-    for k in last + 1..len / 2 + 1 {
-        builder.bins_re[k] = 0.0
-        builder.bins_im[k] = 0.0
-    }
+    scale_into(builder.re[1..last + 1], 0.5, mut builder.bins_re[1..last + 1])
+    scale_into(builder.im[1..last + 1], 0.5, mut builder.bins_im[1..last + 1])
+    std.slice.fill(mut builder.bins_re[last + 1..len / 2 + 1], 0.0)
+    std.slice.fill(mut builder.bins_im[last + 1..len / 2 + 1], 0.0)
     let plan = builder.plan(len)
     let bins = len / 2 + 1
     builder.plans[plan].inverse(builder.bins_re[..bins], builder.bins_im[..bins], mut builder.time[..len])

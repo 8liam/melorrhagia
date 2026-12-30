@@ -314,6 +314,7 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
 | Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
 | Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+| Keep what the lines become in the codebook, not the numbers they are sent as, and make one loop of the window and the overlap | AAC file | 12.1 | 10.5 |
 
 **Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took trisquash from 35 % behind Rust to 3 % and the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
 
@@ -364,6 +365,8 @@ A sum that needs the result of the last frame should not share a vector with one
 
 **Straight saws.** A saw needs its smoothing only next to the wrap. Where a whole control tick lies clear of it, one test before the loop replaces two in every frame. A hyper saw is seven or nine such ramps: `ramp` in [Stack's voice](../daw/plugin/stack/voice.blood).
 
+**Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread, where Rust takes 20.9 on two.
+
 **Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
 
 Measure with `daw/parity.sh speed openstudio.delay kit.voices`. Both programs take turns of one second of audio, 12 each, and the fastest turn counts, so other work on the machine does little harm. Set `ROUNDS` for more turns. Defaults hide slow paths, so measure other settings as well: `openstudio.delay@high` plays a golden case, which is `default`, `low`, `high`, `mixed` or `moving`. Keep the program from before your change (`cp target/parity target/before`) and pass `BEFORE=target/before` to see both side by side. Measure each change alone. Forcing the helpers of the compressor inline looked right in the machine code and changed nothing.
@@ -374,9 +377,9 @@ Measure with `daw/parity.sh speed openstudio.delay kit.voices`. Both programs ta
 |---|---:|---:|---:|---:|
 | FLAC | 11.9 | 22.8 | 13.1 | 1.10 |
 | Vorbis | 13.5 | 23.0 | 15.2 | 1.13 |
-| AAC | 8.9 | 19.1 | 10.7 | 1.20 |
+| AAC | 10.5 | 12.1 | 10.5 | 1.00 |
 
-What AAC still loses is spread over its parts: 4.4 ms for the transform and windows, 3.1 for reading codewords, 1.1 for scaling lines and 0.6 for scale factors. No single cause is proven.
+The AAC row is from a later and busier day than the others, the fastest of 180 decodes.
 
 The last column is the slowest of the cases `low`, `high` and `mixed`, against Rust in the same case.
 
@@ -387,7 +390,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Bellwood, four struck | 37.2 | 25.4 | 0.68 | 0.90, low |
 | Chorus | 12.4 | 11.3 | 0.91 | 1.00, low |
 | Compressor | 5.4 | 6.0 | 1.11 | 1.12, low |
-| Convolver | 48.9 | 52.3 | 1.07 | 1.26, low |
+| Convolver | 53.0 | 50.8 | 0.96 | 0.99, low |
 | Crusher | 3.6 | 1.8 | 0.50 | 1.10, low |
 | De-esser | 11.1 | 10.9 | 0.99 | 0.98, low |
 | Delay | 5.2 | 2.8 | 0.54 | 1.04, low |
@@ -455,7 +458,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 
 The cases `choices-0` to `choices-9` of Atlas, Stack and Xenology, which turn every choice, are between 0.64 and 1.02. Wavetable at its defaults came out between 1.06 and 1.12 in repeated runs.
 
-Only the convolver is more than 15 % behind in one of these cases, with its shortest space. With an empty kernel, where little runs but the transforms, it was 3.2 ns behind, which is most of the 5.5 ns. The likely reason is that `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. That is not proven.
+The convolver was up to 26 % behind with its shortest space, because `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. `dsp.RealFft` does the operations of `realfft` in the same order, forward and back, so it is as fast and the output has the same bits. With one call per pass on slices, in place of a method for each vector, it takes 1.6 µs there and back for 1,024 samples instead of 2.1. Take it for `f32` audio. `Fft` stays for sums whose parts nearly cancel, such as Tideline in linear phase, which would lose 3 dB of its null test.
 
 What the compressor is behind has no single cause. Taking out one part at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
 
@@ -545,8 +548,8 @@ What brought the engine from 20% behind to this:
 | Project | Load, Rust ms | Blood ms | Compile, Rust µs | Blood µs |
 |---|---:|---:|---:|---:|
 | 5,000 notes in 50 patterns | 1.05 | 0.94 | 48 | 33 |
-| 4,000 audio clips, half of them stretched | 1.35 | 1.18 | 281 | 335 |
-| Eight envelopes of 1,000 points, 100 clips each | 1.04 | 1.08 | 22 | 235 |
+| 4,000 audio clips, half of them stretched | 1.23 | 1.24 | 291 | 317 |
+| Eight envelopes of 1,000 points, 100 clips each | 0.94 | 1.06 | 22 | 18 |
 | `night-drive` | 0.20 | 0.15 | 4.6 | 5.4 |
 
 The same command times an edit on its way to the engine in the project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback of 64 frames that takes the song. Rust needs 55 µs and Blood 48 µs, the fastest of three runs each. The Rust side leaves out what gpui adds in the app. The Blood side is all the app does, `Studio.change` and `Rig.serve`.
@@ -560,7 +563,7 @@ The same command times presets and MIDI files, in ms:
 | Write `night-drive` as a MIDI file, 50 times | 1.52 | 1.35 |
 | Read that file, 50 times | 1.78 | 1.74 |
 
-The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. Envelopes are slower because Rust shares the points of an envelope between its clips, and here each clip gets a copy, 19 MB in this project.
+The JSON reader took 40 % more than Rust until it skipped the white space before a token once instead of up to three times. Compiling audio clips includes `SoundBank.load`. A lane keeps the points of each envelope once, and its clips name them by their place. Before that every clip had a copy, 19 MB in the project with envelopes, and compiling it took 221 µs.
 
 `daw/parity.sh flp-speed` imports an FL Studio project of 400,000 notes, measured the same way: Rust takes 36.9 ms, Blood 29.1 ms, 21 % less.
 
@@ -611,7 +614,7 @@ Results so far:
 | Chorus | -98.4 dBFS, from `sinf` in the low-frequency oscillator |
 | Bellwood | -216.7 dBFS, from `sin`, `cos` and `pow` in 64 bits |
 | Compressor | -144.5 dBFS, from `pow(10, x)` |
-| Convolver | -128.9 dBFS, from the `f32` transform of `realfft`; `dsp.Fft` counts in `f64` |
+| Convolver | bit equal |
 | Crusher | bit equal |
 | De-esser | -144.5 dBFS, from `pow(10, x)` |
 | Delay | bit equal, except one old project at -93.7 dBFS |
@@ -748,7 +751,7 @@ The analysis report asks for the same tempo, key, notes, slice points and class 
 | Pictures | 0.1 % of the color parts | 138 of 50,054,112, each by 1 of 255 |
 | Cache entries | the same bytes, readable by both | the same bytes |
 
-The Fourier transform is bit equal to `realfft`. The fractions differ because Apple's `cosf` rounds about 1 % of the values of the Hann window the other way. The bends come from `media.pitch`, which correlates in `f32` where Rust uses `f64`. In three drum sounds, which hold no voice, two lags fit equally well and the other one wins. With the correlation summed in `f64` all bends are bit equal, but the report then takes seven times as long.
+The Fourier transform, `dsp.RealFft`, is bit equal to `realfft`. The fractions differ because Apple's `cosf` rounds about 1 % of the values of the Hann window the other way. The bends come from `media.pitch`, which correlates in `f32` where Rust uses `f64`. In three drum sounds, which hold no voice, two lags fit equally well and the other one wins. With the correlation summed in `f64` all bends are bit equal, but the report then takes seven times as long.
 
 Rust picks any of several chord loops that cover a song equally well, so its answer changes from run to run. The goldens mark those songs (4 of 24), and the report does not compare their loop.
 
@@ -756,7 +759,7 @@ Rust picks any of several chord loops that cover a song equally well, so its ans
 
 | Work | Rust | Blood | Change |
 |---|---:|---:|---:|
-| Decode a song of 36 bars | 16.5 | 22.2 | +34 % |
+| Decode a song of 36 bars | 17.3 | 17.8 | +3 % |
 | Analyze it, from the file | 407 | 402 | -1 % |
 | Analyze it as a sample | 288 | 210 | -27 % |
 | Notes / chords / drum hits | 81 / 44.3 / 35.1 | 51 / 41.8 / 24.9 | -37 / -6 / -29 % |
@@ -766,7 +769,7 @@ Rust picks any of several chord loops that cover a song equally well, so its ans
 | Scan a folder | 246 | 144 | -42 % |
 | Scan it again, from the cache | 1.8 | 1.4 | -20 % |
 
-Decoding belongs to `media` and is 5 % of the time a song takes, so it is left as it is.
+The row for decoding was measured again later, the fastest of four runs of each program in turns. An earlier table had it 34 % behind, from runs that did not take turns. Most of the time goes to memory that is touched for the first time.
 
 `presets` finds no difference in 55,367 parameter values, 71 browser lists, 8,393 search hits, 1,350 rankings and 255 chains. Of the 568 randomized states, 16 differ from Rust by at most 4.74e-16, from `ln` and `pow` in logarithmic knobs. In `preset-sound`, 346 of 543 sounds are bit equal, and the levels of the others are within 0.094 dB. There are no exceptions.
 
@@ -782,6 +785,16 @@ Decoding belongs to `media` and is 5 % of the time a song takes, so it is left a
 | Parameters of 69 processors | 2.52 | 0.59 | -77 % |
 | Analysis of a voice | 26.1 | 8.9 | -66 % |
 | Open and render `night-drive` | 2,327 | 2,263 | -3 % |
+
+`daw/parity.sh stems-speed`, seconds, the fastest of six rounds in turns, eight workers on 12 cores of a busy Mac:
+
+| Work | Rust | Blood | Change |
+|---|---:|---:|---:|
+| 18 solo renders of `black-ice`, one by one | 10.07 | 6.84 | -32 % |
+| The same together | 2.25 | 1.82 | -19 % |
+| 8 files of `night-drive`, one by one | 9.16 | 6.80 | -26 % |
+| The same together | 2.64 | 2.44 | -8 % |
+
 The next section says how to add a processor.
 
 `daw/parity.sh mcp` does without goldens: it starts the Rust server and the Blood server, sends both the calls of `daw/parity/mcp/calls.txt` and compares the answers. `daw/parity.sh mcp-speed` times them on `assets/demo/night-drive.osp`, or on the project in `SONG`. Milliseconds on a Mac with other work running; the start is the fastest of many, from the launch to the answer of `tools/list`:
@@ -926,20 +939,22 @@ Rust keeps large tables in a `static` and hands every instance an `Arc`. `std.sy
 - The generated tables stay until the host closes. Kernels of the convolver and files go when `sweep` finds that no instance reads them. A file is known by path, time and length, so a changed one is read again.
 - Read once for each block or voice, not for each sample: a read costs about 25 ns.
 
-`daw/parity.sh instances` measures it. Milliseconds for the first and the second instance in one host, the fastest of ten runs on a busy Mac, and the growth of the resident memory by ten instances, the median. Before means before they shared:
+`daw/parity.sh instances` measures it. Milliseconds for the first and the second instance in one host, the fastest of ten runs on a busy Mac, and the growth of the resident memory by ten instances, the median. Before means before they shared, and for the first instance of the processors slower than Rust, before their tables and files got faster loops:
 
 | Processor | First, Rust ms | Before | Now | Second, Rust ms | Before | Now | Ten, Rust MB | Before | Now |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Prism | 21 | 7.58 | 7.19 | 0.34 | 7.13 | 0.30 | 49 | 110 | 39 |
-| Convolver | 16 | 23 | 23 | 0.18 | 23 | 0.17 | 45 | 126 | 47 |
+| Convolver | 16 | 24 | 13 | 0.18 | 23 | 0.17 | 45 | 126 | 47 |
 | Filament | 6.79 | 6.63 | 6.21 | 0.03 | 6.50 | 0.05 | 10 | 38 | 11 |
-| Wavetable | 20 | 25 | 24 | 0.01 | 25 | 0.02 | 18 | 157 | 18 |
+| Wavetable | 20 | 24 | 22 | 0.01 | 25 | 0.02 | 18 | 157 | 18 |
 | Xenology | 8.90 | 1.15 | 1.11 | 0.22 | 1.02 | 0.21 | 46 | 55 | 46 |
-| Atlas | 3.36 | 4.14 | 4.31 | 0.13 | 4.49 | 0.16 | 29 | 39 | 30 |
-| Atlas, SFZ file | 1.29 | 2.17 | 2.07 | 0.14 | 1.74 | 0.12 | 32 | 75 | 36 |
-| Sampler | 1.27 | 3.48 | 3.85 | 1.09 | 3.08 | 1.53 | 40 | 50 | 12 |
-| Drum Pads, one file on every pad | 18 | 1.91 | 1.94 | 18 | 1.65 | 0.03 | 594 | 50 | 13 |
-| Grain Cloud | 1.39 | 3.33 | 3.37 | 1.12 | 3.14 | 1.56 | 40 | 47 | 12 |
+| Atlas | 3.36 | 4.24 | 2.10 | 0.13 | 4.49 | 0.15 | 29 | 39 | 30 |
+| Atlas, SFZ file | 1.35 | 2.04 | 1.46 | 0.14 | 1.74 | 0.12 | 32 | 75 | 34 |
+| Sampler | 1.30 | 3.42 | 1.45 | 1.09 | 3.08 | 0.21 | 40 | 50 | 9 |
+| Drum Pads, one file on every pad | 18 | 1.91 | 1.34 | 18 | 1.65 | 0.03 | 594 | 50 | 9 |
+| Grain Cloud | 1.23 | 3.46 | 1.44 | 1.12 | 3.14 | 0.21 | 40 | 47 | 9 |
+
+What made the first ones slow was the same each time: a loop over a `Vec` with a check for each value, `f32.max` for a peak, and work done twice. The two channels of a generated space differ in their noise alone, so one loop makes both. The one-shot patches of Atlas use `dsp.sin` and `dsp.exp2`, and a hash of all ten patches shows that no bit changed.
 
 The memory that is left belongs to the instances: voices, delay lines and reverbs. Rust decodes the file of a sampler, the pads or Grain Cloud for each instance, and the pads for each layer.
 
@@ -1061,7 +1076,7 @@ The tests that touch files or devices run every time, which is most of the last 
 - `std.compress` reads gzip but no bare deflate stream. `daw/utils/zip` puts a gzip header before it and a trailer after it.
 - An `assert` cannot run in a callback that is passed to a function with `needs { std.tasks.Tasks }`. Take notes in the callback and assert afterwards.
 - In `f(g()?) catch { .. }` a failure of `g` lands in the `catch` too. Bind the result of `g` first.
-- `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, so eight items for eight workers on 12 cores use four. For a few long jobs call `std.tasks.for_n_bounded(n, workers, f)`.
+- `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, since the scheduler starts a worker for each run. A few long jobs of unequal length finish sooner with `std.tasks.for_n_bounded(n, workers, f)`, which hands them out one by one.
 - Text takes values as `$name` and `${expression}`. `{name}` stays as it is, without a warning.
 - `"${value}"` of an enum prints the type too: `DrumPart.Kick`.
 - A Rust `HashMap` that is walked to find a maximum breaks ties at random. Write the golden twice before you look for the fault in the port.
