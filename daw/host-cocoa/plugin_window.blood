@@ -1,0 +1,215 @@
+/// The window class for plugins. It hears each event before the plugin does, so that letters can play notes,
+/// and it stays with the window of the app without covering other programs.
+namespace cocoa
+
+/// A key that the window kept from the plugin, as the letter of its key without modifiers.
+@derive(Copy, Eq, Show)
+pub enum KeyNews { Down(u32), Up(u32) }
+
+/// What a window knows. It waits in a hot box, because AppKit calls the window without us.
+priv struct Hearing {
+    /// The letters it takes. None while they play no notes.
+    letters: Vec<u32> = []
+    /// Those that are down.
+    held: Vec<u32> = []
+    news: Vec<KeyNews> = []
+    /// What it was told of the app last: whether that is in front, whether its window shows, and the number of it.
+    stage: Option<(bool, bool, i64)> = .None
+}
+
+pub shareable extern service Runtime {
+    priv fn find_class(name: std.ffi.CStr) -> Option<Class> = "objc_getClass"
+    priv fn new_class(parent: Class, name: std.ffi.CStr, extra: u64) -> Class = "objc_allocateClassPair"
+    priv fn add_method(class: Class, selector: u64, code: std.ffi.CFn<fn(u64, u64, u64)>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    priv fn register(class: Class) = "objc_registerClassPair"
+    priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    priv fn code_of(class: Class, selector: u64) -> u64 = "class_getMethodImplementation"
+    priv fn keep(object: Object, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject"
+    priv fn kept(object: Object, key: u64) -> u64 = "objc_getAssociatedObject"
+    @indirect priv fn send(code: u64, window: u64, selector: u64, event: u64)
+    @c_symbol("cocoa_hear_event") priv fn hear_event() -> std.ffi.CFn<fn(u64, u64, u64)>
+}
+
+pub extern service WindowCalls {
+    @objc_class("NSWindow") priv fn window_class() -> Class
+    @objc_class("NSText") priv fn text_class() -> Class
+    @objc("isKindOfClass:") priv fn is_a(object: Object, class: Class) -> bool
+    @objc("respondsToSelector:") priv fn answers(object: Object, selector: u64) -> bool
+    @objc("firstResponder") priv fn first_responder(window: Object) -> Option<Object>
+    @objc("isEditable") priv fn editable(text: Object) -> bool
+    @objc("selectedRange") priv fn selected(view: Object) -> Span
+    @objc("type") priv fn kind(event: Object) -> u64
+    @objc("modifierFlags") priv fn modifiers(event: Object) -> u64
+    @objc("charactersByApplyingModifiers:") priv fn characters(event: Object, modifiers: u64) -> Option<Object>
+    @objc("length") priv fn length(text: Object) -> u64
+    @objc("characterAtIndex:") priv fn character(text: Object, at: u64) -> u16
+    @objc("windows") priv fn all(app: Object) -> Object
+    @objc("count") priv fn count(list: Object) -> u64
+    @objc("objectAtIndex:") priv fn at(list: Object, index: u64) -> Object
+    @objc("canBecomeMainWindow") priv fn can_be_main(window: Object) -> bool
+    @objc("isMiniaturized") priv fn minimized(window: Object) -> bool
+    @objc("isKeyWindow") priv fn has_keys(window: Object) -> bool
+    @objc("isActive") priv fn active(app: Object) -> bool
+    @objc("isHidden") priv fn hidden(app: Object) -> bool
+    @objc("windowNumber") priv fn number(window: Object) -> i64
+    @objc("orderOut:") priv fn order_out(window: Object, sender: Option<Object>)
+    @objc("orderFrontRegardless") priv fn order_front(window: Object)
+    @objc("orderWindow:relativeTo:") priv fn order(window: Object, way: i64, other: i64)
+}
+
+/// `NSRange`.
+@repr(C) @derive(Copy)
+priv struct Span { location: u64, length: u64 }
+
+const PLUGIN_WINDOW: std.ffi.CStr = c"MelorrhagiaPluginWindow"
+const SEND_EVENT: std.ffi.CStr = c"sendEvent:"
+const SELECTED_RANGE: std.ffi.CStr = c"selectedRange"
+const NOT_FOUND: u64 = 0x7FFF_FFFF_FFFF_FFFF
+const KEY_DOWN: u64 = 10
+const KEY_UP: u64 = 11
+const MODIFIERS_CHANGED: u64 = 12
+const SHIFT: u64 = 1 << 17
+const CONTROL: u64 = 1 << 18
+const OPTION: u64 = 1 << 19
+const COMMAND: u64 = 1 << 20
+const LAST_ASCII: u32 = 126
+const LEVEL_NORMAL: i64 = 0
+const ABOVE: i64 = 1
+
+/// The class of the windows for plugins, made when it is first asked for.
+priv fn plugin_window_class() -> Class needs { Runtime, WindowCalls } {
+    if Runtime.find_class(PLUGIN_WINDOW) is .Some(made) { return made }
+    let made = Runtime.new_class(WindowCalls.window_class(), PLUGIN_WINDOW, 0)
+    let _ = Runtime.add_method(made, Runtime.selector(SEND_EVENT), Runtime.hear_event(), c"v@:@")
+    Runtime.register(made)
+    made
+}
+
+/// `sendEvent:` of such a window.
+@c_fn("cocoa_hear_event")
+priv fn on_event(window: u64, selector: u64, event: u64) {
+    provide { std.Unsafe } { provide { AppKit, Runtime, WindowCalls } {
+        if takes(Object.at(window), Object.at(event)) { return }
+        Runtime.send(Runtime.code_of(WindowCalls.window_class(), selector), window, selector, event)
+    } }
+}
+
+priv fn hearing_of(window: Object) -> u64 needs { Runtime } { Runtime.kept(window, Runtime.selector(SEND_EVENT)) }
+
+/// Whether the window keeps the event from the plugin.
+priv fn takes(window: Object, event: Object) -> bool needs { Runtime, WindowCalls } {
+    let kind = WindowCalls.kind(event)
+    if kind != KEY_DOWN && kind != KEY_UP && kind != MODIFIERS_CHANGED { return false }
+    let modifiers = WindowCalls.modifiers(event)
+    if kind == MODIFIERS_CHANGED {
+        // macOS tells of no key that comes up while Command is down.
+        if modifiers & COMMAND != 0 { let _ = std.hot.try_with_box_mut<Hearing, ()>(hearing_of(window), { mut own => own.let_go() }) }
+        return false
+    }
+    let letter = letter_of(event)
+    if kind == KEY_UP { return std.hot.try_with_box_mut<Hearing, bool>(hearing_of(window), { mut own => own.up(letter) }) ?? false }
+    if modifiers & (SHIFT | CONTROL | OPTION | COMMAND) != 0 || is_writing(window) { return false }
+    std.hot.try_with_box_mut<Hearing, bool>(hearing_of(window), { mut own => own.down(letter) }) ?? false
+}
+
+priv fn Hearing.down(mut h: Hearing, letter: u32) -> bool {
+    // A key that repeats plays once.
+    if h.held.contains(letter) { return true }
+    if !h.letters.contains(letter) { return false }
+    h.held.push(letter)
+    h.news.push(.Down(letter))
+    true
+}
+
+priv fn Hearing.up(mut h: Hearing, letter: u32) -> bool {
+    if !h.held.contains(letter) { return false }
+    h.held = [each for each in h.held if each != letter]
+    h.news.push(.Up(letter))
+    true
+}
+
+priv fn Hearing.let_go(mut h: Hearing) {
+    for letter in std.mem.replace(mut h.held, []) { h.news.push(.Up(letter)) }
+}
+
+/// The letter of a key without modifiers. On a layout without Latin letters it is the one that Command gives.
+priv fn letter_of(event: Object) -> u32 needs { WindowCalls } {
+    let plain = first_character(WindowCalls.characters(event, 0))
+    if plain <= LAST_ASCII { plain } else { first_character(WindowCalls.characters(event, COMMAND)) }
+}
+
+priv fn first_character(text: Option<Object>) -> u32 needs { WindowCalls } {
+    let own = text ?? return 0
+    if WindowCalls.length(own) == 0 { 0 } else { WindowCalls.character(own, 0).to_u32() }
+}
+
+/// Whether what has the keyboard in the window takes text. A plugin that draws its own fields says so with a
+/// place for the caret, as macOS asks of it.
+priv fn is_writing(window: Object) -> bool needs { Runtime, WindowCalls } {
+    let responder = WindowCalls.first_responder(window) ?? return false
+    if WindowCalls.is_a(responder, WindowCalls.text_class()) { return WindowCalls.editable(responder) }
+    WindowCalls.answers(responder, Runtime.selector(SELECTED_RANGE)) && WindowCalls.selected(responder).location != NOT_FOUND
+}
+
+/// A window for a plugin that is not on the screen yet.
+pub fn plugin_window(width: f64, height: f64) -> Object needs { AppKit, Runtime, WindowCalls } {
+    let content = Rect { x: 0.0, y: 0.0, width, height }
+    let style = STYLE_TITLED | STYLE_CLOSABLE | STYLE_MINIATURIZABLE
+    let made = AppKit.init_window(AppKit.alloc(plugin_window_class()), move content, style, BACKING_BUFFERED, false)
+    // This side releases it, so closing it by hand must not.
+    AppKit.set_released(made, false)
+    if std.hot.try_box_new<Hearing>(Hearing {}) is .Ok(cell) { Runtime.keep(made, Runtime.selector(SEND_EVENT), cell, 0) }
+    made
+}
+
+priv fn drop_hearing(window: Object) needs { Runtime } {
+    let cell = hearing_of(window)
+    if cell == 0 { return }
+    Runtime.keep(window, Runtime.selector(SEND_EVENT), 0, 0)
+    let _ = std.hot.try_box_drop<Hearing>(cell)
+}
+
+/// Takes `letters` from now on, and answers what was typed since the last call. A window without the keyboard
+/// lets go of its keys.
+pub fn Object.typed(window: Object, letters: [u32]) -> Vec<KeyNews> needs { Runtime, WindowCalls } {
+    let has_keys = WindowCalls.has_keys(window)
+    std.hot.try_with_box_mut<Hearing, Vec<KeyNews>>(hearing_of(window), { mut own =>
+        if letters.is_empty() || !has_keys { own.let_go() }
+        if own.letters != letters.to_vec() { own.letters = letters.to_vec() }
+        std.mem.replace(mut own.news, [])
+    }) ?? []
+}
+
+pub fn Object.has_keys(window: Object) -> bool needs { WindowCalls } { WindowCalls.has_keys(window) }
+
+/// Whether the window is there for the user, also in the Dock or hidden with the app. False once the user closed it.
+pub fn Object.is_open(window: Object) -> bool needs { AppKit, Runtime, WindowCalls } {
+    AppKit.visible(window) || WindowCalls.minimized(window) || WindowCalls.hidden(AppKit.shared_application(AppKit.application_class()))
+        || (std.hot.try_with_box<Hearing, bool>(hearing_of(window), { own => own.stage is .Some((_, false, _)) }) ?? false)
+}
+
+/// Floats over the window of the app while the app is in front, and lies right over it otherwise, so under the
+/// windows of the program in front. `main` is the number of that window, which another process may own.
+pub fn Object.stay_with(window: Object, front: bool, shown: bool, main: i64) needs { AppKit, Runtime, WindowCalls } {
+    if WindowCalls.minimized(window) { return }
+    let now: Option<(bool, bool, i64)> = .Some((front, shown, main))
+    let before = std.hot.try_with_box_mut<Hearing, Option<(bool, bool, i64)>>(hearing_of(window), { mut own => std.mem.replace(mut own.stage, now) }) ?? now
+    if before == now { return }
+    if !shown { return WindowCalls.order_out(window, .None) }
+    AppKit.set_level(window, if front { LEVEL_FLOATING } else { LEVEL_NORMAL })
+    if front { if before is .Some((_, false, _)) { WindowCalls.order_front(window) } } else if main != 0 { WindowCalls.order(window, ABOVE, main) }
+}
+
+/// The window of the app: whether the app is in front, whether that window is on the screen, and its number.
+pub fn main_window() -> (bool, bool, i64) needs { AppKit, Runtime, WindowCalls } {
+    if !on_main_thread() { return (true, true, 0) }
+    let app = AppKit.shared_application(AppKit.application_class())
+    let (active, hidden, all) = (WindowCalls.active(app), WindowCalls.hidden(app), WindowCalls.all(app))
+    let own = plugin_window_class()
+    for i in 0..WindowCalls.count(all) {
+        let each = WindowCalls.at(all, i)
+        if WindowCalls.is_a(each, own) || !WindowCalls.can_be_main(each) { continue }
+        return (active, !hidden && !WindowCalls.minimized(each), WindowCalls.number(each))
+    }
+    (active, !hidden, 0)
+}
