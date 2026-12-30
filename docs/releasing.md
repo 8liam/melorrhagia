@@ -58,7 +58,7 @@ the Linux package that is, and Blood's `ui` has no other renderer on Linux.
 | `melorrhagia-plugin-host` | `Contents/MacOS` | `lib/melorrhagia` | beside the program |
 | `melorrhagia-mcp`, once `daw/mcp/main.blood` exists | `Contents/MacOS` | `bin` | beside the program |
 | `packs`, `presets`, `demo`, `licenses` | `Contents/Resources` | `share/melorrhagia` | beside the program |
-| Oldest system | macOS 15 on Apple Silicon | glibc 2.39, x64 with AVX2 | Windows 10, x64 with AVX2 |
+| Oldest system | macOS 15 on Apple Silicon | glibc 2.38, x64 with AVX2 | Windows 10, x64 with AVX2 |
 
 The Rust packages run on x64 processors without AVX2. Blood builds for
 x86-64-v3 by default. `BLOOD_CPU=x86-64 scripts/package-blood.sh` builds for
@@ -138,7 +138,8 @@ Linux needs a Wayland or X11 session, a working GPU driver, ALSA and the
 matching desktop libraries. On minimal Ubuntu installations, install
 `libasound2t64 libfontconfig1 libfreetype6 libwayland-client0
 libwayland-cursor0 libxcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1
-fonts-dejavu-core`. Install the XDG Desktop Portal backend for your desktop
+fonts-dejavu-core`. The Blood package also needs `libharfbuzz0b
+libxcb-randr0 libatomic1`. Install the XDG Desktop Portal backend for your desktop
 for native file dialogs.
 
 Verify an archive in the same directory as its checksum with
