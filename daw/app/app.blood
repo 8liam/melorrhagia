@@ -4,7 +4,7 @@ namespace app
 
 /// What to do once unsaved changes are dealt with.
 @derive(Eq, Show)
-enum Next { Quit, Open, OpenRecent(str), Template(project.templates.BuiltinTemplate) }
+enum Next { Quit, Open, OpenRecent(str), Template(project.templates.BuiltinTemplate), UserTemplate, Package, Demo }
 
 /// What the loop has to do for the app, because it needs the rig or the system.
 @derive(Eq, Show)
@@ -16,8 +16,30 @@ enum Wish {
     /// A new project from a template, which carries the date of now.
     Start(project.templates.BuiltinTemplate),
     RestartAudio,
+    /// Ask for folders to add to the browser.
+    PickFolders,
+    /// Ask where to write the audio of the audio editor.
+    SaveAudio,
+    /// Look which recent projects are still there.
+    LookForRecent,
+    /// Show a file in the file manager.
+    Reveal(str),
     /// The device under the engine failed.
     Recover(state.DeviceEvent),
+    /// Open this page of the settings, with the devices of now.
+    OpenSettings(state.SettingsTab),
+    KeepAutosave(u32),
+    UseTemplate,
+    SaveTemplate,
+    OpenPackage,
+    ExportPackage,
+    ExportMidi,
+    /// Ask for a MIDI file, for new channels or for the piano roll.
+    PickMidi { piano_roll: bool },
+    ImportMidi(str),
+    ImportFlp(str),
+    /// Save under the next free number.
+    SaveNewVersion,
 }
 
 struct App {
@@ -30,9 +52,34 @@ struct App {
     /// The save that runs, and what waits for it.
     saving: Option<(state.Ticket, Option<Next>)> = .None
     opening: Option<state.Ticket> = .None
+    /// The project that opens is a copy: Save has to ask for a new file.
+    opening_copy: bool = false
+    /// The backup that the last session left behind.
+    backup: Option<str> = .None
+    /// Where backups go, how many nanoseconds lie between two, and when the next one is due.
+    backups: Option<str> = .None
+    backup_every_ns: u64 = 0
+    backup_due_ns: u64 = 0
+    /// What the dialogs want of the clipboard.
+    clipboard: Vec<dialogs.Ask> = []
+    /// The folder of the packs, and the demo song, when they are installed.
+    packs: Option<str> = .None
+    demo: Option<str> = .None
+    /// Made-up devices for pictures, so that they look the same everywhere.
+    machine: Option<dialogs.Machine> = .None
     wishes: Vec<Wish> = []
-    /// What is dragged from one panel to another, and where the pointer is.
-    carried: Option<(state.Dragged, [f32; 2])> = .None
+    /// The Convert to MIDI dialog.
+    to_midi: Option<MidiDialog> = .None
+    /// The dialog with the envelope of an automation clip.
+    automation: Option<editors.automation.AutomationEditor> = .None
+    /// What the rig does with clips just now.
+    clip_work: Vec<ClipWork> = []
+    /// Where each canvas lies, in the order they are drawn.
+    places: Vec<ui.CanvasSpot> = []
+    /// Files of another program fell here. The loop asks the window for their names.
+    fallen: Option<(f32, f32)> = .None
+    /// Where the pointer holds the edge of the browser.
+    grip: f32 = 0.0
     /// The window may close.
     done: bool = false
     /// `Revs.shown` when the view was built last.
@@ -43,7 +90,10 @@ struct App {
 
 fn App.new(move studio: state.Studio) -> App {
     let theme = bloodkit.Theme.of(theme_of(studio.settings.theme))
-    App { studio, theme }
+    let a = App { studio, theme }
+    a.studio.focus_panel(.Some(.Playlist))
+    a.panels.toolbar.keys = chords()
+    move a
 }
 
 fn seconds_now() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / NS_PER_SECOND }
@@ -58,52 +108,82 @@ fn theme_of(choice: core.ThemeChoice) -> bloodkit.ThemeChoice {
     }
 }
 
-fn sent(e: bloodkit.Event) -> Msg { .Dialog(e) }
+fn chrome(e: bloodkit.Event) -> Msg { .Chrome(e) }
 
 impl ui.App<Msg> for App {
     fn draw(a: App, mut v: ui.View<Msg>) {
-        a.panels.keys(mut v)
-        for bound in KEYS { v.key(bound.key, bound.mods, .Command(bound.command)) }
+        // The first one to ask for a key gets it, so the keys of a panel come before those of the app.
+        if !a.panels.dialogs.is_open() { a.panels.keys(mut v, a.studio) }
+        for bound in KEYS { if bound.serves(std.os.target_os()) { v.key(bound.key, bound.mods, .Command(bound.command)) } }
         v.stack(ROOT_KEY, ui.Box.fill()) { mut v =>
-            v.col(PANELS_KEY, ui.Box.fill()) { mut v => a.panels.view(mut v, a.studio, a.touch, a.theme) }
+            a.layout(mut v)
             v.scope("rack settings", { move m => Msg.ChannelRack(m) }) { mut v => a.panels.rack.settings_view(mut v, a.studio, a.touch, a.theme) }
+            a.carried_view(mut v)
+            if a.to_midi is .Some(dialog) { dialog.view(mut v, a.touch, a.theme) }
+            a.automation_view(mut v)
+            v.scope(DIALOGS_KEY, { move m => Msg.Dialogs(m) }) { mut v => a.panels.dialogs.view(mut v, a.studio, a.touch, a.theme) }
+            a.menu_view(mut v)
             if a.touch.tip_owner() is .Some((at, _)) {
                 let window = ui.Size { w: v.width(), h: v.height() }
                 a.tip(at).view(mut v, a.touch, window, a.theme)
             }
-            if a.carried is .Some((_, at)) { a.carried_view(mut v, at) }
-            if a.touch.menu is .Some(_) { a.menu_view(mut v) }
-            if a.asking is .Some(_) { unsaved_view(mut v, a.touch) }
         }
     }
 
     fn on(mut a: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         match msg {
             .Command(command) => a.studio.ask(command)
-            .Dialog(e) => a.answer(e, mut cmds)
+            .Dialogs(m) => {
+                let own = ui.Cmds.new<dialogs.Msg>()
+                a.panels.dialogs.on(m, mut a.studio, mut a.touch, mut own)
+                pass_on(move own, mut cmds, { move m => Msg.Dialogs(m) })
+            }
+            .Chrome(e) => {
+                a.touch.hear(e, mut cmds, chrome)
+                if e.id.family == EDGE { a.move_edge(e) }
+            }
+            .Frame(e) => a.frame_heard(e, mut cmds)
+            .Menu(e) => a.menu_on(e, mut cmds)
             .Toolbar(m) => {
                 let own = ui.Cmds.new<toolbar.Msg>()
                 a.panels.toolbar.on(m, mut a.studio, mut a.touch, mut own)
-                pass_on(move own, mut cmds) { move m => .Toolbar(m) }
+                pass_on(move own, mut cmds, { move m => Msg.Toolbar(m) })
             }
             .ChannelRack(m) => a.rack_sent(m, mut cmds)
             .Mixer(m) => a.mixer_sent(m, mut cmds)
-            .Frame(e) => a.frame_heard(e, mut cmds)
-            .Menu(e) => a.menu_heard(e, mut cmds)
             .Playlist(m) => a.playlist_sent(m, mut cmds)
             .PianoRoll(m) => a.piano_sent(m, mut cmds)
+            .Performance(m) => {
+                if m is .Touch(e) && e.act is .Down { .. } { a.take_front(.Performance) }
+                let own = ui.Cmds.new<performance.Msg>()
+                a.panels.performance.on(m, mut a.studio, mut a.touch, mut own)
+                pass_on(move own, mut cmds, { move m => Msg.Performance(m) })
+            }
+            .Browser(m) => {
+                let own = ui.Cmds.new<browser.Msg>()
+                a.panels.browser.on(m, mut a.studio, mut a.touch, mut own)
+                pass_on(move own, mut cmds, { move m => Msg.Browser(m) })
+            }
+            .Pitch(m) => a.pitch_sent(m, mut cmds)
+            .Audio(m) => a.audio_sent(m, mut cmds)
+            .Automation(m) => a.automation_sent(m, mut cmds)
+            .ToMidi(e) => a.midi_heard(e, mut cmds)
         }
     }
 }
 
 impl bloodkit.Painter for App {
     fn paint(a: App, mut b: bloodkit.Brush, spot: ui.CanvasSpot) {
-        if spot.id.family == bloodkit.TIPS {
-            bloodkit.paint_tip(mut b, bloodkit.whole(spot), a.theme)
-        } else if spot.id.family == bloodkit.MENUS { a.menu_paint(mut b, spot) }
-            else if spot.id.family == bloodkit.PANELS { a.frame_paint(mut b, spot) }
-            else if spot.id.family >= DIALOG_FAMILIES { unsaved_paint(mut b, spot, a.touch, a.theme) }
-            else { a.panels.paint(mut b, spot, a.studio, a.touch, a.theme) }
+        match spot.id.family {
+            bloodkit.TIPS => bloodkit.paint_tip(mut b, bloodkit.whole(spot), a.theme)
+            bloodkit.MENUS => a.menu_paint(mut b, spot)
+            bloodkit.PANELS => a.frame_paint(mut b, spot)
+            bloodkit.ICONS => bloodkit.paint_icon(mut b, spot, a.theme)
+            EDGE => b.fill(0.0, 0.0, spot.at.w, spot.at.h, a.theme.background)
+            _ => if a.automation is .Some(dialog) && editor_of(spot.id) == AUTOMATION {
+                dialog.paint(mut b, spot, a.studio, a.touch, a.theme)
+            } else { a.panels.paint(mut b, spot, a.studio, a.touch, a.theme) }
+        }
     }
 
     fn advance(mut a: App, now_ns: u64) -> bool {
@@ -111,6 +191,23 @@ impl bloodkit.Painter for App {
         let moved = live != a.live
         a.live = live
         a.panels.advance(a.studio, now_ns) || moved
+    }
+
+    fn placed(mut a: App, spots: [ui.CanvasSpot]) {
+        a.places.clear()
+        for spot in spots { a.places.push(spot) }
+        a.panels.placed(spots)
+    }
+
+    /// Files of another program that hang over the window or fall on it.
+    fn told(mut a: App, note: ui.NativeNote, _window: ui.Window) -> bool {
+        match note {
+            .Drag { x, y } => a.studio.carry(.Files([]), x, y)
+            .DragLeft => a.studio.stop_carrying()
+            .Drop { x, y } => a.fallen = .Some((x, y))
+            .Menu { .. } => return false
+        }
+        true
     }
 
     fn look(a: App) -> bloodkit.Look {
@@ -123,6 +220,8 @@ impl bloodkit.Painter for App {
 /// Carries out what was asked for and tells the news to whom they concern. True when the view has to be
 /// built again.
 fn App.settle(mut a: App) -> bool needs { std.Log } {
+    a.settle_drop()
+    for ask in a.panels.dialogs.take_asks() { a.answer(ask) }
     for command in a.studio.take_asked() { a.run(command) }
     for news in a.studio.take_news() { a.told(news) }
     let choice = theme_of(a.studio.settings.theme)
@@ -130,15 +229,47 @@ fn App.settle(mut a: App) -> bool needs { std.Log } {
     let shown = a.studio.revs.shown()
     let changed = shown != a.shown
     a.shown = shown
-    a.panels.follow(mut a.studio) || changed
+    let gone = a.panels.dialogs.expire(std.perf.now_ns())
+    a.panels.follow(mut a.studio) || changed || gone
+}
+
+/// Does what a dialog asked for.
+priv fn App.answer(mut a: App, ask: dialogs.Ask) {
+    match ask {
+        .RestartAudio => a.wishes.push(.RestartAudio)
+        .KeepAutosave(minutes) => a.wishes.push(.KeepAutosave(minutes))
+        .ShowOverlay(_) => a.studio.set_hint(NOT_YET)
+        .Copy(_) | .Paste => a.clipboard.push(ask.clone())
+        .Unsaved(answer) => {
+            let next = std.mem.replace(mut a.asking, .None) ?? return
+            match answer {
+                .Discard => a.go(next)
+                .Cancel => {}
+                .Save => a.save(.Some(next))
+            }
+        }
+        .Recover(open) => {
+            let backup = std.mem.replace(mut a.backup, .None)
+            if open && backup is .Some(path) { a.open_copy(path) }
+        }
+    }
 }
 
 fn App.told(mut a: App, news: state.News) {
     match news {
         .Finished { ticket, failure } => a.finished(ticket, failure)
         .Device(event) => a.wishes.push(.Recover(event))
+        .PickFolders => a.wishes.push(.PickFolders)
+        .LookForRecent => a.wishes.push(.LookForRecent)
+        .Reveal(path) => a.wishes.push(.Reveal(path.clone()))
+        .OpenAutomation(id) => a.automation = .Some(editors.automation.AutomationEditor.open(id, a.studio))
+        .OpenProject(path) => a.request(.OpenRecent(path.clone()))
+        .OpenController(own) => a.panels.dialogs.open_controller(own, a.studio)
+        .OpenLinkDialog => a.panels.dialogs.open_link(mut a.studio)
+        .ImportMidi(path) => a.wishes.push(.ImportMidi(path.clone()))
         _ => {}
     }
+    a.clip_told(news)
     a.panel_told(news)
     a.panels.told(news, mut a.studio)
 }
@@ -146,21 +277,31 @@ fn App.told(mut a: App, news: state.News) {
 fn App.finished(mut a: App, ticket: state.Ticket, failure: Option<state.Failure>) {
     if a.opening == .Some(ticket) {
         a.opening = .None
-        if failure is .Some(why) { a.studio.set_hint("$OPEN_FAILED: $why") }
+        if failure is .Some(why) { a.panels.dialogs.error("$OPEN_FAILED: $why") } else if a.opening_copy { a.studio.forget_path() }
+        a.opening_copy = false
     }
     let (saving, next) = a.saving.clone() ?? return
     if saving != ticket { return }
     a.saving = .None
     if failure is .Some(why) {
-        a.studio.set_hint("$SAVE_FAILED: $why")
+        a.panels.dialogs.error("$SAVE_FAILED: $why")
         return
     }
     a.studio.set_hint("$SAVED ${a.studio.path() ?? ""}")
-    if next is .Some(then) { a.go(then) }
+    // Asks again when the project changed while it was written.
+    if next is .Some(then) { a.request(then) }
 }
 
-/// Opens the project at `path`.
-fn App.open(mut a: App, path: str) { a.opening = .Some(a.studio.open(path)) }
+/// Opens the project at `path`, or reads a song of FL Studio.
+fn App.open(mut a: App, path: str) {
+    if project.flp.is_flp_file(path) { a.wishes.push(.ImportFlp(path.clone())) } else { a.opening = .Some(a.studio.open(path)) }
+}
+
+/// Opens a project as a copy without a file.
+fn App.open_copy(mut a: App, path: str) {
+    a.opening = .Some(a.studio.open(path))
+    a.opening_copy = true
+}
 
 /// Saves where the project is, or asks for a place first. Goes on with `next` once it is saved.
 fn App.save(mut a: App, move next: Option<Next>) {
@@ -180,7 +321,11 @@ fn App.save_as(mut a: App, path: str, move next: Option<Next>) {
 /// Does `next` now, or asks first what to do with unsaved changes.
 fn App.request(mut a: App, move next: Next) {
     if a.asking is .Some(_) { return }
-    if a.studio.is_dirty() { a.asking = .Some(next) } else { a.go(next) }
+    if !a.studio.is_dirty() { return a.go(next) }
+    // The lists of commands and keys give way. Any other dialog stays, and the request is dropped.
+    if a.panels.dialogs.is_open() && !a.panels.dialogs.gives_way() { return }
+    a.asking = .Some(next)
+    a.panels.dialogs.ask_unsaved()
 }
 
 fn App.go(mut a: App, next: Next) {
@@ -189,6 +334,9 @@ fn App.go(mut a: App, next: Next) {
         .Open => a.wishes.push(.PickProject)
         .OpenRecent(path) => a.open(path)
         .Template(template) => a.wishes.push(.Start(template))
+        .UserTemplate => a.wishes.push(.UseTemplate)
+        .Package => a.wishes.push(.OpenPackage)
+        .Demo => if a.demo.clone() is .Some(path) { a.open_copy(path) }
     }
 }
 

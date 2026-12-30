@@ -78,6 +78,10 @@ _Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_B
 #define GLYPH_FALLBACK      (LARGE_GLYPH_CAP + 1)
 #define GLYPH_COLOR_BIT     0x8000u
 #define COLOR_GLYPH_KEY_BIT (1uLL << 50)
+// Font smoothing thickens a stem by the lightness of its ink, in this many steps above none. The
+// step of a glyph takes bits 51 to 53 of its key.
+#define GLYPH_WEIGHT_STEPS     4u
+#define GLYPH_WEIGHT_KEY_SHIFT 51
 #define ICON_ATLAS_INIT_SIZE 256u
 #define ICON_ATLAS_MAX_SIZE  2048u
 #define GLYPH_HASH_SIZE   32768
@@ -3058,7 +3062,7 @@ static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
         m->raster_scratch_fail_frame = m->glyph_frame_seq;
         return false;
     }
-    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaNone);
+    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaOnly);
     if (!ctx) {
         free(buf);
         m->raster_scratch_fail_frame = m->glyph_frame_seq;
@@ -3152,13 +3156,44 @@ static inline bool glyph_col_has_ink(const uint8_t *scratch, size_t stride, int 
     return false;
 }
 
+// Whether the user lets the system thicken text: only an AppleFontSmoothing of 0 forbids it.
+static bool font_smoothing_allowed(void) {
+    static dispatch_once_t once;
+    static bool allowed = true;
+    dispatch_once(&once, ^{
+#if !TARGET_OS_IOS
+        CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("AppleFontSmoothing"), kCFPreferencesCurrentApplication);
+        int level = 1;
+        if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &level)) allowed = level != 0;
+        if (value) CFRelease(value);
+#else
+        allowed = false;
+#endif
+    });
+    return allowed;
+}
+
+// How far CoreGraphics thickens text of this color (linear, premultiplied), from 0 to
+// GLYPH_WEIGHT_STEPS. It goes by the luminance of the sRGB channels, as AppKit's own text does.
+static uint8_t glyph_weight(const _Float16 col[4]) {
+    if (!font_smoothing_allowed()) return 0u;
+    float alpha = (float)col[3];
+    if (!(alpha > 0.0f)) return 0u;
+    float light = (0.2126f * (float)lin_to_srgb_u8((float)col[0] / alpha) +
+                   0.7152f * (float)lin_to_srgb_u8((float)col[1] / alpha) +
+                   0.0722f * (float)lin_to_srgb_u8((float)col[2] / alpha)) / 255.0f;
+    uint32_t step = (uint32_t)(light * (float)GLYPH_WEIGHT_STEPS + 0.5f);
+    return (uint8_t)MIN(step, GLYPH_WEIGHT_STEPS);
+}
+
 static const AtlasEntry *atlas_lookup_or_raster(
-    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin, bool is_color
+    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin, uint8_t weight, bool is_color
 ) {
     if (!is_color && !m->atlas_tex) return NULL;
     if (font_id == 0u) return glyph_fallback(m);
-    // Exact collision-free 51-bit key: color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
-    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) |
+    // Exact collision-free 54-bit key: weight (3) | color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
+    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : (uint64_t)weight << GLYPH_WEIGHT_KEY_SHIFT) |
                    ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
     uint64_t h = key;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
@@ -3291,8 +3326,10 @@ miss:;
         CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
-        CGContextSetAllowsFontSmoothing(ctx, false);
-        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        // An alpha-only bitmap keeps the coverage, and the gray tells CoreGraphics how much to thicken.
+        CGContextSetAllowsFontSmoothing(ctx, weight > 0u);
+        CGContextSetShouldSmoothFonts(ctx, weight > 0u);
+        CGContextSetGrayFillColor(ctx, (CGFloat)weight / (CGFloat)GLYPH_WEIGHT_STEPS, 1.0);
     }
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
     // gh rows so packed rows match the old per-glyph context bit-for-bit.
@@ -3436,6 +3473,7 @@ static bool emit_glyph_inst(
     const float shift_px[2],
     float loose,
     const _Float16 col[4],
+    uint8_t weight,
     uint32_t clip_ix,
     InstanceBuffer *out_glyphs,
     uint32_t *out_count
@@ -3458,7 +3496,7 @@ static bool emit_glyph_inst(
         subbin = (uint8_t)q;
     }
     uint32_t prev_size = is_color ? m->color_atlas_size : m->atlas_size;
-    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, is_color);
+    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, weight, is_color);
     uint32_t cur_size = is_color ? m->color_atlas_size : m->atlas_size;
     // Rescale before checking e so earlier glyphs stay valid even if this glyph trims to empty.
     if (__builtin_expect(prev_size != 0u && cur_size != prev_size && *out_count > 0u, 0)) {
@@ -3782,7 +3820,7 @@ static bool try_emit_fast_single_line(
         float ox = 0.0f, by = 0.0f;
         single_line_origin(tr, trim_cap, al, tw, asc, desc, cap, &ox, &by);
         *out_ok = emit_glyph_inst(m, rf, entry.res_font_id, entry.single_bin != 0u, false, entry.glyph,
-                                  ox * sc, by * sc, shift_px, loose, col, 0u,
+                                  ox * sc, by * sc, shift_px, loose, col, glyph_weight(col), 0u,
                                   out_glyphs, out_glyph_count);
         return true;
     }
@@ -3811,9 +3849,10 @@ static bool try_emit_fast_single_line(
         float ox = 0.0f, by = 0.0f;
         single_line_origin(tr, trim_cap, al, pen, asc, desc, cap, &ox, &by);
         float gy_px = by * sc;
+        uint8_t weight = glyph_weight(col);
         for (uint32_t i = 0; i < run_len; i++) {
             if (!emit_glyph_inst(m, font, font_id, single_bin, false, gs[i], (ox + xs[i]) * sc, gy_px,
-                                 shift_px, loose, col, 0u, out_glyphs, out_glyph_count)) {
+                                 shift_px, loose, col, weight, 0u, out_glyphs, out_glyph_count)) {
                 *out_ok = false;
                 return true;
             }
@@ -3841,6 +3880,7 @@ static bool emit_ct_line_glyphs(
     CFArrayRef runs = CTLineGetGlyphRuns(line);
     CFIndex nruns = runs ? CFArrayGetCount(runs) : 0;
     float sc = m->scale;
+    uint8_t weight = glyph_weight(col);
 
     for (CFIndex r = 0; r < nruns; r++) {
         CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, r);
@@ -3873,7 +3913,7 @@ static bool emit_ct_line_glyphs(
             float gx_px = (origin_x_pt + (float)pbuf[j].x) * sc;
             float gy_px = (baseline_y_pt - (float)pbuf[j].y) * sc;
             if (!emit_glyph_inst(m, rf, font_id, single_bin, run_is_color, gbuf[j], gx_px, gy_px,
-                                 shift_px, loose, col, clip_ix, out_glyphs, out_count)) {
+                                 shift_px, loose, col, weight, clip_ix, out_glyphs, out_count)) {
                 if (owned_rf) CFRelease(owned_rf);
                 return false;
             }

@@ -1,0 +1,234 @@
+/// What the automation editor keeps, and what it does with the pointer and the keys.
+namespace editors.automation
+
+pub struct AutomationEditor {
+    id: core.AutomationId
+    /// The name of the clip when the dialog opened.
+    title: str
+    /// The points while a drag changes them.
+    working: Option<Vec<core.AutomationPoint>> = .None
+    gesture: Option<Gesture> = .None
+    /// Places of the selected points, sorted.
+    chosen: Vec<u64> = []
+    /// Ticks across the canvas, which stay the same during a gesture.
+    span: Option<f64> = .None
+    /// Whether new and moved points land on the steps.
+    snap: bool = true
+    /// Where Paste puts points: the last press.
+    cursor: core.Tick = core.Tick.ZERO
+    /// Copied points, with times from the first.
+    clipboard: Vec<core.AutomationPoint> = []
+    lfo: LfoTool = LfoTool {}
+    /// Whether the canvas was pressed or reached with Tab.
+    focused: bool = false
+    /// Counts what changed, for the canvas.
+    shown: u64 = 1
+}
+
+/// The settings of the LFO tool, as places in the lists of `config.blood`.
+@derive(Copy, Eq, Show)
+struct LfoTool { shape: u64 = 0, rate: u64 = 0, amplitude: u64 = 0, phase: u64 = 0, tension: u64 = 0 }
+
+/// What a drag with the left button changes.
+enum Gesture {
+    /// Moves the selection, led by the point that was grabbed.
+    Move { anchor: u64, origin: Vec<core.AutomationPoint> },
+    /// Scales the selected values.
+    Scale { start_y: f32, origin: Vec<core.AutomationPoint> },
+    /// Bends the segment after a point.
+    Tension { index: u64, start_y: f32, start: f32 },
+    /// Selects the points in a box.
+    Select { from: [f32; 2], to: [f32; 2] },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Command { Copy, Paste, Delete, SelectAll, Close }
+
+@derive(Copy)
+pub enum Msg {
+    /// The canvas, a button or the frame of the dialog heard something.
+    Heard(bloodkit.Event),
+    Do(Command),
+}
+
+fn sent(e: bloodkit.Event) -> Msg { .Heard(e) }
+
+/// The editor of an envelope.
+pub fn AutomationEditor.open(id: core.AutomationId, s: state.Studio) -> AutomationEditor {
+    let title = if s.project().automation(id) is .Some(found) { found.name.clone() } else { "" }
+    AutomationEditor { id, title }
+}
+
+/// The points in the project, or the ones that are dragged.
+fn AutomationEditor.points(a: AutomationEditor, s: state.Studio) -> Option<Vec<core.AutomationPoint>> {
+    if a.working is .Some(points) { return .Some(points.clone()) }
+    .Some(s.project().automation(a.id)?.points.clone())
+}
+
+/// Whether the canvas has the keys. A button that the mouse presses leaves them there, one that Tab reaches
+/// takes them.
+fn AutomationEditor.has_keys(a: AutomationEditor, touch: bloodkit.Touch) -> bool {
+    a.focused && (!touch.keyed() || touch.state(id(CANVAS)).focus)
+}
+
+fn AutomationEditor.redraw(mut a: AutomationEditor) { a.shown += 1 }
+
+/// Ticks in a bar of the song.
+fn bar(s: state.Studio) -> u64 { core.ticks_per_bar(s.project().time_signature).raw }
+
+fn AutomationEditor.frame(a: AutomationEditor, points: [core.AutomationPoint], s: state.Studio, w: f32, h: f32) -> Frame {
+    Frame { span: a.span ?? span_for(points, bar(s) * MIN_BARS), width: w, height: h }
+}
+
+/// A tick on the steps when snap is on. Cmd or Ctrl inverts that.
+priv fn AutomationEditor.snapped(a: AutomationEditor, tick: f64, invert: bool, s: state.Studio) -> core.Tick {
+    let at = core.Tick { raw: std.f64.round(std.f64.max(tick, 0.0)).to_u64() }
+    if a.snap == invert { return at }
+    editors.snap_tick(at, .Step, s.project().time_signature, .Nearest)
+}
+
+/// Carries out a message. False when the dialog closes.
+pub fn AutomationEditor.on(
+    mut a: AutomationEditor, msg: Msg, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) -> bool {
+    match msg {
+        .Do(.Close) => return false
+        .Do(command) => a.run(command, mut s)
+        .Heard(e) => {
+            touch.hear(e, mut cmds, sent)
+            if touch.closes_dialog(e) { return false }
+            if e.id.family - e.id.family % FAMILY_COUNT != FAMILIES { return true }
+            match e.id.family - FAMILIES {
+                CANVAS => a.canvas_heard(e, mut s, mut touch)
+                SHAPE => if touch.press(e) { a.set_shape(SHAPES[e.id.index.to_u64()].0, mut s) }
+                TOOL => if touch.press(e) { a.use_tool(e.id.index.to_u64(), mut s) }
+                LFO => if touch.press(e) { a.use_lfo(e.id.index.to_u64(), mut s) }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn AutomationEditor.run(mut a: AutomationEditor, command: Command, mut s: state.Studio) {
+    match command {
+        .Copy => a.copy_selected(s)
+        .Paste => a.paste(mut s)
+        .Delete => a.delete(mut s)
+        .SelectAll => {
+            let count = if a.points(s) is .Some(points) { points.len() } else { 0 }
+            a.chosen = [i for i in 0..count]
+            a.redraw()
+        }
+        .Close => {}
+    }
+}
+
+priv fn AutomationEditor.canvas_heard(
+    mut a: AutomationEditor, e: bloodkit.Event, mut s: state.Studio, mut touch: bloodkit.Touch,
+) {
+    let place: [f32; 2] = [e.x, e.y]
+    let invert = e.mods.cmd || e.mods.ctrl
+    match e.act {
+        .Focus => a.focused = true
+        .Down { .. } => match e.button {
+            .Left => {
+                a.focused = true
+                a.press(place, e, invert, s)
+            }
+            .Right => a.erase(place, e, mut s)
+            .Middle => {}
+        }
+        .Drag => if touch.held_button() == .Left { a.drag(place, e, invert, s) }
+        .Up | .Cancel => {
+            let _ = touch.press(e)
+            a.gesture = .None
+            a.span = .None
+            if std.mem.replace(mut a.working, .None) is .Some(points) { a.commit(points, mut s) }
+        }
+        _ => return
+    }
+    a.redraw()
+}
+
+priv fn AutomationEditor.press(mut a: AutomationEditor, place: [f32; 2], e: bloodkit.Event, invert: bool, s: state.Studio) {
+    let points = a.points(s) ?? return
+    let frame = a.frame(points, s, e.box.w, e.box.h)
+    a.span = .Some(frame.span)
+    a.cursor = a.snapped(frame.tick(place[0]), invert, s)
+    if frame.hit_point(points, place) is .Some(index) {
+        if e.mods.shift {
+            a.toggle(index)
+            return
+        }
+        if !is_in(a.chosen, index) { a.chosen = [index] }
+        a.gesture = .Some(if e.mods.opt {
+            .Scale { start_y: place[1], origin: points.clone() }
+        } else { .Move { anchor: index, origin: points.clone() } })
+    } else if frame.hit_handle(points, place) is .Some(index) {
+        a.chosen = [index]
+        a.gesture = .Some(.Tension { index, start_y: place[1], start: points[index].tension })
+    } else if e.mods.shift {
+        a.gesture = .Some(.Select { from: place, to: place })
+    } else {
+        let index = add_point(mut points, a.cursor, frame.value(place[1]))
+        a.chosen = [index]
+        a.gesture = .Some(.Move { anchor: index, origin: points.clone() })
+    }
+    a.working = .Some(points)
+}
+
+/// Adds a point to the selection, or takes it out.
+priv fn AutomationEditor.toggle(mut a: AutomationEditor, index: u64) {
+    let rest = [one for one in a.chosen if one < index]
+    if !is_in(a.chosen, index) { rest.push(index) }
+    for one in a.chosen { if one > index { rest.push(one) } }
+    a.chosen = rest
+}
+
+priv fn AutomationEditor.drag(mut a: AutomationEditor, place: [f32; 2], e: bloodkit.Event, invert: bool, s: state.Studio) {
+    let frame = Frame { span: a.span ?? 0.0, width: e.box.w, height: e.box.h }
+    let time = a.snapped(frame.tick(place[0]), invert, s)
+    let gesture = std.mem.replace(mut a.gesture, .None) ?? return
+    match gesture {
+        .Move { anchor, origin } => {
+            let by = time.raw.to_i64() - origin[anchor].time.raw.to_i64()
+            a.working = .Some(move_chosen(origin, a.chosen, by, frame.value(place[1]) - origin[anchor].value))
+        }
+        .Scale { start_y, origin } => {
+            a.working = .Some(scale_chosen(origin, a.chosen, 1.0 + (start_y - place[1]) * SCALE_PER_POINT))
+        }
+        .Tension { index, start_y, start } => {
+            let points = std.mem.replace(mut a.working, .None) ?? return
+            // A drag down bends a rising curve toward its start value.
+            let rising = points[index + 1].value >= points[index].value
+            let by = (place[1] - start_y) * TENSION_PER_POINT * (if rising { 1.0 } else { -1.0 })
+            points[index].tension = std.f32.clamp(start + by, -1.0, 1.0)
+            a.working = .Some(points)
+        }
+        .Select { from, .. } => {
+            if a.working is .Some(points) { a.chosen = frame.in_box(points, from, place) }
+            a.gesture = .Some(.Select { from, to: place })
+            return
+        }
+    }
+    a.gesture = .Some(gesture)
+}
+
+/// Deletes the point at a place, with the selection when it is part of it.
+priv fn AutomationEditor.erase(mut a: AutomationEditor, place: [f32; 2], e: bloodkit.Event, mut s: state.Studio) {
+    let points = a.points(s) ?? return
+    let index = a.frame(points, s, e.box.w, e.box.h).hit_point(points, place) ?? return
+    let doomed: Vec<u64> = if is_in(a.chosen, index) { a.chosen.clone() } else { [index] }
+    let kept = without(points, doomed) ?? return
+    a.chosen = []
+    a.commit(kept, mut s)
+}
+
+/// Writes the points into the project as one undo step. Points that are the same write nothing.
+fn AutomationEditor.commit(mut a: AutomationEditor, move points: Vec<core.AutomationPoint>, mut s: state.Studio) {
+    a.redraw()
+    let .Some(saved) = s.project().automation(a.id) else { return }
+    if saved.points == points { return }
+    s.apply(.SetAutomation { id: a.id, field: .Points(points) }) catch { why => s.set_hint("$why") }
+}

@@ -1,0 +1,76 @@
+/// Tests with the fake app, which runs in a task beside them.
+namespace studio_mcp.bench
+
+/// The variables of `Computer` for the task of the app.
+priv layer AppParts = { Variables, project.processors.NoPlugins }
+
+/// Hands out one end of a pair of sockets for the control socket of the app.
+priv layer OneSocket(end: view std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>>): std.sys.Unix needs { std.sys.Unix } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        end.with_mutex { mut kept => std.mem.replace(mut kept, .None) } ?? std.sys.Unix.connect(path)?
+    }
+    ..
+}
+
+/// What the app got.
+pub struct App { seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> }
+
+/// How often the app got a request of this kind, such as `batch` or `command:set_tempo`.
+pub fn App.times(app: App, label: str) -> u64 {
+    app.seen.with_mutex { mut seen =>
+        let count: u64 = 0
+        for it in seen { if it == label { count += 1 } }
+        count
+    }
+}
+
+/// Whether the app got every one of these.
+pub fn App.saw(app: App, labels: Vec<str>) -> bool { labels.all({ label => app.times(label) > 0 }) }
+
+/// Runs `check` with a client whose tools work on the project of a fake app, then lets the app quit. The app
+/// has no control socket on Windows, so nothing runs there. Returns whether nothing went wrong, for a test to
+/// assert: a check that fails ends the test before.
+@inline
+pub fn on_app(check: (mut Client, App) -> () fails E) -> bool needs { studio_mcp.World } fails E {
+    if std.os.target() is .Windows { return true }
+    let paired: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try std.sys.Unix.pair()
+    let .Ok((near, far)) = move paired else { assert false }
+    let app = App { seen: std.sync.Shared.new_mutex([]) }
+    defer app.seen.release_mutex()
+    defer std.sys.Net.close_quiet(move far)
+    scope {
+        let served = fork {
+            provide { AppParts } { serve_quietly(far, app) }
+        }
+        defer served.join_ok()
+        let client = connected(move near)
+        defer client.close()
+        check(mut client, app)?
+        // It has quit already when the check stopped it.
+        let _stopped: Option<Json> = try client.call("stop")
+    }
+    true
+}
+
+/// Runs the fake app until its client is gone.
+priv fn serve_quietly(fd: std.os.Fd, app: App) needs { AppWorld } {
+    let served: Option<()> = try serve_client(fd, control.PROTOCOL_VERSION, { label =>
+        app.seen.with_mutex { mut seen => seen.push(label.clone()) }
+    })
+    // The client may be gone before.
+    let _hung_up: Option<()> = try std.sys.Net.shutdown_write(fd)
+    assert served.is_some()
+}
+
+/// A client whose first request goes through `end`.
+priv fn connected(move end: std.os.Fd) -> Client needs { studio_mcp.World } {
+    let started: Result<Client, std.sys.IoError> = try Client.start()
+    let .Ok(client) = move started else { assert false }
+    let slot: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = std.sync.Shared.new_mutex(.Some(move end))
+    provide { OneSocket(slot) } {
+        let live: Option<bool> = try client.is_live()
+        assert live == .Some(true)
+    }
+    slot.release_mutex_with { move unused => if move unused is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    client
+}
