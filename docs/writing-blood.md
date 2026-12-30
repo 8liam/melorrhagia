@@ -197,7 +197,7 @@ The derive also describes the type. `serde.schema_of<T>()` returns its JSON Sche
 
 Blood never joins `a * b + c` into one operation, so code with `+ - * /` and square roots gives the same bits on every system. A plain `+` that overflows traps, also in release builds. Use `wrapping_add` or `saturating_sub` where a number comes from outside.
 
-Take maths for sound from `dsp`, not from `std`. [performance.md](performance.md#maths) has the numbers.
+Take maths for sound from `dsp`, not from `std`. [performance.md](performance.md#fast-loops) has the numbers.
 
 A test with a tolerance keeps it. Do not widen one: a test that only passes with a wider tolerance has found a bug.
 

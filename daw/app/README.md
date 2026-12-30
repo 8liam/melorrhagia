@@ -1,6 +1,6 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the dialogs and the editors of a clip. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia, with every panel, dialog and editor of the app. [docs/interface.md](../../docs/interface.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
@@ -48,7 +48,7 @@ export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
 | `--audible` | lets the sound out. Without it a build in the source tree plays silence, and meters and playhead are real. The window of an installed app always sounds, see [docs/releasing.md](../../docs/releasing.md#packages-from-the-blood-sources) |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
-| `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
+| `--capture-clips FOLDER` | draws the pitch, audio and automation editors, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
@@ -98,7 +98,7 @@ The two longest frames on the clock were 12.6 and 65 ms. The window counts as at
 
 The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so compare the first two rows. The third row depends on what else the Mac does: two quieter runs had 3.6 and 4.0 ms for the 95th percentile. No frame is drawn after Stop once the marks of the meters have fallen.
 
-[docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
+[docs/performance.md](../../docs/performance.md#what-it-costs-today) has the time from an edit to the engine.
 
 ## Recording, devices and the control server
 
@@ -117,7 +117,7 @@ What saves or replaces the project ends a running take first, with `Cue.Finish`.
 
 The audio thread writes the input into a ring that has its memory beforehand. A worker writes it to the file, and the window reads the levels from it to draw the clip that grows. A test calls the callbacks and fails when one allocates.
 
-A request of a client goes through `control.apply` and `Studio.apply`, as a click does. `daw/parity.sh live` sends the same 563 requests to this server and to that of the Rust app and compares the answers.
+A request of a client goes through `control.apply` and `Studio.apply`, as a click does. `daw/parity.sh live` sends 563 requests to this server and compares the answers with the [frozen ones](../../docs/parity.md).
 
 ## Limits
 
@@ -126,5 +126,5 @@ A request of a client goes through `control.apply` and `Studio.apply`, as a clic
 - On Linux and Windows CI only starts it from its package and lets it draw one picture, without a window.
 - Double-clicking a project on macOS starts the app without it: `ui` does not pass on the event that names the file.
 - Recording, live input and keyboards were tested with made-up devices only. No real microphone or keyboard was opened.
-- The control server needs a Unix socket, so there is none on Windows. The Rust app has none there either.
+- The control server needs a Unix socket, so there is none on Windows.
 - A client of the control server is told the look that is shown. With the theme "System" that is always the dark one.

@@ -1,6 +1,6 @@
 # The blood kit
 
-Everything a screen of Melorrhagia is drawn with: marks, glyphs, four themes, the widgets, and the host that joins a window of `ui` with our canvases. It is the port of `crates/ui`. How to write a panel on it is in [docs/porting-ui.md](../../docs/porting-ui.md), and what the marks mean is in [docs/blood.md](../../docs/blood.md).
+Everything a screen of Melorrhagia is drawn with: marks, glyphs, four themes, the widgets, and the host that joins a window of `ui` with our canvases. How to write a panel on it is in [docs/interface.md](../../docs/interface.md), and what the marks mean is in [docs/blood.md](../../docs/blood.md).
 
 The package is called `bloodkit`, so names read `bloodkit.Knob`. `ui` is taken by the package of Blood under it.
 
@@ -20,7 +20,7 @@ The package is called `bloodkit`, so names read `bloodkit.Knob`. `ui` is taken b
 
 ## Widgets
 
-`Knob`, `Fader`, `Meter` with `Holds`, `LevelBar`, `ClipLight`, `StepButton`, `StepStrip`, `ToolButton`, `Lcd`, `KeyStrip`, `SampleView`, `CurveView`, `Panel`, `Tip`, and `Brush.wave` for waveforms are the ones of `crates/ui`. gpui-component gave the Rust app its buttons, tabs, menus and text fields. Here they are `TextButton`, `Tab`, `menu_view`, `menu_bar_view` and `Theme.field`.
+`Knob`, `Fader`, `Meter` with `Holds`, `LevelBar`, `ClipLight`, `StepButton`, `StepStrip`, `ToolButton`, `Lcd`, `KeyStrip`, `SampleView`, `CurveView`, `Panel`, `Tip`, and `Brush.wave` for waveforms are painted. The flat controls are `TextButton`, `Tab`, `menu_view`, `menu_bar_view` and `Theme.field`.
 
 ## Run it
 

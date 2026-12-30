@@ -91,13 +91,11 @@ No callback started more than 0.11 ms late. The first five rounds ran before the
 
 ```sh
 blood test engine
-daw/parity.sh engine          # 15 songs against the Rust engine
-daw/parity.sh engine-speed    # the time of each callback, about a minute
+daw/parity.sh engine          # 15 songs against the frozen answers
 blood test engine.driver
 blood test engine.export
 blood test engine.hosted
-daw/parity.sh export          # two songs in every format against the Rust export
-daw/parity.sh device          # a muted song on the default output, a minute
+daw/parity.sh export          # two songs in every format
 ```
 
-Rendering uses one thread, as in Rust.
+Rendering uses one thread.

@@ -50,4 +50,4 @@ Never run: a hardware controller on any system. On Windows, no message has gone 
 
 ## Left to the app
 
-The Rust app sorts messages into the engine, and that stays with the app. Pressure on single keys and program changes are not decoded, as in Rust. Their bytes are in the event.
+The app sorts messages into the engine. Pressure on single keys and program changes are not decoded. Their bytes are in the event.

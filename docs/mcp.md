@@ -660,8 +660,8 @@ These are set through `list_processors`, `add_effect`, `get_processor_params` an
 Build the server from the repository with Blood. "[Requirements](development.md#requirements)" says how to install it.
 
 ```sh
-cd daw
-blood build studio_mcp.server.main --release -o ../target/blood/melorrhagia-mcp
+mkdir -p target/mcp
+blood build studio_mcp.server.main --release -o target/mcp/melorrhagia-mcp
 ```
 
 A package made with `scripts/package-blood.sh` has the server built already:
@@ -675,7 +675,7 @@ A package made with `scripts/package-blood.sh` has the server built already:
 Claude Code, with the full path of the program:
 
 ```sh
-claude mcp add melorrhagia -- /path/to/melorrhagia/target/blood/melorrhagia-mcp
+claude mcp add melorrhagia -- /path/to/melorrhagia/target/mcp/melorrhagia-mcp
 ```
 
 Claude Desktop, in `claude_desktop_config.json`:
@@ -684,7 +684,7 @@ Claude Desktop, in `claude_desktop_config.json`:
 {
   "mcpServers": {
     "melorrhagia": {
-      "command": "/path/to/melorrhagia/target/blood/melorrhagia-mcp"
+      "command": "/path/to/melorrhagia/target/mcp/melorrhagia-mcp"
     }
   }
 }

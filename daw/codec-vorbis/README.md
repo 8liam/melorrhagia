@@ -28,7 +28,7 @@ Variable bit rate, quality -1 to 10, for the rates and channel counts libvorbis 
 
 ## Sources
 
-The decoder follows the Vorbis I specification and RFC 3533. The encoder and the forward transforms follow libvorbis 1.3.7 (3-clause BSD, see `LICENSE-libvorbis`) by way of its Rust port oxivorbis 0.1.0 (Apache-2.0). `scripts/codecs/vorbis-tables.py` writes `encode/tables` from that port.
+The decoder follows the Vorbis I specification and RFC 3533. The encoder and the forward transforms follow libvorbis 1.3.7 (3-clause BSD, see `LICENSE-libvorbis`) by way of its Rust port oxivorbis 0.1.0 (Apache-2.0). The tables in `encode/tables` were taken from that port by a script.
 
 ## Blood 0.0.26 notes
 

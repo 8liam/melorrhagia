@@ -137,7 +137,7 @@ Never run on hardware:
 
 ## Left to the app
 
-WAV files, the folder for takes, and the ring that carries monitored input into the engine stay with the app. The Rust app has them in `input.rs` and `monitor.rs`.
+WAV files, the folder for takes, and the ring that carries monitored input into the engine stay with the app.
 
 ## Limits met in Blood 0.0.26
 

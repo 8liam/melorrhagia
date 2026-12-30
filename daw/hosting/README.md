@@ -1,6 +1,6 @@
 # Plugin hosting
 
-Hosts CLAP, VST3 and Audio Unit plugins from Blood, without C. Project files, plugin ids, state and the scan cache are those of the Rust hosts in `crates/host-*` and `crates/hosting`.
+Hosts CLAP, VST3 and Audio Unit plugins from Blood, without C. Project files, plugin ids, state and the scan cache are those of the first version of the app, which was written in Rust.
 
 | Folder | Package | Holds |
 |---|---|---|
@@ -37,12 +37,11 @@ A trait in Blood cannot ask for services, and every call into a plugin needs one
 ```sh
 blood test native host host.clap host.vst3 host.au hosting
 daw/hosting/run.sh            # hosts real plugins, about 20 seconds, windows open for a moment
-daw/hosting/run.sh compare    # against the Rust hosts
 ```
 
 The tests need no installed plugin and no display: the fixtures are built into them. Tests of Apple's units and of windows run on macOS only. `run.sh` also hosts what is in the folder `HOSTING_PLUGINS`. It installs nothing, plays no sound and leaves the plugins as they are.
 
-`compare` checks that both languages give the same descriptors, parameters, value texts, saved states and sound, and write the same catalog file. The sound is that of 240 blocks with a note, pitch bend, the three note expressions, a parameter change and both ways to end a note.
+Before the Rust hosts were removed, a comparison checked that both languages give the same descriptors, parameters, value texts, saved states and sound, and write the same catalog file. The sound was that of 240 blocks with a note, pitch bend, the three note expressions, a parameter change and both ways to end a note.
 
 Measured on 30 December 2026 on an Apple M6 with macOS 27, blocks of 128 frames at 48 kHz, with other builds running. Each number is the lowest mean of 9 rounds of 3,000 calls, both languages in turns. The clock ticks every 42 ns, and 128 frames last 2,667 µs.
 

@@ -1,6 +1,6 @@
 # Editors
 
-The playlist and the piano roll in Blood, and the timeline they share. They port `crates/editors/src/shared`, `playlist` and `piano_roll`. The pitch editor is the package `editors.pitch` in `pitch/`, and the audio editor `editors.audio` in `audio/`. The automation editor, a dialog, is `editors.automation` in `automation/`.
+The playlist and the piano roll in Blood, and the timeline they share. The pitch editor is the package `editors.pitch` in `pitch/`, and the audio editor `editors.audio` in `audio/`. The automation editor, a dialog, is `editors.automation` in `automation/`.
 
 An `Editor` keeps what is its own: scroll, zoom, tool, selection, a drag in progress. The project and the transport it reads from `state.Studio`, and it changes them only through `state`.
 
@@ -14,7 +14,7 @@ An `Editor` keeps what is its own: scroll, zoom, tool, selection, a drag in prog
 
 ## Put an editor into the app
 
-[docs/porting-ui.md](../../docs/porting-ui.md) has the contract for every panel. An editor adds this to it:
+[docs/interface.md](../../docs/interface.md) has the contract for every panel. An editor adds this to it:
 
 - `Editor.new(.Playlist)` or `Editor.new(.PianoRoll)` makes one. Its canvases are the families 400 and 500.
 - `follow(mut s)` before each frame reads what changed. It answers whether something has to be drawn again.
@@ -57,7 +57,7 @@ The time of the graphics card is in neither table.
 
 ### The editors of a clip
 
-Time of the main thread for an event and its frame in ms. `melorrhagia --bench-clips` and the test `clip_bench` of `crates/app` make the same moves.
+Time of the main thread for an event and its frame in ms. `melorrhagia --bench-clips` makes these moves, and a bench of the Rust app made the same ones.
 
 | | Rust, p50 / p95 / p99 | Blood, p50 / p95 / p99 |
 | --- | ---: | ---: |
@@ -75,7 +75,7 @@ A dense envelope was 7.6 ms at the median until the editor left out the handles 
 
 ## Pictures
 
-`target/blood/editors-bench capture PROJECT FOLDER PACKS` writes the scenes of the Rust app's `window_shot`, and a few more. `PACKS` is the whole path of `assets/packs`; without it the waveforms of built-in samples are missing.
+`target/blood/editors-bench capture PROJECT FOLDER PACKS` writes pictures of both editors. `PACKS` is the whole path of `assets/packs`; without it the waveforms of built-in samples are missing.
 
 ## Limits
 

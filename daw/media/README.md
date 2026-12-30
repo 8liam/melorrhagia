@@ -25,7 +25,7 @@ Only `media` touches files. The other three have no capabilities.
 | MP3, Vorbis | yes | yes |
 | AAC, Apple Lossless (ADTS, MP4, CAF) | yes | no |
 
-Matroska and WebM are not read. symphonia, which the Rust code uses, reads them.
+Matroska and WebM are not read. The Rust version read them.
 
 ## Resampling
 
@@ -71,6 +71,6 @@ What is slower, and why:
 - Noise reduction runs on one thread. Rust uses one for each channel. `media.edit` has no access to threads.
 - WAV and normalizing differ by less than a millisecond. The likely reason is memory: `codec-pcm` fills its buffer with zeros first, and the measurement of normalizing includes a copy of the audio.
 
-## Files the Rust version shares
+## Files of older versions
 
-The peak cache, the folder list and the favorites keep their names, their place and their bytes. `daw/parity.sh media` proves it. The same script compares the audio with the Rust code, and `daw/parity.sh media-speed` the time.
+The peak cache, the folder list and the favorites keep their names, their place and their bytes. `daw/parity.sh media` proves it, and compares the audio with the frozen answers.
