@@ -56,6 +56,7 @@ Three changes were tried, each undone afterwards: 1.0 became 1.0001 in the low-p
 - Whether a changed sound is better or worse. The text shows only peak and RMS, so listen, and compare a render from before with `cmp` or a null test.
 - The window, plugin hosting, audio devices and speed. These never were in it.
 - A picture of the analysis with bars and sections, which only whole songs have.
+- Two details on Windows, where the port goes its own way: the zip entries name Windows as their system, and `folder/..` is shortened. `daw/parity` translates both, because the answers come from macOS.
 - Paths with a backslash in a file name on macOS and Linux. The file system in memory takes it for a separator.
 
 ### A change that is meant
@@ -123,7 +124,7 @@ The script stops where a file no longer looks as it expects. Afterwards:
 - [ ] The app, the panels and the MCP server in Blood are on `main`, with their tests (#52, #57, #59, #63, #64).
 - [ ] The part `mcp` of #57 compares with a Rust build of the server. Freeze its answers, as those of `live` are, or it goes with Rust.
 - [ ] A release was built with `PACKAGE_FROM: blood` and tried on all three systems.
-- [ ] `daw/parity.sh` passes in full one last time, and the frozen files are from that state.
+- [ ] `daw/parity.sh` passes in full one last time, and the frozen files are from that state. Run `files` in a call without `session`: in one call the Rust program saves the preset "Session bell" where `files` then lists it, and one preset list differs.
 - [ ] `scripts/blood/build-sprites.py` writes the Blood table.
 
 ### CI afterwards
@@ -145,4 +146,15 @@ Today a failing Blood test does not stop a merge, because `blood.yml` is not in 
 
 ### Rehearsal
 
-REHEARSAL_HERE
+The script ran in a copy of the repository without `crates/` and the Cargo files, on an Apple Silicon Mac on 30 December 2026:
+
+| Check | Result |
+| --- | --- |
+| `daw/parity.sh`, all 17 parts | 0 differences |
+| `blood check`, `blood lint` | No errors |
+| `blood test` of the workspace | 5,010 passed, 15 skipped because they belong to another system |
+| `scripts/package-blood.sh` | A zip of 13.4 MB |
+| `pnpm check` and `pnpm build` in `site` | Built |
+| `actionlint` and `shellcheck` on what the script writes | Clean |
+
+303 lines in documents and comments still named the Rust code afterwards. The script lists them.
