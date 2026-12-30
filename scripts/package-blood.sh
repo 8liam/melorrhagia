@@ -4,8 +4,8 @@
 #
 #   scripts/package-blood.sh [FOLDER]     default: target/blood/packages
 #
-# Needs `blood` on the PATH, and what docs/releasing.md lists for Linux and Windows. Nothing in the
-# package comes from the Rust sources. scripts/check-package.sh starts what this made.
+# Needs `blood` on the PATH, and what docs/releasing.md lists for Linux and Windows.
+# scripts/check-package.sh starts what this made.
 set -euo pipefail
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 output=${1:-$project/target/blood/packages}
@@ -17,6 +17,11 @@ fail() { printf 'package-blood: %s\n' "$*" >&2; exit 1; }
 
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' daw/app/launcher/package.blood)
 [[ -n $version ]] || fail "daw/app/launcher/package.blood has no version"
+# What the plugin helper, the settings, plugins and MCP clients are told.
+for place in daw/hosting/helper/package.blood daw/panels/dialogs/settings_view.blood daw/host-common/config.blood \
+    daw/mcp/config.blood; do
+    grep -qE "[\" ]${version//./\\.}\"" "$place" || fail "$place does not say version $version"
+done
 cmp -s assets/icons/melorrhagia.ico daw/app/launcher/melorrhagia.ico ||
     fail "daw/app/launcher/melorrhagia.ico is not the icon of assets/icons"
 

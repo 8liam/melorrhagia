@@ -9,8 +9,8 @@ opacity. The app paints an icon as an alpha mask in one color, so opacity is
 how thick the blood lies. The shapes come from a hash of the icon's name, so
 running this twice writes the same files.
 
-The brush is the one in crates/ui/src/fl_icon/brush.rs, which draws the tool
-glyphs while the app runs. Change both together.
+The brush is the one in daw/blood-kit/glyphs, which draws the tool glyphs.
+Change both together.
 """
 
 import math
