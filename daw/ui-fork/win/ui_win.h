@@ -292,7 +292,8 @@ typedef enum UiWinCursor {
     UI_WIN_CURSOR_NOT_ALLOWED = 7,
     UI_WIN_CURSOR_SIZE_ALL    = 8,
     UI_WIN_CURSOR_SIZE_NWSE   = 9,
-    UI_WIN_CURSOR_PEN         = 10
+    UI_WIN_CURSOR_PEN         = 10,
+    UI_WIN_CURSOR_SIZE_NESW   = 11
 } UiWinCursor;
 
 // Wakes a UI thread blocked in blood_ui_poll, blood_ui_poll_live, or blood_ui_wait
