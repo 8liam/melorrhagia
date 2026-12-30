@@ -2,13 +2,14 @@
 namespace state.rig
 
 fn Rig.collect(mut rig: Rig, mut s: state.Studio, lanes: Lanes)
-    needs { engine.Guests, std.Log, std.sys.Fs } {
+    needs { engine.Guests, std.Log, std.sys.Clock, std.sys.Fs } {
     rig.forget_old_audio(s)
     while lanes.files.collect() is .Some(done) { rig.take_in(mut s, done) }
     // A project that was just opened asks for other samples.
     rig.forget_old_audio(s)
     while lanes.pool.collect() is .Some(done) { rig.take_in(mut s, done) }
     while lanes.bounces.collect() is .Some(done) { rig.take_in(mut s, done) }
+    while lanes.exports.collect() is .Some(done) { rig.take_in(mut s, done) }
     rig.merge_scan(mut s)
 }
 
@@ -20,7 +21,7 @@ priv fn Rig.forget_old_audio(mut rig: Rig, s: state.Studio) {
     old.release()
 }
 
-priv fn Rig.take_in(mut rig: Rig, mut s: state.Studio, move done: Done) needs { engine.Guests, std.Log, std.sys.Fs } {
+priv fn Rig.take_in(mut rig: Rig, mut s: state.Studio, move done: Done) needs { engine.Guests, std.Log, std.sys.Clock, std.sys.Fs } {
     match move done {
         .Located(job) => s.located(job),
         .Decoded { job, buffer, facts, peaks } => {
@@ -52,7 +53,13 @@ priv fn Rig.take_in(mut rig: Rig, mut s: state.Studio, move done: Done) needs { 
         .VoiceFound { clip, path } => s.open_pitch_editor(state.PitchSource { path, clip: .Some(clip) }),
         .BeatFound { ticket, tempo } => s.tell(.BeatFound { ticket, tempo }),
         .NotesHeard { ticket, plan } => write_notes(mut s, ticket, plan),
-        .Consolidated { bounce, frames, sample_rate } => put_in_place(mut s, bounce, frames, sample_rate),
+        .Bounced { bounce, rendered } => put_in_place(mut s, bounce, rendered),
+        .ExportLacks(lacking) => s.tell(.ExportLacks(lacking)),
+        .Exported { target, loudness } => s.tell(match loudness {
+            .Some(heard) => .Exported { target, lufs: heard.integrated_lufs, peak: heard.true_peak_dbtp },
+            .None => .ExportStopped,
+        }),
+        .NotExported(why) => s.tell(.NotExported(why)),
         .Scanned { batch, builtin, generation } => {
             if generation == rig.scan { rig.scanned.push(.Scanned { batch, builtin, generation }) }
         }
@@ -74,15 +81,7 @@ priv fn Rig.take_in(mut rig: Rig, mut s: state.Studio, move done: Done) needs { 
 /// Writes the notes that were heard as one undo step, or says why not.
 priv fn write_notes(mut s: state.Studio, ticket: state.Ticket, plan: control.chop.AudioToMidiPlan) {
     let written = s.apply_with<control.Response, control.ControlError>({ mut model =>
-        let done = try plan.apply(mut model)
-        match move done {
-            .Ok(applied) => {
-                let undo: Option<(core.EditLabel, core.Edit)> = .None
-                if applied.undo is .Some(step) { undo = .Some((step.label, step.inverse)) }
-                .Ok(state.Undoable { value: applied.response, undo })
-            }
-            .Err(error) => .Err(error),
-        }
+        undoable(try plan.apply(mut model))
     })
     match move written {
         .Ok(.AudioToMidi { pattern, parts }) => {
@@ -97,17 +96,42 @@ priv fn write_notes(mut s: state.Studio, ticket: state.Ticket, plan: control.cho
     }
 }
 
-/// Puts the audio of a render in the place of its clips. The file goes when that is not possible.
-priv fn put_in_place(mut s: state.Studio, bounce: Bounce, frames: u64, sample_rate: u32) needs { std.sys.Fs } {
+/// Brings the audio of a render into the project as one undo step. The file goes when that is not possible.
+priv fn put_in_place(mut s: state.Studio, bounce: Bounce, rendered: control.render.Rendered)
+    needs { std.Log, std.sys.Clock, std.sys.Fs } {
     let plan = bounce.plan.clone() ?? return
-    let part = state.AudioPart { path: plan.path.clone(), frames, sample_rate }
-    let same = s.samples.generation() == bounce.generation
-    let failure: Option<str> = if same {
-        match try s.replace_clips(plan.clips, part, plan.track, plan.range.start, plan.label) {
-            .Ok(_) => .None,
-            .Err(why) => .Some("$why"),
+    let failure: Option<str> = .None
+    if s.samples.generation() != bounce.generation { failure = .Some(OTHER_PROJECT) } else {
+        match plan {
+            .Consolidation(song) => {
+                let part = state.AudioPart {
+                    path: song.path.clone(), frames: rendered.frames, sample_rate: rendered.sample_rate
+                }
+                let placed = try s.replace_clips(song.clips, part, song.track, song.range.start, song.label)
+                if placed is .Err(why) { failure = .Some("$why") }
+            }
+            .Resample(_) => {
+                let files = control.apply.Files.new(bounce.packs.clone())
+                let placed = s.apply_with<control.Response, control.ControlError>({ mut model =>
+                    undoable(try plan.apply(mut model, rendered, files))
+                })
+                if placed is .Err(why) { failure = .Some("$why") }
+            }
         }
-    } else { .Some(OTHER_PROJECT) }
-    if failure is .Some(_) { control.render.remove_quietly(plan.path) }
+    }
+    if failure is .Some(_) { control.render.remove_quietly(plan.song().path) }
     s.finished(bounce.ticket, failure)
+}
+
+/// A change of the control server as the state takes one.
+priv fn undoable(move done: Result<control.apply.Applied, control.ControlError>)
+    -> Result<state.Undoable<control.Response>, control.ControlError> {
+    match move done {
+        .Ok(applied) => {
+            let undo: Option<(core.EditLabel, core.Edit)> = .None
+            if applied.undo is .Some(step) { undo = .Some((step.label, step.inverse)) }
+            .Ok(state.Undoable { value: applied.response, undo })
+        }
+        .Err(error) => .Err(error),
+    }
 }

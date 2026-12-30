@@ -7,7 +7,7 @@ const CLICK_RATE: u32 = 44_100
 
 /// Plays a tone of `frames` frames from the start of the song, with its audio loaded.
 fn Bench.place_take(mut b: Bench, frames: u64 = 48_000) -> core.ClipId
-    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, media.MediaError, std.NotFound } {
     write_tone(TAKE, frames)?
     let clip = b.s.place_audio(state.AudioPart { path: TAKE, frames, sample_rate: RATE }, tick(384), "Add take").get()?
@@ -25,7 +25,7 @@ priv fn Bench.voice_path(b: Bench) -> str {
 test "the pitch editor opens the recording, or the tuned audio when that is gone" {
     let host = audio_io.FakeHost.new()
     provide {
-        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
         audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
     } {
         let b = Bench.new()
@@ -50,7 +50,7 @@ test "the pitch editor opens the recording, or the tuned audio when that is gone
 test "the notes of a clip are written as one undo step" {
     let host = audio_io.FakeHost.new()
     provide {
-        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
         audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
     } {
         let b = Bench.new()
@@ -81,7 +81,7 @@ test "the notes of a clip are written as one undo step" {
 test "the tempo of a loop is found in the audio that is loaded" {
     let host = audio_io.FakeHost.new()
     provide {
-        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
         audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
     } {
         let b = Bench.new()
@@ -158,6 +158,85 @@ test "a render that comes too late leaves no file and no change" {
         let failed = [own for each in b.s.take_news() if each is .Finished { ticket: own, failure: .Some(_) }]
         assert failed == [ticket, gone] && b.s.history_len() == 0
         assert std.sys.Fs.list("/songs/${core.RENDERED_DIR}")?.is_empty()
+    }
+    host.free()
+}
+
+test "a channel becomes an audio clip in one undo step, and its source falls silent" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let clip = b.place_take()?
+        let own = b.s.project().channels[b.s.project().channels.len() - 1].id
+        assert b.s.project().clip(clip) is .Some(_)
+        assert b.s.resample(.Channel(own), false) is .None
+        let _ = b.s.save(.Some("/songs/test.osp"))
+        b.settle()
+        let _ = b.s.take_news()
+        let (history, before) = (b.s.history_len(), b.s.project().playlist.clone())
+        for replace in [false, true] {
+            let ticket = b.s.resample(.Channel(own), replace).get()?
+            let _ = b.turn()
+            assert b.lanes.pump_bounces() == 1
+            b.settle()
+            assert b.s.take_news().any({ each => each == .Finished { ticket, failure: .None } })
+            assert b.s.history_len() == history + 1 && b.s.project().playlist != before
+            let _ = b.s.undo_toggle()
+            assert b.s.project().playlist == before
+        }
+    }
+    host.free()
+}
+
+test "an export writes the file, says how loud it is, and leaves nothing when it is stopped or fails" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let _ = b.place_take()?
+        b.settle()
+        let _ = b.s.take_news()
+        let channel = b.s.project().channels[b.s.project().channels.len() - 1].id
+        b.s.apply_all("Route", [.SetChannel { id: channel, field: .MixerTrack(core.MixerTrackIndex { raw: 3 }) }])?
+        let options = control.render.RenderOptions { sample_rate: 44_100 }
+        let settings = control.render.ExportSettings { target: "/songs/out.wav", options }
+        b.rig.export(mut b.s, b.lanes, settings.clone())
+        assert b.lanes.export_share() == 0.0 && b.lanes.pump_bounces() == 1 && b.lanes.export_share() > 0.999
+        b.settle()
+        let done = [target.clone() for each in b.s.take_news() if each is .Exported { target, lufs: .Some(_), peak: .Some(_) }]
+        assert done == ["/songs/out.wav"] && std.sys.Fs.stat("/songs/out.wav")?.kind == .File
+
+        std.sys.Fs.make_dir_all("/songs/stems")?
+        b.rig.export(mut b.s, b.lanes, control.render.ExportSettings { target: "/songs/stems", stems: true, options })
+        assert b.lanes.pump_bounces() == 1
+        b.settle()
+        assert b.s.take_news().any({ each => each is .Exported { .. } }) && std.sys.Fs.list("/songs/stems")?.len() >= 2
+
+        b.rig.export(mut b.s, b.lanes, control.render.ExportSettings { target: "/songs/no.wav", options })
+        b.lanes.stop_export()
+        assert b.lanes.pump_bounces() == 1
+        b.settle()
+        assert b.s.take_news().any({ each => each is .ExportStopped }) && !std.sys.Fs.exists("/songs/no.wav")?
+
+        b.rig.export(mut b.s, b.lanes, control.render.ExportSettings { target: "/nowhere/no.wav", options })
+        assert b.lanes.pump_bounces() == 1
+        b.settle()
+        assert b.s.take_news().any({ each => each is .NotExported(_) })
+
+        // A sample that is gone is silent, and that is said.
+        std.sys.Fs.remove(TAKE)?
+        b.rig.export(mut b.s, b.lanes, settings)
+        assert b.lanes.pump_bounces() == 1
+        b.settle()
+        let news = b.s.take_news()
+        assert news.any({ each => each is .ExportLacks(1) }) && news.any({ each => each is .Exported { .. } })
     }
     host.free()
 }
