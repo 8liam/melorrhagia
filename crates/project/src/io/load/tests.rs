@@ -319,7 +319,7 @@ fn a_missing_pack_reference_survives_save_and_skips_user_search_roots() {
 /// A project saved by 0.1.0-alpha.1, before instruments and effects.
 const ALPHA_1_PROJECT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/alpha1-screens.osp"
+    "/../../daw/project/fixtures/alpha1-screens.osp"
 );
 
 #[test]
@@ -375,7 +375,7 @@ fn instruments_and_effects_survive_a_save_even_when_unknown() {
 /// written before automation existed.
 const VERSION_2_PROJECT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/v2-instrument-effect.osp"
+    "/../../daw/project/fixtures/v2-instrument-effect.osp"
 );
 
 #[test]
@@ -462,7 +462,7 @@ fn automation_clips_round_trip() {
 /// The version 3 demo song, written before mixer sends existed.
 const VERSION_3_PROJECT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/v3-night-drive.osp"
+    "/../../daw/project/fixtures/v3-night-drive.osp"
 );
 
 #[test]
