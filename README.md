@@ -19,7 +19,7 @@ Melorrhagia is a free desktop app for making beats and songs from patterns. It i
 - **Four editors, one song.** Program drums in the channel rack, write notes in the piano roll, arrange clips in the playlist, and mix on 32 inserts with 10 effect slots each.
 - **Sounds included.** [23 instruments, 48 effects and 543 presets](#batteries-included) are built in, with 30 samples to start from.
 - **Your plugins too.** It hosts CLAP and VST3, plus Audio Units on macOS. Each CLAP or VST3 file is scanned in a separate process, so a broken one cannot crash the scan.
-- **An AI client can play along.** The MCP server has 177 tools that write notes, arrange, mix and render. On macOS and Linux it edits the song you have open, and you can undo what it did.
+- **An AI client can play along.** The MCP server has 178 tools that write notes, arrange, mix and render. On macOS and Linux it edits the song you have open, and you can undo what it did.
 - **Hard to lose work.** Undo goes back 500 steps. A changed project is backed up every 5 minutes, and the last 10 backups are kept.
 - **Same files as FeatherDAW.** It opens the same `.osp` projects and presets, copies your FeatherDAW settings on first launch and installs beside it. It also imports FL Studio [`.flp` projects](docs/flp-import.md).
 
@@ -103,11 +103,11 @@ A new project opens with Kick, Clap, Hat and Snare in the channel rack.
 
 ### Let an AI client edit it
 
-Build the MCP server and register it. This is for Claude Code; [docs/mcp.md](docs/mcp.md#10-using-melorrhagia-mcp) covers other clients and has the full tool list.
+Build the MCP server with [Blood](docs/porting.md#set-up) and register it. This is for Claude Code; [docs/mcp.md](docs/mcp.md#10-using-melorrhagia-mcp) covers other clients and has the full tool list.
 
 ```sh
-cargo build --release -p studio-mcp
-claude mcp add melorrhagia -- "$PWD/target/release/melorrhagia-mcp"
+blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp
+claude mcp add melorrhagia -- "$PWD/target/mcp/melorrhagia-mcp"
 ```
 
 Keep the app open on the beat you made, start the client and ask:
@@ -188,7 +188,7 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 | [`crates/engine`](crates/engine/) | Audio thread, mixer, export |
 | [`crates/plugin`](crates/plugin/), [`crates/hosting`](crates/hosting/) | Built-in instruments and effects, then CLAP, VST3 and AU hosting |
 | [`crates/ui`](crates/ui/), [`crates/panels`](crates/panels/), [`crates/editors`](crates/editors/) | Widgets, panels and editors |
-| [`crates/mcp`](crates/mcp/), [`crates/control`](crates/control/) | MCP server and its protocol |
+| [`daw/mcp`](daw/mcp/), [`crates/mcp`](crates/mcp/), [`crates/control`](crates/control/) | MCP server in Blood and in Rust, and its protocol |
 | [`assets`](assets/) | Icons, logo, sample packs, presets, demo songs |
 | [`docs`](docs/) | [Architecture](docs/architecture.md), [development](docs/development.md), [the look](docs/blood.md) and the guides linked above |
 | [`site`](site/) | Website source |

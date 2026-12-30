@@ -91,6 +91,8 @@ daw/mixassist         measures a mix, plans gain, pan and EQ, and builds sets of
 daw/reference         analyses a reference song, plans a rebuild and compares
 daw/mcp               the MCP server: tools, backends and transport (package `studio_mcp`)
 daw/mcp/server        the program `melorrhagia-mcp`
+daw/mcp/proof         drives the whole program from outside, `daw/mcp/prove.sh` runs it
+daw/mcp/trapping      the server with a tool that traps, for the proof
 daw/mcp/client        starts the program and talks to it, for the comparison
 daw/mcp/bench         the tests of the tools, and a fake app for them
 daw/mcp/bench/hosted  the tests with the Audio Units of macOS
