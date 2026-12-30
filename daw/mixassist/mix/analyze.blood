@@ -1,0 +1,119 @@
+/// Song mix assistant: measure every insert offline and suggest routing, pan, EQ, compression, fader levels
+/// and a master limiter.
+namespace mixassist
+
+/// Measures the project and suggests commands. Changes nothing. It renders every insert and the mix a few
+/// times and returns when that is done.
+pub fn mix_analyze(model: core.Project, machine: Machine, request: MixAnalyzeRequest) -> MixAnalyzeResponse
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { MixError } {
+    let settings = MixSettings.of(request)?
+    let studio = Studio.open(model, machine.files, settings.sample_rate)?
+    let outcome = try suggest(model, machine, studio, settings)
+    studio.release()
+    outcome?
+}
+
+priv fn suggest(model: core.Project, machine: Machine, studio: Studio, settings: MixSettings) -> MixAnalyzeResponse
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { MixError } {
+    let master_before = studio.output_level(model)?
+    let notes: Vec<str> = []
+
+    let recorder = Recorder.new(model, "Mix: routing")
+    route_unrouted(mut recorder, machine, mut notes)?
+    let inserts = measure_inserts(studio, recorder.sim())?
+    if inserts.is_empty() { fail .Invalid("no channel plays a sample or an instrument") }
+
+    recorder.next_stage("Mix: pan and effects")
+    if settings.pan { suggest_pan(mut recorder, machine, mut inserts, settings.center_core)? }
+    let effects = add_effects(mut recorder, machine, inserts, settings, mut notes)?
+
+    recorder.next_stage("Mix: settings and levels")
+    effects.configure(mut recorder, machine)?
+    let pre_limiter = stage_gain(mut recorder, machine, studio, mut inserts, settings, mut notes)?
+    if effects.limiter is .Some((params, slot)) {
+        let limiter = LimiterTarget { slot, param: params.id(LIMITER_GAIN)? }
+        let gain = limiter.gain(studio, machine, recorder.sim(), settings, pre_limiter, mut notes)?
+        set_param(mut recorder, machine, slot, limiter.param, gain.to_f64())?
+    } else if pre_limiter.loudness_lufs is .Some(lufs) && lufs < settings.target_lufs {
+        let target = utils.plain_f32(settings.target_lufs)
+        notes.push("Without a master limiter the mix stays below $target LUFS.")
+    }
+    let (plan, sim) = recorder.finish()
+    let master_after = studio.output_level(sim)?
+    if settings.genre is .Some(genre) && master_after.loudness_lufs is .Some(reached) {
+        let short = settings.target_lufs - reached
+        if short >= GENRE_SHORTFALL_DB { notes.push(shortfall_note(genre, settings.target_lufs, reached)) }
+    }
+    let masking = unhandled_masking(sim, inserts, mut notes)
+    let tracks = [
+        TrackMeasure {
+            track: insert.index.raw,
+            name: insert.name.clone(),
+            class: insert.class,
+            level: insert.level,
+            volume_before: model.mixer.tracks[insert.index.raw.to_u64()].volume,
+            volume_after: insert.volume,
+            pan_after: insert.pan,
+        }
+        for insert in inserts
+    ]
+    let report = MixReport {
+        tracks,
+        master_before,
+        master_pre_limiter_after: pre_limiter,
+        master_after,
+        masking,
+        notes,
+    }
+    let summary = mix_summary(report, settings)
+    MixAnalyzeResponse { report, plan, summary }
+}
+
+priv fn shortfall_note(genre: compose.Genre, target: f32, reached: f32) -> str {
+    let short = fixed32(target - reached, 1)
+    let name = utils.variant_name("$genre")
+    let wanted = utils.plain_f32(target)
+    "Output reaches ${fixed32(reached, 1)} LUFS, $short dB under the $name target of $wanted LUFS; raise the insert faders or the limiter gain by about $short dB."
+}
+
+/// The masking hints that no duck takes care of. The others become notes.
+priv fn unhandled_masking(sim: core.Project, inserts: [Insert], mut notes: Vec<str>) -> Vec<MaskingHint> {
+    let spectra: Vec<Spectrum> = []
+    for insert in inserts {
+        if insert.analysis is .Some(all) {
+            spectra.push(Spectrum { track: insert.index.raw, name: insert.name.clone(), features: all.features })
+        }
+    }
+    let open: Vec<MaskingHint> = []
+    for hint in masking_hints(spectra) {
+        let (a, b) = (core.MixerTrackIndex { raw: hint.tracks[0] }, core.MixerTrackIndex { raw: hint.tracks[1] })
+        if hint.band != .Low || !(ducked(sim, a, b) || ducked(sim, b, a)) {
+            open.push(hint.clone())
+            continue
+        }
+        notes.push(
+            "Inserts ${a.raw} and ${b.raw} share the lows, but one already ducks under the other through a sidechain; no change needed.",
+        )
+    }
+    open
+}
+
+/// Applies a plan from `mix_analyze` or `set_plan` to `model`.
+pub fn mix_apply_suggestions(mut model: core.Project, machine: Machine, request: MixApplyRequest) -> ApplyResponse
+    needs { std.Log, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    responses(apply_plan(mut model, request.plan, machine.files)?)
+}

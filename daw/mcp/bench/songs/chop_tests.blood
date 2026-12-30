@@ -1,0 +1,160 @@
+/// The sampling tools on a sung line: found by syllable, chopped, written as a pattern with a roll,
+/// resampled, chopped again, and turned into notes.
+namespace studio_mcp.bench
+
+priv const CHOP_RATE: u64 = 48_000
+/// Start and length in seconds, and key, of each sung syllable: C3, E3, G3 and E3.
+priv const SYLLABLES: [(f64, f64, u64); 4] = [(0.10, 0.20, 48), (0.40, 0.25, 52), (0.80, 0.30, 55), (1.30, 0.40, 52)]
+/// Far enough into the song to be empty.
+priv const CHOP_START: u64 = 38_400
+/// How far a detected onset may lie from its hit. The voice fades in, and the repeats of the roll are four
+/// times as far apart.
+priv const ONSET_SLACK: f64 = 0.03
+
+/// Writes buzzing tones with soft edges and pauses between them.
+pub fn write_voice(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rate = CHOP_RATE.to_f64()
+    let frames: Vec<i16> = Vec.filled(2 * CHOP_RATE, 0i16)
+    for (start, length, key) in SYLLABLES {
+        let hz = 440.0 * (2.0f64).pow((key.to_f64() - 69.0) / 12.0)
+        for offset in 0..(length * rate).to_u64() {
+            let time = offset.to_f64() / rate
+            let edge = (time.min(length - time) / 0.012).min(1.0)
+            let sum = 0.0
+            for n in 1u64..7 { sum += (std.f64.TAU * hz * n.to_f64() * time).sin() / (n * n).to_f64() }
+            frames[(start * rate).to_u64() + offset] = (0.4 * edge * sum * 32_000.0).to_i16()
+        }
+    }
+    studio_mcp.client.write_wav(path, CHOP_RATE.to_u32(), 1, frames)?
+}
+
+/// Runs the loop on `voice`, a file of the library, and returns the resampled file.
+pub fn check_chop_loop(mut c: Client, voice: str) -> str needs { studio_mcp.World } fails { Refused } {
+    let _ = c.call("set_tempo", "{'bpm':120.0}")?
+    let source = "{'from':'file','path':'$voice'}"
+    assert c.call("analyze_audio", "{'source':$source}")?.column("segments", "note").is("", "[48,52,55,52]")
+
+    let slices = "[{'fade_out_ms':10},{'slice':0,'semitones':5,'formant':3}]"
+    let chopped = c.call("chop_audio", "{'source':$source,'mixer_track':4,'slices':$slices}")?
+    let channel = chopped.id("channel")
+    assert chopped.count("slices") == 4 && chopped.id("state.id") == channel
+
+    let written = c.call("chop_pattern", "{'channel':$channel,'grid':96,'length':384,
+        'order':{'mode':'sequence','slices':[2,0,3,1]},'rolls':[{'hit':3,'repeats':4,'semitones':2}]}")?
+    assert written.is("slices", "[2,0,3,1]") && written.id("notes") == 7
+    assert written.id("state.lane.channel") == channel
+    let clip = "{'track':$FIRST_TRACK,'pattern':${written.id("pattern")},'start':$CHOP_START}"
+    let placed = c.call("place_pattern_clips", "{'clips':[$clip]}")?
+
+    let range = "{'ticks':{'start':$CHOP_START,'end':${CHOP_START + BAR}}}"
+    let track = "{'from':'mixer_track','track':4}"
+    let bounced = c.call("resample", "{'source':$track,'mode':'replace','range':$range}")?
+    assert bounced.number("peak") > 0.1 && bounced.at("replaced").value == placed.at("clips").value
+    assert bounced.id("state.clips.0.start") == CHOP_START
+
+    // The new clip is a source itself. Its hits lie on the grid: every quarter note at 120 BPM, then three
+    // sixteenth repeats of the last.
+    let again = "{'from':'clip','clip':${bounced.id("clip")}}"
+    let onsets = c.call("analyze_audio", "{'source':$again,'slicing':{'mode':'onsets'}}")?.rows("onsets")
+    for hit in [0.0f64, 0.5, 1.0, 1.5, 1.625, 1.75, 1.875] {
+        assert onsets.any({ onset => (onset.number("") - hit).abs() < ONSET_SLACK })
+    }
+    let grid = "{'source':$again,'slicing':{'mode':'grid','slices':8},'name':'Again'}"
+    let second = c.call("chop_audio", grid)?
+    assert second.count("slices") == 8 && second.is("state.name", "'Again'")
+    bounced.text("path")
+}
+
+/// Turns `voice` into notes on a new synth, then again into the same lane.
+pub fn check_voice_to_midi(mut c: Client, voice: str) needs { studio_mcp.World } fails { Refused } {
+    let _ = c.call("set_tempo", "{'bpm':120.0}")?
+    let source = "'source':{'from':'file','path':'$voice'},'mode':'melodic'"
+    let made = c.call("audio_to_midi", "{$source}")?
+    let pattern = made.id("pattern")
+    assert made.id("parts.0.notes") == SYLLABLES.len && made.id("state.id") == pattern
+    let sung = c.call("get_pattern", "{'pattern':$pattern}")?.rows("lanes.0.notes")
+    assert sung.len() == SYLLABLES.len
+    for i in 0..SYLLABLES.len {
+        assert sung[i].id("key") == SYLLABLES[i].2
+        // 192 ticks a second at 120 BPM: within 10 ms.
+        assert (sung[i].number("start") - SYLLABLES[i].0 * 192.0).abs() <= 2.0
+    }
+    let into = "'pattern':$pattern,'channel':${made.id("parts.0.channel")}"
+    assert c.call("audio_to_midi", "{$source,'grid':24,'replace':true,$into}")?.id("pattern") == pattern
+    let snapped = c.call("get_pattern", "{'pattern':$pattern}")?.rows("lanes.0.notes")
+    assert snapped.len() == SYLLABLES.len && snapped.all({ note => note.id("start") % 24 == 0 })
+}
+
+/// A client whose library holds the voice.
+priv fn with_voice() -> Client needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_voice(VOICE)?
+    register_library()?
+    Client.start()?
+}
+
+priv const VOICE: str = "/w/lib/Voice.wav"
+
+test "a voice is chopped, resampled and chopped again" {
+    provide { Computer } {
+        let c = with_voice()?
+        defer c.close()
+        let file = check_chop_loop(mut c, VOICE)?
+        // The project is not saved, so the audio went to the library folder of the server.
+        assert slashed(file).starts_with("$ROOT/cache/")
+        let left = read_wave(file)?.channel(0)
+        assert left.len() == 96_000
+        let power = 0.0
+        for x in left { power += x.to_f64() * x.to_f64() }
+        assert (power / left.len().to_f64()).sqrt() > 0.02
+    }
+}
+
+test "chopped files go where the other tools can read them" {
+    provide { Computer } {
+        let c = with_voice()?
+        defer c.close()
+        let _ = c.call("save_project", "{'path':'$ROOT/Song.osp'}")?
+        let source = "{'from':'file','path':'$VOICE'}"
+        let chopped = c.call("chop_audio", "{'source':$source,'keys':'pitch'}")?
+        assert chopped.id("slices.0.key") == 48
+        let channel = chopped.id("channel")
+        let random = "{'channel':$channel,'order':{'mode':'random','seed':4}}"
+        c.place(c.make("chop_pattern", random, "pattern")?, 0)?
+
+        let from = "{'from':'channel','channel':$channel}"
+        let file = c.call("resample", "{'source':$from,'mode':'file'}")?
+        assert !file.has("clip")
+        let isolate = "[{'op':'isolate','part':'harmonic'}]"
+        let tones = c.call("edit_audio_file", "{'source':${file.at("path")},'ops':$isolate}")?
+        assert tones.is("silent", "false")
+        let _ = c.call("analyze_audio", "{'source':{'from':'file','path':${tones.at("path")}}}")?
+        let placed = c.call("resample", "{'source':$from,'name':'Take'}")?
+        assert slashed(placed.text("path")).ends_with("/Rendered/Take 1.wav")
+
+        // Paths follow the same rules as everywhere else.
+        write_voice("$ROOT/Outside.wav")?
+        let outside = "'source':{'from':'file','path':'$ROOT/Outside.wav'}"
+        for (tool, args) in [
+            ("analyze_audio", "{$outside}"), ("chop_audio", "{$outside}"), ("audio_to_midi", "{$outside,'mode':'drums'}"),
+        ] { assert c.refuses(tool, args, "outside the library folders") }
+        assert c.refuses("resample", "{'source':$from,'dir':'Bounces'}", "absolute")
+        assert c.refuses("chop_pattern", "{'channel':99}", "99")
+    }
+}
+
+test "audio becomes notes" {
+    provide { Computer } {
+        let c = with_voice()?
+        defer c.close()
+        let beats = clicks("Clicks.wav", 2.0, 0.5)?
+        check_voice_to_midi(mut c, VOICE)?
+        // Clicks every half second land on the beats of a kit.
+        let drums = c.call("audio_to_midi", "{'source':{'from':'file','path':'$beats'},'mode':'drums'}")?
+        let hits: u64 = 0
+        for part in drums.rows("parts") { hits += part.id("notes") }
+        assert hits == 4
+        let chords = "'source':{'from':'file','path':'$VOICE'},'mode':'chords'"
+        assert c.call("audio_to_midi", "{$chords,'voices':1}")?.id("parts.0.notes") == 4
+        assert c.refuses("audio_to_midi", "{$chords,'voices':9}", "voices 9")
+    }
+}

@@ -1,0 +1,145 @@
+/// Hosted plugins without the app, with the Audio Units that every Mac has: the instrument DLSMusicDevice and
+/// the effect AUDelay from Apple. On other systems these tests pass without a check, as in Rust.
+///
+/// The test program is its own helper for plugins in a sandbox, as in the tests of `project.hosted`: it
+/// starts itself with the arguments it got, and the copy finds `HELPER_VARIABLE` and serves instead of
+/// testing.
+namespace studio_mcp.bench.hosted
+
+const HELPER_VARIABLE: std.ffi.CStr = c"STUDIO_MCP_HOSTED_TEST_HELPER"
+const DLS_NAME: str = "DLSMusicDevice"
+const DELAY_ID: str = "au:aufx:dely:appl"
+/// The mix of AUDelay in percent.
+const DELAY_MIX: u64 = 0
+
+layer Testing = { hosting.Native, clap_tone.Lib }
+
+/// The computer in memory, whose plugins are those of this one.
+layer PluginComputer(session: project.hosted.Session, helper: hosting.Helper): studio_mcp.Installed
+    needs { hosting.Native, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
+    fn packs() -> Option<str> { .None }
+    fn plugins() -> Vec<plugin.ProcessorInfo> {
+        let sandbox = hosting.Sandbox { helper: helper.clone(), by_default: false }
+        session.offer(hosting.plugins_of(hosting.scan(.CacheOnly), .Some(sandbox)))
+        session.infos()
+    }
+}
+
+/// The helper for a test. In the copy that is the helper this serves the app and ends the process.
+fn helper_or_serve() -> hosting.Helper
+    needs { Testing, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
+    if clap_tone.has_variable(HELPER_VARIABLE) {
+        let modules = host.Modules.new()
+        let code = hosting.serve_sandbox(mut modules)
+        modules.close()
+        native.exit_now(code.to_i32())
+    }
+    clap_tone.set_variable(HELPER_VARIABLE)
+    hosting.Helper { program: native.executable_path(), args: std.os.args() }
+}
+
+/// The plugins that a server has open: none yet.
+fn no_plugins() -> project.hosted.Session needs { hosting.Native, std.sys.Process, std.Unsafe } {
+    let nothing = hosting.plugins_of(hosting.PluginCatalog { entries: [] }, .None)
+    let .Some(session) = project.hosted.Session.new(nothing, host.Modules.new()) else { assert false }
+    session
+}
+
+/// The id of the processor called `name`, which has to be listed.
+fn processor_id(mut c: studio_mcp.bench.Client, kind: str, name: str) -> str
+    needs { studio_mcp.World } fails { studio_mcp.bench.Refused } {
+    c.call("list_processors", "{'kind':'$kind'}")?.row("processors", "name", "'$name'").text("id")
+}
+
+/// Places a new pattern with these notes.
+fn place_notes(mut c: studio_mcp.bench.Client, channel: u64, text: str)
+    needs { studio_mcp.World } fails { studio_mcp.bench.Refused } {
+    let pattern = c.make("create_pattern", "{'name':'Chord'}", "pattern")?
+    let line = studio_mcp.bench.notes(text)
+    let _ = c.call("write_notes", "{'pattern':$pattern,'channel':$channel,'notes':$line}")?
+    c.place(pattern, 0)?
+}
+
+fn check_plays(mut c: studio_mcp.bench.Client) needs { studio_mcp.World } fails { studio_mcp.bench.Refused } {
+    let dls = processor_id(mut c, "instrument", DLS_NAME)?
+    assert dls.starts_with("au:aumu:")
+    assert processor_id(mut c, "effect", "AUDelay")? == DELAY_ID
+    // An instrument is no effect.
+    let _ = c.refused("add_effect", "{'track':0,'processor':'$dls'}")
+
+    let channel = c.make("add_instrument_channel", "{'processor':'$dls','name':'GM'}", "channel")?
+    place_notes(mut c, channel, "0 192 60, 0 192 64, 0 192 67")?
+    assert c.call("project_info")?.id("song_length") == studio_mcp.bench.BAR
+    let dry = c.render()?.number("peak")
+
+    let owner = studio_mcp.bench.of_effect(c.make("add_effect", "{'track':0,'processor':'$DELAY_ID'}", "slot")?)
+    let params = c.call("get_processor_params", "{'owner':$owner}")?
+    let most = params.row("params", "id", "$DELAY_MIX").number("max")
+    let _ = c.set_id(owner, DELAY_MIX, "$most")?
+    let read = c.call("get_processor_params", "{'owner':$owner}")?
+    assert read.row("params", "id", "$DELAY_MIX").number("value") == most
+    let wet = c.render()?.number("peak")
+    assert dry != wet
+
+    let path = "{'path':'${studio_mcp.bench.ROOT}/hosted.osp'}"
+    let _ = c.call("save_project", path)?
+    let _ = c.call("open_project", path)?
+    let snapshot = "${c.call("project_snapshot")?}"
+    assert std.text.contains(snapshot, dls) && std.text.contains(snapshot, DELAY_ID)
+    assert c.render()?.number("peak") == wet
+}
+
+fn check_sandboxed(mut c: studio_mcp.bench.Client)
+    needs { studio_mcp.World } fails { studio_mcp.bench.Refused } {
+    let dls = processor_id(mut c, "instrument", DLS_NAME)?
+    let channel = c.make("add_instrument_channel", "{'processor':'$dls'}", "channel")?
+    place_notes(mut c, channel, "0 192 60")?
+    let plain = c.render()?.number("loudness.true_peak_dbtp")
+    let owner = studio_mcp.bench.of_channel(channel)
+    let set = c.call("set_plugin_sandbox", "{'owner':$owner,'sandbox':true}")?
+    assert std.text.contains("$set", "\"sandbox\":true")
+    let apart = c.render()?.number("loudness.true_peak_dbtp")
+    assert (plain - apart).abs() < 0.5
+    // Only the app keeps plugins open.
+    let _ = c.refused("reload_plugin", "{'owner':$owner}")
+}
+
+test "Audio Units of Apple play in headless renders" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let session = no_plugins()
+            defer session.close()
+            provide { studio_mcp.bench.Computer } {
+                provide {
+                    project.hosted.HostedPlugins(session), engine.hosted.HostedGuests, PluginComputer(session, helper),
+                } {
+                    let c = studio_mcp.bench.Client.start()?
+                    defer c.close()
+                    check_plays(mut c)?
+                }
+            }
+        }
+    }
+}
+
+test "an Audio Unit in a sandbox plays in headless renders" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe, std.tasks.PoolTasks, std.Log.Null } {
+        provide { Testing, engine.hosted.Calls, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let helper = helper_or_serve()
+            let session = no_plugins()
+            defer session.close()
+            provide { studio_mcp.bench.Computer } {
+                provide {
+                    project.hosted.HostedPlugins(session), engine.hosted.HostedGuests, PluginComputer(session, helper),
+                } {
+                    let c = studio_mcp.bench.Client.start()?
+                    defer c.close()
+                    check_sandboxed(mut c)?
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,127 @@
+/// Mix assistant and set builder tools, from `daw/mixassist`.
+///
+/// Planning runs on a copy of the project (`Studio.project_copy`). Plans are applied stage by stage through
+/// `Studio.request`, one batch and one undo step per stage, so the path rules and both modes apply as for
+/// every other tool.
+namespace studio_mcp
+
+/// Name of `Command` in the `$defs` of `mix_apply_suggestions`.
+priv const COMMAND_DEF: str = "Command"
+
+/// A command as a planner returned it: an object with its `op`. Parsing still checks every field.
+priv fn planned_command_schema() -> serde.Value {
+    object([
+        ("type", .Str("object")),
+        ("properties", object([("op", object([("type", .Str("string"))]))])),
+        ("required", .List([.Str("op")])),
+    ])
+}
+
+fn mixassist_tools(mut t: Registry) {
+    for spec in mixassist.tool_specs() {
+        let schema = spec.input_schema.clone()
+        // The client passes back a planner's commands, which `apply_batch` spells out; repeating them doubles
+        // the tool list's largest schema.
+        if spec.name == mixassist.MIX_APPLY {
+            replace_def(mut schema, COMMAND_DEF, planned_command_schema())
+            strip_def_descriptions(mut schema)
+        }
+        let effect: Effect =
+            if spec.name == mixassist.MIX_ANALYZE || spec.name == mixassist.SET_PLAN { .Read } else { .Edit }
+        t.add_raw(.MixAssist, spec.name, effect, schema, "${spec.description}$MIXASSIST_LIVE_HINT")
+    }
+}
+
+/// Plans use built-in processors only.
+fn builtin_machine() -> mixassist.Machine needs { Installed } { mixassist.Machine.builtin(Installed.packs()) }
+
+fn call_mixassist(mut studio: Studio, name: str, args: serde.Value) -> serde.Value
+    needs { World } fails { ToolError } {
+    let machine = builtin_machine()
+    if name == mixassist.MIX_ANALYZE {
+        let request = parse<mixassist.MixAnalyzeRequest>(args)?
+        let model = studio.project_copy()?
+        let response = mixassist.mix_analyze(model, machine, request) catch { error => fail of_mix(error) }
+        return serde.to_value(response)
+    }
+    if name == mixassist.MIX_APPLY {
+        let request = parse<mixassist.MixApplyRequest>(args)?
+        let model = studio.project_copy()?
+        return serde.to_value(run_plan(mut studio, model, request.plan)?)
+    }
+    if name == mixassist.SET_PLAN {
+        let request = parse<mixassist.SetPlanRequest>(args)?
+        check_tracks(studio, request)?
+        let model = studio.project_copy()?
+        let response = mixassist.set_plan(model, machine, request) catch { error => fail of_mix(error) }
+        return serde.to_value(response)
+    }
+    if name == mixassist.SET_BUILD {
+        let request = parse<mixassist.SetPlanRequest>(args)?
+        check_tracks(studio, request)?
+        let model = studio.project_copy()?
+        let planned = mixassist.set_plan(model, machine, request) catch { error => fail of_mix(error) }
+        let applied = run_plan(mut studio, model, planned.plan)?
+        return serde.to_value(mixassist.SetBuildResponse { planned, applied })
+    }
+    if name == mixassist.SET_RENDER {
+        let request = parse<mixassist.SetRenderRequest>(args)?
+        check_output(request.path, RENDER_EXTENSION)?
+        let model = studio.project_copy()?
+        let response = mixassist.set_render(model, machine, request) catch { error => fail of_mix(error) }
+        return serde.to_value(response)
+    }
+    fail no_code(name)
+}
+
+/// Set tracks must come from the library, as `place_audio_clip` requires.
+priv fn check_tracks(studio: Studio, request: mixassist.SetPlanRequest) needs { World } fails { ToolError } {
+    let config = studio.library_config()?
+    for track in request.tracks { let _ = check_in_library(track.path, config)? }
+}
+
+/// Applies `plan` one stage per batch. The plan is first applied to `copy`, the project it is checked
+/// against, so a bad plan fails before anything changes and every stage's response can be compared with the
+/// planned one. When a stage is refused or returns other ids than planned, the stages before it are undone.
+fn run_plan(mut studio: Studio, copy: core.Project, plan: mixassist.CommandPlan) -> mixassist.ApplyResponse
+    needs { World } fails { ToolError } {
+    let model = copy.clone()
+    let files = control.apply.Files.new(Installed.packs())
+    let expected = mixassist.apply_plan(mut model, plan, files) catch { error => fail of_mix(error) }
+    let stages: Vec<control.Response> = Vec.with_capacity(plan.stages.len())
+    for i in 0..plan.stages.len() {
+        let stage = plan.stages[i]
+        let answer: Result<control.Response, ToolError> =
+            try studio.request(.Batch { label: .Some(stage.label.clone()), commands: stage.commands.clone() })
+        match move answer {
+            .Ok(response) => {
+                if response != expected[i].response {
+                    undo_stages(mut studio, plan.stages[..i + 1])?
+                    fail .PlanDrift(stage.label.clone())
+                }
+                stages.push(response)
+            },
+            .Err(.Control(refused)) => {
+                undo_stages(mut studio, plan.stages[..i])?
+                fail .Control(refused)
+            },
+            // The connection broke: the state is unknown, so nothing is undone.
+            .Err(error) => fail error,
+        }
+    }
+    mixassist.ApplyResponse { stages }
+}
+
+/// Undoes `applied`, last stage first. History is shared with the user, so each undo must report the stage's
+/// label. On another label the step was not ours: it is redone and the rollback stops.
+fn undo_stages(mut studio: Studio, applied: [mixassist.PlanStage]) needs { World } fails { ToolError } {
+    for back in 0..applied.len() {
+        let stage = applied[applied.len() - 1 - back]
+        if stage.commands.is_empty() { continue }
+        let answer = studio.request(.Session(.Undo))?
+        let .History { label } = answer else { fail unexpected(answer) }
+        if label is .Some(found) { if found == stage.label { continue } }
+        if label.is_some() { let _ = studio.request(.Session(.Redo))? }
+        fail .RollbackStopped { stage: stage.label.clone(), found: label.clone() }
+    }
+}

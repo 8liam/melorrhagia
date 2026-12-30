@@ -1,0 +1,98 @@
+/// The next steps of a comparison, phrased as tool calls.
+namespace reference
+
+/// A value as a tool argument. A 32-bit number shows the digits of its 64-bit neighbour, as in Rust.
+priv fn argument<T: serde.Json>(value: T) -> serde.Value { serde.Value.parse(serde.json_text(value)) ?? .Null }
+
+priv fn object(move fields: Vec<(str, serde.Value)>) -> serde.Value { .Object(fields) }
+
+priv fn add_effect_call(track: u16, processor: str, move reason: str) -> Suggestion {
+    let arguments = object([("track", argument(track)), ("processor", .Str(processor.clone()))])
+    Suggestion { tool: "add_effect", arguments, reason }
+}
+
+priv fn set_param_call(target: SlotParam, value: f64, move reason: str) -> Suggestion {
+    let owner: control.ProcessorOwner = .Effect { slot: target.slot }
+    let arguments = object([
+        ("owner", argument(owner)),
+        ("param", argument(target.param)),
+        ("value", argument(value)),
+    ])
+    Suggestion { tool: "set_processor_param", arguments, reason }
+}
+
+priv fn rebuild_call(path: str, reference: StyleProfile) -> Suggestion {
+    let overrides = object([
+        ("key", argument(reference.key.value)),
+        ("progression", .Str(reference.progression.value.numerals.clone())),
+    ])
+    let options = object([("similarity", .Str("close"))])
+    Suggestion {
+        tool: BUILD_TOOL,
+        arguments: object([("path", .Str(path.clone())), ("overrides", overrides), ("options", options)]),
+        reason: "key, chord loop or drums drifted from the reference: rebuild in a new project (new_project first) with them pinned",
+    }
+}
+
+fn suggestions(
+    path: str,
+    reference: StyleProfile,
+    dimensions: [DimensionScore],
+    diffs: Diffs,
+    targets: Targets,
+) -> Vec<Suggestion> {
+    let next: Vec<Suggestion> = []
+    if diffs.tempo_bpm.abs() > TEMPO_EXACT_BPM {
+        next.push(Suggestion {
+            tool: "set_tempo",
+            arguments: object([("bpm", argument(reference.tempo.value.to_f64()))]),
+            reason: "tempo is ${signed_text(diffs.tempo_bpm, 1)} BPM off the reference",
+        })
+    }
+    let drifted = !diffs.key_match
+    for one in dimensions {
+        let pinned = one.name == "chord_loop" || one.name == "drum_grid"
+        if pinned && one.score < REBUILD_BELOW { drifted = true }
+    }
+    if drifted { next.push(rebuild_call(path, reference)) }
+    suggest_bands(diffs, targets, mut next)
+    if diffs.loudness_lu is .Some(diff) && diff.abs() >= LOUDNESS_SUGGEST_LU {
+        let reason = "${signed_text(diff, 1)} LU against the reference loudness"
+        next.push(match targets.limiter_gain {
+            .Some(target) => set_param_call(
+                target,
+                (target.value - diff.to_f64()).max(0.0),
+                "$reason: change the master limiter gain",
+            ),
+            .None => add_effect_call(0, plugin.LIMITER_ID, "$reason: add a master limiter"),
+        })
+    }
+    if diffs.width <= -WIDTH_SUGGEST {
+        let track = if targets.chords_insert is .Some(insert) { insert.raw } else { 0 }
+        let short = fixed_text(-diffs.width, 2)
+        let reason = "the render is $short narrower than the reference: widen the chords"
+        next.push(add_effect_call(track, plugin.STEREO_ID, reason))
+    }
+    next
+}
+
+/// EQ moves. The low shelf moves once, for sub and bass together.
+priv fn suggest_bands(diffs: Diffs, targets: Targets, mut next: Vec<Suggestion>) {
+    let moved: Vec<str> = []
+    let values = band_values(diffs.band_db)
+    for index in 0..values.len() {
+        let diff = values[index]
+        let band = eq_band(index)
+        if diff.abs() < BAND_SUGGEST_DB || moved.contains(band) { continue }
+        moved.push(band.clone())
+        let change = (-diff).clamp(-BAND_SUGGEST_MAX_DB, BAND_SUGGEST_MAX_DB)
+        let verb = if change > 0.0 { "raise" } else { "lower" }
+        let (name, off, by) = (BAND_NAMES[index].clone(), signed_text(diff, 1), fixed_text(change.abs(), 1))
+        let reason = "$name band is $off dB against the reference balance: $verb the master EQ $band by $by dB"
+        let target: Option<SlotParam> = if index < targets.eq_gains.len() { targets.eq_gains[index] } else { .None }
+        next.push(match target {
+            .Some(slot) => set_param_call(slot, slot.value + change.to_f64(), reason),
+            .None => add_effect_call(0, plugin.EQ_ID, "$reason (add a master EQ first)"),
+        })
+    }
+}

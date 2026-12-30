@@ -1,0 +1,115 @@
+/// Tracks, clips, markers and sections of the playlist.
+namespace studio_mcp.bench
+
+test "playlist tools edit tracks, markers, the selection and clip sources" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let pattern = c.make("create_pattern", "{'name':'Hook'}", "pattern")?
+        let track = c.make("add_playlist_track", "{'name':'Top','index':0}", "track")?
+        c.call("set_playlist_track", "{'track':$track,'setting':{'setting':'mode','value':'instrument'}}")?
+        let second = c.call("project_snapshot")?.id("tracks.1.id")
+        c.call("set_playlist_track", "{'track':$second,'setting':{'setting':'mute_locked','value':true}}")?
+        c.call("solo_playlist_track", "{'track':$track}")?
+        let soloed = c.call("project_snapshot")?.rows("tracks")
+        assert soloed[0].is("muted", "false")
+        assert soloed[1].is("muted", "false") && soloed[1].is("mute_locked", "true")
+        assert soloed[2..].all({ row => row.is("muted", "true") })
+        c.call("solo_playlist_track", "{'track':$track}")?
+        assert c.call("project_snapshot")?.rows("tracks").all({ row => row.is("muted", "false") })
+
+        let clips = c.call("place_pattern_clips", "{'clips':[
+            {'track':$track,'pattern':$pattern,'start':0},{'track':$track,'pattern':$pattern,'start':384}]}")?.at("clips")
+        c.call("auto_name_playlist_track", "{'track':$track}")?
+        c.call("set_playlist_track", "{'track':$second,'setting':{'setting':'icon','value':'drums'}}")?
+        c.call("set_playlist_track", "{'track':$second,'setting':{'setting':'grouped','value':true}}")?
+        let named = c.call("project_snapshot")?
+        assert named.is("tracks.0.name", "'Hook'")
+        assert named.is("tracks.1.icon", "'drums'") && named.is("tracks.1.grouped", "true")
+
+        let (first, other) = (clips.id("0"), clips.id("1"))
+        let chopped = c.call("chop_clips", "{'clips':[$first],'grid':'beat'}")?
+        assert chopped.count("clips") >= 2
+        assert chopped.id("clips.0.id") == first && chopped.id("clips.1.start") == 96
+        let coarse = c.refused("chop_clips", "{'clips':[$first],'grid':'bar'}")
+        assert std.text.contains(coarse, "no clip crosses")
+        let unique = c.call("make_clips_unique", "{'clips':$clips}")?
+        let copy = unique.id("clips.0.source.pattern")
+        assert copy != pattern && unique.id("clips.1.source.pattern") == copy
+        c.call("set_clip_source", "{'clip':$other,'source':{'type':'pattern','pattern':$pattern,'offset':48}}")?
+        let marker = c.make("add_time_marker", "{'at':768}", "marker")?
+        c.call("set_time_marker", "{'marker':$marker,'name':'Break','action':'pause','signature':'3/4'}")?
+        c.call("set_loop_region", "{'start':384,'end':1536}")?
+        let empty = c.refused("set_loop_region", "{'start':96,'end':96}")
+        assert std.text.contains(empty, "must be after its start")
+
+        let snapshot = c.call("project_snapshot")?
+        assert snapshot.id("tracks.0.id") == track && snapshot.is("tracks.0.mode", "'instrument'")
+        assert snapshot.is("markers.0.name", "'Break'") && snapshot.is("markers.0.action", "'pause'")
+        assert snapshot.is("markers.0.signature", "'3/4'")
+        assert std.text.contains(c.refused("set_time_marker", "{'marker':$marker,'signature':'3/5'}"), "3/5")
+        assert snapshot.id("loop_region.end") == 1536
+        assert snapshot.row("clips", "id", "$other").id("source.offset") == 48
+
+        c.call("clear_loop_region")?
+        c.call("delete_time_marker", "{'marker':$marker}")?
+        let clone = c.make("clone_playlist_track", "{'track':$track}", "track")?
+        let cloned = c.call("project_snapshot")?
+        assert cloned.id("tracks.1.id") == clone && cloned.is("tracks.1.mode", "'instrument'")
+        c.call("delete_playlist_track", "{'track':$track}")?
+        let left = c.call("project_snapshot")?
+        assert left.is("markers", "[]") && left.is("loop_region", "null")
+        assert left.id("tracks.0.id") != track
+    }
+}
+
+test "arrange_sections refuses huge and overflowing sections" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let pattern = c.make("create_pattern", "{'name':'P','length_steps':16}", "pattern")?
+        let track = c.call("project_snapshot")?.id("tracks.0.id")
+        let parts = "[{'element':'drums','pattern':$pattern,'track':$track}]"
+        let huge = "{'sections':[{'start':0,'length':${std.u64.MAX}}],'parts':$parts}"
+        assert std.text.contains(c.refused("arrange_sections", huge), "more than")
+
+        // Near the end of the tick range the loop must stop and not wrap around.
+        let edge = "{'sections':[{'start':${std.u64.MAX - 10},'length':100}],'parts':$parts}"
+        let placed: Result<Json, Refused> = try c.call("arrange_sections", edge)
+        match placed {
+            .Ok(answer) => assert answer.id("clips_placed") == 1,
+            .Err(refused) => assert !std.text.contains(refused.why, "more than"),
+        }
+    }
+}
+
+test "apply_batch refuses more commands than its limit" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let before = c.call("project_info")?.at("tempo_bpm")
+        assert !before.is("", "128")
+        let most = ["{'op':'set_tempo','bpm':128}" for _ in 0..10_000]
+        let list = std.text.join(most, ",")
+        let error = c.refused("apply_batch", "{'commands':[$list,{'op':'set_tempo','bpm':128}]}")
+        assert std.text.contains(error, "over the limit of 10000")
+        assert c.call("project_info")?.is("tempo_bpm", "$before")
+        c.call("apply_batch", "{'commands':[$list]}")?
+        assert c.call("project_info")?.is("tempo_bpm", "128")
+    }
+}
+
+test "network paths are refused" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let reason = if std.os.target() is .Windows { "not a network share" } else { "must be an absolute path" }
+        let share = "\\\\\\\\192.0.2.1\\\\share\\\\song"
+        let preset = "{'kind':'file','path':'$share.ospreset'}"
+        for (tool, args) in [
+            ("open_project", "{'path':'$share.osp'}"), ("save_project", "{'path':'$share.osp'}"),
+            ("import_midi", "{'path':'$share.mid'}"),
+            ("load_preset", "{'owner':{'owner':'channel','channel':1},'preset':$preset}"),
+        ] { assert std.text.contains(c.refused(tool, args), reason) }
+    }
+}

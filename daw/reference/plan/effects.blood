@@ -1,0 +1,123 @@
+/// Insert effects, the master chain, and the loudness it aims for.
+namespace reference
+
+/// An effect added in one stage, set in the next.
+struct PendingEffect {
+    slot: core.EffectSlotId
+    processor: str
+    values: Vec<(str, f64)>
+}
+
+priv fn add_effect(
+    mut recorder: mixassist.Recorder,
+    machine: mixassist.Machine,
+    track: core.MixerTrackIndex,
+    processor: str,
+    move values: Vec<(str, f64)>,
+) -> PendingEffect needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { ReferenceError } {
+    let added = record(mut recorder, machine, .AddEffect { track, processor: processor.clone(), index: .None })?
+    let .EffectAdded { slot } = added else { fail .UnexpectedResponse("add_effect") }
+    PendingEffect { slot, processor: processor.clone(), values }
+}
+
+fn insert_effects(mut recorder: mixassist.Recorder, machine: mixassist.Machine, channels: [PartChannel])
+    -> Vec<PendingEffect> needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs }
+    fails { ReferenceError } {
+    let pending: Vec<PendingEffect> = []
+    for channel in channels {
+        let .Some(recipe) = plugin.preset.factory.fx_recipe(channel.role) else { continue }
+        for step in recipe.steps {
+            let values = step.values.clone()
+            pending.push(add_effect(mut recorder, machine, channel.insert, step.processor, values)?)
+        }
+    }
+    pending
+}
+
+/// Master EQ (shelves and three peaks on at 0 dB, ready for suggested moves), soft clipper and limiter. The
+/// limiter is the last.
+fn master_chain(mut recorder: mixassist.Recorder, machine: mixassist.Machine) -> Vec<PendingEffect>
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { ReferenceError } {
+    let master = core.MixerTrackIndex.MASTER
+    let bands: Vec<(str, f64)> = [
+        ("$EQ_LOW_SHELF$EQ_ON_SUFFIX", TOGGLE_ON),
+        ("$EQ_HIGH_SHELF$EQ_ON_SUFFIX", TOGGLE_ON),
+    ]
+    for (band, freq) in MASTER_EQ_PEAKS {
+        bands.push(("$band$EQ_FREQ_SUFFIX", freq))
+        bands.push(("$band$EQ_ON_SUFFIX", TOGGLE_ON))
+    }
+    let ceiling: Vec<(str, f64)> = [(mixassist.LIMITER_CEILING, LIMITER_CEILING_DBFS)]
+    [
+        add_effect(mut recorder, machine, master, plugin.EQ_ID, bands)?,
+        add_effect(mut recorder, machine, master, plugin.SOFT_CLIPPER_ID, [])?,
+        add_effect(mut recorder, machine, master, plugin.LIMITER_ID, ceiling)?,
+    ]
+}
+
+fn set_values(mut recorder: mixassist.Recorder, machine: mixassist.Machine, effect: PendingEffect)
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { ReferenceError } {
+    if effect.values.is_empty() { return }
+    for (name, value) in effect.values {
+        set_named(mut recorder, machine, effect.slot, effect.processor, name, value, "insert effect")?
+    }
+}
+
+priv fn set_named(
+    mut recorder: mixassist.Recorder,
+    machine: mixassist.Machine,
+    slot: core.EffectSlotId,
+    processor: str,
+    name: str,
+    value: f64,
+    wanted: str,
+) needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { ReferenceError } {
+    let found = mixassist.Params.of(machine.known, processor) catch { error => fail .Mix(error) }
+    let .Some(params) = found else { fail .NoPreset(wanted.clone()) }
+    let param = params.id(name) catch { error => fail .Mix(error) }
+    let _ = record(mut recorder, machine, .SetProcessorParam { owner: .Effect { slot }, param, value: .Some(value) })?
+}
+
+/// Raises the gain of the master limiter toward the loudness of the reference.
+fn aim_loudness(
+    mut recorder: mixassist.Recorder,
+    machine: mixassist.Machine,
+    limiter: core.EffectSlotId,
+    wanted: Option<f32>,
+    mut notes: Vec<str>,
+) needs {
+    engine.Guests,
+    project.processors.Plugins,
+    std.Log,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} fails { ReferenceError } {
+    let target = wanted ?? DEFAULT_TARGET_LUFS
+    let .Some(measured) = master_input_loudness(recorder.sim(), machine)? else { return }
+    let gain = (target - measured).clamp(0.0, LIMITER_MAX_GAIN_DB)
+    set_named(
+        mut recorder,
+        machine,
+        limiter,
+        plugin.LIMITER_ID,
+        mixassist.LIMITER_GAIN,
+        gain.to_f64(),
+        "master limiter",
+    )?
+    let (added, from, to) = (fixed_text(gain, 1), fixed_text(measured, 1), fixed_text(target, 1))
+    notes.push("Master: EQ, soft clipper and limiter; $added dB of limiter gain from $from toward $to LUFS.")
+}
+
+/// Integrated loudness of the master input: master effects off.
+priv fn master_input_loudness(model: core.Project, machine: mixassist.Machine) -> Option<f32>
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks }
+    fails { ReferenceError } {
+    let copy = model.clone()
+    if !copy.mixer.tracks.is_empty() {
+        for slot in mut copy.mixer.tracks[0].effects { slot.enabled = false }
+    }
+    let audio = render(copy, machine, MEASURE_SAMPLE_RATE)?
+    let (left, right) = audio.read_back(.TwentyFour)
+    media.signal.integrated_loudness_channels([left, right], audio.sample_rate)
+}
