@@ -1,0 +1,123 @@
+/// Serves the tools over the standard streams. One thread reads and answers what needs no tool, so a
+/// client can list tools, ping and cancel while a render runs. The calling thread runs the tools, one at a
+/// time, in the order they came.
+namespace studio_mcp
+
+/// The calls that are not answered yet. Its lock also keeps lines on the output whole.
+struct Flight {
+    waiting: Vec<serde.Value> = []
+    /// Those of `waiting` whose answer nobody wants any more.
+    cancelled: Vec<serde.Value> = []
+}
+
+/// Serves until the client closes the input. Returns why the server ended when no client ever introduced
+/// itself.
+pub fn serve(mut studio: Studio) -> Option<str> needs { World, std.sys.Process, std.sys.Stdio } {
+    let registry = all_tools()
+    std.Log.info("melorrhagia-mcp ready on stdio", [.Uint("tools", registry.entries.len())])
+    let listing = registry.listing()
+    let calls = std.sync.Channel.unbounded<ToolCall>()
+    let finished = std.sync.Channel.unbounded<bool>()
+    let flight = std.sync.Mutex.new(Flight {})
+    let trouble: Option<str> = .None
+    scope {
+        let reader = fork { read_requests(calls, finished, flight, listing) }
+        loop {
+            let call = calls.recv() catch { closed => break }
+            let blocks = run_call(registry, mut studio, call)
+            finish(flight, call.id, result_line(call.id, call_result(blocks.0, blocks.1, call.inline)))
+        }
+        finished.close()
+        trouble = reader.join_ok()
+    }
+    calls.release()
+    finished.release()
+    let _ = flight.into_inner()
+    trouble
+}
+
+/// Reads requests to the end of the input and answers those that need no tool.
+priv fn read_requests(
+    calls: std.sync.Channel<ToolCall>, finished: std.sync.Channel<bool>, flight: std.sync.Mutex<Flight>, listing: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let reader = LineReader {}
+    let dialogue = Dialogue {}
+    let trouble: Option<str> = .None
+    while reader.next() is .Some(line) {
+        let text = match line {
+            .Text(text) => text,
+            .Long(start) => {
+                if id_in_prefix(start) is .Some(id) { say(flight, invalid(.Some(id))) }
+                continue
+            },
+        }
+        match read_message(text) {
+            .Request { id, method, params } => match dialogue.take(id, method, params, listing) {
+                .Say(answer) => say(flight, answer),
+                .Run(call) => {
+                    flight.with { mut f => f.waiting.push(call.id.clone()) }
+                    let _ = calls.send(ToolCall { ..call })
+                },
+            },
+            .Cancelled(id) => flight.with { mut f => if f.waiting.contains(id) { f.cancelled.push(id.clone()) } },
+            .Invalid => say(flight, invalid(.None)),
+            .Ignored => {},
+            .Answer => if !dialogue.started() {
+                trouble = .Some(ANSWER_FIRST)
+                break
+            },
+        }
+    }
+    calls.close()
+    if trouble is .None && !dialogue.started() { trouble = .Some(CLOSED_EARLY) }
+    if finished.recv_timeout(DRAIN_NS) is .Err(.Timeout) { std.sys.Process.exit(0) }
+    trouble
+}
+
+priv fn invalid(id: Option<serde.Value>) -> str { error_line(id, INVALID_REQUEST, INVALID_REQUEST_TEXT) }
+
+/// Writes one line. A client that is gone reads nothing, and the end of the input ends the server then.
+priv fn say(flight: std.sync.Mutex<Flight>, line: str) needs { std.sys.Stdio } {
+    flight.with { mut f =>
+        let _ = f.waiting.len()
+        let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n"))
+    }
+}
+
+/// Sends the answer to a call, unless the client cancelled it.
+priv fn finish(flight: std.sync.Mutex<Flight>, id: serde.Value, line: str) needs { std.sys.Stdio } {
+    flight.with { mut f =>
+        let wanted = !f.cancelled.contains(id)
+        f.waiting.retain({ other => other != id })
+        f.cancelled.retain({ other => other != id })
+        if wanted { let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n")) }
+    }
+}
+
+/// Runs a tool. Returns the blocks of its result as JSON, and whether it failed.
+priv fn run_call(registry: Registry, mut studio: Studio, call: ToolCall) -> (str, bool) needs { World } {
+    std.Log.debug("tool call", [.Str("tool", call.name)])
+    match try registry.call(mut studio, call.name, call.arguments) {
+        .Ok(value) => (blocks_of(value), false),
+        .Err(error) => {
+            let why = "$error"
+            std.Log.info("tool failed", [.Str("tool", call.name), .Str("error", why)])
+            (text_block(why), true)
+        },
+    }
+}
+
+/// The result as text, and every picture it names as an image.
+priv fn blocks_of(value: serde.Value) -> str needs { std.Log, std.sys.Fs } {
+    let blocks = [text_block(serde.json_text(value))].to_vec()
+    for path in image_paths(value) {
+        match try std.sys.Fs.read(path) {
+            .Ok(bytes) => blocks.push(image_block(bytes.view_of())),
+            .Err(error) => std.Log.warn(
+                "picture not attached",
+                [.Str("error", utils.os_error_text(error.kind)), .Str("path", path)],
+            ),
+        }
+    }
+    std.text.join(blocks, ",")
+}
