@@ -81,23 +81,13 @@ live_part() {
     case $2 in
         check)
             sed "s|%%|$here|g" "$answers" > "$live/rust.jsonl"
-            target/frozen/parity.live.main "$live"
+            "$FROZEN_PROGRAM" live "$live"
             ;;
         record)
-            target/frozen/parity.live.main "$live" print > "$1/live.new" || return 1
+            "$FROZEN_PROGRAM" live "$live" print > "$1/live.new" || return 1
             sed "s|$here|%%|g" "$1/live.new" > "$answers"
             ;;
         *) echo "the first answers of live are the rust.jsonl of daw/parity.sh live"; return 1 ;;
-    esac
-}
-
-# The program that repeats a part.
-program_of() {
-    case $1 in
-        control) echo parity.control.main ;;
-        session) echo parity.session.main ;;
-        live) echo parity.live.main ;;
-        *) echo parity.main ;;
     esac
 }
 
@@ -119,23 +109,22 @@ if [[ ${1:-} =~ ^(frozen|record|pack)$ ]]; then
     fi
     work=$(mktemp -d "${TMPDIR:-/tmp}/parity-XXXXXX")
     trap 'rm -rf "$work"; if [[ -n ${made_lock:-} ]]; then rm -f package.lock; fi' EXIT
-    for part in "$@"; do program_of "$part"; done | sort -u > "$work/programs"
+    # Inside the checkout, because the control server finds the packs from its program.
+    export FROZEN_PROGRAM=target/frozen/parity
     mkdir -p target/frozen
-    # Inside the checkout, because the control server finds the packs from its program. Two at a time, because one
-    # build keeps only some of the cores busy.
-    xargs -P 2 -I % blood build % --release -o target/frozen/% < "$work/programs"
+    blood build parity.main --release -o "$FROZEN_PROGRAM"
     echo "built in $SECONDS s"
     export -f lay_out_live live_part
     export LIVE_PATH_LETTERS=97
     # The longest parts come first, so that they run next to the short ones.
-    for part in "$@"; do echo "$part $(program_of "$part")"; done |
-        xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -n 2 bash -c '
-            work=$1 order=$2 checkout=$3 part=$4 program=$5
+    printf '%s\n' "$@" |
+        xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -n 1 bash -c '
+            work=$1 order=$2 checkout=$3 part=$4
             start=$SECONDS
             if [[ $part == live ]]; then
                 live_part "$work" "$order"
             else
-                "target/frozen/$program" frozen "$order" "$part" ${checkout:+"$checkout"}
+                "$FROZEN_PROGRAM" frozen "$order" "$part" ${checkout:+"$checkout"}
             fi > "$work/$part.log" 2>&1 || echo "$part" >> "$work/failed"
             echo "  $((SECONDS - start)) s" >> "$work/$part.log"
         ' parity "$work" "$order" "${checkout[0]:-}"
@@ -161,11 +150,7 @@ if [[ $* != live ]]; then
 fi
 # Blood stops inlining small functions between packages once a program is large. Link-time
 # optimisation does it later, see "Fast loops" in docs/porting.md. Linux needs ld.lld for it.
-# The control protocol, the session and the app have small programs of their own, so those parts alone do not
-# need the large one.
-if [[ ! $* =~ ^(session-speed|(control|session|live)( (control|session|live))*)$ ]]; then
-    blood build parity.main --release --lto thin -o "$blood"
-fi
+blood build parity.main --release --lto thin -o "$blood"
 
 if [[ ${1:-} == speed ]]; then
     shift
@@ -196,12 +181,7 @@ if [[ ${1:-} =~ ^(media|analysis|compile|flp|session)-speed$ ]]; then
     mkdir -p "$goldens"
     # One after the other, so that they do not take each other's processor time.
     "$rust" "--$1" "$folder" > "$goldens/$1.rust"
-    if [[ $1 == session-speed ]]; then
-        blood build parity.session.main --release --lto thin -o "$blood-session"
-        "$blood-session" --speed "$folder" > "$goldens/$1.blood"
-    else
-        "$blood" "$1" "$folder" > "$goldens/$1.blood"
-    fi
+    "$blood" "$1" "$folder" > "$goldens/$1.blood"
     paste -d ' ' "$goldens/$1.rust" "$goldens/$1.blood" |
         awk -F ', | ms ?' 'BEGIN { print "part, Rust ms, Blood ms, change" }
             { if ($1 != $3) { print "the reports differ at " $1; exit 1 }
@@ -247,21 +227,16 @@ if ((${#examples[@]})); then "$rust" "$goldens" "${examples[@]}"; fi
 
 failed=0
 for part in "$@"; do
-    if [[ $part == control ]]; then
-        blood build parity.control.main --release -o "$blood-control"
-        "$blood-control" "$goldens/control" || failed=1
-    elif [[ $part == session ]]; then
-        blood build parity.session.main --release --lto thin -o "$blood-session"
+    if [[ $part == session ]]; then
         # Settings of its own, because the Rust code left some behind.
-        MELORRHAGIA_CONFIG_DIR=$goldens/session/settings "$blood-session" "$goldens/session" || failed=1
+        MELORRHAGIA_CONFIG_DIR=$goldens/session/settings "$blood" session "$goldens" || failed=1
     elif [[ $part == live ]]; then
         live=$goldens/live
         lay_out_live "$live"
         MELORRHAGIA_CACHE_DIR=$live/cache MELORRHAGIA_LIVE_PARITY=$live \
             scripts/cargo-slot.sh test --quiet -p melorrhagia control_server::parity
         lay_out_live "$live"
-        blood build parity.live.main --release -o "$blood-live"
-        MELORRHAGIA_CACHE_DIR=$live/cache MELORRHAGIA_CONFIG_DIR=$live/config "$blood-live" "$live" || failed=1
+        MELORRHAGIA_CACHE_DIR=$live/cache MELORRHAGIA_CONFIG_DIR=$live/config "$blood" live "$live" || failed=1
     else
         "$blood" "$part" "$goldens" || failed=1
     fi
