@@ -1,0 +1,275 @@
+/// What the audio editor keeps, and what it sends.
+namespace editors.audio
+
+pub struct AudioEditor {
+    /// The audio with its history, while no worker has it.
+    session: Option<media.edit.EditSession> = .None
+    file: Option<OpenFile> = .None
+    peaks: Option<core.WaveformPeaks> = .None
+    /// Counts what was asked to be opened, so only the latest shows, and the last that was answered.
+    requested: u64 = 0
+    answered: u64 = 0
+    /// Counts opened files, so work on an earlier one is dropped.
+    opened: u64 = 0
+    /// The clip or channel that plays the file, for Save to project.
+    target: Option<core.SampleTarget> = .None
+    /// What `target` is once the file is open.
+    next_target: Option<core.SampleTarget> = .None
+    /// First frame shown, and frames across the waveform's width.
+    view_start: u64 = 0
+    view_frames: u64 = MIN_VIEW_FRAMES
+    /// Never empty.
+    selection: Option<media.edit.FrameRange> = .None
+    /// Where pastes and inserted silence go when nothing is selected.
+    cursor: u64 = 0
+    /// The frame where a drag started.
+    anchor: Option<u64> = .None
+    /// Whether finished selections move to zero crossings.
+    snap: bool = true
+    /// Shape of the fade buttons.
+    curve: core.FadeCurve = .Linear
+    /// Noise reduction, 0 to 1.
+    noise_amount: f32 = media.edit.DEFAULT_NOISE_AMOUNT
+    recording: bool = false
+    /// The file that was written last, while it still matches the open audio.
+    saved: Option<str> = .None
+    status: str = ""
+    /// The open request of the workspace that was followed last.
+    request: u64 = 0
+    /// The folder for settings, which takes the samples of a project without a file.
+    home: Option<str> = .None
+    jobs: Vec<Job> = []
+    asks: Vec<Ask> = []
+    /// Counts what changed, for the canvas.
+    shown: u64 = 1
+}
+
+/// Facts about the open audio, kept while a worker has the session.
+struct OpenFile {
+    source: Option<str>
+    frames: u64
+    sample_rate: u32
+    channels: u16
+    dirty: bool
+}
+
+fn OpenFile.of(session: media.edit.EditSession) -> OpenFile {
+    OpenFile {
+        source: session.source(), frames: session.doc().frames(), sample_rate: session.doc().sample_rate
+        channels: session.doc().channels(), dirty: session.is_dirty()
+    }
+}
+
+/// What only the app can do.
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    /// Ask for a file name, starting from `AudioEditor.suggestion`, and give it to `AudioEditor.write_to`.
+    SaveAs,
+    /// Start to record the audio input, or stop and hand the take back.
+    ToggleRecording,
+}
+
+/// An edit that a button or key asks for, before it has a range.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    Trim,
+    Silence,
+    Normalize(Target),
+    RemoveDc,
+    /// Length of the crossfade in seconds.
+    Loop(f64),
+    LearnNoise,
+    ReduceNoise,
+    Reverse,
+    FadeIn,
+    FadeOut,
+    Gain(f32),
+    InsertSilence,
+}
+
+@derive(Copy)
+pub enum Command { Act(Action), Undo, Redo, SelectAll, Curve(core.FadeCurve) }
+
+@derive(Copy)
+pub enum Msg {
+    /// The waveform or a control heard something.
+    Heard(bloodkit.Event),
+    Do(Command),
+}
+
+fn sent(e: bloodkit.Event) -> Msg { .Heard(e) }
+
+pub fn AudioEditor.new() -> AudioEditor { AudioEditor {} }
+
+/// Says where the folder for settings is.
+pub fn AudioEditor.set_home(mut a: AudioEditor, move folder: Option<str>) { a.home = folder }
+
+fn file_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// The title of the panel, with the name of the open file.
+pub fn AudioEditor.title(a: AudioEditor) -> str {
+    if a.file is .Some(file) && file.source is .Some(path) {
+        return "$TITLE - ${file_name(path)}${if file.dirty { DIRTY_MARK } else { "" }}"
+    }
+    TITLE
+}
+
+/// The words of the status line.
+pub fn AudioEditor.status(a: AudioEditor) -> str { a.status.clone() }
+
+/// Whether a worker has something to do for the editor.
+pub fn AudioEditor.is_working(a: AudioEditor) -> bool {
+    a.requested != a.answered || (a.file is .Some(_) && a.session is .None)
+}
+
+/// Takes the jobs since the last call, for the crew that runs `work`.
+pub fn AudioEditor.take_jobs(mut a: AudioEditor) -> Vec<Job> { std.mem.replace(mut a.jobs, []) }
+
+pub fn AudioEditor.take_asks(mut a: AudioEditor) -> Vec<Ask> { std.mem.replace(mut a.asks, []) }
+
+fn AudioEditor.redraw(mut a: AudioEditor) { a.shown += 1 }
+
+/// Declares the keys of the panel. The app calls it while the panel has the focus.
+pub fn AudioEditor.keys(_a: AudioEditor, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'z' }, cmd, .Do(.Undo))
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Do(.Redo))
+    v.key(.Char { ch: 'x' }, cmd, .Do(.Act(.Cut)))
+    v.key(.Char { ch: 'c' }, cmd, .Do(.Act(.Copy)))
+    v.key(.Char { ch: 'v' }, cmd, .Do(.Act(.Paste)))
+    v.key(.Delete, ui.Mods {}, .Do(.Act(.Delete)))
+    v.key(.Backspace, ui.Mods {}, .Do(.Act(.Delete)))
+    v.key(.Char { ch: 'a' }, cmd, .Do(.SelectAll))
+}
+
+/// Takes over what the workspace asks for. True when the view has to be built again.
+pub fn AudioEditor.follow(mut a: AudioEditor, s: state.Studio) -> bool {
+    if s.workspace.audio_editor_request == a.request { return false }
+    a.request = s.workspace.audio_editor_request
+    if s.workspace.audio_editor_file is .Some(path) { a.load(path, s.workspace.audio_editor_target) }
+    true
+}
+
+/// Carries out a message of the view, of a key or of the menu.
+pub fn AudioEditor.on(
+    mut a: AudioEditor, msg: Msg, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) {
+    match msg {
+        .Heard(e) => {
+            touch.hear(e, mut cmds, sent)
+            match e.id.family - FAMILIES {
+                WAVE => a.wave_heard(e, mut touch)
+                CHIP => a.chip_heard(e, s, mut touch)
+                NOISE => {
+                    let turned = touch.turn(e, a.noise().range())
+                    if turned.changed || turned.committed { a.noise_amount = turned.value }
+                }
+                _ => {}
+            }
+        }
+        .Do(command) => match command {
+            .Act(action) => a.act(action)
+            .Undo => a.step(false)
+            .Redo => a.step(true)
+            .SelectAll => {
+                let all = a.whole()
+                a.selection = if all.is_empty() { .None } else { .Some(all) }
+            }
+            .Curve(curve) => a.curve = curve
+        }
+    }
+    a.redraw()
+}
+
+/// Opens `path`. `target` is the clip or channel that plays it.
+fn AudioEditor.load(mut a: AudioEditor, path: str, target: Option<core.SampleTarget>) {
+    a.status = "$LOADING ${file_name(path)}"
+    a.requested += 1
+    a.next_target = target
+    a.jobs.push(.Open { number: a.requested, path: path.clone() })
+    a.redraw()
+}
+
+/// Gives the session to the worker. Nothing happens while it is there already.
+fn AudioEditor.run(mut a: AudioEditor, name: str, move task: Task) {
+    let session = std.mem.replace(mut a.session, .None) ?? return
+    a.status = "$WORKING $name"
+    a.jobs.push(.Work { number: a.opened, session, task })
+    a.redraw()
+}
+
+/// Takes in what the worker finished.
+pub fn AudioEditor.done(mut a: AudioEditor, move answer: Done, mut s: state.Studio) {
+    a.redraw()
+    match move answer {
+        .Opened { number, path, file } => {
+            if number != a.requested { return }
+            a.answered = number
+            match move file {
+                .Ok(found) => a.show(found)
+                .Err(why) => a.status = "$OPEN_FAILED ${file_name(path)}: $why"
+            }
+        }
+        .Worked { number, session, task, outcome, peaks } => {
+            if number != a.opened { return }
+            let before = a.frames()
+            a.file = .Some(OpenFile.of(session))
+            a.session = .Some(session)
+            if peaks is .Some(_) { a.peaks = peaks }
+            match outcome {
+                .Ok(what) => a.finish(task, what, before, mut s)
+                .Err(why) => a.status = why.clone()
+            }
+            a.keep_inside()
+        }
+    }
+}
+
+priv fn AudioEditor.show(mut a: AudioEditor, move found: Opened) {
+    let Opened { session, peaks } = move found
+    let file = OpenFile.of(session)
+    a.peaks = .Some(peaks)
+    a.view_start = 0
+    a.view_frames = std.num.max(file.frames, MIN_VIEW_FRAMES)
+    a.selection = .None
+    a.cursor = 0
+    a.anchor = .None
+    a.saved = .None
+    a.target = a.next_target
+    a.status = if file.source is .Some(path) { file_name(path) } else { "" }
+    a.file = .Some(file)
+    a.session = .Some(session)
+    a.opened += 1
+}
+
+/// Follows a task that worked.
+priv fn AudioEditor.finish(mut a: AudioEditor, task: Task, what: Outcome, before: u64, mut s: state.Studio) {
+    match task {
+        .Apply(op) => {
+            a.follow_edit(op, before)
+            a.status = op_name(op)
+        }
+        .Undo | .Redo => {
+            a.saved = .None
+            a.selection = .None
+            a.status = CHIPS[if task == .Undo { UNDO } else { REDO }].label.clone()
+        }
+        .Insert { at, .. } => {
+            a.saved = .None
+            a.select_inserted(at, what.frames)
+            a.status = INSERTED
+        }
+        .Copy { wish, .. } => {
+            match wish {
+                .Project => a.use_in_project(what.path, mut s)
+                .Playlist => a.place_copy(what.path, mut s)
+            }
+            a.saved = .Some(what.path.clone())
+        }
+        .Write(path) => a.written(path, mut s)
+    }
+}

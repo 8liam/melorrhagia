@@ -35,6 +35,7 @@ use stage::{Opening, Stage};
 
 use super::*;
 
+mod clip_bench;
 mod demo;
 mod plugins;
 mod scenes;
