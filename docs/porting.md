@@ -994,6 +994,7 @@ The tests that touch files or devices run every time, which is most of the last 
 
 ## Traps
 
+- `std.hot.try_box_claim` takes the box away from every other thread until `box_put`. The UI thread must not claim a box that the audio thread plays, not even to read a flag: that block is lost. Keep the flag beside the box in a `std.sync.Shared<Atomic<..>>`.
 - `find` and `contains` with a closure exist on `Vec<T>`, not on `[T]`. Let a helper that needs them take a `Vec<T>`.
 - `let (a, b) = (xs[i], ys[i])` is refused for borrowed elements. Use two `let`s.
 - `assert (try f(x)) is .Err(..)` needs the parentheses.

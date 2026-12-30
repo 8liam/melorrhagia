@@ -14,8 +14,9 @@ namespace engine.hosted
 /// a handle waits here.
 linear struct Guest {
     processor: hosting.Processor
-    /// The engine has no more use for it.
-    done: bool = false
+    /// The engine has no more use for it. The [[GuestList]] reads this without the box, because a box
+    /// that it holds is missing from the audio thread.
+    done: std.sync.Shared<Atomic<bool>>
     frames: u64 = 0
     input: Channels
     /// The sidechain, when `keyed`.
@@ -156,7 +157,7 @@ pub layer HostedGuests: engine.Guests needs { Calls } {
 
 /// Marks the plugin of `handle` as unused, for [[GuestList.collect]]. For a processor the engine never
 /// got; it marks its own.
-pub fn let_go(handle: u64) { with_guest(handle, { mut guest => guest.done = true }) }
+pub fn let_go(handle: u64) { with_guest(handle, { mut guest => guest.done.with { it => it.store(true, .Release) } }) }
 
 /// Lets the blocks of `handle` take as long as they need, for a render to a file.
 pub fn set_offline(handle: u64) { with_guest(handle, { mut guest => guest.processor.set_offline() }) }
@@ -184,10 +185,16 @@ priv fn with_guest(handle: u64, act: |mut Guest| -> ()) {
     }
 }
 
-/// The plugins the engine may play. For the main thread.
-pub linear struct GuestList { priv handles: Vec<u64> }
+/// A plugin that is still open.
+priv linear struct Listed {
+    handle: u64
+    done: std.sync.Shared<Atomic<bool>>
+}
 
-pub fn GuestList.new() -> GuestList { GuestList { handles: [] } }
+/// The plugins the engine may play. For the main thread.
+pub linear struct GuestList { priv guests: Vec<Listed> }
+
+pub fn GuestList.new() -> GuestList { GuestList { guests: Vec.new_linear() } }
 
 /// Keeps `processor` and returns the handle for `engine.EngineProcessor.Guest`. For a render to a file
 /// pass `offline`, so that a block may take as long as it needs. `.None` when the process has no hot box
@@ -195,21 +202,24 @@ pub fn GuestList.new() -> GuestList { GuestList { handles: [] } }
 pub fn GuestList.add(mut list: GuestList, move processor: hosting.Processor, offline: bool) -> Option<u64>
     needs { hosting.Native, std.Unsafe } {
     if offline { processor.set_offline() }
-    match std.hot.try_box_new_shared<Guest>(Guest.new(move processor)) {
+    let done = std.sync.Shared.new(Atomic.new(false))
+    match std.hot.try_box_new_shared<Guest>(Guest.new(move processor, done.share())) {
         .Ok(handle) => {
-            list.handles.push(handle)
+            list.guests.push_linear(Listed { handle, done })
             .Some(handle)
         }
         .Err(back) => {
+            done.release()
             close_guest(move back)
             .None
         }
     }
 }
 
-priv fn Guest.new(move processor: hosting.Processor) -> Guest {
+priv fn Guest.new(move processor: hosting.Processor, move done: std.sync.Shared<Atomic<bool>>) -> Guest {
     Guest {
         processor,
+        done,
         input: Channels.new(),
         key: Channels.new(),
         output: Channels.new(),
@@ -218,43 +228,53 @@ priv fn Guest.new(move processor: hosting.Processor) -> Guest {
 }
 
 priv fn close_guest(move guest: Guest) needs { hosting.Native, std.Unsafe } {
-    let Guest { processor, .. } = move guest
+    let Guest { processor, done, .. } = move guest
+    done.release()
     processor.close()
 }
 
 /// Closes the plugins the engine has let go of. Call it after `EngineHandle.collect_garbage`, and after
 /// closing an engine or finishing an export. Returns how many it closed.
 pub fn GuestList.collect(mut list: GuestList) -> u64 needs { hosting.Native, std.Unsafe } {
-    let kept: Vec<u64> = []
     let closed: u64 = 0
-    for handle in list.handles {
-        let done = false
-        with_guest(handle, { mut guest => done = guest.done })
-        if done {
-            drop_guest(handle)
+    Vec.drain_with(std.mem.replace(mut list.guests, Vec.new_linear()), { move guest =>
+        // The thread that marked it may still hold the box. Then the next call closes it.
+        if guest.done.with({ it => it.load(.Acquire) }) && drop_guest(guest.handle) {
+            forget(move guest)
             closed += 1
         } else {
-            kept.push(handle)
+            list.guests.push_linear(move guest)
         }
-    }
-    list.handles = kept
+    })
     closed
 }
 
-priv fn drop_guest(handle: u64) needs { hosting.Native, std.Unsafe } {
+priv fn forget(move guest: Listed) {
+    let Listed { done, .. } = move guest
+    done.release()
+}
+
+/// Closes the plugin of `handle`, unless another thread holds it.
+priv fn drop_guest(handle: u64) -> bool needs { hosting.Native, std.Unsafe } {
     match std.hot.try_box_into_inner<Guest>(handle) {
-        .Some(guest) => close_guest(move guest),
-        .None => {},
+        .Some(guest) => {
+            close_guest(move guest)
+            true
+        }
+        .None => false,
     }
 }
 
 /// Plugins that are still open.
-pub fn GuestList.count(list: GuestList) -> u64 { list.handles.len() }
+pub fn GuestList.count(list: GuestList) -> u64 { list.guests.len() }
 
 /// Closes every plugin. Close the engines that play them first.
 pub fn GuestList.close(move list: GuestList) needs { hosting.Native, std.Unsafe } {
-    let GuestList { handles } = move list
-    for handle in handles { drop_guest(handle) }
+    let GuestList { guests } = move list
+    Vec.drain_with(move guests, { move guest =>
+        let _ = drop_guest(guest.handle)
+        forget(move guest)
+    })
 }
 
 /// The device callback of an engine with hosted plugins, for `engine.driver.start`.
