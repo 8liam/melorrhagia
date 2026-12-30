@@ -7,6 +7,7 @@
 #                            project, edits, files, media, compose, analysis, flp, presets,
 #                            preset-sound, control, session, live (the control server of the app)
 #                            or mcp
+#   daw/parity.sh mcp-live   the MCP servers in their running apps, which show no window
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -45,6 +46,7 @@ export MELORRHAGIA_CACHE_DIR=$goldens/cache MELORRHAGIA_CONFIG_DIR=$goldens/conf
 
 # Blood wants a lock file at the root, which the repository does not have. Make it for this run only.
 if [[ ! -e package.lock ]]; then
+    made_lock=yes
     trap 'rm -f package.lock' EXIT
     cp daw/audio-io/examples/player/package.lock package.lock
 fi
@@ -64,6 +66,56 @@ if [[ $* =~ ^mcp(-speed)?$ ]]; then
     else
         "$blood-mcp" "${servers[@]}" daw/parity/mcp/calls.txt "$folder/calls"
     fi
+    exit
+fi
+
+# The Rust server in the Rust app next to the Blood server in the Blood app, both without a window.
+if [[ $* == mcp-live ]]; then
+    scripts/cargo-slot.sh build --quiet --release -p studio-mcp
+    # The app of Rust is the test that answers the requests of `live`. It serves whoever comes meanwhile.
+    rust_app=$(scripts/cargo-slot.sh test --no-run -p melorrhagia --bin melorrhagia 2>&1 |
+        sed -n 's/.*Executable.*(\(.*\)).*/\1/p' | tail -1)
+    [[ -x $rust_app ]] || { echo "no test program of the Rust app" >&2; exit 1; }
+    mkdir -p target/mcp
+    blood build studio_mcp.server.main --release --lto thin -o target/mcp/melorrhagia-mcp &
+    server=$!
+    blood build parity.live.main --release -o "$blood-live"
+    wait "$server"
+    blood build parity.mcp.main --release -o "$blood-mcp"
+
+    # The path of a socket has room for about a hundred bytes.
+    folder=$(mktemp -d /tmp/mcp.XXXXXX)
+    apps=()
+    leave() {
+        exec 9>&- || true
+        for app in ${apps[@]+"${apps[@]}"}; do kill "$app" 2> /dev/null || true; done
+        wait
+        rm -rf "$folder"
+        if [[ -n ${made_lock:-} ]]; then rm -f package.lock; fi
+    }
+    trap leave EXIT
+    "$blood-mcp" --lay-out "$folder"
+
+    # Questions about the status keep the test at work until it is stopped.
+    mkdir "$folder/play" "$folder/one/tmp"
+    yes '{"id":1,"payload":"status"}' | head -n 1000000 > "$folder/play/script.jsonl" || true
+    TMPDIR=$folder/one/tmp MELORRHAGIA_LIVE_PARITY=$folder/play MELORRHAGIA_CONFIG_DIR=$folder/one/config \
+        MELORRHAGIA_CACHE_DIR=$folder/one/cache "$rust_app" --quiet control_server::parity &
+    apps+=("$!")
+    # Its input stays open for as long as the descriptor 9.
+    mkfifo "$folder/end"
+    MELORRHAGIA_CONFIG_DIR=$folder/two/config MELORRHAGIA_CACHE_DIR=$folder/two/cache \
+        "$blood-live" host < "$folder/end" > "$folder/said" &
+    apps+=("$!")
+    exec 9> "$folder/end"
+    # The test picks folders of its own for the socket and the settings.
+    for ((tries = 0; tries < 600; tries++)); do
+        socket=$(find "$folder/one/tmp" -name control.sock)
+        if [[ -n $socket && -s $folder/said ]]; then break; fi
+        sleep 0.1
+    done
+    ln -s "$socket" "$folder/one/config/control.sock"
+    "$blood-mcp" --live target/release/melorrhagia-mcp target/mcp/melorrhagia-mcp daw/parity/mcp/live.txt "$folder"
     exit
 fi
 
