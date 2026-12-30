@@ -1,0 +1,163 @@
+/// What the pitch editor keeps, and what it sends.
+namespace editors.pitch
+
+/// The panel. The project has the edits of a clip; this has the open voice with its history, the view and
+/// a drag.
+pub struct PitchEditor {
+    voice: Option<Voice> = .None
+    /// Indexes of the selected notes, in order.
+    selection: Vec<u64> = []
+    span: Span = Span {}
+    drag: Option<Drag> = .None
+    /// Whether the pointer is over the end of a note.
+    over_edge: bool = false
+    /// Size of the canvas at the last paint.
+    canvas: std.cell.Cell<ui.Size>
+    status: str = ""
+    /// Whether the result is being rendered.
+    busy: bool = false
+    /// The file and the clip of the render that runs.
+    rendering: Option<(str, Option<core.ClipId>)> = .None
+    /// The open request of the workspace that was followed last.
+    request: u64 = 0
+    /// The voice that is being opened, and the clip and saved notes it opens with.
+    opening: Option<Opening> = .None
+    /// `Revs.info` when the saved notes were compared last.
+    info: u64 = 0
+    jobs: Vec<Job> = []
+    /// Counts what changed, for the canvas.
+    shown: u64 = 1
+}
+
+struct Opening {
+    number: u64
+    source: state.PitchSource
+    saved: Option<core.PitchSheet>
+}
+
+/// The part of the grid on screen.
+@derive(Copy, Eq, Show)
+struct Span {
+    /// First frame of the result shown.
+    start: f64 = 0.0
+    /// Frames across the grid's width.
+    frames: f64 = 1.0
+    /// Pitch at the grid's top edge, in MIDI keys.
+    top: f32 = 72.0
+    /// Height of one key.
+    row: f32 = ROW_HEIGHT
+}
+
+/// What a press on the grid does as the pointer moves.
+@derive(Copy, Eq, Show)
+struct Drag {
+    kind: DragKind
+    from: [f32; 2]
+    at: [f32; 2]
+    /// Whether the pointer moved far enough to change anything.
+    moved: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum DragKind {
+    /// Moves the pitch of the selection; the index is the grabbed note.
+    Pitch(u64),
+    /// Stretches one note by an end.
+    Edge(u64, Edge),
+    /// Selects the notes in a rectangle.
+    Marquee,
+}
+
+@derive(Copy)
+pub enum Command {
+    Undo,
+    Redo,
+    SelectAll,
+    /// To the next key of the scale, up or down.
+    Step(bool),
+    Octave(bool),
+    Scale(core.Scale),
+}
+
+@derive(Copy)
+pub enum Msg {
+    /// The grid or a control heard something.
+    Heard(bloodkit.Event),
+    Do(Command),
+}
+
+fn sent(e: bloodkit.Event) -> Msg { .Heard(e) }
+
+pub fn PitchEditor.new() -> PitchEditor { PitchEditor { canvas: std.cell.Cell.new(ui.Size { w: 0.0, h: 0.0 }) } }
+
+fn file_name(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
+
+/// The title of the panel, with the name of the open file.
+pub fn PitchEditor.title(p: PitchEditor) -> str {
+    if p.voice is .Some(voice) { "$TITLE - ${file_name(voice.path)}" } else { TITLE }
+}
+
+/// The edits of the open file.
+pub fn PitchEditor.doc(p: PitchEditor) -> Option<media.pitch.PitchDoc> {
+    if p.voice is .Some(voice) { .Some(voice.doc.clone()) } else { .None }
+}
+
+/// Whether a worker has something to do for the editor.
+pub fn PitchEditor.is_working(p: PitchEditor) -> bool { p.busy || p.opening is .Some(_) }
+
+/// Takes the jobs since the last call, for the crew that runs `work`.
+pub fn PitchEditor.take_jobs(mut p: PitchEditor) -> Vec<Job> { std.mem.replace(mut p.jobs, []) }
+
+fn PitchEditor.redraw(mut p: PitchEditor) { p.shown += 1 }
+
+/// Declares the keys of the panel. The app calls it while the panel has the focus.
+pub fn PitchEditor.keys(_p: PitchEditor, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    v.key(.Char { ch: 'z' }, cmd, .Do(.Undo))
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Do(.Redo))
+    v.key(.Char { ch: 'a' }, cmd, .Do(.SelectAll))
+    v.key(.Up, none, .Do(.Step(true)))
+    v.key(.Down, none, .Do(.Step(false)))
+    v.key(.Up, shift, .Do(.Octave(true)))
+    v.key(.Down, shift, .Do(.Octave(false)))
+}
+
+/// Carries out a message of the view, of a key or of the menu.
+pub fn PitchEditor.on(
+    mut p: PitchEditor, msg: Msg, mut s: state.Studio, mut touch: bloodkit.Touch, mut cmds: ui.Cmds<Msg>,
+) {
+    match msg {
+        .Heard(e) => {
+            touch.hear(e, mut cmds, sent)
+            match e.id.family - FAMILIES {
+                GRID => p.grid_heard(e, mut s, mut touch)
+                CHIP => p.chip_heard(e, mut s, mut touch)
+                DIAL => p.dial_heard(e, mut s, mut touch)
+                _ => {}
+            }
+        }
+        .Do(command) => p.run(command, mut s)
+    }
+}
+
+fn PitchEditor.run(mut p: PitchEditor, command: Command, mut s: state.Studio) {
+    match command {
+        .Undo => p.step_history(false, mut s)
+        .Redo => p.step_history(true, mut s)
+        .SelectAll => p.select_all()
+        .Step(up) => {
+            let notes = p.selection.clone()
+            let _ = p.edit(mut s, { mut doc => (try step_notes(mut doc, notes, up)) })
+        }
+        .Octave(up) => {
+            let notes = p.selection.clone()
+            let _ = p.edit(mut s, { mut doc => (try octave_notes(mut doc, notes, up)) })
+        }
+        .Scale(scale) => {
+            let settings = p.settings()
+            p.turn(true, mut s, { mut doc => (try doc.set_settings(core.PitchSettings { scale, ..settings })) })
+        }
+    }
+}

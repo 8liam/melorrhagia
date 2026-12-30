@@ -1,0 +1,184 @@
+/// One connection: its lines, and the answers to them in order.
+namespace app.control_server
+
+linear struct Client {
+    fd: std.os.Fd
+    number: u64
+    /// Bytes that came and are not a whole line yet. The first `seen` hold no line end.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    seen: u64 = 0
+    /// The answer on its way out, of which `sent` bytes are gone.
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Whether it said hello in our version.
+    greeted: bool = false
+    /// The request that the main thread works on.
+    waiting: Option<control.RequestId> = .None
+    /// The client sent all it will send.
+    ended: bool = false
+    /// Close once the answer is out.
+    closing: bool = false
+    /// When the client last sent or took something.
+    active_ns: u64
+    /// What the poller watches for.
+    watched: Option<std.sys.InterestFlag> = .None
+}
+
+/// What a line asks for.
+enum Line {
+    /// The socket thread answers it.
+    Answer(control.RequestId, Result<control.Response, control.WireError>),
+    /// The main thread has to.
+    Ask(control.RequestId, control.RequestPayload),
+    Nothing,
+}
+
+/// The id of a line that is no request, so that the client can still match the answer.
+@derive(Copy, serde.Json)
+struct IdOnly { id: u64 }
+
+fn Client.close(move client: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move client
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Whether part of an answer waits to go out.
+fn Client.has_output(client: Client) -> bool { client.sent < client.output.len() }
+
+/// What the client is watched for: nothing while its request is worked on.
+fn Client.wish(client: Client) -> Option<std.sys.InterestFlag> {
+    if client.has_output() { .Some(.Writable) }
+    else if client.waiting is .Some(_) { .None }
+    else { .Some(.Readable) }
+}
+
+/// When the client is closed for its silence. `.None` while it waits for us.
+fn Client.deadline(client: Client) -> Option<u64> {
+    if client.has_output() { .Some(client.active_ns + WRITE_NS) }
+    else if client.waiting is .Some(_) { .None }
+    else { .Some(client.active_ns + IDLE_NS) }
+}
+
+/// Takes what came. False when the connection broke.
+fn Client.read(mut client: Client, now: u64) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(client.fd, mut client.input, READ_BYTES) {
+        .Ok(count) => {
+            if count == 0 { client.ended = true } else { client.active_ns = now }
+            true
+        }
+        .Err(why) => why.kind == .WouldBlock
+    }
+}
+
+/// Sends as much of the answer as the client takes. False when the connection broke.
+fn Client.write(mut client: Client, now: u64) -> bool needs { std.sys.Net } {
+    while client.has_output() {
+        let count = std.sys.Net.send_from(client.fd, client.output, client.sent) catch {
+            why => return why.kind == .WouldBlock
+        }
+        if count == 0 { return true }
+        client.sent += count
+        client.active_ns = now
+    }
+    client.output.clear()
+    client.sent = 0
+    true
+}
+
+/// Puts an answer in the output. One that is too long for a line becomes an error that says so.
+fn Client.answer(mut client: Client, id: control.RequestId, move reply: Result<control.Response, control.WireError>) {
+    client.waiting = .None
+    let result: control.Outcome = match move reply {
+        .Ok(response) => .Ok(Box.new(response)),
+        .Err(error) => .Error(error),
+    }
+    match try control.encode_line(control.ResponseEnvelope { id, result }) {
+        .Ok(line) => client.output.push_str(line)
+        .Err(why) => {
+            let short = control.ResponseEnvelope { id, result: .Error(why.on_wire()) }
+            if (try control.encode_line(short)) is .Ok(line) { client.output.push_str(line) }
+        }
+    }
+}
+
+/// The next whole line, without its end. The end of the connection ends a line too. `.Err` has the length
+/// of a line that is too long.
+priv fn Client.take_line(mut client: Client) -> Option<Result<Vec<u8>, u64>> {
+    let len = client.input.len()
+    let end = std.bytes.find_byte(client.input.view_of(), client.seen, len, LINE_END)
+    let found = end < len
+    if end > control.MAX_LINE_BYTES && (found || client.ended || len >= control.MAX_LINE_BYTES + 2) {
+        return .Some(.Err(std.num.min(end, control.MAX_LINE_BYTES + 2)))
+    }
+    client.seen = len
+    if !found && !(client.ended && len > 0) { return .None }
+    let line = client.input.view_range(0, end).to_vec()
+    client.input.consume(if found { end + 1 } else { end })
+    client.seen = 0
+    .Some(.Ok(line))
+}
+
+/// Reads one line. `greeted` says whether hello came before.
+fn read_line(bytes: Vec<u8>, mut greeted: bool) -> Line {
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        _ => return .Answer(control.RequestId { raw: UNKNOWN_ID }, .Err(Refusal.NotUtf8.wire()))
+    }
+    if text.trim().is_empty() { return .Nothing }
+    let request = control.decode_request(text) catch {
+        why => return .Answer(id_of(text), .Err(why.on_wire()))
+    }
+    let control.Request { id, payload } = move request
+    match move payload {
+        .Hello { protocol_version } => {
+            if protocol_version != control.PROTOCOL_VERSION {
+                let error: control.ControlError =
+                    .ProtocolVersion { client: protocol_version, server: control.PROTOCOL_VERSION }
+                return .Answer(id, .Err(error.on_wire()))
+            }
+            greeted = true
+            .Answer(id, .Ok(.Hello { protocol_version, live: true }))
+        }
+        other => if greeted { .Ask(id, other) } else { .Answer(id, .Err(Refusal.NotGreeted.wire())) }
+    }
+}
+
+priv fn id_of(text: str) -> control.RequestId {
+    let raw = if (try serde.decode_exact<IdOnly>(std.bytes.of_str(text).view_of())) is .Ok(found) { found.id }
+        else { UNKNOWN_ID }
+    control.RequestId { raw }
+}
+
+/// Works on the lines that came until one is for the main thread or an answer is on its way out. False when
+/// the connection is over.
+fn Client.advance(mut client: Client, asks: std.sync.Channel<Ask>, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net } {
+    while !client.has_output() && client.waiting is .None {
+        if client.closing { return false }
+        let taken = client.take_line() ?? return !client.ended
+        let line = match move taken {
+            .Ok(bytes) => read_line(bytes, mut client.greeted),
+            .Err(len) => {
+                client.closing = true
+                let error: control.ControlError = .LineTooLong(len)
+                Line.Answer(control.RequestId { raw: UNKNOWN_ID }, .Err(error.on_wire()))
+            }
+        }
+        match move line {
+            .Nothing => continue
+            .Answer(id, reply) => client.answer(id, reply)
+            .Ask(id, payload) => {
+                let probes = match payload {
+                    .Command(command) => control.apply.probe_audio_clips([command.clone()]),
+                    .Batch { commands, .. } => control.apply.probe_audio_clips(commands),
+                    _ => Map.new(),
+                }
+                client.waiting = .Some(id)
+                if asks.send(Ask { client: client.number, id, payload, probes }) is .Err(_) {
+                    client.answer(id, .Err(Refusal.AppGone.wire()))
+                }
+            }
+        }
+        if !client.write(now) { return false }
+    }
+    true
+}

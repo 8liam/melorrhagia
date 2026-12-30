@@ -134,11 +134,15 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 
 | From | Panel | From | Panel |
 | --- | --- | --- | --- |
+| 10 | pitch editor | 20 | audio editor |
+| 30 | automation editor | | |
 | 100 | toolbar | 600 | mixer |
 | 200 | free | 700 | browser |
 | 300 | channel rack | 800 | performance |
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
+
+The editors of a clip share the hundred from 0, ten families each.
 
 An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
 
@@ -239,7 +243,7 @@ if touch.press(e) { s.ask(.PlayStop) }
 A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
 
 - **Keys.** The app puts the table into `v.key`. The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
-- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas.
+- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas. `App.menu_view` draws it and gives the pick to its panel. `editors.Editor.menu` is an example with submenus.
 - **Dialogs.** The app draws a dialog last, over everything, and it is the only one that hears input. [unsaved.blood](../daw/app/unsaved.blood) is the example. A panel asks through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
 - **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The app keeps `carried`, the payload and where the pointer is, and draws its name there. The panel under the pointer gets it with the `Up`: `Editor.drop(payload, at, s)`. A panel that starts a drag answers `carries()`. The playlist does that for its patterns, the browser is to do the same.
@@ -248,21 +252,18 @@ A command that nobody has written yet says "Not available yet" in the hint bar. 
 
 ### 7. The control server
 
-The server is not ported yet. This is where it goes in. It reads its socket on a thread of its own and puts each request with a place for the answer into a queue. The loop takes them at the start of a turn, before it draws, and runs them with the functions a click calls:
+`app.control_server` reads its socket on a thread of its own and puts each request into a queue. The loop takes them after `rig.serve` and before it draws, with `app.serve_clients`, and answers through a second queue. A request that reads files or renders goes to a worker of the server in between, so the window does not wait for it.
 
-```blood
-for request in server.waiting() {
-    let answer = match request.command {
-        .SetTempo { bpm } => done(try a.studio.apply(.SetTempo { tempo: bpm })),
-        .Undo => named(a.studio.undo()),
-        .Play => asked(a.studio.ask(.PlayStop)),
-        ..
-    }
-    server.reply(request, answer)
-}
-```
+A command from outside is an undo step, raises the same counts and reaches the engine in the same turn. Nothing has to ask for a frame: the counts do. Nothing has a second path either, so an edit over MCP and one with the mouse cannot differ.
 
-It stands at the top of `turn` in `loop.blood`, before the first `a.settle()`, and nothing has to ask for a frame: the counts do. A command from outside is an undo step, raises the same counts and reaches the engine in the same turn. Nothing has a second path, so a feature that works by hand works over MCP once it has its line here.
+| File | What is in it |
+| --- | --- |
+| `listen.blood`, `client.blood`, `door.blood` | the socket, its place and rights, the lines and their limits |
+| `desk.blood`, `handle.blood` | a turn of requests, and which part answers each kind |
+| `live.blood`, `view.blood` | the commands and answers about the window: panels, focus, transport, recording |
+| `work.blood`, `reading.blood` | renders, analysis and files, away from the window |
+
+A new command of the protocol that changes the project needs nothing here. One about the window gets an arm in `live.blood`, a line in `daw/parity/live/script.jsonl` and a test.
 
 `control.apply.plan(mut model, command, files)` turns every command that edits the project into one labelled `core.Edit` and the answer to send. Give the edit to `s.apply`. `apply_batch` and `apply_recorded` change a project directly, for programs without a window.
 
@@ -295,6 +296,12 @@ A trap on the UI thread ends the app: the launcher sees that the library did not
 ### Several windows
 
 `Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. `bloodkit.Rounds.lift` takes the `Host` of a window out of its rounds for that, and `lower` puts it back. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
+
+The editors of plugins use this. [windows.blood](../daw/app/windows.blood) keeps them in `Editors`, beside the `App` and not in it, because a `Host` is a resource and the `App` is plain data. `turn` hands them the news of the turn (`hear`), lends them the `Studio` and draws them (`serve`), and closes the ones whose plugin is gone. They close before the main window does. The Rust app shows the editor of a built-in plugin as a dialog inside its window, and here it is a window of the system. On macOS its picture stretches while the user drags an edge and is drawn again afterwards.
+
+The window of a hosted plugin belongs to the plugin. `project.processors.Plugins.open_editor` opens it on the main thread, and `turn` waits for a shorter time while one is open, because the plugin lives on the turns of this loop.
+
+Three things follow from hosted plugins for work beside the main thread. A worker may not reach a plugin host, so the rig makes the processors of an export or a consolidated clip on the main thread, `state.rig.work_renders` renders with them, and the main thread closes them. The environment belongs to the main thread as well, so a scan first collects its folders there with `hosting.ScanPlaces.find()` and then runs on a thread. A plugin that the engine lets go of is freed by `Plugins.collect()`, once in each turn.
 
 ## Port one panel
 

@@ -5,7 +5,7 @@
 #   daw/parity.sh            every comparison
 #   daw/parity.sh audio      one of them: maths, kit, audio, engine, export, compile,
 #                            project, edits, files, media, compose, analysis, flp, presets,
-#                            preset-sound, control or session
+#                            preset-sound, control, session or live (the control server of the app)
 #   daw/parity.sh speed ID…  nanoseconds per frame of processors (openstudio.delay) or kit
 #                            pieces (kit.voices), Rust next to Blood. openstudio.delay@high plays
 #                            another golden case than the default settings
@@ -48,12 +48,15 @@ if [[ ! -e package.lock ]]; then
     cp daw/audio-io/examples/player/package.lock package.lock
 fi
 
-scripts/cargo-slot.sh build --quiet --release -p studio-project --example goldens
+# The answers of the app come from a test of the app itself, not from the example.
+if [[ $* != live ]]; then
+    scripts/cargo-slot.sh build --quiet --release -p studio-project --example goldens
+fi
 # Blood stops inlining small functions between packages once a program is large. Link-time
 # optimisation does it later, see "Fast loops" in docs/porting.md. Linux needs ld.lld for it.
-# The control protocol and the session have small programs of their own, so those parts alone do not
+# The control protocol, the session and the app have small programs of their own, so those parts alone do not
 # need the large one.
-if [[ ! $* =~ ^(control|session|session-speed|stems-speed|control session)$ ]]; then
+if [[ ! $* =~ ^(session-speed|stems-speed|(control|session|live)( (control|session|live))*)$ ]]; then
     blood build parity.main --release --lto thin -o "$blood"
 fi
 
@@ -139,9 +142,24 @@ fi
 rm -rf "$MELORRHAGIA_CACHE_DIR" "$MELORRHAGIA_CONFIG_DIR"
 if (($# == 0)); then
     set -- maths kit audio engine export compile project edits files media compose analysis flp \
-        presets preset-sound control session
+        presets preset-sound control session live
 fi
-"$rust" "$goldens" "$@"
+examples=()
+for part in "$@"; do if [[ $part != live ]]; then examples+=("$part"); fi; done
+if ((${#examples[@]})); then "$rust" "$goldens" "${examples[@]}"; fi
+
+# Lays out the files that the requests to the app work on. Both programs start from the same ones.
+lay_out_live() {
+    rm -rf "$1/work" "$1/config" "$1/cache"
+    mkdir -p "$1/work" "$1/config" "$1/cache"
+    cp daw/parity/live/script.jsonl "$1/"
+    cp "assets/packs/Loops/Break - 140 BPM.wav" "$1/work/loop.wav"
+    cp "assets/packs/Instruments/Synth/Lead - Soft [A3].wav" "$1/work/vox.wav"
+    # An FL Studio project with one channel.
+    printf 'FLhd\x06\0\0\0\0\0\0\0\x60\0FLdt\x1d\0\0\0\xc7\x069.0.0\0\x9c\xe0\x22\x02\0\x40\0\0\x15\0\xc0\x08FL kick\0' \
+        > "$1/work/beat.flp"
+}
+
 failed=0
 for part in "$@"; do
     if [[ $part == control ]]; then
@@ -151,6 +169,14 @@ for part in "$@"; do
         blood build parity.session.main --release --lto thin -o "$blood-session"
         # Settings of its own, because the Rust code left some behind.
         MELORRHAGIA_CONFIG_DIR=$goldens/session/settings "$blood-session" "$goldens/session" || failed=1
+    elif [[ $part == live ]]; then
+        live=$goldens/live
+        lay_out_live "$live"
+        MELORRHAGIA_CACHE_DIR=$live/cache MELORRHAGIA_LIVE_PARITY=$live \
+            scripts/cargo-slot.sh test --quiet -p melorrhagia control_server::parity
+        lay_out_live "$live"
+        blood build parity.live.main --release -o "$blood-live"
+        MELORRHAGIA_CACHE_DIR=$live/cache MELORRHAGIA_CONFIG_DIR=$live/config "$blood-live" "$live" || failed=1
     else
         "$blood" "$part" "$goldens" || failed=1
     fi

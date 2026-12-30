@@ -1,0 +1,206 @@
+/// Transport, selection, panels and settings: what changes the running app and not the song.
+namespace app.control_server
+
+fn Desk.live(
+    mut d: Desk, move command: control.LiveCommand, mut s: state.Studio, mut rig: state.rig.Rig, now: u64,
+) -> Handled
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs }
+    fails { control.WireError } {
+    match move command {
+        .Play => s.play()
+        .Stop => s.send(.Stop)
+        .SetPosition { position } => s.send(.SetPosition(position))
+        .SetPlayMode { mode } => s.set_mode({ mut w => w.play_mode = mode.model() })
+        .SelectPattern { pattern } => {
+            check_pattern(s, pattern)?
+            s.set_current_pattern(pattern)
+        }
+        .ShowPanel { panel } => s.show_panel(panel.model())
+        .SelectChannel { channel } => {
+            check_channel(s, channel)?
+            s.select_channel(channel)
+        }
+        .OpenPianoRoll { channel, pattern, at, key } => {
+            if pattern is .Some(id) { check_pattern(s, id)? }
+            check_channel(s, channel)?
+            if key is .Some(number) && number > MAX_MIDI_KEY { fail Refusal.KeyOutOfRange.wire() }
+            if at is .Some(tick) { s.open_piano_roll_at(pattern, channel, tick, key) }
+            else { s.open_piano_roll(pattern, channel) }
+        }
+        .EditPattern { pattern, alternate, at } => {
+            check_pattern(s, pattern)?
+            if s.edit_pattern(pattern, alternate, at) is .None { fail Refusal.NoEditor.wire() }
+        }
+        .DescribeUi => return .Ready(.Ui(ui_view(s, now)))
+        .Launch { action, track, scene, quantize } => {
+            let grid: Option<core.LaunchQuantize> = if quantize is .Some(spec) { .Some(spec.model()) } else { .None }
+            return .Ready(launch(mut s, action, track, scene, grid)?)
+        }
+        .ReadVisualizer { slot, bands } => return d.read(Reading { slot, wants: .Spectrum(bands) }, s, mut rig, now)?
+        .ReadEffectMeters { slot } => return d.read(Reading { slot, wants: .Meters }, s, mut rig, now)?
+        .OpenAudioEditor { path } => {
+            check_sample(path)?
+            s.open_audio_editor(path, .None)
+        }
+        .OpenPitchEditor { clip, path } => {
+            let file = voice_file(s, clip, path)?
+            check_sample(file)?
+            s.open_pitch_editor(state.PitchSource { path: file, clip })
+        }
+        .DumpScoreLog { minutes } => {
+            let done = s.dump_score_log(minutes, std.time.Instant { ns: std.perf.now_ns() }) catch {
+                state.ScoreDumpError.NoChannel => fail Refusal.NoScoreChannel.wire()
+                state.ScoreDumpError.Refused(why) => fail control.WireError { code: .Internal, message: "$why" }
+            }
+            return .Ready(.ScoreLogDumped { pattern: done.pattern, channel: done.channel, notes: done.notes })
+        }
+        .SetEditPatternsIn { editor, scroll_to_position } => s.set_mode({ mut w =>
+            w.edit_patterns_in = match editor {
+                .Automatic => .Automatic
+                .ChannelRack => .ChannelRack
+                .PianoRoll => .PianoRoll
+            }
+            w.scroll_to_position = scroll_to_position ?? w.scroll_to_position
+        })
+        .SetRecordFilter {
+            notes, audio, automation, quantize, loop_takes, punch, punch_start, punch_end, count_in, count_in_bars
+            latency_offset_us
+        } => {
+            let filter = s.workspace.record_filter
+            if punch is .Some(mode) { filter.punch = punch_of(mode, punch_start, punch_end)? }
+            if count_in_bars is .Some(bars) && (bars < state.COUNT_IN_BARS_MIN || bars > state.COUNT_IN_BARS_MAX) {
+                fail Refusal.CountInOutOfRange.wire()
+            }
+            let most = project.settings.RECORD_OFFSET_US_MAX
+            if latency_offset_us is .Some(us) && (us < -most || us > most) { fail Refusal.OffsetOutOfRange.wire() }
+            filter.notes = notes ?? filter.notes
+            filter.audio = audio ?? filter.audio
+            filter.automation = automation ?? filter.automation
+            filter.quantize = quantize ?? filter.quantize
+            filter.loop_takes = loop_takes ?? filter.loop_takes
+            if !filter.any() { fail Refusal.NothingRecorded.wire() }
+            if latency_offset_us is .Some(us) {
+                let sound = s.settings.audio.clone()
+                sound.record_offset_us = us
+                keep(mut rig, mut s, .Audio(sound))?
+            }
+            s.set_mode({ mut w =>
+                w.record_filter = filter
+                w.count_in = count_in ?? w.count_in
+                w.count_in_bars = count_in_bars ?? w.count_in_bars
+            })
+        }
+        .SetGhostNotes { show, hidden_channels } => {
+            for channel in hidden_channels ?? [] { check_channel(s, channel)? }
+            s.set_mode({ mut w =>
+                w.ghost_notes.show = show ?? w.ghost_notes.show
+                if hidden_channels is .Some(hidden) {
+                    let sorted = hidden.clone()
+                    sorted.sort()
+                    sorted.dedup()
+                    w.ghost_notes.hidden = sorted
+                }
+            })
+        }
+        .ReloadPlugin { owner } => {
+            let key = hosted(s.project(), owner) catch { why => fail control.explain(s.project(), why).on_wire() }
+            s.reload_processor(key)
+        }
+        .SetSandboxDefault { on } => {
+            keep(mut rig, mut s, .SandboxPlugins(on))?
+            d.sandbox = .Some(on)
+        }
+        .SetTheme { theme } => keep(mut rig, mut s, .Theme(theme.model()))?
+        .SetBleeding { bleeding } => keep(mut rig, mut s, .Bleeding(bleeding.model()))?
+    }
+    .Ready(.Done)
+}
+
+/// Saves the setting first and shows it then, because a request that fails must change nothing.
+priv fn keep(mut rig: state.rig.Rig, mut s: state.Studio, change: state.SettingChange)
+    needs { std.Log, std.sys.Env, std.sys.Fs } fails { control.WireError } {
+    rig.change_setting(mut s, change) catch {
+        utils.paths.PathsError.NoBaseDir { variable } =>
+            fail control.outside.of_paths(.NoBaseDir { variable: variable.clone() }).on_wire()
+        utils.paths.PathsError.Create { path, reason } =>
+            fail control.outside.of_paths(.Create { path: path.clone(), reason: reason.clone() }).on_wire()
+        why => fail control.outside.of_project(why).on_wire()
+    }
+}
+
+/// The key of an owner that plays a plugin that is not ours.
+priv fn hosted(model: core.Project, owner: control.ProcessorOwner) -> core.ProcessorKey
+    fails { control.ControlError } {
+    let config = model.processor(owner.key()) ?? fail .Edit(.NoProcessor(owner.key()))
+    let key: Option<core.ProcessorKey> = try control.apply.hosted_plugin(model, owner)
+    key ?? fail .Invalid(.NotHosted(config.processor.text.clone()))
+}
+
+priv fn check_pattern(s: state.Studio, id: core.PatternId) fails { control.WireError } {
+    if s.project().pattern(id) is .None { fail control.explain(s.project(), .Edit(.PatternNotFound(id))).on_wire() }
+}
+
+priv fn check_channel(s: state.Studio, id: core.ChannelId) fails { control.WireError } {
+    if s.project().channel(id) is .None { fail control.explain(s.project(), .Edit(.ChannelNotFound(id))).on_wire() }
+}
+
+priv fn check_sample(path: str) needs { std.sys.Fs } fails { control.WireError } {
+    control.outside.check_sample_path(path) catch { why => fail why.on_wire() }
+}
+
+/// The recording of a clip, or the file named in its place.
+priv fn voice_file(s: state.Studio, clip: Option<core.ClipId>, path: Option<str>) -> str
+    needs { std.sys.Fs } fails { control.WireError } {
+    if clip is .Some(id) && path is .None {
+        let (file, _) = media.clip_voice(s.project(), id) catch {
+            why => fail control.explain(s.project(), .Edit(why)).on_wire()
+        }
+        return file
+    }
+    if clip is .None && path is .Some(file) { return file.clone() }
+    let error: control.ControlError = .Invalid(.PitchSource)
+    fail error.on_wire()
+}
+
+/// The punch that a request asks for. A range needs both ends in order.
+priv fn punch_of(mode: control.PunchModeSpec, start: Option<core.Tick>, end: Option<core.Tick>) -> state.Punch
+    fails { control.WireError } {
+    match mode {
+        .Off => .Off
+        .Selection => .Selection
+        .Range => {
+            let (from, to) = (start ?? core.Tick.ZERO, end ?? core.Tick.ZERO)
+            if start is .None || from.raw >= to.raw { fail Refusal.EmptyPunch.wire() }
+            .Range(core.LoopRegion { start: from, end: to })
+        }
+    }
+}
+
+/// Presses, releases, stops or records slots of the launch grid.
+priv fn launch(
+    mut s: state.Studio, action: control.LaunchAction, track: Option<core.PlaylistTrackId>, scene: Option<u8>,
+    quantize: Option<core.LaunchQuantize>,
+) -> control.Response fails { control.WireError } {
+    // A take that ran when the mode was turned off can still be ended.
+    if !s.project().performance.enabled && action != .EndRecord { fail Refusal.PerformanceOff.wire() }
+    if track is .Some(id) && s.project().track(id) is .None {
+        fail control.explain(s.project(), .Edit(.TrackNotFound(id))).on_wire()
+    }
+    match action {
+        .Press => if !s.launch(launch_target(track, scene)?, quantize) { fail Refusal.NotLaunched.wire() }
+        .Release => s.release_launch(launch_target(track, scene)?)
+        .Stop => s.stop_launches(track, quantize)
+        .Record => { let _ = s.record_launches(true) }
+        .EndRecord => return .ClipsPlaced { clips: s.record_launches(false) }
+    }
+    .Done
+}
+
+priv fn launch_target(track: Option<core.PlaylistTrackId>, scene: Option<u8>) -> core.LaunchTarget
+    fails { control.WireError } {
+    let none: control.ControlError = .Invalid(.NoScene)
+    let row = scene ?? fail none.on_wire()
+    let beyond: control.ControlError = .Invalid(.Scene(row))
+    if row >= core.MAX_LAUNCH_SCENES { fail beyond.on_wire() }
+    if track is .Some(id) { .Slot { track: id, scene: row } } else { .Scene(row) }
+}
