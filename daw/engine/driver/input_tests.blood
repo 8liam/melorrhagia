@@ -16,13 +16,16 @@ priv fn samples_of(path: str) -> codec.Audio needs { std.sys.Fs } fails { std.sy
     wav.decode(std.sys.Fs.read(path)?, 1 << 20)?
 }
 
+priv fn monitored(config: InputConfig) -> (MonitorStream, engine.MonitorInput)
+    needs { audio_io.AudioHost, Callbacks } fails { InputError } { start_monitor(config)?.finish()? }
+
 /// Whether the writer took what came in and waits for more.
 priv fn goes_on(mut writer: TakeWriter) -> bool needs { std.sys.Fs } { (try writer.write()) is .Ok(false) }
 
 /// Plays the microphone through the first insert until it is unplugged.
 priv fn monitor_microphone(mut handle: engine.EngineHandle, host: audio_io.FakeHost)
     needs { audio_io.AudioHost, audio_io.AppCallback, Callbacks, engine.Guests, std.Unsafe } fails { InputError } {
-    let (monitor, input) = open_monitor(InputConfig {})?
+    let (monitor, input) = start_monitor(InputConfig {})?.finish()?
     assert handle.set_monitor_input(.Some(input)) && monitor.rate() == RATE
     let routes = core.MonitorRoutes.NONE
     routes.routes[0] = .Some(core.MonitorRoute { track: 1, pair: 0 })
@@ -60,7 +63,7 @@ test "monitored input is heard through a mixer track" {
 test "a full monitor ring drops whole frames" {
     let host = microphone(3)
     provide { std.Unsafe } { provide { audio_io.FakeAudio(host), audio_io.AppCallback, Callbacks, engine.NoGuests } {
-        let (monitor, input) = open_monitor(InputConfig { buffer_frames: 1 })?
+        let (monitor, input) = start_monitor(InputConfig { buffer_frames: 1 })?.finish()?
         // Room for 32 samples: ten frames of three.
         for _ in 0..4 { host.feed([(i % 3).to_f32() for i in 0..15u64], 0) }
         assert input.channels == 3
@@ -80,7 +83,7 @@ test "an input that is missing, has no channels or too many is refused" {
     host.plug("Desk", 48_000.0, 0, 64)
     provide { audio_io.FakeAudio(host), Callbacks, engine.NoGuests } {
         for name in ["Desk", "Speakers", "Gone"] {
-            match try open_monitor(InputConfig { device: .Some(name.clone()) }) {
+            match try monitored(InputConfig { device: .Some(name.clone()) }) {
                 .Ok(opened) => {
                     let (monitor, input) = move opened
                     monitor.close()
@@ -105,7 +108,7 @@ test "a take starts with the first frame of the transport and ends with the inpu
     provide { std.Unsafe } { provide {
         std.sys.MemFs, audio_io.FakeAudio(host), audio_io.AppCallback, Callbacks
     } {
-        let (capture, writer) = capture_input(InputConfig {}, 0, 1_000, "/take.wav")?
+        let (capture, writer) = start_capture(InputConfig {}, 0, 1_000)?.finish("/take.wav")?
         let block_ns = BLOCK * 1_000_000_000 / RATE.to_u64()
         for block in 0..8u64 {
             host.feed(counting(block * BLOCK, BLOCK), base + block * block_ns)
@@ -135,12 +138,12 @@ test "a take without a start or with lost samples leaves no file" {
     provide { std.Unsafe } { provide {
         std.sys.MemFs, std.sys.Clock.Fixed, audio_io.FakeAudio(host), audio_io.AppCallback, Callbacks
     } {
-        let (capture, writer) = capture_input(InputConfig {}, 0, 0, "/empty.wav")?
+        let (capture, writer) = start_capture(InputConfig {}, 0, 0)?.finish("/empty.wav")?
         host.feed(Vec.filled(64, 0.5f32), 1_000)
         capture.stop()
         assert writer.run()? is .None && (try std.sys.Fs.read("/empty.wav")) is .Err(_)
 
-        let (slow, its_writer) = capture_input(InputConfig {}, 0, 0, "/lost.wav")?
+        let (slow, its_writer) = start_capture(InputConfig {}, 0, 0)?.finish("/lost.wav")?
         slow.mark_start(1)
         host.feed(Vec.filled(64, 0.5f32), 1)
         assert goes_on(mut its_writer)
@@ -172,7 +175,7 @@ test "a writer on its own thread keeps up with a recording" {
     provide { std.Unsafe } { provide {
         std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, audio_io.FakeAudio(host), audio_io.AppCallback, Callbacks
     } {
-        let (capture, writer) = capture_input(InputConfig {}, 0, 0, "/thread.wav")?
+        let (capture, writer) = start_capture(InputConfig {}, 0, 0)?.finish("/thread.wav")?
         capture.mark_start(1)
         let blocks: u64 = 400
         let parked = writer.park()
@@ -199,4 +202,48 @@ test "takes go beside the project, or in the config folder before it is saved" {
         assert take_path(.None)? == "/config/recordings/Take 0.wav"
         assert take_path(.Some("song.osp"))? == "/config/recordings/Take 0.wav"
     }
+}
+
+test "an input that is given up while the user is asked is closed when it opens, and records nothing" {
+    let host = microphone(2)
+    provide { std.Unsafe } { provide { std.sys.MemFs, audio_io.FakeAudio(host), audio_io.AppCallback, Callbacks } {
+        for allowed in [true, false] {
+            host.ask_for_inputs()
+            let (capture, monitor) = (start_capture(InputConfig {}, 0, 0)?, start_monitor(InputConfig {})?)
+            assert !capture.ready() && !monitor.ready() && host.playing_on().is_empty()
+            let late = [capture.state, monitor.state]
+            let (first, second) = (capture.give_up(), monitor.give_up())
+            assert !first.ready() && !second.ready()
+            host.answer_inputs(allowed)
+            assert first.ready() && second.ready() && host.playing_on().len() == (if allowed { 2 } else { 0 })
+            // Until somebody closes it the device calls, and what it uses is still there.
+            host.feed(counting(0, BLOCK), 1)
+            first.close()
+            second.close()
+            assert host.playing_on().is_empty()
+            let left: u64 = 0
+            match std.hot.try_box_into_inner<std.sync.Shared<CaptureLinks>>(late[0]) {
+                .Some(links) => { links.release(); left += 1 }
+                .None => {}
+            }
+            match std.hot.try_box_into_inner<std.sync.Shared<realtime.SampleRing>>(late[1]) {
+                .Some(ring) => { ring.release(); left += 1 }
+                .None => {}
+            }
+            assert left == 0
+        }
+        host.ask_for_inputs()
+        let asked = start_capture(InputConfig {}, 0, 0)?
+        host.answer_inputs(false)
+        match try asked.finish("/refused.wav") {
+            .Ok(opened) => {
+                let (capture, writer) = move opened
+                capture.stop()
+                writer.abandon()
+                assert false
+            }
+            .Err(why) => assert why == InputError.Device(.Refused) && "$why".contains("System Settings")
+        }
+    } }
+    host.free()
 }

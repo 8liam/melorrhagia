@@ -62,6 +62,7 @@ priv fn mac_open(config: StreamConfig, direction: Direction, callback: u64, stat
     let input = direction is .Input
     let available = channels(device, if input { SCOPE_INPUT } else { SCOPE_OUTPUT })?
     if available == 0 { fail AudioError.WrongDirection }
+    if input && microphone_refused() { fail AudioError.Refused }
     let wide = config.channels ?? available
     // The output unit converts rates. An input unit does not.
     let own = device_rate(device)?
@@ -77,9 +78,12 @@ priv fn mac_open(config: StreamConfig, direction: Direction, callback: u64, stat
         let proc = if input { MacCallbacks.input() } else { MacCallbacks.render() }
         check("callback", CoreAudio.set_callback(unit, id, scope, 0, UnitCallback { proc, context }, 16))?
         check("AudioUnitInitialize", CoreAudio.initialize(unit))?
+        // The first input waits here for the user. A refusal can also come as silence without an error.
         check("AudioOutputUnitStart", CoreAudio.start(unit))?
+        if input && microphone_refused() { fail AudioError.Refused }
     }
     if started is .Err(e) {
+        if input && microphone_refused() { e = AudioError.Refused }
         stop_unit(unit)
         free_stream(context)
         status.release()
@@ -91,6 +95,29 @@ priv fn mac_open(config: StreamConfig, direction: Direction, callback: u64, stat
     for (object, address) in stream_topics(device, direction) { let _ = CoreAudio.listen(object, address, MacCallbacks.changed(), listeners[0]) }
     let _ = CoreAudio.listen(device, PropertyAddress { selector: HAL_OVERLOAD }, MacCallbacks.changed(), listeners[1])
     Stream { native: unit.raw, device: device.to_u64(), context, listeners, direction, status, info }
+}
+
+/// Opens an input on a thread that nobody waits for: the user may never answer.
+priv fn mac_start(config: StreamConfig, callback: u64, state: u64) -> OpeningInput needs { CoreAudio, MacCallbacks } {
+    let (opening, job) = park_job(config, callback, state)
+    if job == 0 { return opening }
+    let thread: u64 = 0
+    let status = CoreAudio.create_thread(mut thread, .None, MacCallbacks.opener(), Address { raw: job })
+    if status == 0 { let _ = CoreAudio.detach_thread(Address { raw: thread }) }
+    else { refuse_parked(job, "pthread_create", status.to_i64()) }
+    opening
+}
+
+/// The body of that thread. `context` is the handle of the box with the job.
+@target(os: "macos")
+@c_fn("audio_io_mac_open")
+pub fn mac_open_apart(context: u64) -> u64 {
+    let .Some(job) = take_job(context) else { return 0 }
+    provide { CoreAudio, MacCallbacks } {
+        let opened = try mac_open(job.config, .Input, job.callback, job.state)
+        job.reply(move opened)
+    }
+    0
 }
 
 priv fn mac_close(move stream: Stream) needs { CoreAudio, MacCallbacks } {
@@ -135,6 +162,9 @@ pub layer CoreAudioHost: AudioHost needs { CoreAudio, MacCallbacks } {
     }
     fn open_input(config: StreamConfig, callback: std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>, state: u64) -> Stream fails { AudioError } {
         mac_open(config, .Input, callback.raw(), state)?
+    }
+    fn start_input(config: StreamConfig, callback: std.ffi.CFn<fn(u64, [f32], BlockInfo) -> u32>, state: u64) -> OpeningInput {
+        mac_start(config, callback.raw(), state)
     }
     fn close(move stream: Stream) { mac_close(move stream) }
     fn watch() -> DeviceWatch fails { AudioError } { mac_watch()? }

@@ -55,14 +55,65 @@ priv fn take_of_now(s: state.Studio, armed: Option<Armed>) -> Take needs { std.L
     }
 }
 
-/// Starts to record what the record button's menu says, unless a take runs. The transport counts in first
-/// when that is on.
+/// Whether the audio of a take comes from the track after its effects instead of from the input.
+priv fn prints(armed: Option<Armed>) -> bool { armed is .Some(from) && from.wet && from.monitoring }
+
+/// The input pair a take needs now, if it needs any.
+priv fn wanted_pair(s: state.Studio) -> Option<u8> {
+    let armed = armed_track(s.project())
+    if !s.workspace.record_filter.audio || prints(armed) { return .None }
+    .Some(if armed is .Some(from) { from.pair } else { 0 })
+}
+
+/// Starts to record what the record button's menu says, unless a take runs. With audio the input opens first,
+/// and the rest waits for it.
 fn Live.begin_take(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64)
     needs {
         audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins
         std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
     } {
-    if !live.player.take.is_empty() { return }
+    if !live.player.take.is_empty() || !live.song_asked.is_empty() { return }
+    let pair = wanted_pair(s) ?? return live.start_take(mut s, mut rig, lanes, .None, now)
+    match try ask_capture(s, pair) {
+        .Ok(asked) => {
+            live.song_asked.push(move asked)
+            live.take_song_input(mut s, mut rig, lanes, now)
+        }
+        .Err(why) => live.start_take(mut s, mut rig, lanes, .Some("$why"), now)
+    }
+}
+
+/// Starts the take once its input is ready.
+fn Live.take_song_input(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64)
+    needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    if live.song_asked.is_empty() || !live.song_asked[0].opening.ready() { return }
+    if wanted_pair(s) != .Some(live.song_asked[0].pair) || live.song_asked[0].config != input_config(s) {
+        // The user chose something else in the meantime.
+        let _ = live.leave_song_input()
+        return live.begin_take(mut s, mut rig, lanes, now)
+    }
+    let asked = std.mem.replace(mut live.song_asked, Vec.new_linear<AskedCapture>())
+    let failure: Option<str> = .None
+    Vec.drain_with(move asked, { move each =>
+        match try live.open_capture(s, lanes, move each) {
+            .Ok(capture) => live.capture.push(move capture)
+            .Err(why) => failure = .Some("$why")
+        }
+    })
+    live.start_take(mut s, mut rig, lanes, failure, now)
+}
+
+/// Starts the take, with the input that runs or with why there is none. The transport counts in first when
+/// that is on.
+priv fn Live.start_take(
+    mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, no_input: Option<str>, now: u64,
+) needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
     let options = s.workspace.record_filter
     let armed = armed_track(s.project())
     let take = take_of_now(s, armed)
@@ -71,9 +122,8 @@ fn Live.begin_take(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, 
     if options.automation && !song { hints.push(AUTOMATION_SONG_ONLY.clone()) }
     if options.punch != .Off && !song { hints.push(PUNCH_SONG_ONLY.clone()) }
     if options.audio {
-        let wet = armed is .Some(from) && from.wet
-        let failure: Option<str> = .None
-        if armed is .Some(from) && from.wet && from.monitoring {
+        let failure = no_input.clone()
+        if armed is .Some(from) && prints(armed) {
             take.printed_to = .Some(from.route_to)
             match try live.capture_print(s, lanes, from.track) {
                 .Ok(pair) => {
@@ -85,14 +135,7 @@ fn Live.begin_take(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, 
                 }
                 .Err(why) => failure = .Some("$why")
             }
-        } else {
-            if wet { hints.push(PRINT_NEEDS_MONITOR.clone()) }
-            let pair: u8 = if armed is .Some(from) { from.pair } else { 0 }
-            match try live.capture_input(s, lanes, pair) {
-                .Ok(capture) => live.capture.push(move capture)
-                .Err(why) => failure = .Some("$why")
-            }
-        }
+        } else if armed is .Some(from) && from.wet { hints.push(PRINT_NEEDS_MONITOR.clone()) }
         if failure is .Some(why) { hints.push("$NOT_CAPTURED $why") }
     }
     if !options.notes && live.capture.is_empty() && !take.automation {
@@ -122,13 +165,15 @@ fn Live.stop_capture(mut live: Live) -> Vec<u64> needs { audio_io.AudioHost } {
     ids
 }
 
-/// Ends the take that runs, and adds what it recorded as one step of the history. The transport plays on.
+/// Ends the take that runs, and adds what it recorded as one step of the history. The transport plays on. A
+/// take that still waits for its input never starts.
 pub fn Live.finish_take(
     mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64,
 ) needs {
         audio_io.AudioHost, engine.Guests, project.processors.Plugins
         std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
     } {
+    if live.leave_song_input() { return s.set_hint(TAKE_CALLED_OFF) }
     if live.player.take.is_empty() { return }
     rig.refresh(mut s, now)
     live.player.sync(s)

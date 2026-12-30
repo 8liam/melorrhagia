@@ -1037,6 +1037,7 @@ The tests that touch files or devices run every time, which is most of the last 
 - A pattern cannot bind `mut`, so a linear value inside an enum or an `Option` cannot be changed in place. Keep it in a `Vec` and use `xs[0].method()`, or take it out with `std.mem.replace` and put it back.
 - A test program takes no arguments of its own. A test that needs a second process starts itself with `std.os.args()` and a variable in the environment, as `daw/hosting/sandbox/sandbox_tests.blood` does.
 - A `CStr` or `Ptr` parameter of a C callback traps on NULL. Take a `u64` where a caller may pass none.
+- The first input of a program on macOS waits until the user has answered about the microphone, and nobody can cancel that call. Open it with `AudioHost.start_input`. A `fork` is no way out, because its `scope` waits for it when the app quits.
 - `NSApplication.sharedApplication` connects to the window server and starts threads. Ask for it only in a process that shows windows.
 - `std.sys.config_dir()` answers `~/.config` on macOS. Rust's `dirs` answers `~/Library/Application Support`. Use `utils.paths`.
 - Rust reads a JSON number of 17 digits up to 1 ULP off, because `serde_json` is built without `float_roundtrip`. Blood reads it exactly.

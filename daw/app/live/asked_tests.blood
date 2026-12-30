@@ -1,0 +1,249 @@
+/// The first input on a Mac, which waits until the user has answered: the window goes on, and nothing
+/// records by surprise.
+namespace app.live
+
+/// Turns of the window while the user thinks. The transport and the devices must not move.
+fn Booth.think(mut b: Booth, host: audio_io.FakeHost)
+    needs {
+        audio_io.AudioHost, audio_io.AppCallback, engine.Guests, engine.driver.Callbacks, midi_io.MidiHost
+        project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.Unsafe
+    } {
+    b.run(host, 30)
+    assert host.waiting_inputs() > 0 && host.playing_on() == [SPEAKERS]
+    assert !b.live.is_recording() && !b.s.engine.state.playing && b.s.engine.state.recording is .None
+}
+
+/// Switches the input of the first insert on or off.
+fn Booth.monitor(mut b: Booth, on: bool) fails { core.EditError } {
+    set_track(mut b.s, .Input(.Some(0)))?
+    set_track(mut b.s, .Monitor(if on { .On } else { .Off }))?
+}
+
+test "a take and its count-in wait for the microphone" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.s.apply(.SetTempo { tempo: core.Bpm { raw: 240.0 } })?
+        b.s.set_mode({ mut w => {
+            w.count_in = true
+            w.count_in_bars = 1
+        } })
+        b.arm(.Song)
+        host.ask_for_inputs()
+        b.command(.PlayStop)
+        b.turn()
+        // A short wait is not worth a word.
+        assert b.s.workspace.hint != WAITING_FOR_INPUT
+        b.think(host)
+        assert b.s.workspace.hint == WAITING_FOR_INPUT
+        host.answer_inputs(true)
+        b.turn()
+        assert b.live.is_recording() && b.s.workspace.hint == RECORDING_COUNT_IN
+        b.run(host, 2)
+        assert b.heard_at() == 0 && !b.s.engine.state.playing
+        for _ in 0..RATE.to_u64() / BLOCK + 1 { let _ = host.pump(BLOCK) }
+        b.turn()
+        feed_from(host, 100, 1_000, b.heard_at())
+        b.command(.PlayPause)
+        let (path, start, _) = only_clip(b.s)
+        assert start == tick_of(0) && samples_of(path)? == counting(100, 1_000)
+    } }
+    host.free()
+    ports.free()
+}
+
+test "whatever ends the wait for a take, a late microphone records nothing" {
+    for case in 0..8u64 {
+        let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+        provide { std.Unsafe } { provide {
+            std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+            midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+        } {
+            let b = Booth.new()
+            defer b.close()
+            b.arm(.Song)
+            host.ask_for_inputs()
+            b.command(.PlayStop)
+            b.think(host)
+            match case {
+                0 => b.command(.Stop)
+                1 => b.command(.PlayStop)
+                2 => b.command(.PlayPause)
+                3 => b.command(.Record)
+                4 => b.command(.SongMode)
+                5 => b.command(.RestartAudio)
+                6 => b.live.device(.DeviceLost)
+                _ => b.s.open_untitled(core.Project.new_default())
+            }
+            b.run(host)
+            assert case == 7 || b.s.workspace.hint == TAKE_CALLED_OFF
+            host.answer_inputs(true)
+            // It opened, and the next turn closes it.
+            assert host.playing_on().contains(MICROPHONE)
+            b.run(host)
+            assert host.playing_on() == [SPEAKERS] && !b.live.is_recording()
+            assert !b.s.engine.state.playing && b.s.project().playlist.clips.is_empty() && !b.s.is_dirty()
+        } }
+        host.free()
+        ports.free()
+    }
+}
+
+test "a refused microphone is told, and the notes still record" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        for notes in [true, false] {
+            let b = Booth.new()
+            defer b.close()
+            b.arm(.Song)
+            b.s.set_mode({ mut w => {
+                w.record_filter.notes = notes
+                w.record_filter.automation = false
+            } })
+            host.ask_for_inputs()
+            b.command(.PlayStop)
+            b.think(host)
+            host.answer_inputs(false)
+            b.run(host)
+            assert b.s.workspace.hint.starts_with("$NOT_CAPTURED macOS refused the microphone")
+            assert b.s.workspace.hint.contains("System Settings, Privacy & Security, Microphone")
+            assert b.live.is_recording() == notes && host.playing_on() == [SPEAKERS]
+        }
+    } }
+    host.free()
+    ports.free()
+}
+
+test "another input chosen during the wait is the one that records" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    host.plug("Line", RATE.to_f64(), 0, 2)
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.arm(.Song)
+        b.monitor(true)?
+        host.ask_for_inputs()
+        b.command(.PlayStop)
+        b.think(host)
+        assert b.live.toggle_editor_take(b.s, b.lanes) is .Started(.Some(why)) && why == SONG_TAKE_RUNNING
+        b.s.settings.audio.input_device_name = .Some("Line")
+        host.answer_inputs(true)
+        b.run(host)
+        // One for the take and one for monitoring, which changed over too.
+        assert b.live.is_recording() && host.playing_on() == [SPEAKERS, "Line", "Line"]
+    } }
+    host.free()
+    ports.free()
+}
+
+test "the audio editor waits, and stops waiting when it is told to or its project goes" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        for stopped in [true, false] {
+            host.ask_for_inputs()
+            assert b.live.toggle_editor_take(b.s, b.lanes) is .Waiting
+            b.think(host)
+            if stopped {
+                assert b.live.toggle_editor_take(b.s, b.lanes) is .Finished(.Ok(.None))
+            } else {
+                b.s.open_untitled(core.Project.new_default())
+                b.turn()
+                let news = b.live.take_editor_news()
+                assert news.len() == 1 && news[0] is .Finished(.Ok(.None))
+            }
+            host.answer_inputs(true)
+            b.run(host)
+            assert b.live.take_editor_news().is_empty() && host.playing_on() == [SPEAKERS]
+        }
+        host.ask_for_inputs()
+        assert b.live.toggle_editor_take(b.s, b.lanes) is .Waiting
+        b.think(host)
+        host.answer_inputs(true)
+        b.turn()
+        let news = b.live.take_editor_news()
+        assert news.len() == 1 && news[0] is .Started(.None)
+        feed_from(host, 0, 512, std.perf.now_ns())
+        assert b.live.toggle_editor_take(b.s, b.lanes) is .Finished(.Ok(.Some(_)))
+
+        host.ask_for_inputs()
+        assert b.live.toggle_editor_take(b.s, b.lanes) is .Waiting
+        host.answer_inputs(false)
+        b.turn()
+        let refused = b.live.take_editor_news()
+        assert refused.len() == 1 && refused[0] is .Started(.Some(why)) && why.starts_with("macOS refused")
+    } }
+    host.free()
+    ports.free()
+}
+
+test "monitoring asks once, and is heard only while a track still wants it" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        host.ask_for_inputs()
+        b.monitor(true)?
+        b.think(host)
+        b.s.apply(.SetTempo { tempo: core.Bpm { raw: 90.0 } })?
+        b.think(host)
+        assert host.waiting_inputs() == 1 && b.s.workspace.hint == WAITING_FOR_INPUT
+        b.monitor(false)?
+        b.run(host)
+        assert b.s.workspace.hint != WAITING_FOR_INPUT
+        host.answer_inputs(true)
+        b.run(host)
+        assert host.playing_on() == [SPEAKERS]
+
+        host.ask_for_inputs()
+        b.monitor(true)?
+        b.think(host)
+        host.answer_inputs(true)
+        b.run(host)
+        let loudest: f32 = 0.0
+        for _ in 0..20u64 {
+            host.feed(Vec.filled(BLOCK * 2, 0.25f32), 0)
+            for x in host.pump(BLOCK) { loudest = std.num.max(loudest, x.abs()) }
+        }
+        assert loudest > 0.1 && b.s.workspace.hint != WAITING_FOR_INPUT
+    } }
+    host.free()
+    ports.free()
+}
+
+test "the app ends while the user has not answered" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        let monitored = (try b.monitor(true)) is .Ok(_)
+        b.arm(.Song)
+        host.ask_for_inputs()
+        assert b.live.toggle_editor_take(b.s, b.lanes) is .Waiting
+        b.command(.PlayStop)
+        b.think(host)
+        b.close()
+        assert monitored && host.waiting_inputs() == 3 && host.playing_on().is_empty()
+    } }
+    host.free()
+    ports.free()
+}
