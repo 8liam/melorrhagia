@@ -1,19 +1,25 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the dialogs and the editors of a clip. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood, with every panel, dialog and editor of the app. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
 | `app.blood` | the state of the window, its messages, opening and saving |
 | `layout.blood` | the browser beside the desk, and what is dragged between panels |
+| `glass.blood` | the canvas over the panels: the clock of the bleeding, and what the master throws when it clips |
 | `menus.blood` | the open menu |
+| `bar.blood` | the menu bar of macOS. Other systems have the one in the toolbar |
 | `desk.blood` | the playlist behind the others, and the messages of the editors and the rack |
 | `floating.blood` | the panels that float, their order and who has the keyboard |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
+| `panel_keys.blood` | the keys that the panels hear themselves, for the list of the shortcuts |
+| `launch.blood` | what happens at the start: a file, a first project, `--play` and `--song` |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
 | `files.blood` | templates, packages, MIDI and FL Studio files, and the next version |
+| `exports.blood` | exports of audio, stems, and audio that is rendered back into the project |
+| `package.blood` | projects packed together with their samples |
 | `autosave.blood` | backups, and the offer to open one after a crash |
 | `patterns.blood` | the commands that find, add, move and copy patterns |
 | `to_midi.blood` | the dialog that turns audio into notes |
@@ -23,8 +29,10 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `live_half.blood` | what the window passes to recording, the keyboards and the control server, and what they say back |
 | `live/` | recording of sound and notes, MIDI keyboards, monitoring, and devices that come and go |
 | `control_server/` | the socket through which the MCP server works in the open project |
-| `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
-| `script.blood` | poses from a text file, for pictures and frame times that always show the same |
+| `overlay.blood` | the frame times that `--debug-overlay` shows |
+| `measure.blood`, `clip_scenes.blood`, `clip_bench.blood` | pictures and measurements without a window |
+| `scenes.blood`, `scene_plugins.blood` | the pictures that lie beside those of the Rust app |
+| `script.blood` | uses the app as a text file says, for pictures, frame times and whole songs |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
 
@@ -45,26 +53,37 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 
 | Argument | What it does |
 | --- | --- |
+| `--play` | plays the project at once |
+| `--song` | starts in song mode |
+| `--debug-overlay` | shows the frame times |
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
-| `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
+| `--script FILE` | carries out the steps in the file. No window. The dialogs of the system get their answers from the script |
 
-A script has one step in each line. `301.1` is the middle of the canvas with that family and index, and `301.1+4+8` is 4 across and 8 down from its corner.
+A script has one step in each line. `301.1` is the middle of the canvas with that family and index, `301.1+4+8` is 4 across and 8 down from its corner, and `400,300` is a place in the window. [song.txt](song.txt) makes a song from an empty project and exports it: drums, notes, mixer, effect, automation and arrangement.
 
 | Step | What it does |
 | --- | --- |
+| `size W H` | the window has this size, and not 1600 x 1000 points |
 | `open FILE` | opens a project |
+| `live` | starts the engine and the workers. Without it, levels and playhead stay as `play` and `bench` pose them |
+| `wait MS` | lets the app run for that long |
+| `answer PATH` | the next file dialog of the system answers with this file |
+| `finish` | waits until the project is saved and the export is done |
 | `click POINT [MODS]`, `right POINT`, `double POINT`, `hover POINT` | uses the pointer |
-| `hold POINT DX DY` | presses and drags, and does not let go |
+| `hold POINT DX DY`, `drag POINT DX DY` | presses and drags. `drag` lets go |
+| `write TEXT` | types |
 | `wheel POINT DX DY` | scrolls the content by that much |
 | `key CODE [MODS]` | presses a key |
 | `play` | shows the levels and the place of a song that plays |
 | `shot FILE` | saves a picture |
+| `crowd` | opens the four large panels and the lane with the most notes |
 | `bench FRAMES` | measures frames in which every level and the playhead move, then frames drawn after Stop |
+| `wheels FRAMES` | measures frames in which the wheel scrolls the playlist as well, then zooms it |
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
@@ -121,7 +140,7 @@ A request of a client goes through `control.apply` and `Studio.apply`, as a clic
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused.
+- "Wait for input", "Blend recording" and "Step editing" say "Not available yet", as in the Rust app.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Recording, live input and keyboards were tested with made-up devices only. No real microphone or keyboard was opened.
