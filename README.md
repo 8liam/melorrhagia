@@ -212,9 +212,9 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 | [`docs`](docs/) | [Architecture](docs/architecture.md), [development](docs/development.md), [writing Blood](docs/writing-blood.md), [the look](docs/blood.md) and the guides linked above |
 | [`site`](site/) | Website source |
 
-Our code is 323,000 lines of Blood in 202 packages, tests included and tables of data left out, with 3,694 tests.
+Our code is 323,000 lines of Blood in 202 packages, tests included and tables of data left out, with 3,795 tests.
 
-The library that draws the window, `daw/ui-fork`, came with Blood: it is Blood's own `ui`, 170,000 lines with 1,777 tests, which count [our changes](daw/ui-fork/PATCHES.md) to it. It has C and Objective-C for the window and the drawing on each system. On Linux it draws through [wgpu-native](https://github.com/gfx-rs/wgpu-native), a library in Rust that is linked into the package. Everything else in the app is Blood.
+The library that draws the window, `daw/ui-fork`, is a [changed copy](daw/ui-fork/PATCHES.md) of the `ui` that comes with Blood: 170,000 lines with 1,691 tests, most of them not ours. It has C and Objective-C for the window and the drawing on each system. On Linux it draws through [wgpu-native](https://github.com/gfx-rs/wgpu-native), a library in Rust that is linked into the package. Everything else in the app is Blood.
 
 ## Credits and license
 
