@@ -98,18 +98,17 @@ The status is 1 when the app could not start, 2 for wrong arguments, 127 when th
 
 ## Measured
 
-Release builds on an Apple Silicon Mac that was busy with other builds (a load of 35 to 44), December 2026. The window has 1440 x 900 points. `black-ice` is the demo song. The large project is made up, with 100 channels and 4,000 clips. Each row is 1250 frames.
+Release builds on an Apple M6 with little else to do (a load of 3), December 2026. The window has 1440 x 900 points and `black-ice`, the demo song. Playing is 1250 frames, scrolling and zooming 312 each.
 
 | Milliseconds per frame | Rust p50 | p95 | p99 | Blood p50 | p95 | p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `black-ice`, playing | 4.59 | 15.8 | 34.1 | 0.053 | 0.060 | 0.175 |
-| `black-ice`, scrolling | 4.84 | 23.0 | 54 | 1.64 | 5.2 | 16.8 |
-| `black-ice`, zooming | 4.34 | 42.5 | 73 | 1.68 | 4.3 | 6.7 |
-| Large project, playing | 53.6 | 134 | 180 | 0.062 | 0.067 | 0.153 |
-| Large project, scrolling | 25.4 | 90 | 151 | 1.82 | 2.65 | 9.4 |
-| Large project, zooming | 24.0 | 54.5 | 70 | 1.81 | 5.3 | 11.0 |
+| `black-ice`, playing | 2.01 | 2.17 | 2.29 | 0.033 | 0.041 | 0.042 |
+| `black-ice`, scrolling | 2.24 | 2.54 | 2.76 | 0.49 | 1.27 | 2.39 |
+| `black-ice`, zooming | 1.58 | 2.42 | 2.62 | 0.49 | 0.62 | 0.62 |
 
-Both columns are a turn of the app with layout and paint, without the graphics card: `frame_bench` of `crates/app` has none in it (`FRAME_BENCH_PROJECT` names the song). With the graphics card on the clock, Blood played `black-ice` at 5.0 ms (p95 12.0) and the large project at 5.6 ms (p95 8.0). There is no Rust number for that. At rest none of 1250 frames was drawn.
+Both columns are layout and paint without the graphics card, and Blood's has the turn of the app as well: `frame_bench` of `crates/app` never reaches a graphics card. With the card on the clock, Blood took 4.1 ms (p95 4.1, p99 4.2). There is no Rust number for that. At rest none of 1250 frames was drawn.
+
+A made-up project with 100 channels and 4,000 clips was only measured on a busy Mac (a load of 35 to 44), where a frame while playing had a p95 of 134 ms in Rust and 0.067 ms in Blood, and 8.0 ms with the graphics card.
 
 | `black-ice` | Rust | Blood |
 | --- | ---: | ---: |
