@@ -1,0 +1,192 @@
+# Performance
+
+Rules for code that runs in the audio callback or in a frame of the window, each with the measurement behind it. [interface.md](interface.md#speed) has the rules for drawing.
+
+Measure first, change one thing, measure again the same way. All numbers here are from Apple Silicon Macs that had other work to do, with Blood 0.0.26 and release builds.
+
+## How to measure
+
+- A function: write `pub fn bench_name(mut b: std.perf.Bencher) -> u64` and run `blood bench PACKAGE`. `daw/plugin/dsp/fft_tests.blood` has an example.
+- The window: `melorrhagia --bench SONG.osp` prints frame times, `--bench-panels` and `--bench-clips` those of single panels. [daw/app/README.md](../daw/app/README.md#build-and-run) has the arguments.
+- Steps in between: `std.perf.now_ns()`.
+
+Let the old and the new program take turns, and keep the fastest of many runs. Then other work on the machine does little harm. Defaults hide slow paths, so measure other settings of a processor as well.
+
+## Fast loops
+
+**A shared helper gets its speed fixes in `dsp`, not in a second copy.** Look there before you write a loop, and when a helper is too slow for you, make that one faster and measure the processors that use it. Two jobs once tuned the decibels, `tanh` and the sine apart from each other, and the copies had to be measured and joined again.
+
+The numbers are nanoseconds per frame on an Apple M6, before and after that change alone.
+
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Copy state that moves with every frame to locals before the loop, and back after it | synth | 23.8 | 15.1 |
+| Take maths from `dsp`, not from `std` | `kit.voices` | 47.5 | 33.0 |
+| Work a chunk of 32 frames at a time, one step for all of them before the next | delay, everything on | 46.7 | 24.7 |
+| Ask once for a chunk whether a step can be left out | compressor under its threshold | 6.3 | 3.6 |
+| Leave no call in the loop, not even on a path that never runs | compressor | 6.5 | 5.9 |
+| Call a closure in one place only, and pass lengths as constants | soft clipper | 22.3 | 16.7 |
+| Mark small helpers `@inline(always)`, and keep the chain of them short | allpass | 6.8 | 6.1 |
+| Build with `--lto thin` | allpass | 5.4 | 4.0 |
+| Do not read a small array as a whole right after writing its elements | band engine | 73.5 | 63.5 |
+| Keep a list of the routes in use, and write each new value into its place at once. Hex FM looked at 36 routes per frame and copied two arrays right after writing them | Hex FM | 138.4 | 58.4 |
+| Do not make one frame wait for the one before it | oversampler | 71.5 | 39.0 |
+| Give loops slices, not a `Vec` inside a `mut` struct | pitch detector | 102.7 | 84.8 |
+| Write wide sums with `std.simd` | oversampler | 39.5 | 31.8 |
+| Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
+
+The codecs follow the same rules, and their output kept every bit. These numbers are milliseconds for a file of 33 seconds in stereo, so 1 ms is 0.7 ns per frame:
+
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Turn a filter around when each output waits for the one before it: add every new sample to the sums of the next outputs | FLAC predictor | 10.5 | 3.7 |
+| Copy a bit reader to a local, and hand a function that is not inlined a second copy | FLAC codewords | 12.8 | 9.3 |
+| The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
+| Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
+| Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+
+**Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
+
+| Step | Function |
+|---|---|
+| Levels to decibels, decibels to gains | `dsp.levels_to_db`, `dsp.gains_to_lin` |
+| Phases of low-frequency oscillators to sines | `dsp.sines`. Step the phases in one loop before it |
+| The peak of a block | `dsp.loudest` |
+| A delay line at one delay | `DelayLine.run`. For one frame, `DelayLine.delayed` does a push and a read with one look at the buffer |
+| An all-pass stage | `Allpass.run` |
+
+A feedback path can run in chunks too, as long as a chunk is no longer than the shortest delay in it. `Delay.render` does that.
+
+[The kick](../daw/plugin/kick/voice.blood) is a short example of an instrument in chunks: one loop for the envelopes and the noise, one for the pitch, one for the phase, and one for the sine and `tanh`. That took it from 22.0 to 6.0 ns. Four things to know about voices:
+
+- A voice can end within a chunk. Let the envelope loop count the frames that sound and the other loops stop there, or the phase and the noise run on after the end.
+- Keep the order within a frame. A loop that stores an envelope before it falls is one frame late. That put the drums at -72 dBFS, and no unit test noticed.
+- `kit.fill_wave` writes a band-limited wave for an array of phases. Noise is not in it, because copies that share one generator have to draw from it frame by frame.
+- A sequencer that starts notes between frames cuts the chunk: render up to the frame of the move, then make the move.
+
+**Steps that can be off.** Run such a stage over the whole block and ask once whether it is on, as `stereo` does. A level under `dsp.quiet_below(threshold, knee)` needs no decibels at all, which took 48 % off the maximizer at rest. A slow path in a loop over frames makes it give up its registers, even when it never runs. If it cannot leave the loop, make it a call with `@inline(never)`.
+
+**Maths.** `dsp.sin`, `sin_cos`, `tan`, `tanh`, `exp2`, `log2` and `pow` use a table and `std.f64.fma`. They stay within a few units in the last place of an `f64`, so nearly every `f32` made from one is the same as before. Each names the range it takes. `dsp.db_to_lin` and `dsp.lin_to_db` work the same way. For `f32` there are `dsp.tanh_near`, `dsp.sine_near` and `dsp.sin_cos_near`, which give the `f32` of `std`. Nanoseconds per call in a loop, where the loop itself takes 0.55:
+
+| | `std.f64` | Apple's library | `dsp` |
+|---|---:|---:|---:|
+| sin | 2.8 | 1.5 | 1.5 |
+| tan | 7.0 | 2.3 | 1.8 |
+| tanh | 8.5 | 2.4 | 1.2 |
+| exp2 | 3.2 | 1.5 | 1.3 |
+| pow | 8.0 | 4.5 | 2.4 |
+
+`std.f64.fma` is one instruction. A multiplication and an addition are two, and the second waits for the first. It rounds once, so use it only where the result is rounded to an `f32` anyway.
+
+**Calls.** `f32.max` and `f32.min` order NaNs and signed zeros, which takes three branches: 2.5 ns against 0.5 for `dsp.larger`. Use `dsp.louder(left, right)` for the level of a frame. `std.num.clamp` checks its bounds and calls a function when they are wrong. A call that never happens still costs, because the compiler keeps the registers free for it and loads every constant again in each frame. Write two compares. `f32.clamp` is fine.
+
+**Inlining.** `@inline` is a hint. `@inline(always)` is a promise only for a function that the loop calls directly. The compiler gives all chains of such functions in one part of the program a common budget, and past it calls them without a word: the band engine made 24 calls of `Biquad.process` per frame although every function on the way was marked. So force the small functions at the bottom, and leave a big one that runs once per frame (`BandSplitter.split`) unmarked. Forcing everything made the soft clipper slower, 16.7 to 21.3 ns, because it used up the budget. Thin link-time optimisation inlines after that step and brought it back to 17.4. `scripts/package-blood.sh` does not turn it on yet. Linux needs `ld.lld` for it. It is not free: `kit.voices` lost 6 %. `otool -tV PROGRAM` shows each call that is left, if the program is built with `--symbols`.
+
+**Waiting.** The processor hands a load the value of a write that has not reached the cache yet, but not when one load covers several writes, or a write and older memory. It then waits, and for how long depends on where the data happens to lie. `let heard = split` on a `[f32; 5]` that was filled one by one costs 10 ns. In the oversampler the newest sample was written alone and then loaded together with three older ones. The same program took from 32 to 113 ns, depending on the length of its command line. Now the first vector is made from the sample itself, and the time stays between 25 and 31 ns. When a number moves from run to run, look for this first.
+
+A sum that needs the result of the last frame should not share a vector with one that does not: then no two frames can overlap. The compiler may put them in one by itself when two lines have the same shape. In the voice of the synth it packed both states of the filter and moved them in and out of the vector in every frame, 15.7 ns. Written as `fma(2.0, x, -y)`, which gives the same bits as `2.0 * x - y`, one state no longer looks like the other: 12.3 ns.
+
+**Vectors.** The compiler does not reorder additions, and neither may you when the output has to be bit equal. Two sums that use the same factors can still run side by side in one vector, and so can the multiplications of one sum. A meter needs no equal bits, so `Meter.record` sums in four lanes: 0.7 ns less for every effect.
+
+**Loops of their own can lose.** A filter with feedback waits for its own last frame, so a loop with nothing else in it leaves the processor idle. Give it a second filter or the oscillators to do meanwhile. Both ladders in one loop made Stack with two ladders about a fifth faster: see `climb_two` in [Stack's filter](../daw/plugin/stack/filter.blood) and `run_ladders` in [Xenology's](../daw/plugin/xenology/filter.blood). The left and the right channel of one ladder fit in a `simd<f64, 2>`. The defaults did not show any of this, the `choices` cases did.
+
+**Scratch arrays.** Clearing 1 KB in every control tick of 16 frames cost Xenology 6 of 45 ns. Make such arrays once for a block and hand them down.
+
+**Straight saws.** A saw needs its smoothing only next to the wrap. Where a whole control tick lies clear of it, one test before the loop replaces two in every frame. A hyper saw is seven or nine such ramps: `ramp` in [Stack's voice](../daw/plugin/stack/voice.blood).
+
+**Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
+
+### What only the compiler can fix
+
+Seen with Blood 0.0.26. `--opt 3` and `BLOOD_CPU=native` changed nothing.
+
+1. `@inline(always)` is dropped without a warning once the chains below depth one exceed 768 weighted operations in a part of the program (`DIRECT_SHARD_AI_CHAIN_MAX_WOPS`). A small program never gets there. To see it, build with `--emit ir` and look for a `declare` of a function that is marked:
+
+   ```sh
+   blood build app --release --emit ir -o target/ir
+   grep -h '^declare.*blood$dsp_dsp' target/ir/*.ll
+   ```
+
+2. A closure that an inlined function calls in two places is refused with `block_expand`, and without `@inline` it is called through a pointer:
+
+   ```blood
+   @inline
+   fn twice(x: f32, shape: f32 -> f32) -> f32 { shape(x) + shape(-x) }
+   ```
+
+3. `std.f64.tan`, `tanh`, `exp2`, `pow` and `sin` take between 1.8 and 3.5 times as long as Apple's, see the table above. Minimal case: `for n in 0..1000u64 { sum += (n.to_f64() * 0.0015).tanh() }`.
+
+4. `f32.max` in a loop is five times slower than a compare: `for x in samples { most = most.max(x) }` takes 2.5 ns per sample, `if x > most { most = x }` 0.5.
+
+5. A mutable part of a slice cannot get a name. `let out = left[0..n]` and then `out[i] = 0.0` is refused with `cannot_mutate_immutable_borrow`, so a loop with a known length has to become a function that takes `mut left[0..n]`.
+
+### What instances may cost
+
+The interface thread makes processors, so a second one should be almost free. [What instances share](writing-blood.md#what-instances-share) brought the second Wavetable from 25 ms to 0.02 and ten of them from 157 MB to 18.
+
+## What it costs today
+
+One processor with its defaults, in nanoseconds for each stereo frame. A frame at 48 kHz lasts 20,833 ns.
+
+| Processor | ns per frame | Processor | ns per frame |
+|---|---:|---|---:|
+| Atlas, four notes | 33.4 | Pitch Shifter | 7.2 |
+| Bass Drum, struck | 6.0 | Plate | 26.1 |
+| Bellwood, four struck | 25.4 | Prism, four notes | 62.9 |
+| Chorus | 11.3 | Reelcut | 10.4 |
+| Compressor | 6.0 | Reverb | 20.6 |
+| Convolver | 52.3 | Rotary | 19.6 |
+| Crusher | 1.8 | Sampler, four struck | 13.2 |
+| De-esser | 10.9 | Shift | 10.0 |
+| Delay | 2.8 | Shimmer | 66.4 |
+| Descant | 223.3 | Slackline | 4.7 |
+| Distortion | 24.5 | Soft Clipper | 16.2 |
+| Doubler | 10.5 | Spectrum, Visualizer | 2.0 |
+| Drawbar, four notes | 41.8 | Spring | 155.4 |
+| Drum Pads, four struck | 10.7 | Stack, four notes | 128.4 |
+| Drum Synth, four struck | 21.0 | Step Bass | 24.6 |
+| Ducker | 2.9 | Stereo | 0.9 |
+| Dust Deck | 39.2 | Strand, four struck | 23.1 |
+| Equalizer | 10.0 | Synth, four notes | 11.9 |
+| Filament | 85.2 | Tape | 23.9 |
+| Filter | 5.6 | Thump, struck | 10.2 |
+| Flanger | 7.3 | Tideline | 2.1 |
+| Floorline | 35.2 | Tines, four struck | 75.9 |
+| FM, four notes | 19.9 | Transient | 9.1 |
+| Formant Shifter | 23.9 | Tremolo | 5.2 |
+| Gate | 2.9 | Tri Osc, four notes | 60.8 |
+| Grain Cloud, four notes | 45.2 | Trisquash | 32.6 |
+| Grain Haze, four notes | 12.8 | Tuner | 22.0 |
+| Grit | 20.2 | Undertow | 33.8 |
+| Hex FM, four notes | 58.4 | Vocal Rider | 5.6 |
+| Limiter | 5.7 | Vocoder | 52.4 |
+| Loop Slicer, four slices | 11.4 | Waveshaper | 23.8 |
+| Maximizer | 42.7 | Wavetable, four notes | 40.9 |
+| Multiband | 41.8 | Weave | 1.3 |
+| Phaser | 21.2 | Weave Synth, four notes | 13.8 |
+| Pitch Corrector | 190.7 | Xenology, four notes | 39.4 |
+
+Whole songs, rendered in callbacks of 64 frames, which last 1,333 µs. The callback columns are µs.
+
+| Demo song | Render, ms | Median callback | 99th percentile | Longest |
+|---|---:|---:|---:|---:|
+| `night-drive` | 1,544 | 23.7 | 33.4 | 47.5 |
+| `black-ice` | 4,518 | 45.7 | 50.9 | 72.0 |
+
+What made the engine faster:
+
+- Remember the result of the pan law beside the pan. A sine and a cosine for each strip and voice were worked out again at each step of a volume curve.
+- When one gain moves, set the target of that gain, not of every strip.
+- Keep the end of the used part of a pool. Every loop over the voices went through all 128 slots, mostly empty ones.
+- Write a log into the snapshot of the state only when it has changed.
+
+An edit takes 48 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
+
+| Work | Time |
+|---|---:|
+| Open a project with 5,000 notes in 50 patterns | 0.94 ms |
+| Compile it, as after every edit | 33 µs |
+| Compile 4,000 audio clips, half of them stretched | 335 µs |
+| Read the 543 factory presets | 9.4 ms |
+| Import an FL Studio project with 400,000 notes | 29 ms |
+| Decode 33 s of stereo from FLAC, Vorbis, AAC | 13.1, 15.2, 10.7 ms |
