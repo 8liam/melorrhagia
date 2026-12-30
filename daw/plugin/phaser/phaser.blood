@@ -19,24 +19,31 @@ pub fn params() -> Vec<plugin.ParamDescriptor> {
 /// The phaser as a processor.
 pub fn new() -> kit.EffectProcessor<Phaser> { kit.EffectProcessor.metered(Phaser.new()) }
 
-/// The all-pass stages of one channel.
+/// The all-pass stages of both channels, left and right side by side in each vector: they do the same
+/// work, and neither waits for the other.
 @derive(Copy)
-struct Chain {
+struct Chains {
     /// `MAX_STAGES` of them.
-    states: [f32; 12] = [0.0; 12]
-    last: f32 = 0.0
+    states: [simd<f32, 2>; 12] = [std.simd.f32x2.splat(0.0); 12]
+    last: simd<f32, 2> = std.simd.f32x2.splat(0.0)
 }
 
 /// Turns the phase of `dry` in the first `stages` stages.
 @inline(always)
-priv fn Chain.process(mut chain: Chain, dry: f32, coefficient: f32, feedback: f32, stages: u64) -> f32 {
-    let signal = dry + chain.last * feedback
+priv fn Chains.process(
+    mut chains: Chains,
+    dry: simd<f32, 2>,
+    coefficient: simd<f32, 2>,
+    feedback: simd<f32, 2>,
+    stages: u64,
+) -> simd<f32, 2> {
+    let signal = dry + chains.last * feedback
     for stage in 0..stages {
-        let output = coefficient * signal + chain.states[stage]
-        chain.states[stage] = dsp.flush_denormal(signal - coefficient * output)
+        let output = coefficient * signal + chains.states[stage]
+        chains.states[stage] = dsp.flush_denormals(signal - coefficient * output)
         signal = output
     }
-    chain.last = dsp.flush_denormal(signal)
+    chains.last = dsp.flush_denormals(signal)
     signal
 }
 
@@ -51,8 +58,7 @@ pub struct Phaser {
     priv mix: dsp.SmoothedParam
     priv increment: f32 = 0.0
     priv lfo: dsp.Lfo
-    priv left: Chain = Chain {}
-    priv right: Chain = Chain {}
+    priv chains: Chains = Chains {}
 }
 
 priv fn Phaser.new() -> Phaser {
@@ -68,13 +74,21 @@ priv fn Phaser.new() -> Phaser {
 
 priv fn Phaser.update(mut e: Phaser) { e.increment = (e.lfo_hz / e.rate).to_f32() }
 
-/// All-pass coefficient for the swept frequency.
-@inline(always)
-priv fn Phaser.coefficient(e: Phaser, sweep: f32) -> f32 {
-    let octaves = sweep * e.depth * MAX_SWEEP_OCTAVES
-    let freq = (e.centre * dsp.exp2(octaves.to_f64())).clamp(20.0, e.rate * 0.45)
-    let t = dsp.tan(std.f64.PI * freq / e.rate).to_f32()
-    (t - 1.0) / (t + 1.0)
+/// Turns values of the oscillator into the all-pass coefficients of the frequencies it sweeps to.
+priv fn Phaser.coefficients(e: Phaser, mut turns: [f32; 32]) {
+    let (depth, centre, rate) = (e.depth, e.centre, e.rate)
+    let highest = rate * 0.45
+    let freqs: [f64; 32] = [0.0; 32]
+    for i in 0..COEFFICIENT_CHUNK {
+        let octaves = turns[i] * depth * MAX_SWEEP_OCTAVES
+        let freq = centre * dsp.exp2(octaves.to_f64())
+        let held = if freq < 20.0 { 20.0 } else { freq }
+        freqs[i] = if held > highest { highest } else { held }
+    }
+    for i in 0..COEFFICIENT_CHUNK {
+        let t = dsp.tan(std.f64.PI * freqs[i] / rate).to_f32()
+        turns[i] = (t - 1.0) / (t + 1.0)
+    }
 }
 
 impl kit.Effect for Phaser {
@@ -88,8 +102,7 @@ impl kit.Effect for Phaser {
 
     fn reset(mut e: Self) {
         e.lfo.reset()
-        e.left = Chain {}
-        e.right = Chain {}
+        e.chains = Chains {}
     }
 
     fn set_param(mut e: Self, id: u32, value: f64) {
@@ -108,34 +121,44 @@ impl kit.Effect for Phaser {
 
     fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
         let frames = block.frames
-        let (feedback, stages, increment, lfo, mix) = (e.feedback, e.stages, e.increment, e.lfo, e.mix)
-        let (chain_left, chain_right) = (e.left, e.right)
+        let (stages, increment, lfo, mix, chains) = (e.stages, e.increment, e.lfo, e.mix, e.chains)
+        let feedback = std.simd.f32x2.splat(e.feedback)
         let offset = e.spread * SPREAD_CYCLES
         let (in_left, in_right) = (block.input.left[0..frames], block.input.right[0..frames])
         // The coefficients come first, a chunk at a time. The stages wait for each other, the
         // coefficients do not: apart, the processor works on many of them at once.
-        let turns: [(f32, f32); 32] = [(0.0, 0.0); 32]
+        let (turns_left, turns_right): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
         let start: u64 = 0
         while start < frames {
             let count = std.num.min(frames - start, COEFFICIENT_CHUNK)
             for i in 0..count {
-                turns[i] = (e.coefficient(lfo.sine(0.0)), e.coefficient(lfo.sine(offset)))
+                turns_left[i] = lfo.phase()
+                turns_right[i] = lfo.phase() + offset
                 lfo.advance(increment)
+            }
+            dsp.sines(mut turns_left)
+            e.coefficients(mut turns_left)
+            if offset == 0.0 {
+                turns_right = turns_left
+            } else {
+                dsp.sines(mut turns_right)
+                e.coefficients(mut turns_right)
             }
             for i in 0..count {
                 let frame = start + i
-                let (dry_left, dry_right) = (in_left[frame], in_right[frame])
-                let wet_left = chain_left.process(dry_left, turns[i].0, feedback, stages)
-                let wet_right = chain_right.process(dry_right, turns[i].1, feedback, stages)
-                let wet = mix.peek(frame)
-                left[frame] = dry_left * (1.0 - wet) + wet_left * wet
-                right[frame] = dry_right * (1.0 - wet) + wet_right * wet
+                let dry = std.simd.f32x2.from_array([in_left[frame], in_right[frame]])
+                let turns = std.simd.f32x2.from_array([turns_left[i], turns_right[i]])
+                let wet = chains.process(dry, turns, feedback, stages)
+                left[frame] = wet.lane(0)
+                right[frame] = wet.lane(1)
             }
-            start += count
+            let end = start + count
+            mix.blend(start, in_left[start..end], mut left[start..end])
+            mix.blend(start, in_right[start..end], mut right[start..end])
+            start = end
         }
         e.lfo = lfo
-        e.left = chain_left
-        e.right = chain_right
+        e.chains = chains
         e.mix.advance(frames)
     }
 }
