@@ -44,7 +44,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `session`, `render`, `chop`, `query` and `catalog` of `crates/control` | `daw/control/{session,render,chop,query,catalog}` | Done. The ignored timing tests of `tests/stems.rs` are left out: `daw/parity.sh session-speed` times a render |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done. The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/mixassist`, `crates/reference` | `daw/mixassist`, `daw/reference` | Done |
-| `crates/mcp` | `daw/mcp`, the program in `daw/mcp/server` | Done. A bug in a tool ends the server, where Rust catches the panic: [mcp.md](mcp.md#the-server-in-blood) |
+| `crates/mcp` | `daw/mcp`, the program in `daw/mcp/server` | Done. The tools run in a process of their own, so the server outlives a trap: [mcp.md](mcp.md#the-server-in-blood) |
 | `crates/mcp/tests` | `daw/mcp/bench`, `daw/mcp/client` | All files are done |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
 | `crates/editors/src` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits) |

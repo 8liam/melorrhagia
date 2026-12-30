@@ -91,6 +91,8 @@ daw/mixassist         measures a mix, plans gain, pan and EQ, and builds sets of
 daw/reference         analyses a reference song, plans a rebuild and compares
 daw/mcp               the MCP server: tools, backends and transport (package `studio_mcp`)
 daw/mcp/server        the program `melorrhagia-mcp`
+daw/mcp/proof         drives the whole program from outside, `daw/mcp/prove.sh` runs it
+daw/mcp/trapping      the server with a tool that traps, for the proof
 daw/mcp/client        starts the program and talks to it, for the comparison
 daw/mcp/bench         the tests of the tools, and a fake app for them
 daw/mcp/bench/hosted  the tests with the Audio Units of macOS
@@ -789,6 +791,8 @@ The next section says how to add a processor.
 | start | 26.0 | 14.3 |
 | `mix_analyze` | 20,086 | 11,919 |
 | `reference_analyze` | 421 | 443 |
+
+One answer is an accepted exception. `mix_analyze` stages the gain so that the master input peaks 0.25 dB under its target, which for trap is exactly -3.25 dBFS, and its summary prints one decimal. With a loud 808 Rust measures -3.25000024 and says -3.3, Blood measures -3.24999952 and says -3.2. Neither is wrong: both are within three steps of an `f32` of the level that was asked for, and both round the way Rust does. The step comes from decoding. The tool measures at 32 kHz, the samples have 48 kHz, and the two resamplers differ by -150.7 dBFS there, where the limit for decoding at another rate is -120. With the same samples marked as 32 kHz, so that nothing is resampled, every number and the summary are equal to the last bit.
 
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
 
