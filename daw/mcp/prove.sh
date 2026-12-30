@@ -22,6 +22,10 @@ trap 'rm -rf "$work"' EXIT
 place=$work
 if [[ -n $end ]]; then place=$(cygpath -m "$work"); fi
 
+# Two builds that start together can both make the lock of the cache, and Blood 0.0.26 then refuses one of
+# them ("refusing build cursor lock"). By the second try the lock is there. A real error fails twice.
+build() { blood build "$1.main" -o "$2" || blood build "$1.main" -o "$2"; }
+
 # Two at a time, because each takes several gigabytes.
 programs=("studio_mcp.proof proof" "studio_mcp.trapping trapping")
 # Windows has no control socket, so the proof with the app says so and needs no app.
@@ -30,7 +34,7 @@ for ((i = 0; i < ${#programs[@]}; i += 2)); do
     jobs=()
     for program in "${programs[@]:i:2}"; do
         read -r package name <<< "$program"
-        blood build "$package.main" -o "$folder/$name$end" &
+        build "$package" "$folder/$name$end" &
         jobs+=("$!")
     done
     for job in "${jobs[@]}"; do wait "$job"; done
