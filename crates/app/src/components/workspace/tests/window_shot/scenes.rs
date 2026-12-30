@@ -240,7 +240,7 @@ fn settings(stage: &mut Stage, tab: SettingsTab) {
     });
 }
 
-fn audio_clip(stage: &mut Stage) -> ClipId {
+pub(super) fn audio_clip(stage: &mut Stage) -> ClipId {
     stage.cx.update(|_, cx| {
         let project = AppState::global(cx).project.read(cx).project();
         project
@@ -858,7 +858,7 @@ fn plugin_editor(stage: &mut Stage) {
     });
 }
 
-fn open_automation_editor(stage: &mut Stage) {
+pub(super) fn open_automation_editor(stage: &mut Stage) {
     stage.opens_dialog(|stage| {
         stage.act(|_, window, cx| {
             let project = AppState::global(cx).project.read(cx).project();

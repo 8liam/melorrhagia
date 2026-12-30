@@ -55,6 +55,24 @@ Painting alone, against the bench of the Rust editors with the same number of th
 
 The time of the graphics card is in neither table.
 
+### The editors of a clip
+
+Time of the main thread for an event and its frame in ms. `melorrhagia --bench-clips` and the test `clip_bench` of `crates/app` make the same moves.
+
+| | Rust, p50 / p95 / p99 | Blood, p50 / p95 / p99 |
+| --- | ---: | ---: |
+| Audio editor, ten minutes of stereo, scroll | 1.36 / 2.05 / 2.30 | 0.52 / 0.94 / 1.06 |
+| The same, zoom | 1.47 / 2.15 / 2.28 | 0.44 / 1.09 / 1.18 |
+| Pitch editor, five minutes of voice, scroll | 2.46 / 3.25 / 3.87 | 1.60 / 2.64 / 2.72 |
+| The same, drag a note | 1.79 / 3.00 / 4.52 | 1.23 / 2.21 / 2.26 |
+| The same, drag all notes | 1.83 / 2.77 / 3.15 | 1.21 / 2.12 / 2.30 |
+| Automation editor, 5,000 points, drag a point | 7.23 / 9.05 / 10.78 | 1.58 / 1.68 / 1.70 |
+| The same, drag all points | 7.09 / 8.01 / 8.51 | 0.92 / 1.62 / 1.68 |
+
+Release builds, a window of 1600 x 1000 points, 400 frames of each move, on a Mac busy with other builds. Rust is the quietest of three runs and Blood the slowest of four. Rust is measured on the clock, Blood by the time its thread spent on a core, so a busy Mac counts against Rust only. In the quietest run of all, with the profile `quick`, Rust had a 95th percentile of 1.56, 1.75, 2.72 and 8.05 ms for the two moves of the audio editor, the scroll of the pitch editor and the drag of all points. The graphics card is in neither column. At rest Blood draws 0 of 400 frames.
+
+A dense envelope was 7.6 ms at the median until the editor left out the handles that the squares of the points hide. The picture is the same to the pixel.
+
 ## Pictures
 
 `target/blood/editors-bench capture PROJECT FOLDER PACKS` writes the scenes of the Rust app's `window_shot`, and a few more. `PACKS` is the whole path of `assets/packs`; without it the waveforms of built-in samples are missing.
