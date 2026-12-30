@@ -36,7 +36,8 @@ pub enum Done {
     VoiceFound { clip: core.ClipId, path: str },
     NotesHeard { ticket: state.Ticket, plan: control.chop.AudioToMidiPlan },
     BeatFound { ticket: state.Ticket, tempo: Option<core.Bpm> },
-    Bounced { bounce: Bounce, rendered: control.render.Rendered },
+    /// A render came to its end. `.None` for one that was stopped.
+    Rendered { render: u64, reports: Result<Option<Vec<engine.export.ExportReport>>, control.WireError> },
     Scanned { batch: library.ScanBatch, builtin: bool, generation: u64 },
     FolderDone { error: Option<str>, builtin: bool, generation: u64 },
     Saved { job: state.SaveJob, path: str },
@@ -46,22 +47,6 @@ pub enum Done {
     FileFailed { ticket: state.Ticket, error: control.WireError },
 }
 
-/// A part of the song to be rendered into one file.
-pub struct Bounce {
-    ticket: state.Ticket
-    /// The project of that moment, with what its processors hold.
-    model: core.Project
-    /// The project it belongs to, as `state` counts them.
-    generation: u64
-    what: state.Rendering
-    dir: str
-    rate: u32
-    /// What is known of files. The worker adds the one it made.
-    files: control.apply.Files
-    /// What to render and where it goes, once a worker has worked it out.
-    plan: Option<control.render.Bounce> = .None
-}
-
 /// The workers' queues. Make them before the rig and let them go after it: the threads look at them while
 /// the rig changes.
 pub linear struct Lanes {
@@ -69,9 +54,8 @@ pub linear struct Lanes {
     pub files: Crew<Job, Done>
     /// Everything else, side by side.
     pub pool: Crew<Job, Done>
-    /// Renders of clips, one after the other. They have a worker of their own, because they take long and
-    /// need plugins.
-    pub bounces: Crew<Bounce, Done>
+    /// Renders of the song, one after the other. They have a worker of their own, because they take long.
+    pub renders: Crew<RenderJob, Done>
     /// Recordings that run, each on a worker of its own until it ends.
     pub takes: Crew<TakeJob, TakeDone>
     /// The scan that counts. A worker with an older one gives up.
@@ -80,7 +64,7 @@ pub linear struct Lanes {
 
 pub fn Lanes.new() -> Lanes {
     Lanes {
-        files: Crew.new<Job, Done>(), pool: Crew.new<Job, Done>(), bounces: Crew.new<Bounce, Done>()
+        files: Crew.new<Job, Done>(), pool: Crew.new<Job, Done>(), renders: Crew.new<RenderJob, Done>()
         takes: Crew.new<TakeJob, TakeDone>()
         scan: std.sync.Atomic.new(0)
     }
@@ -91,21 +75,21 @@ pub fn Lanes.scan(lanes: Lanes) -> view std.sync.Atomic<u64> from { lanes } { la
 
 /// Ends the workers once they are through with the files that wait. Scans stop where they are, and jobs of
 /// the pool that nobody began are dropped.
-pub fn Lanes.stop(lanes: Lanes) {
+pub fn Lanes.stop(lanes: Lanes) needs { engine.Guests } {
     let _ = lanes.scan.fetch_add(1, .Relaxed)
     while lanes.pool.waiting() is .Some(job) { drop_job(job) }
-    while lanes.bounces.waiting() is .Some(_) {}
+    while lanes.renders.waiting() is .Some(job) { job.drop() }
     lanes.pool.stop()
-    lanes.bounces.stop()
+    lanes.renders.stop()
     lanes.takes.stop()
     lanes.files.stop()
 }
 
 pub fn Lanes.release(move lanes: Lanes) {
-    let Lanes { files, pool, bounces, takes, scan } = move lanes
+    let Lanes { files, pool, renders, takes, scan } = move lanes
     let _ = std.sync.Atomic.into_inner(move scan)
     files.release()
-    bounces.release()
+    renders.release()
     takes.release()
     pool.release()
 }
@@ -122,10 +106,10 @@ pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, scan: std
     while next(jobs) is .Some(job) { run(job, done, scan) }
 }
 
-/// The loop of the worker that renders clips.
-pub fn work_bounces(jobs: std.sync.Channel<Bounce>, done: std.sync.Channel<Done>)
-    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    while next(jobs) is .Some(bounce) { answer(done, render_bounce(bounce)) }
+/// The loop of the worker that renders.
+pub fn work_renders(jobs: std.sync.Channel<RenderJob>, done: std.sync.Channel<Done>)
+    needs { engine.Guests, std.sys.Fs, std.tasks.Tasks } {
+    while next(jobs) is .Some(job) { answer(done, job.run()) }
 }
 
 /// Does every job that waits, on this thread. For tests, and for a machine where nothing runs side by
@@ -146,11 +130,10 @@ pub fn Lanes.pump(lanes: Lanes) -> u64 needs { std.Log, std.sys.Fs } {
 }
 
 /// Does every render that waits, on this thread, as `Lanes.pump` does the rest.
-pub fn Lanes.pump_bounces(lanes: Lanes) -> u64
-    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+pub fn Lanes.pump_renders(lanes: Lanes) -> u64 needs { engine.Guests, std.sys.Fs, std.tasks.Tasks } {
     let count: u64 = 0
-    while lanes.bounces.waiting() is .Some(bounce) {
-        answer(lanes.bounces.done(), render_bounce(bounce))
+    while lanes.renders.waiting() is .Some(job) {
+        answer(lanes.renders.done(), job.run())
         count += 1
     }
     count

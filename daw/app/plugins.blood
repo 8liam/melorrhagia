@@ -1,0 +1,178 @@
+/// The plugins of the machine: finding them, letting them do their own work, and keeping what their windows
+/// change as edits. Port of `crates/app/src/plugins`.
+namespace app
+
+/// Look for plugins. `force` reads every file again.
+struct ScanJob { places: hosting.ScanPlaces, program: str, force: bool }
+
+/// A parameter that a plugin changed by itself, on its way to an edit.
+@derive(Copy)
+struct PendingChange {
+    key: core.ProcessorKey
+    id: plugin.ParamId
+    /// The last value, if one came.
+    value: Option<f64> = .None
+    /// Between the start and the end of a gesture.
+    held: bool = false
+    changed_ns: u64
+}
+
+/// How far `OPEN_PLUGIN_ENV` got.
+@derive(Eq, Show)
+enum OpenOnStart {
+    /// Until the plugin is known.
+    Waiting(plugin.ProcessorId),
+    /// Until its instance is there.
+    Added(core.ProcessorKey),
+}
+
+struct PluginShelf {
+    /// What the last scan found.
+    catalog: hosting.PluginCatalog = hosting.PluginCatalog { entries: [] }
+    scanning: bool = false
+    /// The program that scans and hosts, which is the app itself.
+    program: str = ""
+    pending: Vec<PendingChange> = []
+    /// When the plugins have their next turn.
+    due_ns: u64 = 0
+    opening: Option<OpenOnStart> = .None
+}
+
+/// The work of the thread that scans. Loading a plugin runs its code, so each file has a process of its own.
+fn scan_plugins(jobs: std.sync.Channel<ScanJob>, done: std.sync.Channel<hosting.PluginCatalog>)
+    needs { native.System, std.Log, std.sys.Fs, std.sys.Process } {
+    while state.rig.next(jobs) is .Some(job) {
+        let _ = done.send(job.places.scan(job.program, job.force))
+    }
+}
+
+/// Starts a scan beside the window.
+fn App.rescan_plugins(mut a: App, crews: Crews, force: bool) needs { hosting.Native, std.Log, std.sys.Env, std.sys.Fs, std.Unsafe } {
+    a.plugins.scanning = true
+    a.studio.revs.processors += 1
+    crews.scans.give(ScanJob { places: hosting.ScanPlaces.find(), program: a.plugins.program.clone(), force })
+}
+
+/// Offers the plugins of `catalog` everywhere: to projects, menus and the editors of chains.
+fn App.install_plugins(mut a: App, mut w: Editors, mut rig: state.rig.Rig, crews: Crews, move catalog: hosting.PluginCatalog) {
+    let by_default = a.studio.settings.sandbox_plugins
+    let sandbox = hosting.Sandbox { helper: hosting.Helper { program: a.plugins.program.clone() }, by_default }
+    let known = hosting.plugins_of(catalog, .Some(sandbox))
+    let infos = known.infos()
+    if crews.session is .Some(session) { session.offer(known) }
+    w.shelf.install(infos)
+    let all = plugin.builtins.infos()
+    for info in infos { all.push(info.clone()) }
+    a.studio.set_catalog(all)
+    a.studio.set_plugins(infos, by_default)
+    a.plugins.catalog = catalog
+    rig.processors.retry_failed()
+    a.studio.song_changed()
+}
+
+/// Whether plugins without a choice of their own run in a helper. Those that run move there or back.
+fn App.sandbox_plugins(mut a: App, mut w: Editors, mut rig: state.rig.Rig, crews: Crews, on: bool) needs { project.processors.Plugins } {
+    a.studio.change_setting(.SandboxPlugins(on))
+    let catalog = std.mem.replace(mut a.plugins.catalog, hosting.PluginCatalog { entries: [] })
+    a.install_plugins(mut w, mut rig, crews, move catalog)
+    rig.processors.reinstall_all()
+}
+
+/// One turn for the plugins: takes what a scan found, lets them do their own work and records what their
+/// windows changed. True when the view has to look again.
+fn App.serve_plugins(mut a: App, mut w: Editors, mut rig: state.rig.Rig, crews: Crews, now: u64) -> bool needs { project.processors.Plugins } {
+    let news = false
+    while crews.scans.collect() is .Some(catalog) {
+        a.plugins.scanning = false
+        a.install_plugins(mut w, mut rig, crews, catalog)
+        news = true
+    }
+    if now < a.plugins.due_ns { return news }
+    a.open_on_start(rig)
+    let changes: Vec<(core.ProcessorKey, project.processors.ParamChange)> = []
+    rig.processors.idle(mut changes)
+    for (key, change) in changes { a.note_change(key, change, now) }
+    a.settle_changes(now)
+    let open = !w.open.is_empty() || rig.processors.any_editor_open()
+    a.plugins.due_ns = now + if open { EDITOR_IDLE_NS } else { BACKGROUND_IDLE_NS }
+    news
+}
+
+/// Takes down a change that a plugin made itself. The end of a gesture is one edit.
+fn App.note_change(mut a: App, key: core.ProcessorKey, change: project.processors.ParamChange, now: u64) {
+    let at = a.plugins.pending.find_index({ each => each.key == key && each.id == change.id }) ?? {
+        a.plugins.pending.push(PendingChange { key, id: change.id, changed_ns: now })
+        a.plugins.pending.len() - 1
+    }
+    match change.kind {
+        .Begin => a.plugins.pending[at].held = true
+        .Perform => if change.value.is_finite() {
+            a.plugins.pending[at].value = .Some(change.value)
+            a.plugins.pending[at].changed_ns = now
+        }
+        .End => {
+            let done = a.plugins.pending[at]
+            a.plugins.pending = [each for each in a.plugins.pending if each.key != key || each.id != change.id]
+            a.record_change(done)
+        }
+    }
+}
+
+/// Records the changes outside of a gesture that have been still for long enough.
+fn App.settle_changes(mut a: App, now: u64) {
+    let rest: Vec<PendingChange> = []
+    for each in std.mem.replace(mut a.plugins.pending, []) {
+        if each.held || now - each.changed_ns < COALESCE_NS { rest.push(each) } else { a.record_change(each) }
+    }
+    a.plugins.pending = rest
+}
+
+/// Keeps a plugin's own change in the project as one undo step.
+priv fn App.record_change(mut a: App, change: PendingChange) {
+    let value = change.value ?? return
+    let config = a.studio.project().processor(change.key) ?? return
+    if config.state.param(change.id) == .Some(value) { return }
+    let _ = a.studio.change(.SetProcessorParam { target: change.key, param: change.id, value: .Some(value) })
+}
+
+/// Notes the plugin that the environment names, to open it once it is known.
+fn App.open_plugin_from_environment(mut a: App) needs { std.sys.Env } {
+    let id = std.sys.Env.var(OPEN_PLUGIN_ENV) ?? return
+    a.plugins.opening = .Some(.Waiting(plugin.ProcessorId.new(id)))
+}
+
+/// Adds the plugin that the environment names once it is known, and opens it once it runs.
+priv fn App.open_on_start(mut a: App, rig: state.rig.Rig) needs { project.processors.Plugins } {
+    let step = std.mem.replace(mut a.plugins.opening, .None) ?? return
+    match step {
+        .Waiting(id) => a.plugins.opening = match a.add_plugin(id) {
+            .Some(key) => .Some(.Added(key))
+            .None => .Some(.Waiting(id.clone()))
+        }
+        .Added(key) => {
+            if !rig.processors().runs(key) {
+                a.plugins.opening = .Some(.Added(key))
+                return
+            }
+            let title = a.editor_title(key)
+            if rig.processors().guest(key) is .Some(guest) && project.processors.Plugins.has_editor(guest) {
+                if project.processors.Plugins.open_editor(guest, title) is .Err(why) { a.studio.set_hint("$why") }
+            } else { a.wishes.push(.OpenEditor { key, title }) }
+        }
+    }
+}
+
+/// Adds the plugin `id` on a channel of its own, or as an effect.
+priv fn App.add_plugin(mut a: App, id: plugin.ProcessorId) -> Option<core.ProcessorKey> {
+    let at = a.studio.catalog.find_index({ info => info.id == id })?
+    let config = plugin.ProcessorConfig.new(id.text)
+    if a.studio.catalog[at].kind == .Instrument {
+        let channel = a.studio.allocate({ mut m => m.allocate_channel_id() })
+        let index = a.studio.project().channels.len()
+        let edit = core.Edit.AddChannel { channel: core.Channel.instrument(channel, OPEN_PLUGIN_CHANNEL, config), index }
+        return if a.studio.change(edit) { .Some(.Channel(channel)) } else { .None }
+    }
+    let slot = a.studio.allocate({ mut m => m.allocate_effect_slot_id() })
+    let edit = core.Edit.AddEffect { track: OPEN_PLUGIN_TRACK, slot: core.EffectSlot.new(slot, config), index: 0 }
+    if a.studio.change(edit) { .Some(.Effect(slot)) } else { .None }
+}

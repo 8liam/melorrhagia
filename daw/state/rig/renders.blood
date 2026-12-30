@@ -1,0 +1,314 @@
+/// Renders of the project as it is now: exports, stems, and clips that become audio. This thread makes the
+/// processors and closes them again, as plugins demand, and a worker renders with them.
+namespace state.rig
+
+/// What a render is for.
+enum RenderGoal {
+    /// Files for the user.
+    Export { ticket: state.Ticket },
+    /// Audio that goes into the project it came from, which was number `generation`.
+    Bounce { ticket: state.Ticket, plan: control.render.Bounce, generation: u64, rate: u32 },
+}
+
+/// A render that a worker has, or will have.
+linear struct Rendering {
+    number: u64
+    goal: RenderGoal
+    /// The files it writes, the full mix first.
+    paths: Vec<str>
+    /// The controllers of its processors. They stay here until the worker is through.
+    hosts: Vec<project.processors.ProcessorHost>
+    batch: std.sync.Shared<engine.export.Batch>
+}
+
+/// What the worker gets.
+linear struct RenderParcel {
+    files: Vec<engine.export.RenderFile>
+    options: engine.export.ExportOptions
+    batch: std.sync.Shared<engine.export.Batch>
+}
+
+/// A render for the worker. The parcel waits in a hot box, because a queue takes no linear value.
+@derive(Copy)
+pub struct RenderJob { number: u64, box: u64 }
+
+/// Renders the files of the job.
+fn RenderJob.run(job: RenderJob) -> Done needs { engine.Guests, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(parcel) = std.hot.try_box_into_inner<RenderParcel>(job.box) else {
+        return .Rendered { render: job.number, reports: .Err(broken(RENDER_LOST)) }
+    }
+    let RenderParcel { files, options, batch } = move parcel
+    let outcome = batch.with<engine.export.Batch, Result<Option<Vec<engine.export.ExportReport>>, engine.export.ExportError>>({ shared =>
+        // A closure cannot give away what it captured, so it takes the files out.
+        try engine.export.render_files(std.mem.replace(mut files, Vec.new_linear()), options, shared)
+    })
+    Vec.drain_with(move files, { move file => file.close() })
+    batch.release()
+    .Rendered { render: job.number, reports: match outcome {
+        .Ok(reports) => .Ok(reports.clone()),
+        .Err(error) => .Err(control.outside.of_export(error).on_wire()),
+    } }
+}
+
+/// Lets go of a job that nobody will do.
+fn RenderJob.drop(job: RenderJob) needs { engine.Guests } {
+    if std.hot.try_box_into_inner<RenderParcel>(job.box) is .Some(parcel) { drop_parcel(move parcel) }
+}
+
+priv fn drop_parcel(move parcel: RenderParcel) needs { engine.Guests } {
+    let RenderParcel { files, batch, .. } = move parcel
+    for file in move files { file.close() }
+    batch.release()
+}
+
+/// One file to render: where, and the project to render into it.
+struct RenderPlan { path: str, model: core.Project }
+
+/// What an order for audio in the project asks for.
+pub enum BounceOrder {
+    Consolidate { ticket: state.Ticket, clips: Vec<core.ClipId>, dir: str, tail: control.TailSpec },
+    Pattern { ticket: state.Ticket, clip: control.PatternClipSpec, dir: str, tail: control.TailSpec },
+    Resample { ticket: state.Ticket, spec: control.ResampleSpec, dir: str },
+}
+
+fn BounceOrder.ticket(order: BounceOrder) -> state.Ticket {
+    match order {
+        .Consolidate { ticket, .. } => ticket,
+        .Pattern { ticket, .. } => ticket,
+        .Resample { ticket, .. } => ticket,
+    }
+}
+
+/// What came of a bounce that the control server asked for.
+struct BounceAnswer { ticket: state.Ticket, outcome: Result<control.Response, control.WireError> }
+
+/// Renders and places what a request of the control server asks for. `Rig.bounced` has the answer.
+pub fn Rig.bounce_asked(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: BounceOrder)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    rig.asked_bounces.push(order.ticket())
+    rig.bounce(mut s, lanes, order)
+}
+
+/// What came of the request with `ticket`, once.
+pub fn Rig.bounced(mut rig: Rig, ticket: state.Ticket) -> Option<Result<control.Response, control.WireError>> {
+    let at = rig.bounces.find_index({ each => each.ticket == ticket })?
+    let BounceAnswer { outcome, .. } = rig.bounces.remove(at) ?? return .None
+    .Some(outcome)
+}
+
+/// The end of a bounce, for the one who asked for it.
+priv fn Rig.bounce_ended(
+    mut rig: Rig, mut s: state.Studio, ticket: state.Ticket, move outcome: Result<control.Response, control.WireError>,
+) {
+    if rig.asked_bounces.find_index({ each => each == ticket }) is .Some(at) {
+        let _ = rig.asked_bounces.remove(at) ?? return
+        return rig.bounces.push(BounceAnswer { ticket, outcome })
+    }
+    s.finished(ticket, if outcome is .Err(error) { .Some(error.message.clone()) } else { .None })
+}
+
+/// Renders clips, a channel or a mixer track to audio that goes back into the project. A file that is still
+/// analyzed is part of the sound, so the order waits for it.
+fn Rig.bounce(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: BounceOrder)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if s.engine.analyzing() {
+        rig.waiting.push(order)
+        return
+    }
+    let ticket = order.ticket()
+    s.capture_state({ mut model => rig.processors.capture_blobs(mut model) })
+    let rate = s.engine.sample_rate
+    let ready = try {
+        let (plan, tail) = plan_bounce(s.project(), order, rig.places.packs)?
+        let song = plan.song()
+        let settings = control.render.RenderSettings {
+            path: song.path.clone(), options: control.render.consolidate_options(song, rate, tail)
+        }
+        let options = control.render.export_settings(settings, .Some(song.range))?
+        (plan, options)
+    } catch { error => return rig.bounce_ended(mut s, ticket, .Err(wire_of(s, order is .Resample { .. }, error))) }
+    let (plan, options) = move ready
+    let files: Vec<RenderPlan> = [RenderPlan { path: plan.song().path.clone(), model: plan.song().project.clone() }]
+    let generation = s.samples.generation()
+    rig.begin_render(lanes, files, options, .Bounce { ticket, plan, generation, rate }, Vec.new_linear())
+}
+
+/// Works out the render and makes its folder.
+priv fn plan_bounce(model: core.Project, order: BounceOrder, packs: Option<str>)
+    -> (control.render.Bounce, control.TailSpec) needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
+    let (dir, plan, tail): (str, control.render.Bounce, control.TailSpec) = match order {
+        .Consolidate { clips, dir, tail, .. } => {
+            (dir.clone(), .Consolidation(control.render.plan_consolidation(model, clips, dir)?), tail)
+        }
+        .Pattern { clip, dir, tail, .. } => {
+            let files = control.apply.Files.new(packs.clone())
+            (dir.clone(), .Consolidation(control.render.plan_pattern_bounce(model, clip, dir, files)?), tail)
+        }
+        .Resample { spec, dir, .. } => {
+            let files = control.apply.Files.new(packs.clone())
+            (dir.clone(), .Resample(control.render.plan_resample(model, spec, dir, files)?), spec.tail ?? .Cut)
+        }
+    }
+    std.sys.Fs.make_dir_all(dir) catch { error => fail .Io { path: dir.clone(), source: error } }
+    (plan, tail)
+}
+
+/// Begins the bounces that waited for an analysis.
+fn Rig.bounce_waiting(mut rig: Rig, mut s: state.Studio, lanes: Lanes)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if rig.waiting.is_empty() || s.engine.analyzing() { return }
+    for order in std.mem.replace(mut rig.waiting, []) { rig.bounce(mut s, lanes, order.clone()) }
+}
+
+/// Renders the song to the files that `choice` names.
+fn Rig.export(
+    mut rig: Rig, mut s: state.Studio, lanes: Lanes, ticket: state.Ticket, target: str, choice: state.ExportChoice,
+    pattern: Option<core.PatternId>,
+) needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if s.engine.analyzing() { return s.finished(ticket, .Some(EXPORT_ANALYZING)) }
+    s.capture_state({ mut model => rig.processors.capture_blobs(mut model) })
+    let (format, bit_depth) = choice.format.spec()
+    let options = control.render.RenderOptions {
+        sample_rate: choice.sample_rate ?? s.engine.sample_rate, format, bit_depth, tail: choice.tail
+        mp3_kbps: choice.mp3_kbps, dither: choice.dither, level: control.render.level_mode(choice.level), pattern
+    }
+    let ready = try {
+        let model = control.render.source_project(s.project(), options, control.apply.Files.new(rig.places.packs.clone()))?
+        let looped = choice.loop_region && model.playlist.loop_region.is_some()
+        let range = control.render.resolve_range(model, if looped { .LoopRegion } else { .Song })?
+        let files: Vec<RenderPlan> = if choice.stems {
+            let name = model.meta.name.clone()
+            let settings = control.render.StemSettings { dir: target.clone(), name, options }
+            [RenderPlan { path: plan.path.clone(), model: plan.project.clone() }
+                for plan in control.render.plan_stems(model, settings)]
+        } else { [RenderPlan { path: target.clone(), model }] }
+        let first = control.render.RenderSettings { path: files[0].path.clone(), options }
+        (files, control.render.export_settings(first, range)?)
+    } catch { error => return s.finished(ticket, .Some("$error")) }
+    let (files, settings) = move ready
+    // Loaded samples have the rate of the engine. For another rate they are decoded again.
+    let same = settings.sample_rate == s.engine.sample_rate
+    let silent: u64 = 0
+    let decoded = Vec.new_linear<core.SamplePool>()
+    if same {
+        for sample in files[0].model.samples { if rig.pool.facts(sample.id) is .None { silent += 1 } }
+    } else {
+        let (pool, skipped) = control.render.decode_samples(files[0].model, settings.sample_rate)
+        silent = skipped.len()
+        decoded.push_linear(move pool)
+    }
+    if silent > 0 { s.tell(.ExportSilent(silent)) }
+    s.set_exporting(.Some(0.0))
+    rig.begin_render(lanes, files, settings, .Export { ticket }, move decoded)
+}
+
+/// Makes the processors of every file and hands the lot to the worker. `decoded` has the samples at the rate of
+/// `options` when that is not the rate of the engine.
+priv fn Rig.begin_render(
+    mut rig: Rig, lanes: Lanes, files: Vec<RenderPlan>, options: engine.export.ExportOptions, move goal: RenderGoal,
+    move decoded: Vec<core.SamplePool>,
+) needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    let songs = Vec.new_linear<engine.export.RenderFile>()
+    let hosts = Vec.new_linear<project.processors.ProcessorHost>()
+    for file in files {
+        let (song, setup, host) = if decoded.is_empty() {
+            project.processors.prepare_export(file.model, rig.pool, rig.places.packs, options.sample_rate)
+        } else { project.processors.prepare_export(file.model, decoded[0], rig.places.packs, options.sample_rate) }
+        songs.push_linear(engine.export.RenderFile.new(file.path.clone(), song, setup))
+        hosts.push_linear(move host)
+    }
+    Vec.drain_with(move decoded, { move pool => pool.release() })
+    let batch = std.sync.Shared.new(engine.export.Batch.new(files.len()))
+    rig.render_count += 1
+    let number = rig.render_count
+    let parcel = RenderParcel { files: songs, options, batch: batch.share() }
+    // Without room for the parcel the worker finds nothing in its box, and says so.
+    let box: u64 = match std.hot.try_box_new_shared<RenderParcel>(move parcel) {
+        .Ok(box) => box,
+        .Err(back) => {
+            drop_parcel(move back)
+            0
+        }
+    }
+    rig.renders.push_linear(Rendering { number, goal, paths: [file.path.clone() for file in files], hosts, batch })
+    lanes.renders.give(RenderJob { number, box })
+}
+
+/// Tells the state how far the export is. One export runs at a time.
+fn Rig.watch_renders(rig: Rig, mut s: state.Studio) {
+    for each in rig.renders {
+        if each.goal is .Export { .. } { return s.set_exporting(.Some(each.batch.with { batch => batch.progress() })) }
+    }
+    s.set_exporting(.None)
+}
+
+/// Stops the export that runs.
+fn Rig.cancel_export(rig: Rig) {
+    for each in rig.renders { if each.goal is .Export { .. } { each.batch.with { batch => batch.stop() } } }
+}
+
+/// Stops every render. Call it before the workers end, or the app waits for them.
+pub fn Rig.stop_renders(rig: Rig) { for each in rig.renders { each.batch.with { batch => batch.stop() } } }
+
+/// The worker is through with render `number`: closes its processors and does what it was for.
+fn Rig.rendered(
+    mut rig: Rig, mut s: state.Studio, number: u64, reports: Result<Option<Vec<engine.export.ExportReport>>, control.WireError>,
+) needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs } {
+    let at = rig.renders.find_index({ each => each.number == number }) ?? return
+    let ended = rig.renders.remove(at) catch { std.NotFound { .. } => return }
+    let Rendering { goal, paths, hosts, batch, .. } = move ended
+    batch.release()
+    let failure: Option<control.WireError> = if reports is .Err(why) { .Some(why.clone()) } else { .None }
+    for host in hosts {
+        let checked = try control.render.check_plugins(host)
+        if checked is .Err(error) && failure is .None { failure = .Some(error.on_wire()) }
+    }
+    Vec.drain_with(move hosts, { move host => host.close() })
+    if failure is .Some(_) { for path in paths { control.render.remove_quietly(path) } }
+    let first: Option<engine.export.ExportReport> =
+        if reports is .Ok(.Some(all)) && !all.is_empty() { .Some(all[0]) } else { .None }
+    match goal {
+        .Export { ticket } => {
+            if failure is .Some(why) { return s.finished(ticket, .Some(why.message.clone())) }
+            let loudness: Option<control.LoudnessReport> =
+                if first is .Some(report) { .Some(control.render.loudness_report(report)) } else { .None }
+            s.tell(.Exported { ticket, loudness })
+        }
+        .Bounce { ticket, plan, generation, rate } => {
+            if failure is .Some(why) { return rig.bounce_ended(mut s, ticket, .Err(why)) }
+            // Only `stop_renders` stops these.
+            let report = first ?? return
+            if s.samples.generation() != generation {
+                control.render.remove_quietly(paths[0])
+                return rig.bounce_ended(mut s, ticket, .Err(broken(OTHER_PROJECT)))
+            }
+            let rendered = control.render.Rendered { frames: report.frames, peak: report.peak, sample_rate: rate }
+            let files = control.apply.Files.new(rig.places.packs.clone())
+            let outcome: Result<control.Response, control.WireError> = match try commit(mut s, { mut model => try plan.apply(mut model, rendered, files) }) {
+                .Ok(done) => .Ok(done.response),
+                .Err(error) => {
+                    control.render.remove_quietly(paths[0])
+                    .Err(wire_of(s, plan is .Resample(_), error))
+                }
+            }
+            rig.bounce_ended(mut s, ticket, outcome)
+        }
+    }
+}
+
+/// A failure that is nobody's request.
+priv fn broken(message: str) -> control.WireError { control.WireError { code: .Internal, message: message.clone() } }
+
+/// The error of a bounce as the control server gives it: with what the project has instead, for a resample.
+priv fn wire_of(s: state.Studio, resample: bool, move error: control.ControlError) -> control.WireError {
+    if resample { control.explain(s.project(), error).on_wire() } else { error.on_wire() }
+}
+
+/// Closes what the workers left. They have ended by now.
+fn close_renders(move renders: Vec<Rendering>) needs { project.processors.Plugins } {
+    Vec.drain_with(move renders, { move each =>
+        let Rendering { hosts, batch, .. } = move each
+        batch.release()
+        Vec.drain_with(move hosts, { move host => host.close() })
+    })
+}

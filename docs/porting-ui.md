@@ -142,6 +142,8 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
 
+The editors of a clip share the hundred from 0, ten families each.
+
 An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
 
 A message that holds typed text is not `Copy`, and `cmds.scope` refuses it. `pass_on` in [desk.blood](../daw/app/desk.blood) hands the commands of such a panel on instead. [daw/editors/README.md](../daw/editors/README.md) tells what an editor has beside the functions above.
@@ -297,6 +299,12 @@ A trap on the UI thread ends the app: the launcher sees that the library did not
 ### Several windows
 
 `Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. `bloodkit.Rounds.lift` takes the `Host` of a window out of its rounds for that, and `lower` puts it back. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
+
+The editors of plugins use this. [windows.blood](../daw/app/windows.blood) keeps them in `Editors`, beside the `App` and not in it, because a `Host` is a resource and the `App` is plain data. `turn` hands them the news of the turn (`hear`), lends them the `Studio` and draws them (`serve`), and closes the ones whose plugin is gone. They close before the main window does. The Rust app shows the editor of a built-in plugin as a dialog inside its window, and here it is a window of the system. On macOS its picture stretches while the user drags an edge and is drawn again afterwards.
+
+The window of a hosted plugin belongs to the plugin. `project.processors.Plugins.open_editor` opens it on the main thread, and `turn` waits for a shorter time while one is open, because the plugin lives on the turns of this loop.
+
+Three things follow from hosted plugins for work beside the main thread. A worker may not reach a plugin host, so the rig makes the processors of an export or a consolidated clip on the main thread, `state.rig.work_renders` renders with them, and the main thread closes them. The environment belongs to the main thread as well, so a scan first collects its folders there with `hosting.ScanPlaces.find()` and then runs on a thread. A plugin that the engine lets go of is freed by `Plugins.collect()`, once in each turn.
 
 ## Port one panel
 
@@ -537,7 +545,7 @@ Things that cost us time.
 10. **`Theme` moves.** Make it again with `Theme.of(choice)`, or clone it.
 11. **`loop` and `region` are keywords.** Arrays need their length written out.
 12. **A window that is resized by hand stands still** without the callback in the README of the kit.
-13. **Project colors are stored as the user picked them** and shown as blood by `theme.project_color(stored)`. Do not port the lift in `channel_row.rs`: it made candy.
+13. **Project colors are stored as the user picked them** and shown as blood by `theme.project_color(stored)`. A channel button lifts it to a light tint with `Ink.lifted`, as `channel_row.rs` does.
 
 14. **Each event runs the view an extra time**, to find out who wants it. Do no work in `draw` that a message could do once.
 15. **A message with a `str` cannot be `@derive(Copy)`.** Send a number and look the text up.

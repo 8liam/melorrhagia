@@ -1,11 +1,10 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack and the mixer. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view and the dialogs. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
-| `desk.blood` | the playlist and the piano roll side by side, their menus, and what is dragged between panels |
 | `app.blood` | the state of the window, its messages, opening and saving |
 | `layout.blood` | the browser beside the desk, and what is dragged between panels |
 | `menus.blood` | the open menu |
@@ -14,8 +13,14 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
-| `unsaved.blood` | the question about unsaved changes |
-| `measure.blood` | pictures and measurements without a window |
+| `files.blood` | templates, packages, MIDI and FL Studio files, and the next version |
+| `autosave.blood` | backups, and the offer to open one after a crash |
+| `patterns.blood` | the commands that find, add, move and copy patterns |
+| `to_midi.blood` | the dialog that turns audio into notes |
+| `windows.blood` | the editors of plugins, each in a window of its own |
+| `plugins.blood` | the plugins on this computer, the scan and the presets |
+| `crews.blood` | the workers and what they answered |
+| `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
 | `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
@@ -39,6 +44,8 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | --- | --- |
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
+| `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
+| `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
 
@@ -91,7 +98,8 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Link to controller has no dialog yet, so its button in the automation editor only waits for a moved control. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input, and no autosave.
+- A command without its part says "Not available yet" in the hint bar.
+- There is no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.
