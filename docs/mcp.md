@@ -25,7 +25,7 @@ An MCP server lets an AI client edit Melorrhagia projects. The client composes m
 ```
 crates/control  studio-control   commands, queries, apply, headless session, protocol types (done)
 crates/mcp      melorrhagia-mcp   MCP server binary over stdio (later)
-crates/app      melorrhagia       gains a control socket server (later)
+crates/app      melorrhagia       the app, with the control socket server (in Blood: daw/app/control_server)
 crates/mixassist studio-mixassist mix assistant and set builder plans; also exports Recorder and Params
 crates/reference studio-reference reference song analysis, style profile, rebuild plan and comparison
 ```

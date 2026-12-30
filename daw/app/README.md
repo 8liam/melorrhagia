@@ -20,6 +20,9 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `windows.blood` | the editors of plugins, each in a window of its own |
 | `plugins.blood` | the plugins on this computer, the scan and the presets |
 | `crews.blood` | the workers and what they answered |
+| `live_half.blood` | what the window passes to recording, the keyboards and the control server, and what they say back |
+| `live/` | recording of sound and notes, MIDI keyboards, monitoring, and devices that come and go |
+| `control_server/` | the socket through which the MCP server works in the open project |
 | `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
 | `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
@@ -97,9 +100,30 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 [docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
 
+## Recording, devices and the control server
+
+The loop in `loop.blood` drives both packages. A program that wants them without this window calls the same things:
+
+| When | Call |
+| --- | --- |
+| Before the loop | `Gear.new(rig)`, then `gear.start(mut studio)`, which opens the sound output and the keyboards |
+| On workers | `state.rig.write_takes` as often as `WRITERS` says, `app.control_server.listen` once and `app.control_server.work` as often as `WORKERS` says |
+| Each turn, before `rig.serve` | `app.serve_live(mut gear, crews, now)` |
+| Each turn, after `rig.serve` | `app.serve_clients(mut gear, crews, now)` |
+| Before the workers stop | `gear.stop(crews)`, which ends a take and keeps it |
+| Last | `app.control_server.close_door(door)`, which removes the socket, and `gear.close()` |
+
+What saves or replaces the project ends a running take first, with `Cue.Finish`.
+
+The audio thread writes the input into a ring that has its memory beforehand. A worker writes it to the file, and the window reads the levels from it to draw the clip that grows. A test calls the callbacks and fails when one allocates.
+
+A request of a client goes through `control.apply` and `Studio.apply`, as a click does. `daw/parity.sh live` sends the same 563 requests to this server and to that of the Rust app and compares the answers.
+
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
+- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
-- Nothing is exposed over MCP: the control server is not ported.
+- Recording, live input and keyboards were tested with made-up devices only. No real microphone or keyboard was opened.
+- The control server needs a Unix socket, so there is none on Windows. The Rust app has none there either.
+- A client of the control server is told the look that is shown. With the theme "System" that is always the dark one.

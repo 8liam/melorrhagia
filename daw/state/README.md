@@ -73,5 +73,4 @@ blood test state.rig
 
 - A device is opened on the thread of the window, because `audio_io.AudioHost` cannot be shared with a worker. A device that fails can hold the window up.
 - Knobs of a plugin inside a chain are heard after the edit and not during the drag: the processor host does not keep the controller of a chain yet.
-- The app has no MIDI input yet, so `Studio.control_input` and the score log are only reached by tests. Autosave and recovery are in `crates/app` and come with that task.
 - `crates/state/tests/scan_bench.rs`, a timing of scans with 20,000 and 80,000 files, is not ported.

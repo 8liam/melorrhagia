@@ -252,21 +252,18 @@ A command that nobody has written yet says "Not available yet" in the hint bar. 
 
 ### 7. The control server
 
-The server is not ported yet. This is where it goes in. It reads its socket on a thread of its own and puts each request with a place for the answer into a queue. The loop takes them at the start of a turn, before it draws, and runs them with the functions a click calls:
+`app.control_server` reads its socket on a thread of its own and puts each request into a queue. The loop takes them after `rig.serve` and before it draws, with `app.serve_clients`, and answers through a second queue. A request that reads files or renders goes to a worker of the server in between, so the window does not wait for it.
 
-```blood
-for request in server.waiting() {
-    let answer = match request.command {
-        .SetTempo { bpm } => done(try a.studio.apply(.SetTempo { tempo: bpm })),
-        .Undo => named(a.studio.undo()),
-        .Play => asked(a.studio.ask(.PlayStop)),
-        ..
-    }
-    server.reply(request, answer)
-}
-```
+A command from outside is an undo step, raises the same counts and reaches the engine in the same turn. Nothing has to ask for a frame: the counts do. Nothing has a second path either, so an edit over MCP and one with the mouse cannot differ.
 
-It stands at the top of `turn` in `loop.blood`, before the first `a.settle()`, and nothing has to ask for a frame: the counts do. A command from outside is an undo step, raises the same counts and reaches the engine in the same turn. Nothing has a second path, so a feature that works by hand works over MCP once it has its line here.
+| File | What is in it |
+| --- | --- |
+| `listen.blood`, `client.blood`, `door.blood` | the socket, its place and rights, the lines and their limits |
+| `desk.blood`, `handle.blood` | a turn of requests, and which part answers each kind |
+| `live.blood`, `view.blood` | the commands and answers about the window: panels, focus, transport, recording |
+| `work.blood`, `reading.blood` | renders, analysis and files, away from the window |
+
+A new command of the protocol that changes the project needs nothing here. One about the window gets an arm in `live.blood`, a line in `daw/parity/live/script.jsonl` and a test.
 
 `control.apply.plan(mut model, command, files)` turns every command that edits the project into one labelled `core.Edit` and the answer to send. Give the edit to `s.apply`. `apply_batch` and `apply_recorded` change a project directly, for programs without a window.
 

@@ -1,0 +1,99 @@
+/// The control server beside the window: the socket thread, the workers and the queues between them and the
+/// main thread.
+namespace app.control_server
+
+/// Make it before the window and let it go after it. Without an open door it never gets a request.
+pub linear struct Server {
+    asks: std.sync.Channel<Ask>
+    answers: std.sync.Channel<Answer>
+    stopping: std.sync.Atomic<bool>
+    /// Rings the socket thread. Empty without a socket.
+    bell: Vec<std.sys.Waker>
+    pub crew: state.rig.Crew<Job, Done>
+}
+
+pub fn Server.new() -> Server {
+    Server {
+        asks: std.sync.Channel.unbounded<Ask>(), answers: std.sync.Channel.unbounded<Answer>()
+        stopping: std.sync.Atomic.new(false), bell: Vec.new_linear<std.sys.Waker>()
+        crew: state.rig.Crew.new<Job, Done>()
+    }
+}
+
+/// A door that nobody comes through.
+pub fn no_door() -> std.sync.Mutex<Door> { std.sync.Mutex.new(Door.none()) }
+
+/// Opens the socket of the settings folder, unless the environment turns it off. Give the door to `listen`
+/// on a thread of its own, and to `close_door` in the end. Without a socket the app runs on, and the log
+/// says why. Windows has none.
+pub fn Server.open(mut server: Server) -> std.sync.Mutex<Door>
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    if std.os.target() is .Windows || std.sys.Env.var(ENV_VAR) == .Some(DISABLED_VALUE) { return no_door() }
+    let path = control.outside.socket_path() catch { why => {
+        std.Log.warn("control socket unavailable: $why")
+        return no_door()
+    } }
+    server.open_at(path) catch { why => {
+        std.Log.warn("control socket not started: $why")
+        no_door()
+    } }
+}
+
+/// Opens the socket at `path`.
+pub fn Server.open_at(mut server: Server, path: str) -> std.sync.Mutex<Door>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { StartError } {
+    let door = no_door()
+    let opened: Result<(), StartError> = door.with { mut held => try held.open(path) }
+    let bell = door.with { mut held => held.bell() }
+    match move bell {
+        .Some(waker) => server.bell.push_linear(move waker)
+        .None => {
+            close_door(door)
+            if opened is .Err(why) { fail why }
+            fail StartError.Failed { path: path.clone(), reason: NO_BELL }
+        }
+    }
+    door
+}
+
+/// Closes the socket and the connections. `listen` does it too, but a door may never have had its thread.
+pub fn close_door(move door: std.sync.Mutex<Door>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    door.with { mut held => held.shut() }
+    let Door { listener, clients, .. } = door.into_inner()
+    Vec.drain_with(move listener, { move fd => { let _ = try std.sys.Net.close(move fd) } })
+    Vec.drain_with(move clients, { move client => client.close() })
+}
+
+/// What rings the thread that waits at this door.
+priv fn Door.bell(mut door: Door) -> Option<std.sys.Waker> {
+    if door.poller.is_empty() { return .None }
+    let bell = try door.poller[0].waker(std.sys.WAKE_TOKEN)
+    match move bell { .Ok(waker) => .Some(move waker), .Err(_) => .None }
+}
+
+/// What `listen` needs beside the door.
+pub fn Server.asks(server: Server) -> view std.sync.Channel<Ask> from { server } { server.asks }
+pub fn Server.answers(server: Server) -> view std.sync.Channel<Answer> from { server } { server.answers }
+pub fn Server.stopping(server: Server) -> view std.sync.Atomic<bool> from { server } { server.stopping }
+
+/// Hands an answer to the socket thread.
+fn Server.reply(server: Server, move answer: Answer) {
+    let _ = server.answers.send(answer)
+    for i in 0..server.bell.len() { server.bell[i].wake() }
+}
+
+/// Ends the socket thread and the workers. The `scope` around them joins them.
+pub fn Server.stop(server: Server) {
+    server.stopping.store(true, .Release)
+    server.asks.close()
+    for i in 0..server.bell.len() { server.bell[i].wake() }
+    server.crew.stop()
+}
+
+pub fn Server.release(move server: Server) {
+    let Server { asks, answers, bell, crew, .. } = move server
+    Vec.drain_with(move bell, { move waker => waker.release() })
+    asks.release()
+    answers.release()
+    crew.release()
+}

@@ -285,7 +285,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
 | F1 | `app/components/workspace` without tests | 8,000 | 0 | E1 to E5 |
-| F2 | `app/control_server`, commands, keymap, menus, audio, autosave, startup | 11,800 | 100 | F1, D3 |
+| F2, recording and `app/control_server` done | `app/control_server`, commands, keymap, menus, audio, autosave, startup | 11,800 | 100 | F1, D3 |
 | F3 | workspace tests, packaging, removal of `crates/` | 5,100 | 78 | F2 |
 
 Test counts of tasks that split a crate are estimates; the counts per crate are exact:
