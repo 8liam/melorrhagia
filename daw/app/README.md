@@ -28,6 +28,7 @@ The window of Melorrhagia in Blood, with every panel, dialog and editor of the a
 | `plugins.blood` | the plugins on this computer, the scan and the presets |
 | `crews.blood` | the workers and what they answered |
 | `live_half.blood` | what the window passes to recording, the keyboards and the control server, and what they say back |
+| `system.blood` | the look of the system, and files it asks the app to open |
 | `live/` | recording of sound and notes, MIDI keyboards, monitoring, and devices that come and go |
 | `control_server/` | the socket through which the MCP server works in the open project |
 | `overlay.blood` | the frame times that `--debug-overlay` shows |
@@ -136,11 +137,39 @@ The audio thread writes the input into a ring that has its memory beforehand. A 
 
 A request of a client goes through `control.apply` and `Studio.apply`, as a click does. `daw/parity.sh live` sends the same 563 requests to this server and to that of the Rust app and compares the answers.
 
+## The system around the window
+
+`daw/host-system` asks the system, `system.blood` tells the app. On Linux the answers come over the session bus, from the desktop portal, with the client in `daw/dbus`.
+
+| What | Rust | Blood |
+| --- | --- | --- |
+| Theme "System" | light or dark as the system, at the start and while it runs | the same. Read twice a second: the look of the app on macOS, `AppsUseLightTheme` on Windows, the portal on Linux |
+| Double click on a project, or a drop on the icon | macOS starts the app without the file. Windows and Linux pass it as an argument | macOS opens it too, also while the app runs, and asks first when the song has unsaved changes |
+| `melorrhagia song.osp` while the app runs | a second app | a second app |
+| Closing or quitting with unsaved changes | asks | asks |
+| Mark of unsaved changes | in the title, and as the dot in the close button on macOS | the same |
+| Title of the window | song, mark, name of the app | the same |
+| Menu bar on macOS | yes | yes |
+| Look of dialogs and title bar | as the theme of the app | as the theme of the app |
+| Name and icon in the task bar | `melorrhagia` on Linux | the same. On Wayland it was made from the first title, with the name of the song |
+| Dialogs, file manager and links on Linux | portal | portal, without helper programs. The window goes on drawing behind a dialog |
+| F11 | song information | the same. Blood's `ui` kept it for full screen on Windows and Linux |
+| Full screen | button of the window on macOS | the same. Linux also has Ctrl+Super+F |
+| Shortcuts on a layout without Latin letters | the letter the key has on a Latin layout | the same, also for the typing keyboard |
+| Shortcuts of one letter with Caps Lock | work | work |
+| Keys held down | a typed note sounds until the key is let go | the same. `ui` did not report the end of a key on Linux |
+| Scale of the screen, and a move to another screen | follows, fractions too | follows. Whole numbers only on Wayland |
+| Links, such as the one of the request for a star | yes | yes |
+| Text in the clipboard | yes | yes |
+| Files dropped on the window | all systems | macOS and Windows |
+| Sleep and wake | a device that is gone is replaced, and taken back when it returns | the same, in `live/` |
+
 ## Limits
 
 - "Wait for input", "Blend recording" and "Step editing" say "Not available yet", as in the Rust app.
-- The theme "System" follows macOS and Windows. On Linux it is always dark, because only the desktop portal knows and the app does not ask it.
 - On Linux and Windows CI only starts it from its package and lets it draw one picture, without a window.
-- Double-clicking a project on macOS starts the app without it: `ui` does not pass on the event that names the file.
+- Files cannot be dropped on the window on Linux. The Rust app takes them there.
+- A Wayland screen scaled by a fraction, such as 125 %, gets a picture made for the next whole number and shrunk by the compositor. gpui draws at the fraction itself.
+- What Windows and Linux do with the points under [The system around the window](#the-system-around-the-window) was tested with made-up services and by CI, not by hand on a desktop.
 - Recording, live input and keyboards were tested with made-up devices only. No real microphone or keyboard was opened.
 - The control server needs a Unix socket, so there is none on Windows. The Rust app has none there either.

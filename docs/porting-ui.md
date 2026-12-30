@@ -505,7 +505,8 @@ Look at the picture in all four themes. Then run `python3 scripts/blood/check-hu
 | Menu bar of macOS | `Window.set_menu_bar(menu)`, choices arrive as `ui.NativeNote` |
 | Files dropped on the window | `Window.accept_files(true)`, then `ui.NativeNote` and `Window.dropped_files()` |
 | Room for the window of a plugin | `v.surface` in the view, `Window.open_child()`, and `ChildView.place` after each layout |
-| Dialogs to open and save | `ui.desktop.open_files`, `ui.desktop.save_file` |
+| Dialogs to open and save | `ui.desktop.open_files`, `ui.desktop.save_file`. The app provides `system.Desktop`, which goes through the portal on Linux |
+| Light or dark, files to open, the dot in the close button | `system.Desk` in `daw/host-system` |
 | Clipboard | text through `Window`, files and PNG through `ui.desktop.clipboard_*` |
 | A second window | another `Host`. `ui` allows 16 |
 
