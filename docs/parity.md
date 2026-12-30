@@ -3,7 +3,8 @@
 Melorrhagia was first a Rust program. Before that version was removed, its answers were saved: how each processor sounds, what bytes a project file has, what the control server says to each request. `daw/parity.sh` gives the same input to the Blood code and compares. Saved songs, presets and scripts of users keep working because of it, and a change of sound that nobody meant fails in CI.
 
 ```sh
-daw/parity.sh                         # all parts
+daw/parity.sh                         # all parts but mcp
+daw/parity.sh mcp                     # the MCP server, which needs two more programs
 daw/parity.sh audio session           # some of them
 daw/parity.sh record audio            # after a change of sound or behaviour that was meant
 ```
@@ -31,14 +32,15 @@ The last commit with the Rust sources still builds. Check it out in a second wor
 | `control` | the JSON Schemas, request and response lines, and 6,000 random scripts of commands |
 | `session` | 14 sessions without a window with 1,971 requests, and the files they leave |
 | `live` | 563 requests through the socket of the app |
+| `mcp` | 542 calls of the MCP server's tools |
 
-Everything has to be bit equal, on Linux, macOS and Windows. Only `live` allows a difference, of 1e-5 in a measured level. A part runs in a file system in memory, so nothing touches your settings. `live` needs a real socket, works in a temporary folder and does not run on Windows.
+Everything has to be bit equal, on Linux, macOS and Windows. Only `live` and `mcp` allow a difference, of 1e-5 in a measured number. A part runs in a file system in memory, so nothing touches your settings. `live` needs a real socket and `mcp` starts the server, so both work in a temporary folder. They do not run on Windows.
 
 The answers are in `daw/parity/frozen/data`, 16 MB in all:
 
 - `<part>.tar.zst` holds the input and every answer that is text. `zstd -dc --long=23 FILE | tar x` opens it. It does not change again.
 - `<part>.txt` has one line for each result that is not in the archive: a name, a tab and the answer. For a sound that is a digest of its samples, its length, peak and RMS level, and how close it was to the Rust version when it was frozen.
-- `live.jsonl` has the answers of the control server.
+- `live.jsonl` and `mcp.jsonl` have the answers of the control server and of the MCP server.
 
 ## A change that is meant
 

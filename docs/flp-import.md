@@ -113,4 +113,4 @@ Fast Dist's pre and threshold set one Melorrhagia drive together, so automating 
 
 ## Testing
 
-`blood test project.flp` runs made-up projects and damaged files. `daw/parity.sh flp` compares 26 projects and 7,384 damaged copies with [the frozen answers](parity.md).
+`blood test project.flp` runs made-up projects and damaged files. `daw/parity.sh flp` compares 26 projects and 7,384 damaged copies with [the frozen answers](parity.md). Set `FLP_TEST_FILE` to a real `.flp` and add `--show-output` to print a summary of its import.
