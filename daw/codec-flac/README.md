@@ -15,14 +15,16 @@ let file = flac_file.encode(samples, flac_file.Format { sample_rate: 48000, chan
 - **Damage.** A frame with a wrong checksum is left out and the reader looks for the next one. `fault` says that something is missing.
 - **Writing.** 8 to 24 bits, one to eight channels, blocks of 4096 sample frames, stereo in the smallest of four layouts, fixed predictors and linear ones up to order 12.
 
-The app exports 16 and 24 bits.
+The app exports 16 and 24 bits, as the Rust version does.
+
+Each file carries the MD5 of its samples, the same one flacenc writes for them. The Rust version writes no tags, and flacenc stops at 24 bits, so neither is here.
 
 ## Missing
 
 - The checksum of all the samples (MD5) is written and not checked. symphonia does not check it by default either.
 - Tags, pictures, cue sheets and the seek table are skipped.
 - Streams that change rate, depth or channel count on the way stop being read at the change.
-- Writing 32 bits, and writing while rendering. The app encodes finished audio.
+- Writing tags or 32 bits, and writing while rendering. The app encodes finished audio.
 
 ## Why not `pkg/flac`
 
