@@ -1,7 +1,8 @@
 /// The audio-thread half of an Audio Unit.
 namespace host.au
 
-/// Where the render callback finds the input of the block.
+/// Where the render callback finds the input of the block. Between blocks `frames` is 0: the samples belong
+/// to the caller of `process`.
 @repr(C) @derive(Copy)
 struct RenderInput { channels: [u64; 2], frames: u64 }
 
@@ -11,8 +12,7 @@ pub linear struct Processor {
     priv it: Unit
     /// Address of the `RenderInput`, 0 for an instrument.
     priv input: u64
-    /// The buffers of the output and the list that names them.
-    priv outputs: [u64; 2]
+    /// The list that names the output buffers.
     priv list: u64
     /// Whether the unit takes MIDI.
     priv listens: bool
@@ -25,12 +25,10 @@ pub linear struct Processor {
 fn Processor.new(move pool: native.Pool, it: Unit, input: u64, listens: bool, setup: plugin.ProcessSetup) -> Processor
 needs { Native, std.Unsafe } {
     let max_frames = std.num.min(setup.max_block_frames, std.i32.MAX.to_u64())
-    let bytes = std.num.max(max_frames, 1) * 4
-    let outputs: [u64; 2] = [pool.zeroed(bytes), pool.zeroed(bytes)]
     let list = pool.zeroed(std.mem.size_of<BufferList>())
     let latency = it.frames_of(LATENCY, setup.sample_rate)
     Processor {
-        pool: move pool, it, input, outputs, list, listens, latency, max_frames, sample_rate: setup.sample_rate
+        pool: move pool, it, input, list, listens, latency, max_frames, sample_rate: setup.sample_rate
         position: 0.0
     }
 }
@@ -68,31 +66,40 @@ priv fn Processor.send(p: Processor, event: plugin.Event) needs { Toolbox } {
 /// forbidden. A unit that fails plays silence.
 pub fn Processor.process(mut p: Processor, block: plugin.Block, mut left: [f32], mut right: [f32])
 needs { Native, std.Unsafe } {
-    if !(std.os.target() is .MacOs) { return }
     let frames = std.num.min(block.frames, p.max_frames)
-    native.write(p.it.clock, native.read<Clock>(p.it.clock).after(block.transport))
-    if p.input != 0 {
-        let input = native.read<RenderInput>(p.input)
-        native.copy_in(input.channels[0], block.input.left[..frames])
-        native.copy_in(input.channels[1], block.input.right[..frames])
-        native.write(p.input, RenderInput { frames, ..input })
-    }
-    for event in block.events { p.send(event) }
-    let played = p.render(frames)
-    // A unit may answer with buffers of its own.
-    let made = native.read<BufferList>(p.list).buffers
-    let sounds = if played && made[0].data != 0 && made[1].data != 0 { frames } else { 0 }
-    native.copy_out_padded(mut left, made[0].data, sounds)
-    native.copy_out_padded(mut right, made[1].data, sounds)
+    // The slices are cut here, so each has as many samples as `Place` says.
+    p.process_at(host.Place {
+        frames
+        input: [native.address_in(block.input.left[..frames]), native.address_in(block.input.right[..frames])]
+        sidechain: [0, 0]
+        output: [native.address_out(mut left[..frames]), native.address_out(mut right[..frames])]
+    }, block.events, block.transport)
+    for i in frames..left.len() { left[i] = 0.0 }
+    for i in frames..right.len() { right[i] = 0.0 }
 }
 
-priv fn Processor.render(mut p: Processor, frames: u64) -> bool needs { Native, std.Unsafe } {
+/// The same where the samples lie. `at.frames` is at most the `max_block_frames` of the setup.
+pub fn Processor.process_at(mut p: Processor, at: host.Place, events: [plugin.Event], transport: plugin.TransportInfo)
+needs { Native, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return }
+    native.write(p.it.clock, native.read<Clock>(p.it.clock).after(transport))
+    if p.input != 0 { native.write(p.input, RenderInput { channels: at.input, frames: at.frames }) }
+    for event in events { p.send(event) }
+    let played = p.render(at.frames, at.output)
+    if p.input != 0 { native.write(p.input, RenderInput { channels: [0, 0], frames: 0 }) }
+    let made = native.read<BufferList>(p.list).buffers
+    if !played || made[0].data == 0 || made[1].data == 0 { return at.silence() }
+    // A unit may answer with buffers of its own.
+    for i in 0..2u64 {
+        if made[i].data != at.output[i] { native.copy_raw(at.output[i], made[i].data, at.frames * 4) }
+    }
+}
+
+priv fn Processor.render(mut p: Processor, frames: u64, outputs: [u64; 2]) -> bool needs { Native, std.Unsafe } {
     let bytes = frames.to_u32() * 4
     native.write(p.list, BufferList {
         count: 2
-        buffers: [
-            Buffer { channels: 1, bytes, data: p.outputs[0] }, Buffer { channels: 1, bytes, data: p.outputs[1] }
-        ]
+        buffers: [Buffer { channels: 1, bytes, data: outputs[0] }, Buffer { channels: 1, bytes, data: outputs[1] }]
     })
     let flags: u32 = 0
     let time = TimeStamp {

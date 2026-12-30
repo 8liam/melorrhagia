@@ -3,7 +3,13 @@ namespace host.vst3
 
 /// A count, its limit, and the address of the first item: events, or addresses of queue objects.
 @repr(C) @derive(Copy)
-priv struct ListData { count: u32, limit: u32, first: u64 }
+struct ListData { count: u32, limit: u32, first: u64 }
+
+/// A list as the plugin holds it, with the numbers behind the object. A plugin asks for the count of both of
+/// its lists in every block, and a callback that finds it in its argument needs no `provide`, which costs
+/// more than the answer.
+@repr(C) @derive(Copy)
+struct ListObject { object: native.com.Object, list: ListData }
 
 /// The points of one parameter in one block.
 @repr(C) @derive(Copy)
@@ -37,7 +43,6 @@ priv fn queue_count(params: u64) -> u32 { std.num.max(params, PARAM_QUEUES).to_u
 fn BlockLists.new(pool: native.Pool, params: u64) -> BlockLists needs { Native, std.Unsafe } {
     let base = native.com.unknown()
     let first = pool.zeroed(NOTE_CAPACITY.to_u64() * EVENT_BYTES)
-    let event_list = pool.place(ListData { count: 0, limit: NOTE_CAPACITY, first })
     let table = pool.place(EventsTable {
         base, count: Callbacks.events_count(), get: Callbacks.events_get(), add: Callbacks.events_add()
     })
@@ -48,16 +53,29 @@ fn BlockLists.new(pool: native.Pool, params: u64) -> BlockLists needs { Native, 
     let changes = pool.place(ChangesTable {
         base, count: Callbacks.changes_count(), data: Callbacks.changes_data(), add: Callbacks.changes_add()
     })
-    let change_list = queues(pool, queue, queue_count(params))
-    let change_out_list = queues(pool, queue, queue_count(params))
+    let count = queue_count(params)
+    let event_list = list_object(pool, plugabi.vst3.iid_events(), table, NOTE_CAPACITY, first)
+    let change_list = list_object(pool, plugabi.vst3.iid_changes(), changes, count, queues(pool, queue, count))
+    let change_out_list = list_object(pool, plugabi.vst3.iid_changes(), changes, count, queues(pool, queue, count))
     BlockLists {
-        events: native.com.object(pool, plugabi.vst3.iid_events(), table, event_list)
-        changes: native.com.object(pool, plugabi.vst3.iid_changes(), changes, change_list)
-        changes_out: native.com.object(pool, plugabi.vst3.iid_changes(), changes, change_out_list)
-        event_list
-        change_list
-        change_out_list
+        events: event_list
+        changes: change_list
+        changes_out: change_out_list
+        event_list: native.com.data_of(event_list)
+        change_list: native.com.data_of(change_list)
+        change_out_list: native.com.data_of(change_out_list)
     }
+}
+
+/// An empty list as an object of the plugin's pool, like `native.com.object`.
+priv fn list_object(pool: native.Pool, iid: plugabi.vst3.Tuid, vtable: u64, limit: u32, first: u64) -> u64
+needs { native.Memory, std.Unsafe } {
+    let at = pool.array<ListObject>(1)
+    let data = at + std.mem.size_of<native.com.Object>()
+    native.write(at, ListObject {
+        object: native.com.Object { vtable, iid, next: at, data, refs: 1 }, list: ListData { count: 0, limit, first }
+    })
+    at
 }
 
 priv fn queues(pool: native.Pool, table: u64, count: u32) -> u64 needs { native.Memory, std.Unsafe } {
@@ -66,14 +84,13 @@ priv fn queues(pool: native.Pool, table: u64, count: u32) -> u64 needs { native.
         let data = pool.zeroed(std.mem.size_of<QueueData>())
         native.write(first + i * 8, native.com.object(pool, plugabi.vst3.iid_queue(), table, data))
     }
-    pool.place(ListData { count: 0, limit: count, first })
+    first
 }
 
-/// Empties the lists for the next block.
+/// Empties the lists to the plugin. `report` empties the one from it.
 fn BlockLists.clear(l: BlockLists) needs { std.Unsafe } {
     native.write<u32>(l.event_list, 0)
     native.write<u32>(l.change_list, 0)
-    native.write<u32>(l.change_out_list, 0)
 }
 
 /// Adds a note event. What does not fit is dropped.
@@ -112,9 +129,11 @@ priv fn put_point(at: u64, index: u32, offset: i32, value: f64) needs { std.Unsa
     native.write(at + QUEUE_COUNT_AT, index + 1)
 }
 
-/// Hands the last value of every parameter the plugin changed during the block to `reports`.
+/// Hands the last value of every parameter the plugin changed during the block to `reports`, and forgets it.
 fn BlockLists.report(l: BlockLists, reports: native.Ring<host.Edit>) needs { Native, std.Unsafe } {
     let data = native.read<ListData>(l.change_out_list)
+    if data.count == 0 { return }
+    native.write<u32>(l.change_out_list, 0)
     for i in 0..data.count {
         let at = native.com.data_of(native.read_at<u64>(data.first, i.to_u64()))
         let count = native.read<u32>(at + QUEUE_COUNT_AT)
@@ -126,8 +145,8 @@ fn BlockLists.report(l: BlockLists, reports: native.Ring<host.Edit>) needs { Nat
 
 priv fn list_of(this: u64) -> ListData needs { std.Unsafe } { native.read<ListData>(native.com.data_of(this)) }
 
-@c_fn("host_vst3_events_count")
-priv fn on_events_count(this: u64) -> i32 { provide { std.Unsafe } { list_of(this).count.to_i32() } }
+@c_fn("host_vst3_events_count", signal_safe: true)
+priv fn on_events_count(this: ListObject) -> i32 { this.list.count.to_i32() }
 
 @c_fn("host_vst3_events_get")
 priv fn on_events_get(this: u64, index: i32, to: u64) -> i32 {
@@ -143,8 +162,8 @@ priv fn on_events_get(this: u64, index: i32, to: u64) -> i32 {
 @c_fn("host_vst3_events_add")
 priv fn on_events_add(_this: u64, _event: u64) -> i32 { plugabi.vst3.FALSE }
 
-@c_fn("host_vst3_changes_count")
-priv fn on_changes_count(this: u64) -> i32 { provide { std.Unsafe } { list_of(this).count.to_i32() } }
+@c_fn("host_vst3_changes_count", signal_safe: true)
+priv fn on_changes_count(this: ListObject) -> i32 { this.list.count.to_i32() }
 
 @c_fn("host_vst3_changes_data")
 priv fn on_changes_data(this: u64, index: i32) -> u64 {

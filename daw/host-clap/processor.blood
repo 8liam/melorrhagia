@@ -20,9 +20,9 @@ pub linear struct Processor {
     /// The `clap_process` every call reuses, and the transport it points to.
     priv process: u64
     priv transport: u64
-    /// Address of the samples of every input channel, over all ports, and of the first output port.
-    priv inputs: Vec<u64>
-    priv outputs: Vec<u64>
+    /// Every input channel, over all ports, and those of the first output port.
+    priv inputs: Vec<Channel>
+    priv outputs: Vec<Channel>
     priv events: EventQueue
     /// Values to send at the start of the next block.
     priv pending: Vec<host.Edit>
@@ -30,6 +30,15 @@ pub linear struct Processor {
     priv notes: NoteSender
     priv started: bool
     priv steady: i64
+}
+
+/// One channel of a port.
+@derive(Copy)
+priv struct Channel {
+    /// Where the plugin reads the address of the samples.
+    slot: u64
+    /// Memory of our own for them.
+    own: u64
 }
 
 /// Allocates everything `process` uses.
@@ -58,18 +67,17 @@ fn Processor.new(
     }
 }
 
-/// Buffers for ports with these numbers of channels: the array of `clap_audio_buffer` and the address of
-/// each channel's samples.
-priv fn ports(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<u64>) needs { Native, std.Unsafe } {
+/// Buffers for ports with these numbers of channels: the array of `clap_audio_buffer` and the channels.
+priv fn ports(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<Channel>) needs { Native, std.Unsafe } {
     let list = pool.array<plugabi.clap.AudioBuffer>(std.num.max(channels.len(), 1))
-    let samples: Vec<u64> = []
+    let samples: Vec<Channel> = []
     for port in 0..channels.len() {
         let count = channels[port].to_u64()
         let pointers = pool.array<u64>(std.num.max(count, 1))
         for channel in 0..count {
-            let at = pool.array<f32>(std.num.max(frames, 1))
-            native.write(pointers + channel * 8, at)
-            samples.push(at)
+            let one = Channel { slot: pointers + channel * 8, own: pool.samples(frames) }
+            native.write(one.slot, one.own)
+            samples.push(one)
         }
         native.write(list + port * std.mem.size_of<plugabi.clap.AudioBuffer>(), plugabi.clap.AudioBuffer {
             data32: pointers, data64: 0, channels: channels[port], latency: 0, constant_mask: 0
@@ -123,7 +131,8 @@ priv fn Processor.fill_inputs(p: Processor, block: plugin.Block, frames: u64) ne
     let at: u64 = 0
     for port in 0..p.layout.inputs.len() {
         for channel in 0..p.layout.inputs[port].to_u64() {
-            let to = p.inputs[at]
+            let to = p.inputs[at].own
+            native.write(p.inputs[at].slot, to)
             at += 1
             if port == 0 {
                 native.copy_in(to, side(block.input, channel)[..frames])
@@ -140,24 +149,80 @@ priv fn side(x: plugin.Stereo, channel: u64) -> [f32] from { x } {
     if channel % plugin.CHANNELS == 0 { x.left } else { x.right }
 }
 
+/// Lets the plugin read the samples of `at` themselves. What `at` does not have is silence.
+priv fn Processor.point_to(p: Processor, at: host.Place) needs { Native, std.Unsafe } {
+    let next: u64 = 0
+    for port in 0..p.layout.inputs.len() {
+        for channel in 0..p.layout.inputs[port].to_u64() {
+            let one = p.inputs[next]
+            next += 1
+            let side = channel % plugin.CHANNELS
+            let from: u64 = if port == 0 { at.input[side] } else if port == 1 { at.sidechain[side] } else { 0 }
+            if from == 0 { native.clear(one.own, at.frames * 4) }
+            native.write(one.slot, if from == 0 { one.own } else { from })
+        }
+    }
+}
+
 /// Renders one block. Allocates nothing and takes no lock. The plugin may, so it is not safe to call
 /// where that is forbidden. A plugin that fails plays silence.
 pub fn Processor.process(mut p: Processor, block: plugin.Block, mut left: [f32], mut right: [f32])
 needs { Native, std.Unsafe } {
-    p.it.tables.enter_audio()
     let frames = std.num.min(block.frames, p.layout.max_frames)
-    p.queue_events(block.events)
+    // A plugin may write to its input, and this one belongs to others too, so the plugin gets a copy.
     p.fill_inputs(block, frames)
-    native.write(p.transport, transport_event(block.transport))
-    if !p.started { p.started = Calls.ask(p.it.table.start_processing.raw(), p.it.plugin) }
-    let played = p.started && p.run(frames)
-    p.it.tables.leave_audio()
-    let sounds = if played && !p.outputs.is_empty() { frames } else { 0 }
-    native.copy_out_padded(mut left, p.outputs.get(0) ?? 0, sounds)
-    native.copy_out_padded(mut right, p.outputs.get(1) ?? p.outputs.get(0) ?? 0, sounds)
+    p.render_to([native.address_out(mut left[..frames]), native.address_out(mut right[..frames])], frames,
+        block.events, block.transport)
+    for i in frames..left.len() { left[i] = 0.0 }
+    for i in frames..right.len() { right[i] = 0.0 }
 }
 
-priv fn Processor.run(mut p: Processor, frames: u64) -> bool needs { Native, std.Unsafe } {
+/// The same where the samples lie. `at.frames` is at most the `max_block_frames` of the setup, and the plugin
+/// may write to the input too.
+pub fn Processor.process_at(mut p: Processor, at: host.Place, events: [plugin.Event], transport: plugin.TransportInfo)
+needs { Native, std.Unsafe } {
+    p.point_to(at)
+    p.render_to(at.output, at.frames, events, transport)
+}
+
+/// Renders into the `frames` samples at both addresses: silence when the plugin fails, and its one channel on
+/// both sides when it has one. The plugin writes there itself, unless the place is one that its vector code
+/// may refuse.
+priv fn Processor.render_to(
+    mut p: Processor, output: [u64; 2], frames: u64, events: [plugin.Event], transport: plugin.TransportInfo
+) needs { Native, std.Unsafe } {
+    let direct = (output[0] | output[1]) % native.VECTOR_BYTES == 0
+    for channel in 0..p.outputs.len() {
+        let one = p.outputs[channel]
+        native.write(one.slot, if direct && channel < 2 { output[channel] } else { one.own })
+    }
+    let bytes = frames * 4
+    if !p.run(frames, events, transport) {
+        native.clear(output[0], bytes)
+        return native.clear(output[1], bytes)
+    }
+    let last = p.outputs.len() - 1
+    if !direct {
+        native.copy_raw(output[0], p.outputs[0].own, bytes)
+        native.copy_raw(output[1], p.outputs[std.num.min(last, 1)].own, bytes)
+    } else if last == 0 {
+        native.copy_raw(output[1], output[0], bytes)
+    }
+}
+
+/// Has the plugin render what its channels point to. False when it made no sound for us.
+priv fn Processor.run(mut p: Processor, frames: u64, events: [plugin.Event], transport: plugin.TransportInfo) -> bool
+needs { Native, std.Unsafe } {
+    p.it.tables.enter_audio()
+    p.queue_events(events)
+    native.write(p.transport, transport_event(transport))
+    if !p.started { p.started = Calls.ask(p.it.table.start_processing.raw(), p.it.plugin) }
+    let played = p.started && p.play(frames)
+    p.it.tables.leave_audio()
+    played && !p.outputs.is_empty()
+}
+
+priv fn Processor.play(mut p: Processor, frames: u64) -> bool needs { Native, std.Unsafe } {
     let call = native.read<plugabi.clap.Process>(p.process)
     native.write(p.process, plugabi.clap.Process { steady_time: p.steady, frames: frames.to_u32(), ..call })
     p.steady = p.steady.saturating_add(frames.to_i64())

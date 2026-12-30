@@ -43,20 +43,22 @@ The tests need no installed plugin and no display: the fixtures are built into t
 
 Before the Rust hosts were removed, a comparison checked that both languages give the same descriptors, parameters, value texts, saved states and sound, and write the same catalog file. The sound was that of 240 blocks with a note, pitch bend, the three note expressions, a parameter change and both ways to end a note.
 
-Measured on 30 December 2026 on an Apple M6 with macOS 27, blocks of 128 frames at 48 kHz, with other builds running. Each number is the lowest mean of 40 rounds of 3,000 calls, both languages in turns. The clock ticks every 42 ns, and 128 frames last 2,667 µs.
+Measured on 30 December 2026 on an Apple M6 with macOS 27, blocks of 128 frames at 48 kHz. Each number is the lowest mean of 22 rounds of 3,000 calls, all programs in turns. The clock ticks every 42 ns, and 128 frames last 2,667 µs. The last column is a build with `--lto thin`, which the packages do not use yet.
 
-| Plugin, in process | Rust ns | Blood ns | Change | Allocations, Rust and Blood | Same results |
-|---|---:|---:|---:|---|---|
-| ClapTone.clap | 337 | 344 | +2% | 0, 0 | 15 of 15 |
-| clack-plugin-gain-gui.clap | 68 | 66 | -3% | 0, 0 | 9 of 9 |
-| clack-plugin-gain.clap | 65 | 64 | -2% | 0, 0 | 9 of 9 |
-| clack-plugin-polysynth.clap | 130 | 124 | -5% | 0, 0 | 9 of 9 |
-| adelay.vst3 | 208 | 224 | +8% | 0, 0 | 12 of 12 |
-| again.vst3 | 149 | 168 | +13% | 0, 0 | 24 of 24 |
-| note-expression-synth.vst3 | 1474 | 1481 | +0% | 0, 0 | 111 of 111 |
-| aufx:dely:appl | 793 | 774 | -2% | 0, 0 | 18 of 18 |
-| aufx:lpas:appl | 395 | 422 | +7% | 0, 0 | 12 of 12 |
-| aumu:0x646c7320:appl | 7301 | 8166 | +12% | 0, 0 | 15 of 15 |
+| Plugin, in process | Rust ns | Blood ns | Change | With `--lto thin` | Same results |
+|---|---:|---:|---:|---:|---|
+| ClapTone.clap | 315 | 324 | +3% | 315 | 15 of 15 |
+| clack-plugin-gain-gui.clap | 63 | 60 | -5% | 49 | 9 of 9 |
+| clack-plugin-gain.clap | 61 | 56 | -8% | 48 | 9 of 9 |
+| clack-plugin-polysynth.clap | 119 | 121 | +2% | 112 | 9 of 9 |
+| adelay.vst3 | 170 | 175 | +3% | 168 | 12 of 12 |
+| again.vst3 | 136 | 143 | +5% | 138 | 24 of 24 |
+| note-expression-synth.vst3 | 1254 | 1272 | +1% | 1255 | 111 of 111 |
+| aufx:dely:appl | 707 | 710 | +0% | 700 | 18 of 18 |
+| aufx:lpas:appl | 369 | 371 | +1% | 359 | 12 of 12 |
+| aumu:0x646c7320:appl | 5552 | 5554 | +0% | 5555 | 15 of 15 |
+
+Neither side allocates in a block. The plugins write to the output of the block themselves, where Rust copied it for CLAP and VST3. They still get a copy of the input, because a plugin may write to it. What is left of the VST3 numbers are calls: `std.ffi.Ptr` and `MutPtr` check for `NULL` with a function that the compiler inlines only with link-time optimisation, about a dozen times in a block. An atomic access is a call too, but costs only 0.7 ns.
 
 The catalog file of these 35 plugins, 13,506 bytes, is equal byte for byte, and each side reads that of the other.
 
@@ -64,20 +66,22 @@ The catalog file of these 35 plugins, 13,506 bytes, is equal byte for byte, and 
 
 A plugin runs in a helper process on macOS and Linux. Each block goes through a ring in shared memory, and a futex or `__ulock` wakes the other side. State, texts, parameter changes and the window go over a pipe.
 
-One block through AULowpass in a helper. "Back to back" asks for the next block at once, so nobody sleeps. "Paced" waits for each block period as a device does, so the helper has to wake. Lowest of 9 rounds of 3,000 blocks, since a round on slow cores takes up to twice as long. The longest block is a single one and says little:
+One block through AULowpass in a helper. "Back to back" asks for the next block at once, so nobody sleeps. "Paced" waits for each block period as a device does, so the helper has to wake. Lowest of 40 rounds of 3,000 blocks back to back, and of 6 paced, since a round on slow cores takes up to twice as long. The longest block is a single one and says little:
 
 | aufx:lpas:appl, sandbox | Rust ns | Blood ns | Change |
 |---|---:|---:|---:|
-| back to back, mean | 761 | 834 | +10% |
-| back to back, median | 750 | 833 | +11% |
-| back to back, p99 | 792 | 875 | +10% |
-| back to back, longest | 1459 | 2208 | +51% |
-| paced, mean | 5120 | 5417 | +6% |
-| paced, median | 4917 | 4959 | +1% |
-| paced, p99 | 8791 | 9834 | +12% |
-| paced, longest | 23500 | 15917 | -32% |
+| back to back, mean | 688 | 577 | -16% |
+| back to back, median | 708 | 583 | -18% |
+| back to back, p99 | 709 | 625 | -12% |
+| back to back, longest | 792 | 666 | -16% |
+| paced, mean | 17537 | 18610 | +6% |
+| paced, median | 19209 | 19417 | +1% |
+| paced, p99 | 24875 | 24083 | -3% |
+| paced, longest | 31750 | 34041 | +7% |
 
-The first try of these hosts had a worse p99 than Rust: 79 against 31 µs in its worst run. The time was split into steps in both languages, in two runs each:
+A paced block is mostly macOS waking the helper, 5 to 20 µs from one hour to the next. Three runs put the paced mean of Blood at 8% under Rust, 14% over and 6% over, so these numbers show no difference between the two.
+
+The first try of these hosts had a worse p99 than Rust: 79 against 31 µs in its worst run. The time was split into steps in both languages, in two runs each. This was before the plugin rendered in the shared memory:
 
 | Step of a paced block, µs | Rust median | Blood median | Rust p99 | Blood p99 |
 |---|---:|---:|---:|---:|
@@ -88,8 +92,9 @@ The first try of these hosts had a worse p99 than Rust: 79 against 31 µs in its
 | Take the output back | 0.1 to 0.3 | 0.3 to 0.4 | 0.2 to 0.4 | 0.7 to 0.8 |
 
 - Most of a slow block is macOS waking the helper. That part is equal in both languages. It changes from run to run with the load of the machine: over 5 rounds in random order the p99 of Rust was between 16.6 and 25.2 µs, and that of Blood between 16.9 and 26.7 µs.
-- Our own steps cost about 0.3 µs more in the median and 1 to 2 µs more in the p99. The helper copies the audio out of the shared memory and back, where Rust renders in place, and the atomics are function calls.
-- After a raise each side only reads whether the other sleeps. It used to add 0 to that word, which took the line away from the core that spins on it: the mean back to back was 871 ns then, against 739 in Rust and 794 now, lowest of 8 rounds in turns. What is left are the copies in the helper, since Blood has no slice over memory that C chose.
+- The plugin renders in the shared memory: the hosts hand it addresses there, which needs no slice in Blood. That took a block back to back from 798 to 717 ns. `Blocks.render` never uses a length or an index from the memory that it did not limit, and the app copies out as many samples as it asked for, whatever the helper wrote.
+- Most of the rest was the app waiting for the cache lines it writes the next block to, since the helper read them last: 207 of 720 ns, in Rust too. The app now takes them back while the helper renders, see `Blocks.fetch`. That made it 577 ns.
+- After a raise each side only reads whether the other sleeps. It used to add 0 to that word, which took the line away from the core that spins on it: the mean back to back was 871 ns then, against 794 after, lowest of 8 rounds in turns.
 - The app no longer clears the output before each block, only when a block is late. A helper without a window no longer starts AppKit. Neither changed the p99 by more than the noise.
 
 ## Different from the Rust hosts
@@ -115,6 +120,6 @@ The first try of these hosts had a worse p99 than Rust: 79 against 31 µs in its
 
 - A library cannot export data, only functions. A `.clap` file must export `clap_entry`, so the test plugin has 17 lines of C, linked by `clang -bundle`. Hosts and VST3 plugins do not need that.
 - `match` cannot change a payload in place. `Processor` and `Controller` therefore hold one list per format.
-- `std.sync.Atomic` cannot live in memory that C chose. `native` calls the `__atomic` functions of the system.
+- `std.sync.Atomic` cannot live in memory that C chose, and a record with one does not cross to a `@c_fn`. `native` calls the `__atomic` functions of the system.
 - A package with `frameworks` cannot become a static library, so `cocoa` lists none and the program that links it does.
 - A Blood thread may move between threads of the system. Threads that render or block come from `pthread_create`.

@@ -19,13 +19,17 @@ pub linear struct Processor {
     priv pool: native.Pool
     priv it: Instance
     priv layout: Layout
+    /// Address of the plugin's `process`.
+    priv render: u64
     /// The `ProcessData` every call gets, and where it lies.
     priv data: plugabi.vst3.ProcessData
     priv data_at: u64
-    /// Address of the samples of every input channel, over all buses, and of the first output bus.
-    priv inputs: Vec<u64>
-    priv outputs: Vec<u64>
+    /// Every input channel, over all buses, and those of the first output bus.
+    priv inputs: Vec<Channel>
+    priv outputs: Vec<Channel>
     priv lists: BlockLists
+    /// Whether the lists to the plugin hold something.
+    priv listed: bool
     /// Normalized values from the plugin's editor.
     priv edits: native.Ring<host.Edit>
     /// Normalized values the plugin changed while it played.
@@ -39,6 +43,25 @@ pub linear struct Processor {
     priv quiet: bool
     priv steady: i64
 }
+
+/// One channel of a bus.
+@derive(Copy)
+priv struct Channel {
+    /// Where the plugin reads the address of the samples.
+    slot: u64
+    /// Memory of our own for them.
+    own: u64
+}
+
+/// What this host fills in of a `ProcessContext`, and where the numbers lie that change.
+const CONTEXT_VALID: u32 = plugabi.vst3.CONTEXT_MUSIC_VALID | plugabi.vst3.CONTEXT_TEMPO_VALID
+    | plugabi.vst3.CONTEXT_BAR_VALID | plugabi.vst3.CONTEXT_SIGNATURE_VALID | plugabi.vst3.CONTEXT_CONTINUOUS_VALID
+const CONTEXT_SAMPLES_AT: u64 = 16
+const CONTEXT_STEADY_AT: u64 = 32
+const CONTEXT_MUSIC_AT: u64 = 40
+const CONTEXT_BAR_AT: u64 = 48
+const CONTEXT_TEMPO_AT: u64 = 72
+const CONTEXT_SIGNATURE_AT: u64 = 80
 
 /// Queues between the halves, by address in their pool.
 @derive(Copy)
@@ -60,31 +83,32 @@ fn Processor.new(
         inputs: input_buses, outputs: output_buses, changes_in: lists.changes, changes_out: lists.changes_out
         events_in: if layout.listens { lists.events } else { 0 }
         events_out: 0
-        context: pool.place(context_at(plugin.TransportInfo {}, layout.sample_rate, 0))
+        context: pool.place(first_context(layout.sample_rate))
     }
     let pending: Vec<host.Edit> = Vec.with_capacity(limit)
     for edit in initial { pending.push(edit) }
     let notes = NoteSender.new(layout.listens)
     let data_at = pool.place(data)
     Processor {
-        pool: move pool, it, layout: move layout, data, data_at, inputs, outputs: all_outputs[..main].to_vec(), lists
+        pool: move pool, it, layout: move layout, data, data_at
+        render: method(it.processor, plugabi.vst3.PROCESSOR_PROCESS), inputs, outputs: all_outputs[..main].to_vec()
+        lists, listed: false
         edits: native.Ring.at<host.Edit>(queues.edits), reports: native.Ring.at<host.Edit>(queues.reports), pending
         pending_limit: limit, notes, started: false, quiet: false, steady: 0
     }
 }
 
-/// Buffers for buses with these numbers of channels: the array of `AudioBusBuffers` and the address of
-/// each channel's samples.
-priv fn buses(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<u64>) needs { Native, std.Unsafe } {
+/// Buffers for buses with these numbers of channels: the array of `AudioBusBuffers` and the channels.
+priv fn buses(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<Channel>) needs { Native, std.Unsafe } {
     let list = pool.array<plugabi.vst3.AudioBus>(std.num.max(channels.len(), 1))
-    let samples: Vec<u64> = []
+    let samples: Vec<Channel> = []
     for bus in 0..channels.len() {
         let count = channels[bus].to_u64()
         let buffers = pool.array<u64>(std.num.max(count, 1))
         for channel in 0..count {
-            let at = pool.array<f32>(std.num.max(frames, 1))
-            native.write(buffers + channel * 8, at)
-            samples.push(at)
+            let one = Channel { slot: buffers + channel * 8, own: pool.samples(frames) }
+            native.write(one.slot, one.own)
+            samples.push(one)
         }
         native.write(list + bus * std.mem.size_of<plugabi.vst3.AudioBus>(), plugabi.vst3.AudioBus {
             channels: count.to_i32(), silence: 0, buffers
@@ -93,33 +117,32 @@ priv fn buses(pool: native.Pool, channels: [u32], frames: u64) -> (u64, Vec<u64>
     (list, samples)
 }
 
-priv fn context_at(at: plugin.TransportInfo, sample_rate: u32, steady: i64) -> plugabi.vst3.ProcessContext {
-    let valid = plugabi.vst3.CONTEXT_MUSIC_VALID | plugabi.vst3.CONTEXT_TEMPO_VALID | plugabi.vst3.CONTEXT_BAR_VALID
-        | plugabi.vst3.CONTEXT_SIGNATURE_VALID
-        | plugabi.vst3.CONTEXT_CONTINUOUS_VALID
-    let bar = at.beats_per_bar.to_f64()
+/// The context of a stopped song, with everything that stays the same from block to block.
+priv fn first_context(sample_rate: u32) -> plugabi.vst3.ProcessContext {
     plugabi.vst3.ProcessContext {
-        state: if at.playing { valid | plugabi.vst3.CONTEXT_PLAYING } else { valid }
-        rate: sample_rate.to_f64()
-        time_samples: at.position_samples(sample_rate)
-        system_time: 0
-        continuous_samples: steady
-        time_music: at.position_beats
-        bar_music: if bar > 0.0 { (at.position_beats / bar).floor() * bar } else { 0.0 }
-        cycle_start: 0.0
-        cycle_end: 0.0
-        tempo: at.tempo
-        signature_num: std.num.max(at.beats_per_bar, 1).to_i32()
-        signature_denom: SIGNATURE_DENOMINATOR
-        chord: 0
-        smpte_offset: 0
-        frame_rate: [0, 0]
-        samples_to_clock: 0
+        state: CONTEXT_VALID, rate: sample_rate.to_f64(), time_samples: 0, system_time: 0, continuous_samples: 0
+        time_music: 0.0, bar_music: 0.0, cycle_start: 0.0, cycle_end: 0.0, tempo: 0.0, signature_num: 1
+        signature_denom: SIGNATURE_DENOMINATOR, chord: 0, smpte_offset: 0, frame_rate: [0, 0], samples_to_clock: 0
     }
 }
 
+/// Brings the context at `to` up to date. Each number goes in by itself. A new context as a whole would be
+/// written, copied twice, and read by the plugin before the copies are through, which took 9 ns.
+priv fn write_context(to: u64, at: plugin.TransportInfo, sample_rate: u32, steady: i64) needs { std.Unsafe } {
+    let bar = at.beats_per_bar.to_f64()
+    native.write(to, if at.playing { CONTEXT_VALID | plugabi.vst3.CONTEXT_PLAYING } else { CONTEXT_VALID })
+    native.write(to + CONTEXT_SAMPLES_AT, at.position_samples(sample_rate))
+    native.write(to + CONTEXT_STEADY_AT, steady)
+    native.write(to + CONTEXT_MUSIC_AT, at.position_beats)
+    native.write(to + CONTEXT_BAR_AT, if bar > 0.0 { (at.position_beats / bar).floor() * bar } else { 0.0 })
+    native.write(to + CONTEXT_TEMPO_AT, at.tempo)
+    native.write(to + CONTEXT_SIGNATURE_AT, std.num.max(at.beats_per_bar, 1).to_i32())
+}
+
 priv fn Processor.queue_events(mut p: Processor, events: [plugin.Event]) needs { Native, std.Unsafe } {
-    p.lists.clear()
+    if p.listed { p.lists.clear() }
+    p.listed = p.quiet || !p.pending.is_empty() || !events.is_empty() || p.edits.len() > 0
+    if !p.listed { return }
     if p.quiet {
         p.quiet = false
         p.notes.release_all(p.lists, 0)
@@ -152,7 +175,8 @@ priv fn Processor.fill_inputs(p: Processor, block: plugin.Block, frames: u64) ne
     let at: u64 = 0
     for bus in 0..p.layout.inputs.len() {
         for channel in 0..p.layout.inputs[bus].to_u64() {
-            let to = p.inputs[at]
+            let to = p.inputs[at].own
+            native.write(p.inputs[at].slot, to)
             at += 1
             if bus == 0 {
                 native.copy_in(to, side(block.input, channel)[..frames])
@@ -167,25 +191,81 @@ priv fn Processor.fill_inputs(p: Processor, block: plugin.Block, frames: u64) ne
 
 priv fn side(x: plugin.Stereo, channel: u64) -> [f32] from { x } { if channel == 0 { x.left } else { x.right } }
 
+/// Lets the plugin read the samples of `at` themselves. What `at` does not have is silence.
+priv fn Processor.point_to(p: Processor, at: host.Place) needs { Native, std.Unsafe } {
+    let next: u64 = 0
+    for bus in 0..p.layout.inputs.len() {
+        for channel in 0..p.layout.inputs[bus].to_u64() {
+            let one = p.inputs[next]
+            next += 1
+            let side = std.num.min(channel, 1)
+            let from: u64 = if bus == 0 { at.input[side] } else if bus == 1 { at.sidechain[side] } else { 0 }
+            if from == 0 { native.clear(one.own, at.frames * 4) }
+            native.write(one.slot, if from == 0 { one.own } else { from })
+        }
+    }
+}
+
 /// Renders one block. Allocates nothing and takes no lock. The plugin may, so it is not safe to call
 /// where that is forbidden. A plugin that fails plays silence.
 pub fn Processor.process(mut p: Processor, block: plugin.Block, mut left: [f32], mut right: [f32])
 needs { Native, std.Unsafe } {
     let frames = std.num.min(block.frames, p.layout.max_frames)
+    // A plugin may write to its input, and this one belongs to others too, so the plugin gets a copy.
+    p.fill_inputs(block, frames)
+    p.render_to([native.address_out(mut left[..frames]), native.address_out(mut right[..frames])], frames,
+        block.events, block.transport)
+    for i in frames..left.len() { left[i] = 0.0 }
+    for i in frames..right.len() { right[i] = 0.0 }
+}
+
+/// The same where the samples lie. `at.frames` is at most the `max_block_frames` of the setup, and the plugin
+/// may write to the input too.
+pub fn Processor.process_at(mut p: Processor, at: host.Place, events: [plugin.Event], transport: plugin.TransportInfo)
+needs { Native, std.Unsafe } {
+    p.point_to(at)
+    p.render_to(at.output, at.frames, events, transport)
+}
+
+/// Renders into the `frames` samples at both addresses: silence when the plugin fails, and its one channel on
+/// both sides when it has one. The plugin writes there itself, unless the place is one that its vector code
+/// may refuse.
+priv fn Processor.render_to(
+    mut p: Processor, output: [u64; 2], frames: u64, events: [plugin.Event], transport: plugin.TransportInfo
+) needs { Native, std.Unsafe } {
+    let direct = (output[0] | output[1]) % native.VECTOR_BYTES == 0
+    for channel in 0..p.outputs.len() {
+        let one = p.outputs[channel]
+        native.write(one.slot, if direct && channel < 2 { output[channel] } else { one.own })
+    }
+    let bytes = frames * 4
+    if !p.run(frames, events, transport) {
+        native.clear(output[0], bytes)
+        return native.clear(output[1], bytes)
+    }
+    let last = p.outputs.len() - 1
+    if !direct {
+        native.copy_raw(output[0], p.outputs[0].own, bytes)
+        native.copy_raw(output[1], p.outputs[std.num.min(last, 1)].own, bytes)
+    } else if last == 0 {
+        native.copy_raw(output[1], output[0], bytes)
+    }
+}
+
+/// Has the plugin render what its channels point to. False when it made no sound for us.
+priv fn Processor.run(mut p: Processor, frames: u64, events: [plugin.Event], transport: plugin.TransportInfo) -> bool
+needs { Native, std.Unsafe } {
     if !p.started {
         let _ = act_flag(p.it.processor, plugabi.vst3.PROCESSOR_SET_PROCESSING, true)
         p.started = true
     }
-    p.queue_events(block.events)
-    p.fill_inputs(block, frames)
-    native.write(p.data.context, context_at(block.transport, p.layout.sample_rate, p.steady))
+    p.queue_events(events)
+    write_context(p.data.context, transport, p.layout.sample_rate, p.steady)
     native.write(p.data_at, plugabi.vst3.ProcessData { frames: frames.to_i32(), ..p.data })
-    let result = act_with(p.it.processor, plugabi.vst3.PROCESSOR_PROCESS, p.data_at)
+    let result = Calls.with_object(p.render, p.it.processor, p.data_at)
     p.steady = p.steady.saturating_add(frames.to_i64())
     p.lists.report(p.reports)
-    let sounds = if result == plugabi.vst3.OK && !p.outputs.is_empty() { frames } else { 0 }
-    native.copy_out_padded(mut left, p.outputs.get(0) ?? 0, sounds)
-    native.copy_out_padded(mut right, p.outputs.get(1) ?? p.outputs.get(0) ?? 0, sounds)
+    result == plugabi.vst3.OK && !p.outputs.is_empty()
 }
 
 /// Releases every key with the next block, since VST3 has no call for it.

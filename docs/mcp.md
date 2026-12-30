@@ -710,7 +710,7 @@ Before the first session, add at least one sample folder in the Melorrhagia brow
 - `backend/` picks the mode and carries requests, `tools/` has one file for each group of tools.
 - The mix assistant is `daw/mixassist` and the analysis of reference songs is `daw/reference`.
 
-The program runs as two processes. The one that the client starts speaks the protocol. With the first tool call it starts itself once more, as a worker that runs the tools. Blood cannot catch a trap inside a process, and this way a bug in a tool, or a crash of a hosted plugin, ends the worker alone. The client gets the error `unexpected reply from the app: the tool call panicked; the server keeps running`. Calls that waited behind it are answered by a new worker.
+The program runs as two processes. The one that the client starts speaks the protocol. It starts itself once more, as a worker that runs the tools, so that the worker is ready when the first call comes. Blood cannot catch a trap inside a process, and this way a bug in a tool, or a crash of a hosted plugin, ends the worker alone. The client gets the error `unexpected reply from the app: the tool call panicked; the server keeps running`. Calls that waited behind it are answered by a new worker.
 
 The worker owns the open project in headless mode. After each call that changed something, and before it answers, it hands the project, its file and the whole undo history to the server, and a new worker goes on from there. In live mode the app holds the project, and the new worker connects to it again. This is lost with a worker:
 
@@ -718,7 +718,7 @@ The worker owns the open project in headless mode. After each call that changed 
 - Caches: the scanned library, analyses of reference songs and the connection to the app. The next call that needs one makes it again, which takes as long as the first time.
 - When the app quits in the moment between the crash and the next call, that call says that the connection was lost, as it does without a crash.
 
-The second process costs time once, at the first tool call: about 23 ms. The start up to the answer of `tools/list` does not wait for it. Handing over `black-ice.osp`, the largest demo, takes less than a millisecond for each edit, also with 250 steps in the undo history. Measured on a Mac with other work running.
+The second process starts beside the first and looks for the plugins before it is asked, so a first call right after `tools/list` takes about 2 ms and a later one 0.2. When the worker started with the call, it took 12. The start up to the answer of `tools/list`, 13 ms, does not wait for it. Handing over `black-ice.osp`, the largest demo, takes less than a millisecond for each edit, also with 250 steps in the undo history. Measured on a Mac with other work running.
 
 No worker stays behind. It ends when its input closes, which happens too when the server is killed, and a call that still runs then is cut off after a second.
 
