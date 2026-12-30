@@ -58,13 +58,22 @@ priv fn Voice.audio_end(voice: Voice, length: u64) -> f64 {
     length.to_f64() - voice.step * voice.bend * (voice.fade_frames.to_f64() + 1.0)
 }
 
+/// One frame of both planes, left and right side by side.
+@inline(always)
+priv fn read_frame(first: [f32], second: [f32], position: f64, index: u64) -> simd<f32, 2> {
+    let blend = (position - index.to_f64()).to_f32()
+    std.simd.f32x2.from_array([read_between(first, index, blend), read_between(second, index, blend)])
+}
+
 /// Plays with constant gains and speed.
 priv fn Voice.play_steady(mut voice: Voice, planes: Planes, fade: f32, mut out: [f32]) -> core.StereoPeak {
-    let (left_gain, right_gain) = (voice.left.tick(), voice.right.tick())
+    let gains = std.simd.f32x2.from_array([voice.left.tick(), voice.right.tick()])
+    let clip_gain = std.simd.f32x2.splat(fade)
     let rate = voice.step * voice.bend * voice.glide
     let position = voice.position
     let length = planes.first.len()
-    let (loud_left, loud_right) = (0.0f32, 0.0f32)
+    let (first, second) = (planes.first[0..length], planes.second[0..length])
+    let loud = std.simd.f32x2.splat(0.0)
     let played: u64 = 0
     let frames = out.len() / 2
     while played < frames {
@@ -73,13 +82,8 @@ priv fn Voice.play_steady(mut voice: Voice, planes: Planes, fade: f32, mut out: 
             voice.finished = true
             break
         }
-        let blend = (position - index.to_f64()).to_f32()
-        let left = read_between(planes.first, index, blend) * left_gain * fade
-        let right = read_between(planes.second, index, blend) * right_gain * fade
-        out[played * 2] += left
-        out[played * 2 + 1] += right
-        loud_left = dsp.larger(loud_left, left.abs())
-        loud_right = dsp.larger(loud_right, right.abs())
+        let heard = std.simd.f32x2.mul(read_frame(first, second, position, index), gains)
+        loud = add_frame(std.simd.f32x2.mul(heard, clip_gain), mut out, played, loud)
         position += rate
         played += 1
     }
@@ -90,70 +94,88 @@ priv fn Voice.play_steady(mut voice: Voice, planes: Planes, fade: f32, mut out: 
         moved.skip(played)
         voice.envelope = .Some(moved)
     }
-    core.StereoPeak { left: loud_left, right: loud_right }
+    core.StereoPeak { left: loud.lane(0), right: loud.lane(1) }
 }
 
 /// Plays with everything that can change from frame to frame.
 fn Voice.play_changing(mut voice: Voice, planes: Planes, mut out: [f32]) -> core.StereoPeak {
-    let v = voice
     let length = planes.first.len()
-    let audio_end = v.audio_end(length)
-    let (loud_left, loud_right) = (0.0f32, 0.0f32)
-    for frame in 0..out.len() / 2 {
-        if v.release_in == .Some(0) {
-            v.release_in = .None
-            v.release()
-        }
-        let fade: f32 = 1.0
-        if v.fade_left is .Some(left) {
-            if left == 0 {
-                v.finished = true
+    let (first, second) = (planes.first[0..length], planes.second[0..length])
+    let audio_end = voice.audio_end(length)
+    // What moves with every frame lies in locals, with its options taken apart.
+    let (left_gain, right_gain) = (voice.left, voice.right)
+    let position = voice.position
+    let pitch = voice.step * voice.bend
+    let (glide, glide_left) = (voice.glide, voice.glide_left)
+    let (ends, release_in) = if voice.release_in is .Some(left) { (true, left) } else { (false, 0u64) }
+    let (fading, fade_left) = if voice.fade_left is .Some(left) { (true, left) } else { (false, 0u32) }
+    let attack_left = voice.attack_left
+    let clip = voice.envelope ?? ClipEnvelope.NONE
+    let has_clip = voice.envelope is .Some(_)
+    let loud = std.simd.f32x2.splat(0.0)
+    // `VOICE_CHUNK` long.
+    let clip_gains = [0.0f32; 32]
+    let frames = out.len() / 2
+    let start: u64 = 0
+    while start < frames && !voice.finished {
+        let count = std.num.min(frames - start, VOICE_CHUNK)
+        if has_clip { clip.next_gains(mut clip_gains[0..count]) }
+        for n in 0..count {
+            if ends && release_in == 0 {
+                ends = false
+                if !fading {
+                    fading = true
+                    fade_left = voice.fade_frames
+                }
+            }
+            let fade: f32 = 1.0
+            if fading {
+                if fade_left == 0 {
+                    voice.finished = true
+                    break
+                }
+                fade_left -= 1
+                fade = fade_left.to_f32() / voice.fade_frames.to_f32()
+            }
+            if has_clip {
+                fade = fade * clip_gains[n]
+                // The declick where the clip cuts in.
+                if attack_left > 0 {
+                    fade = fade * (1.0 - attack_left.to_f32() / voice.fade_frames.to_f32())
+                    attack_left -= 1
+                }
+                // The declick where its audio runs out. A clip that ends with its audio plays on to the
+                // last frame, so back to back loops stay seamless.
+                if position >= audio_end && ends && release_in > voice.fade_frames.to_u64() && !fading {
+                    fading = true
+                    fade_left = voice.fade_frames
+                }
+            }
+            let index = position.to_u64()
+            if index >= length {
+                voice.finished = true
                 break
             }
-            v.fade_left = .Some(left - 1)
-            fade = (left - 1).to_f32() / v.fade_frames.to_f32()
+            let gains = std.simd.f32x2.from_array([left_gain.tick(), right_gain.tick()])
+            let heard = std.simd.f32x2.mul(read_frame(first, second, position, index), gains)
+            loud = add_frame(std.simd.f32x2.mul(heard, std.simd.f32x2.splat(fade)), mut out, start + n, loud)
+            position += pitch * glide
+            if glide_left > 0 {
+                glide_left -= 1
+                glide = if glide_left == 0 { 1.0 } else { glide * voice.glide_rate }
+            }
+            if ends { release_in -= 1 }
         }
-        fade = v.clip_gain(fade, audio_end)
-        let index = v.position.to_u64()
-        if index >= length {
-            v.finished = true
-            break
-        }
-        let blend = (v.position - index.to_f64()).to_f32()
-        let left = read_between(planes.first, index, blend) * v.left.tick() * fade
-        let right = read_between(planes.second, index, blend) * v.right.tick() * fade
-        out[frame * 2] += left
-        out[frame * 2 + 1] += right
-        loud_left = dsp.larger(loud_left, left.abs())
-        loud_right = dsp.larger(loud_right, right.abs())
-        v.position += v.step * v.bend * v.glide
-        v.step_glide()
-        if v.release_in is .Some(left) { v.release_in = .Some(left - 1) }
+        start += count
     }
-    voice = v
-    core.StereoPeak { left: loud_left, right: loud_right }
-}
-
-/// `fade` with the envelope of an audio clip, and the declick where it cuts in or runs out.
-@inline
-priv fn Voice.clip_gain(mut v: Voice, fade: f32, audio_end: f64) -> f32 {
-    let .Some(envelope) = v.envelope else { return fade }
-    let clip = envelope
-    let gain = fade * clip.next_gain()
-    v.envelope = .Some(clip)
-    if v.attack_left > 0 {
-        gain = gain * (1.0 - v.attack_left.to_f32() / v.fade_frames.to_f32())
-        v.attack_left -= 1
-    }
-    // A clip that ends with its audio plays on to the last frame, so back to back loops stay
-    // seamless.
-    if v.position >= audio_end && v.release_in is .Some(left) { if left > v.fade_frames.to_u64() { v.release() } }
-    gain
-}
-
-@inline
-priv fn Voice.step_glide(mut v: Voice) {
-    if v.glide_left == 0 { return }
-    v.glide_left -= 1
-    v.glide = if v.glide_left == 0 { 1.0 } else { v.glide * v.glide_rate }
+    voice.left = left_gain
+    voice.right = right_gain
+    voice.position = position
+    voice.glide = glide
+    voice.glide_left = glide_left
+    voice.release_in = if ends { .Some(release_in) } else { .None }
+    voice.fade_left = if fading { .Some(fade_left) } else { .None }
+    voice.attack_left = attack_left
+    if has_clip { voice.envelope = .Some(clip) }
+    core.StereoPeak { left: loud.lane(0), right: loud.lane(1) }
 }

@@ -147,6 +147,18 @@ The interface thread makes processors, so a second one should be almost free. [W
 
 The first instance was slow for the same reasons each time: a loop over a `Vec` with a check for each value, `f32.max` for a peak, and work done twice. The first Sampler went from 3.4 to 1.5 ms.
 
+### Reading and writing JSON
+
+Project files are indented text with the same few names thousands of times. Microseconds for 100 objects with four whole numbers each, or milliseconds for a file:
+
+| Rule | Measured on | Before | After |
+|---|---|---:|---:|
+| Compare eight bytes at a time with spaces, and take the comma, the indentation, the name and the colon of a field in one step | indented objects | 8.0 µs | 5.3 µs |
+| The same | project with 4,000 clips | 1.06 ms | 0.81 ms |
+| Write a field name with its quotes and colon in one piece, made when the program is built | answer with all of `black-ice` | 51 µs | 42 µs |
+
+Whatever is unusual, such as an escape in a name or a float with 19 digits, goes back to the slower general reader. It also words the errors.
+
 ## What it costs today
 
 One processor with its defaults, in nanoseconds for each stereo frame. A frame at 48 kHz lasts 20,833 ns.
@@ -193,8 +205,8 @@ Whole songs, rendered in callbacks of 64 frames, which last 1,333 µs. The callb
 
 | Demo song | Render, ms | Median callback | 99th percentile | Longest |
 |---|---:|---:|---:|---:|
-| `night-drive` | 1,544 | 23.7 | 33.4 | 47.5 |
-| `black-ice` | 4,518 | 45.7 | 50.9 | 72.0 |
+| `night-drive` | 1,211 | 18.6 | 25.9 | 33.5 |
+| `black-ice` | 7,840 | 79.0 | 93.1 | 108.5 |
 
 What made the engine faster:
 
@@ -202,15 +214,18 @@ What made the engine faster:
 - When one gain moves, set the target of that gain, not of every strip.
 - Keep the end of the used part of a pool. Every loop over the voices went through all 128 slots, mostly empty ones.
 - Write a log into the snapshot of the state only when it has changed.
+- Ask once for a callback whether a mixer strip is silent. A silent strip without effects, delay or print costs nothing but the step of its faders.
+- Run the left and the right side of a fader in one vector, and add up the squares for the meter in frame order, so the readings keep their bits.
+- Work out the gains of a clip or a gliding voice for 32 frames first, then read the sample.
 
-An edit takes 48 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
+An edit takes 39 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
 
 | Work | Time |
 |---|---:|
-| Open a project with 5,000 notes in 50 patterns | 0.94 ms |
-| Compile it, as after every edit | 33 µs |
-| Compile 4,000 audio clips, half of them stretched | 317 µs |
-| Compile eight envelopes of 1,000 points with 100 clips each | 18 µs |
-| Read the 543 factory presets | 9.4 ms |
-| Import an FL Studio project with 400,000 notes | 29 ms |
+| Open a project with 5,000 notes in 50 patterns | 0.66 ms |
+| Compile it, as after every edit | 31 µs |
+| Compile 4,000 audio clips, half of them stretched | 199 µs |
+| Compile eight envelopes of 1,000 points with 100 clips each | 17 µs |
+| Read the 543 factory presets | 6.7 ms |
+| Import an FL Studio project with 400,000 notes | 18 ms |
 | Decode 33 s of stereo from FLAC, Vorbis, AAC | 9.3, 11.8, 10.5 ms |
