@@ -61,12 +61,7 @@ pub(super) fn direction(index: usize) -> f32 {
     }
 }
 
-pub(super) fn wheel(
-    stage: &mut Stage,
-    place: (f32, f32),
-    delta: (f32, f32),
-    modifiers: Modifiers,
-) {
+pub(super) fn wheel(stage: &mut Stage, place: (f32, f32), delta: (f32, f32), modifiers: Modifiers) {
     stage.cx.simulate_event(ScrollEvent {
         position: at(place),
         delta: ScrollDelta::Pixels(gpui::point(px(delta.0), px(delta.1))),

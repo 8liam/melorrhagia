@@ -3,11 +3,12 @@
 //! window, so the two print lines that can be compared.
 //!
 //! ```text
-//! PANEL_BENCH_FOLDER=fifty cargo test -p melorrhagia --release panel_bench \
-//!     -- --ignored --nocapture
+//! cargo test -p melorrhagia --release panel_bench -- --ignored --nocapture
 //! ```
 //!
-//! The folder holds the five folders in [`FOLDERS`] with 10,000 sounds each.
+//! The sounds lie where the user's presets do, because the app scans that
+//! folder at once. The scan of any other waits on a second thread for the
+//! window to take its results, and a test has one thread.
 
 use studio_state::SettingsTab;
 use studio_state::actions::OpenSettings;
@@ -17,16 +18,14 @@ use super::scenes::{Start, save};
 use super::stage::{Opening, Stage};
 use super::*;
 
-const FOLDER: &str = "PANEL_BENCH_FOLDER";
-const ROOT_ROW: &str = "browser-row-fifty";
-/// From the last to the first, so that opening one moves none of the others.
-const FOLDERS: [&str; 5] = [
-    "browser-row-Snares",
-    "browser-row-Loops",
-    "browser-row-Kicks",
-    "browser-row-Hats",
-    "browser-row-Claps",
-];
+const FOLDERS: [&str; 5] = ["Claps", "Hats", "Kicks", "Loops", "Snares"];
+/// The row of the user's presets, below the packs and the shipped presets. A
+/// release build records no places of elements, so they are written out.
+const ROOT_ROW: (f32, f32) = (60.0, 207.0);
+const FOLDER_X: f32 = 70.0;
+const ROW: f32 = 24.0;
+const SEARCH: (f32, f32) = (90.0, 980.0);
+const SOUNDS_EACH: usize = 10_000;
 const LIST: (f32, f32) = (100.0, 500.0);
 const NEAR: f32 = 24.0;
 const FAR: f32 = 2_400.0;
@@ -35,11 +34,23 @@ const START: f32 = 240_000.0;
 const WORDS: &str = "kicks 0123";
 const OPENINGS: usize = 100;
 
+/// Fills the folder of the user's presets with empty sounds.
+fn write_sounds() {
+    let root = studio_library::presets::user_root().unwrap();
+    for name in FOLDERS {
+        let folder = root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        for index in 0..SOUNDS_EACH {
+            std::fs::write(folder.join(format!("{name} {index:05}.wav")), []).unwrap();
+        }
+    }
+}
+
 #[test]
 #[ignore = "timing bench; run in release"]
 fn panel_bench() {
-    let sounds = PathBuf::from(option(FOLDER).expect("a folder with 50,000 sounds"));
     config_dir();
+    write_sounds();
     let folder = tempfile::tempdir().unwrap();
     let project = folder.path().join(SCENE_PROJECT);
     assert!(save(
@@ -53,17 +64,12 @@ fn panel_bench() {
     });
     let stage = &mut stage;
     let none = Modifiers::default();
-    stage.act(|_, _, cx| {
-        let library = AppState::global(cx).library.clone();
-        library.update(cx, |store, cx| store.add_folder(sounds, cx).unwrap());
-    });
-    while stage.cx.debug_bounds(ROOT_ROW).is_none() {
-        stage.settle();
-    }
-    stage.settle();
-    for row in std::iter::once(ROOT_ROW).chain(FOLDERS) {
-        let row = stage.bounds(row).center();
-        stage.click(row);
+    stage.click(at(ROOT_ROW));
+    // From the last to the first, so that opening one moves none of the others.
+    let mut row = ROOT_ROW.1 + ROW * FOLDERS.len() as f32;
+    for _ in FOLDERS {
+        stage.click(at((FOLDER_X, row)));
+        row -= ROW;
     }
     picture(stage, "browser-opened");
     measure("browser, rest", stage, |_, _| {});
@@ -77,8 +83,7 @@ fn panel_bench() {
     });
     picture(stage, "browser-scrolled");
 
-    let field = stage.bounds("browser-search").center();
-    stage.click(field);
+    stage.click(at(SEARCH));
     measure("browser, type a search", stage, |stage, index| {
         let step = index % (2 * WORDS.len());
         match WORDS.get(step..=step) {
