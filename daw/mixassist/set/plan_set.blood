@@ -1,0 +1,207 @@
+/// Prerecorded set builder: analyze finished tracks, order them, lay them on alternating playlist tracks with
+/// crossfade automation.
+namespace mixassist
+
+/// Knob positions of the high-pass cutoff: bass let through, bass held back.
+struct SwapFilter {
+    params: Params
+    open: f64
+    closed: f64
+}
+
+/// What laying out the clips produced.
+struct Layout {
+    starts: Vec<u64> = []
+    lengths: Vec<u64> = []
+    overlaps: Vec<u64> = []
+    filters: Vec<Option<core.EffectSlotId>> = []
+}
+
+/// A set whose tracks are in play order.
+struct SetList {
+    tracks: Vec<Analyzed>
+    inserts: Vec<core.MixerTrackIndex>
+    /// To match loudness, in dB.
+    gains: Vec<f32>
+    /// Crossfades between neighbours.
+    overlap_secs: Vec<f64>
+    tempo: f64
+    curve: CrossfadeCurve
+}
+
+/// Plans a set without changing `model`: analysis, order, loudness matching and the commands that build it.
+pub fn set_plan(model: core.Project, machine: Machine, request: SetPlanRequest) -> SetPlanResponse
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let set = set_list(model, request)?
+    let notes: Vec<str> = []
+    let filter: Option<SwapFilter> = if request.curve == .BassSwap { swap_filter(machine, mut notes)? } else { .None }
+    let limiter: Option<Params> = if request.master_limiter ?? true { Params.of(machine.known, plugin.LIMITER_ID)? } else { .None }
+
+    let recorder = Recorder.new(model, "Set: tempo and tracks")
+    let _ = recorder.run(machine, .SetTempo { bpm: set.tempo })?
+    let lanes = add_lanes(mut recorder, machine, SET_TRACK_NAMES)?
+    let fade_lanes = add_lanes(mut recorder, machine, SET_FADE_TRACK_NAMES)?
+    recorder.next_stage("Set: clips and effects")
+    let layout = lay_out(mut recorder, machine, set, lanes, filter.is_some())?
+    let limiter_slot: Option<core.EffectSlotId> = .None
+    if limiter.is_some() { limiter_slot = .Some(master_limiter(mut recorder, machine)?) }
+    recorder.next_stage("Set: fades")
+    if limiter is .Some(params) && limiter_slot is .Some(slot) {
+        set_param(mut recorder, machine, slot, params.id(LIMITER_CEILING)?, LIMITER_CEILING_DBFS)?
+    }
+    for position in 0..set.tracks.len() {
+        let place = control.ClipPlacement {
+            track: fade_lanes[position % 2],
+            start: core.Tick { raw: layout.starts[position] },
+        }
+        add_fades(mut recorder, machine, set, layout, position, place, filter)?
+    }
+    let (plan, _) = recorder.finish()
+
+    let tracks = track_views(set, layout)
+    let transitions = transition_views(set, layout)
+    for note in set_notes(set, transitions) { notes.push(note.clone()) }
+    let summary = set_summary(tracks, transitions, notes, set.tempo)
+    SetPlanResponse { tracks, transitions, tempo: set.tempo, plan, notes, summary }
+}
+
+/// Plans a set and applies it to `model`.
+pub fn set_build(mut model: core.Project, machine: Machine, request: SetPlanRequest) -> SetBuildResponse
+    needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let planned = set_plan(model, machine, request)?
+    let applied = apply_plan(mut model, planned.plan, machine.files)?
+    SetBuildResponse { planned, applied: responses(applied) }
+}
+
+/// Analyzes and orders the tracks of `request`.
+priv fn set_list(model: core.Project, request: SetPlanRequest) -> SetList
+    needs { std.sys.Fs } fails { MixError } {
+    if request.tracks.is_empty() { fail .NoTracks }
+    let overlap_bars = request.overlap_bars ?? DEFAULT_OVERLAP_BARS
+    if !overlap_bars.is_finite() || overlap_bars < 0.0 { fail .Invalid("overlap_bars must be zero or more") }
+    let analyzed: Vec<Analyzed> = []
+    for input in request.tracks { analyzed.push(analyze_track(analyzed.len(), input)?) }
+    let items = [
+        OrderItem { bpm: track.bpm, camelot: track.camelot, energy: track.energy() } for track in analyzed
+    ]
+    let tracks = [analyzed[index].clone() for index in order_indices(items, request.order)]
+    let tempo = request.tempo ?? (tracks[0].bpm.to_f64() * TEMPO_STEPS).round() / TEMPO_STEPS
+    if !tempo.is_finite() || tempo <= 0.0 { fail .Invalid("tempo must be positive") }
+    let inserts = free_inserts(model)
+    if inserts.len() < tracks.len() { fail .NoFreeInserts { needed: tracks.len(), free: inserts.len() } }
+    SetList {
+        inserts,
+        gains: match_loudness(tracks, request.target_lufs),
+        overlap_secs: overlap_lengths(model, tracks, overlap_bars),
+        tempo,
+        curve: request.curve,
+        tracks,
+    }
+}
+
+priv fn swap_filter(machine: Machine, mut notes: Vec<str>) -> Option<SwapFilter> fails { MixError } {
+    let .Some(params) = Params.of(machine.known, plugin.FILTER_ID)? else {
+        notes.push("No built-in filter: the bass swap uses volume fades only.")
+        return .None
+    }
+    let cutoff = params.named(FILTER_CUTOFF)?
+    .Some(SwapFilter {
+        params,
+        open: cutoff.to_normalized(BASS_OPEN_HZ),
+        closed: cutoff.to_normalized(BASS_SWAP_CUTOFF_HZ),
+    })
+}
+
+priv fn add_lanes(mut recorder: Recorder, machine: Machine, names: [str; 2]) -> [core.PlaylistTrackId; 2]
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let first = recorder.run(machine, .AddPlaylistTrack { name: .Some(names[0].clone()), index: .None })?
+    let second = recorder.run(machine, .AddPlaylistTrack { name: .Some(names[1].clone()), index: .None })?
+    [track_added(first)?, track_added(second)?]
+}
+
+priv fn lay_out(
+    mut recorder: Recorder,
+    machine: Machine,
+    set: SetList,
+    lanes: [core.PlaylistTrackId; 2],
+    with_filter: bool,
+) -> Layout needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let layout = Layout {}
+    let start: u64 = 0
+    for position in 0..set.tracks.len() {
+        let track = set.tracks[position]
+        let insert = set.inserts[position]
+        let placed = recorder.run(machine, .PlaceAudioClip {
+            track: lanes[position % 2],
+            sample: track.path.clone(),
+            start: core.Tick { raw: start },
+            length: .None,
+            mixer_track: .Some(insert),
+        })?
+        let length = audio_placed(placed)?.raw
+        let volume = from_db(set.gains[position]).min(project.MIXER_VOLUME_MAX)
+        let _ = recorder.run(machine, .SetMixerTrack { track: insert, setting: .Name(name_of(track.path)) })?
+        let _ = recorder.run(machine, .SetMixerTrack { track: insert, setting: .Volume(volume) })?
+        let filter: Option<core.EffectSlotId> = .None
+        if with_filter { filter = .Some(add_effect(mut recorder, machine, insert, plugin.FILTER_ID)?) }
+        layout.starts.push(start)
+        layout.lengths.push(length)
+        layout.filters.push(filter)
+        if position < set.overlap_secs.len() {
+            let overlap = std.num.min(secs_to_ticks(set.overlap_secs[position], set.tempo), length / 2)
+            layout.overlaps.push(overlap)
+            start += length - overlap
+        }
+    }
+    layout
+}
+
+/// The master limiter slot, added at the end of the chain if there is none.
+priv fn master_limiter(mut recorder: Recorder, machine: Machine) -> core.EffectSlotId
+    needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let master = core.MixerTrackIndex.MASTER
+    let .Some(slot) = find_effect(recorder.sim(), master, plugin.LIMITER_ID) else {
+        return add_effect(mut recorder, machine, master, plugin.LIMITER_ID)?
+    }
+    let _ = recorder.run(machine, .SetEffect { slot, setting: .Enabled(true) })?
+    slot
+}
+
+/// The volume envelope of one track, and the one that swaps its bass.
+priv fn add_fades(
+    mut recorder: Recorder,
+    machine: Machine,
+    set: SetList,
+    layout: Layout,
+    position: u64,
+    place: control.ClipPlacement,
+    filter: Option<SwapFilter>,
+) needs { project.processors.Plugins, std.sys.Clock, std.sys.Fs } fails { MixError } {
+    let name = name_of(set.tracks[position].path)
+    let span = FadeSpan {
+        length: layout.lengths[position],
+        fade_in: if position > 0 { layout.overlaps[position - 1] } else { 0 },
+        fade_out: if position < layout.overlaps.len() { layout.overlaps[position] } else { 0 },
+    }
+    let level = (from_db(set.gains[position]) / project.MIXER_VOLUME_MAX).to_f64()
+    let _ = recorder.run(machine, .CreateAutomation {
+        name: .Some("$name volume"),
+        target: .MixerVolume { track: set.inserts[position] },
+        points: volume_points(span, level, set.curve),
+        place: .Some(place),
+        pattern: .None,
+    })?
+    let .Some(swap) = filter else { return }
+    let .Some(slot) = layout.filters[position] else { return }
+    let cutoff = swap.params.id(FILTER_CUTOFF)?
+    set_param(mut recorder, machine, slot, swap.params.id(FILTER_MODE)?, FILTER_HIGH_PASS)?
+    set_param(mut recorder, machine, slot, swap.params.id(FILTER_RESONANCE)?, FILTER_RESONANCE_FLAT)?
+    set_param(mut recorder, machine, slot, cutoff, BASS_OPEN_HZ)?
+    let _ = recorder.run(machine, .CreateAutomation {
+        name: .Some("$name bass swap"),
+        target: .ProcessorParam { owner: .Effect { slot }, param: cutoff },
+        points: bass_swap_points(span, swap.open, swap.closed),
+        place: .Some(place),
+        pattern: .None,
+    })?
+}

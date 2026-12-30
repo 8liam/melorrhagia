@@ -1,0 +1,375 @@
+/// `check_mix`: renders the mix and every track alone, and says which parts are heard, what covers them and
+/// what the master does to them.
+namespace studio_mcp
+
+/// Arguments of `check_mix`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct CheckMixArgs {
+    /// Bars to check; defaults to the whole song. 8 to 16 bars of the
+    /// fullest section are much faster.
+    bars: Option<BarsArg> = .None
+    /// Mixer tracks that carry the melody or voice; defaults to those named
+    /// lead, melody, hook or vocal, else the loudest part that is no drum
+    /// or bass.
+    lead: Vec<u16> = []
+    /// A finished song to compare the balance with; pick a full section.
+    reference: Option<FileArg> = .None
+    /// Genre whose loudness the mix should reach (any genre_profile genre).
+    genre: Option<compose.Genre> = .None
+}
+
+/// What a track does in the mix.
+@derive(Copy, Eq, serde.Json)
+@serde.Json(rename_all: "snake_case")
+enum MixRole {
+    Kick,
+    Bass,
+    Drum,
+    Lead,
+    Music,
+    /// Only returns effects of other tracks.
+    Return,
+}
+
+/// One track heard alone.
+struct Part {
+    index: core.MixerTrackIndex
+    name: str
+    role: MixRole
+    volume: f32
+    lufs: Option<f32>
+    scan: analysis.scan.MixScan
+    /// Whether channels play into it. Returns and buses hold other tracks' sound again, so they are left out
+    /// of what a part is heard against.
+    direct: bool
+    /// How much of it is heard over the rest, in the whole render and in each section.
+    heard: Option<analysis.scan.Presence>
+    in_sections: Vec<Option<analysis.scan.Presence>>
+}
+
+/// Levels of a finished mix or a stretch of it.
+@derive(Copy)
+struct Balance {
+    lufs: Option<f32>
+    peak_db: f32
+    crest_db: f32
+    /// Bands against the full level, in dB.
+    bands: [f32; 6]
+    width_db: f32
+    low_width_db: f32
+    /// Harsh band over the body.
+    harsh_db: f32
+}
+
+/// A named stretch in seconds of the render, and its levels.
+struct MixSection {
+    name: str
+    start: f64
+    end: f64
+    levels: Option<Balance> = .None
+}
+
+/// How much of the kick's lows are heard over the bass, when the two play together.
+struct KickOverBass {
+    kick: str
+    bass: str
+    heard: f32
+}
+
+/// Everything rendered and measured.
+struct CheckedMix {
+    mix: Balance
+    sections: Vec<MixSection>
+    parts: Vec<Part>
+    dips: Option<analysis.scan.GainDips>
+    kick: Option<KickOverBass>
+    /// Whether the render covers every bar.
+    whole_song: bool
+}
+
+fn balance_of(heard: Heard, scan: analysis.scan.MixScan, frames: analysis.scan.FrameSpan) -> Balance {
+    let full = scan.level_db(frames, FULL.low, FULL.high)
+    let bands: [f32; 6] = [0.0; 6]
+    for i in 0..BANDS.len() { bands[i] = scan.level_db(frames, BANDS[i].low, BANDS[i].high) - full }
+    Balance {
+        lufs: heard.lufs(),
+        peak_db: heard.peak_db(),
+        crest_db: heard.crest_db(),
+        bands,
+        width_db: scan.width_db(frames, ABOVE_BASS_HZ, FULL.high),
+        low_width_db: scan.width_db(frames, LOW_END.low, LOW_END.high),
+        harsh_db: scan.level_db(frames, HARSH.low, HARSH.high) - scan.level_db(frames, BODY.low, BODY.high),
+    }
+}
+
+fn Balance.view(balance: Balance) -> serde.Value {
+    let bands: Vec<(str, serde.Value)> = []
+    for i in 0..BANDS.len() { bands.push((BANDS[i].name.clone(), round1(balance.bands[i]))) }
+    object([
+        ("lufs", round1_or_null(balance.lufs)),
+        ("peak_dbfs", round1(balance.peak_db)),
+        ("crest_db", round1(balance.crest_db)),
+        ("bands_db", object(bands)),
+        ("width_db", round1(balance.width_db)),
+        ("low_width_db", round1(balance.low_width_db)),
+        ("harsh_over_body_db", round1(balance.harsh_db)),
+    ])
+}
+
+/// Role of a track from its name, its channels' names and whether `pattern_stats` counts those channels as
+/// drums.
+priv fn role_of(model: core.Project, stats: control.PatternStatsView, index: core.MixerTrackIndex) -> MixRole {
+    let strip: str = if model.mixer_track(index) is .Some(track) { track.name.clone() } else { "" }
+    let names: Vec<str> = []
+    let (drum, lead) = (false, named(strip, LEAD_WORDS))
+    for channel in model.channels {
+        if channel.mixer_track != index { continue }
+        names.push(channel.name.clone())
+        if is_drum(stats, channel.id) { drum = true }
+        if named(channel.name, LEAD_WORDS) { lead = true }
+    }
+    if names.is_empty() && named(strip, RETURN_WORDS) { return .Return }
+    names.push(strip)
+    for name in names {
+        if mixassist.low_end_by_name(name) is .Some(class) { return if class == .Kick { .Kick } else { .Bass } }
+    }
+    if drum { .Drum } else if lead { .Lead } else { .Music }
+}
+
+priv fn is_drum(stats: control.PatternStatsView, channel: core.ChannelId) -> bool {
+    for section in stats.sections {
+        for element in section.elements { if element.drum && element.channel == channel { return true } }
+    }
+    false
+}
+
+/// Seconds of a tick, read between the section bounds of `pattern_stats`, which follow tempo automation.
+priv fn seconds_at(sections: [control.SectionStats], tick: u64, info: control.ProjectInfo) -> f64 {
+    for section in sections {
+        let (start, end) = (section.start.raw, section.end.raw)
+        if tick < start || tick > end { continue }
+        if end <= start { break }
+        let share = (tick - start).to_f64() / (end - start).to_f64()
+        return section.start_secs + share * (section.end_secs - section.start_secs)
+    }
+    tick.to_f64() * (60.0 / info.tempo_bpm / info.ppq.to_f64())
+}
+
+/// The song's sections inside the rendered range.
+priv fn sections_in(
+    stats: control.PatternStatsView,
+    info: control.ProjectInfo,
+    range: control.RangeSpec,
+) -> Vec<MixSection> {
+    let (first, last): (u64, u64) = match range {
+        .Ticks { start, end } => (start.raw, end.raw),
+        _ => (0, info.song_length.raw),
+    }
+    let zero = seconds_at(stats.sections, first, info)
+    let sections: Vec<MixSection> = []
+    for section in stats.sections {
+        if section.start.raw >= last || section.end.raw <= first { continue }
+        let bar = section.start.raw / std.num.max(info.ticks_per_bar.raw, 1) + 1
+        sections.push(MixSection {
+            name: section.name.clone() ?? "bar $bar",
+            start: seconds_at(stats.sections, std.num.max(section.start.raw, first), info) - zero,
+            end: seconds_at(stats.sections, std.num.min(section.end.raw, last), info) - zero,
+        })
+    }
+    sections
+}
+
+/// The master's input: `model` with the master's effects off.
+priv fn before_master(model: core.Project) -> core.Project {
+    let copy = model.clone()
+    if copy.mixer.tracks.len() > 0 { copy.mixer.tracks[0].effects_bypassed = true }
+    copy
+}
+
+/// Loudness and map of a part. It is measured on the thread that rendered it, so only a few songs of audio
+/// are held at once.
+struct PartSound {
+    lufs: Option<f32>
+    scan: analysis.scan.MixScan
+}
+
+@derive(Copy)
+struct PartListener {}
+
+impl control.render.SongListener<PartSound> for PartListener {
+    fn listen(listener: Self, move audio: engine.export.RenderedAudio) -> PartSound {
+        let alone = Heard.of_render(audio)
+        PartSound { lufs: alone.lufs(), scan: alone.scan() }
+    }
+}
+
+priv fn hear_parts(
+    model: core.Project,
+    input: core.Project,
+    stats: control.PatternStatsView,
+    songs: control.render.SongRenderer,
+    leads: [u16],
+) -> Vec<Part> needs { World } fails { ToolError } {
+    let tracks = engine.export.stem_tracks(model)
+    let alone: Vec<core.Project> = [engine.export.isolate_track(input, index) for index in tracks]
+    let sounds = songs.render_each(alone, PartListener {}) catch { error => fail of_control(error) }
+    let parts: Vec<Part> = []
+    for i in 0..tracks.len() {
+        let index = tracks[i]
+        let .Some(strip) = model.mixer_track(index) else { continue }
+        parts.push(Part {
+            index,
+            name: strip.name.clone(),
+            role: if leads.any({ lead => lead == index.raw }) { .Lead } else { role_of(model, stats, index) },
+            volume: strip.volume,
+            lufs: sounds[i].lufs,
+            scan: sounds[i].scan.clone(),
+            direct: model.channels.any({ channel => channel.mixer_track == index }),
+            heard: .None,
+            in_sections: [],
+        })
+    }
+    parts
+}
+
+/// Without a named lead, the loudest musical part above the bass leads.
+priv fn pick_lead(mut parts: Vec<Part>, frames: analysis.scan.FrameSpan) {
+    if parts.any({ part => part.role == .Lead }) { return }
+    let best: Option<(u64, f32)> = .None
+    for i in 0..parts.len() {
+        if parts[i].role != .Music || !parts[i].direct { continue }
+        let level = parts[i].scan.level_db(frames, ABOVE_BASS_HZ, FULL.high)
+        if best is .Some((_, loudest)) { if level < loudest { continue } }
+        best = .Some((i, level))
+    }
+    if best is .Some((at, _)) { parts[at].role = .Lead }
+}
+
+/// Measures how much of each part is heard over the others.
+priv fn weigh_parts(mut parts: Vec<Part>, all: analysis.scan.FrameSpan, spans: [analysis.scan.FrameSpan]) {
+    for i in 0..parts.len() {
+        let rest: analysis.scan.MixScan = analysis.scan.MixScan { hop_secs: 0.0, mid: [], side: [] }
+        for other in parts { if other.index != parts[i].index && other.direct { rest.add(other.scan) } }
+        let low = if parts[i].role == .Bass || parts[i].role == .Kick { LOW_END.low } else { ABOVE_BASS_HZ }
+        let whole = analysis.scan.presence(parts[i].scan, rest, all, low, HEARD_MARGIN_DB)
+        let each: Vec<Option<analysis.scan.Presence>> =
+            [analysis.scan.presence(parts[i].scan, rest, span, low, HEARD_MARGIN_DB) for span in spans]
+        parts[i].heard = whole
+        parts[i].in_sections = each
+    }
+}
+
+priv fn kick_over_bass(parts: [Part], all: analysis.scan.FrameSpan) -> Option<KickOverBass> {
+    let kick = parts.find_index({ part => part.role == .Kick })?
+    let bass = parts.find_index({ part => part.role == .Bass })?
+    let lows = parts[kick].scan.keep(KICK_BASS.low, KICK_BASS.high)
+    let under = parts[bass].scan.keep(KICK_BASS.low, KICK_BASS.high)
+    let over = analysis.scan.presence(lows, under, all, 0.0, HEARD_MARGIN_DB)?
+    .Some(KickOverBass { kick: parts[kick].name.clone(), bass: parts[bass].name.clone(), heard: over.heard })
+}
+
+priv fn hear_mix(
+    model: core.Project,
+    stats: control.PatternStatsView,
+    songs: control.render.SongRenderer,
+    move sections: Vec<MixSection>,
+    leads: [u16],
+) -> CheckedMix needs { World } fails { ToolError } {
+    let input = before_master(model)
+    let parts = hear_parts(model, input, stats, songs, leads)?
+    let whole = songs.render_each([model.clone(), input], BothChannels {}) catch { error => fail of_control(error) }
+    let mix = whole[0]
+    let dips = analysis.scan.gain_dips(whole[1].mono(), mix.mono(), LISTEN_RATE)
+    let scan = mix.scan()
+    let all = scan.all()
+    if leads.is_empty() { pick_lead(mut parts, all) }
+    let spans: Vec<analysis.scan.FrameSpan> = [scan.frames(section.start, section.end) for section in sections]
+    weigh_parts(mut parts, all, spans)
+    for i in 0..sections.len() {
+        let part = mix.part(sections[i].start, sections[i].end)
+        sections[i].levels = .Some(balance_of(part, scan, spans[i]))
+    }
+    let kick = kick_over_bass(parts, all)
+    CheckedMix { mix: balance_of(mix, scan, all), sections, parts, dips, kick, whole_song: false }
+}
+
+fn check_mix(mut studio: Studio, args: CheckMixArgs) -> serde.Value needs { World } fails { ToolError } {
+    let info = read_info(mut studio)?
+    if info.clips == 0 { fail .Arguments("the playlist has no clips, so there is nothing to hear") }
+    let compared: Option<Balance> = .None
+    if args.reference is .Some(file) { compared = .Some(read_reference(file)?) }
+    let range = range_of(args.bars, info)?
+    let stats = read_stats(mut studio)?
+    let model = studio.project_copy()?
+    for lead in args.lead {
+        if model.mixer_track(core.MixerTrackIndex { raw: lead }).is_none() { fail .Arguments("no mixer track $lead") }
+    }
+    let songs = control.render.SongRenderer.new(model, Installed.packs(), LISTEN_RATE, range, .Cut) catch {
+        error => fail of_control(error)
+    }
+    let skipped = songs.skipped_samples.clone()
+    let heard: Result<CheckedMix, ToolError> =
+        try hear_mix(model, stats, songs, sections_in(stats, info, range), args.lead)
+    songs.release()
+    let checked = heard?
+    checked.whole_song = args.bars.is_none()
+    let found = Findings {}
+    check_master(mut found, checked)
+    check_parts(mut found, checked)
+    check_sections(mut found, checked)
+    if compared is .Some(balance) {
+        check_against(mut found, checked.mix, balance)
+    } else if args.genre is .Some(genre) {
+        let target = compose.genre_profile(genre).mix.loudness_lufs
+        check_loudness(mut found, checked.mix, target, "the genre's target")
+    }
+    let result = mix_view(checked, found)
+    if compared is .Some(balance) { result.set("reference", balance.view()) }
+    if !skipped.is_empty() { result.set("skipped_samples", serde.to_value(skipped)) }
+    result
+}
+
+priv fn read_reference(file: FileArg) -> Balance needs { std.sys.Fs } fails { ToolError } {
+    check_audio_file(file.path)?
+    let heard = Heard.open(file.path)?.part(file.start_secs, file.end_secs ?? f64.INFINITY)
+    if heard.left.is_empty() { fail .Arguments("the stretch of ${file.path} is empty") }
+    let scan = heard.scan()
+    balance_of(heard, scan, scan.all())
+}
+
+priv fn mix_view(checked: CheckedMix, found: Findings) -> serde.Value {
+    let tracks: Vec<serde.Value> = []
+    for part in checked.parts {
+        let in_sections = object([])
+        for i in 0..checked.sections.len() {
+            if part.in_sections[i] is .Some(over) { in_sections.set(checked.sections[i].name, round2(over.heard)) }
+        }
+        let (heard, over_rest): (serde.Value, serde.Value) =
+            if part.heard is .Some(over) { (round2(over.heard), round1(over.over_rest_db)) } else { (.Null, .Null) }
+        tracks.push(object([
+            ("track", serde.to_value(part.index)),
+            ("name", .Str(part.name.clone())),
+            ("role", serde.to_value(part.role)),
+            ("lufs", round1_or_null(part.lufs)),
+            ("heard", heard),
+            ("over_rest_db", over_rest),
+            ("heard_in_sections", in_sections),
+        ]))
+    }
+    let sections: Vec<serde.Value> = []
+    for section in checked.sections {
+        let .Some(balance) = section.levels else { continue }
+        let view = balance.view()
+        view.set("name", .Str(section.name.clone()))
+        sections.push(view)
+    }
+    let dips: serde.Value = if checked.dips is .Some(dips) { round1(dips.dip_db) } else { .Null }
+    object([
+        ("findings", found.sorted()),
+        ("mix", checked.mix.view()),
+        ("master_dips_db", dips),
+        ("tracks", .List(tracks)),
+        ("sections", .List(sections)),
+    ])
+}

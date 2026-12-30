@@ -1,0 +1,68 @@
+/// Client for the control socket of the app: JSON lines, one request at a time.
+namespace studio_mcp
+
+/// A connection to the running app after a successful `hello`.
+linear struct LiveClient {
+    socket: LineSocket
+    last_id: u64 = 0
+}
+
+fn LiveClient.close(move client: LiveClient) needs { std.sys.Net } {
+    let LiveClient { socket, .. } = move client
+    socket.close()
+}
+
+/// Says `hello` on a new connection. Another version of the protocol is an error, never a fallback.
+fn LiveClient.handshake(move fd: std.os.Fd) -> LiveClient
+    needs { std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ToolError } {
+    let socket = LineSocket.new(move fd) catch { error => fail .Io(error.kind) }
+    let client = LiveClient { socket }
+    let greeted: Result<(), ToolError> = try client.greet()
+    if greeted is .Err(error) {
+        client.close()
+        fail error
+    }
+    client
+}
+
+priv fn LiveClient.greet(mut client: LiveClient)
+    needs { std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ToolError } {
+    let answer = client.send(.Hello { protocol_version: control.PROTOCOL_VERSION })?
+    match answer {
+        .Ok(response) => match response.view() {
+            .Hello { protocol_version, .. } => if protocol_version != control.PROTOCOL_VERSION {
+                fail .VersionMismatch(
+                    "the app speaks protocol $protocol_version, this server speaks ${control.PROTOCOL_VERSION}",
+                )
+            },
+            other => fail unexpected(other),
+        },
+        .Error(error) => if error.code == .Protocol {
+            fail .VersionMismatch(error.message)
+        } else { fail .Control(error) },
+    }
+}
+
+/// Sends one request and waits for its response. A broken connection fails the call: `Io` when the request
+/// was not written, `Unanswered` when it was written but no reply came.
+fn LiveClient.send(mut client: LiveClient, payload: control.RequestPayload) -> control.Outcome
+    needs { std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ToolError } {
+    client.last_id += 1
+    let id = control.RequestId { raw: client.last_id }
+    let line = control.encode_line(control.Request { id, payload: payload.clone() }) catch {
+        error => fail of_control(error)
+    }
+    client.socket.send(line, LIVE_WRITE_TIMEOUT_NS) catch { error => fail .Io(error.kind) }
+    loop {
+        // From here on the app may have applied the request, so a failure must not lead to a resend.
+        let reply = client.socket.receive(control.MAX_LINE_BYTES, LIVE_READ_TIMEOUT_NS) catch {
+            error => fail .Unanswered(error.kind)
+        }
+        let envelope = control.decode_response(reply) catch { error => fail of_control(error) }
+        if envelope.id != id {
+            std.Log.warn("skipping a reply to another request: ${envelope.id.raw}")
+            continue
+        }
+        return envelope.result
+    }
+}
