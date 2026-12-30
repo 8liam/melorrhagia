@@ -1,0 +1,282 @@
+/// The state every tool runs against: the backend, the library and the caches of analyses.
+namespace studio_mcp
+
+/// A project held in this process.
+struct Headless {
+    /// The project, its file and history.
+    session: control.session.Session
+    /// Set after a lost live session until a project is opened or created.
+    needs_open: bool
+}
+
+/// Owned by the thread that runs the tools. Neither live nor headless until the first request.
+pub linear struct Studio {
+    /// The running app. Holds one item in live mode.
+    priv live: Vec<LiveClient>
+    /// The project held here. Holds one item in headless mode.
+    priv headless: Vec<Headless>
+    priv library: Option<control.library.Library>
+    priv cache: Option<analysis.AnalysisCache>
+    /// Reference songs that were analyzed.
+    analyses: reference.Analyses
+    /// Whether `Studio.keep` has something new since `take_changed`.
+    priv changed: bool
+    /// Whether a worker that died was connected to the app.
+    priv was_live: bool
+}
+
+pub fn Studio.new() -> Studio {
+    Studio {
+        live: Vec.new_linear(),
+        headless: [],
+        library: .None,
+        cache: .None,
+        analyses: reference.Analyses.new(),
+        changed: false,
+        was_live: false,
+    }
+}
+
+pub fn Studio.close(move studio: Studio) needs { std.sys.Net } {
+    let Studio { live, .. } = move studio
+    Vec.drain_with(move live, { move client => client.close() })
+}
+
+/// Lets go of the app.
+priv fn Studio.hang_up(mut studio: Studio) needs { std.sys.Net } {
+    let old = std.mem.replace(mut studio.live, Vec.new_linear())
+    Vec.drain_with(move old, { move client => client.close() })
+}
+
+/// Holds a new project in this process. `needs_open` after the app was lost.
+fn Studio.go_headless(mut studio: Studio, needs_open: bool) needs { World } {
+    studio.hang_up()
+    let session = control.session.Session.new(Installed.packs(), Installed.plugins())
+    studio.headless = [Headless { session, needs_open }]
+    studio.changed = true
+    studio.was_live = false
+}
+
+/// Picks the mode on first use: live when the app answers `hello`, headless when the socket is missing or
+/// nobody is behind it.
+priv fn Studio.connect(mut studio: Studio) needs { World } fails { ToolError } {
+    if studio.live.len() > 0 || studio.headless.len() > 0 { return }
+    if socket_place() is .Some(path) {
+        if dial(path) is .Some(fd) {
+            studio.live.push_linear(LiveClient.handshake(move fd)?)
+            studio.changed = true
+            studio.was_live = false
+            std.Log.info("live mode: connected to the app", [.Str("path", path)])
+            return
+        }
+    }
+    if studio.was_live {
+        // The app left while no worker was connected, which counts as a lost connection.
+        studio.go_headless(true)
+        fail .Disconnected
+    }
+    std.Log.info("headless mode: no app answers on the control socket")
+    studio.go_headless(false)
+}
+
+/// Current mode, probing first if needed.
+pub fn Studio.mode(mut studio: Studio) -> ModeName needs { World } fails { ToolError } {
+    studio.connect()?
+    if studio.live.len() > 0 { .Live } else { .Headless }
+}
+
+fn Studio.needs_open(studio: Studio) -> bool {
+    studio.headless.len() > 0 && studio.headless[0].needs_open
+}
+
+priv fn Studio.session_status(mut studio: Studio) -> control.SessionStatus needs { World } fails { ToolError } {
+    match studio.request(.Status)? {
+        .Status(status) => status,
+        other => fail unexpected(other),
+    }
+}
+
+/// Mode, file and history state.
+pub fn Studio.status(mut studio: Studio) -> ConnectionStatus needs { World } fails { ToolError } {
+    let mode = studio.mode()?
+    let needs_open = studio.needs_open()
+    let status = studio.session_status()?
+    ConnectionStatus {
+        mode,
+        socket_path: socket_place(),
+        project_path: status.path,
+        dirty: status.dirty,
+        undo_steps: status.undo_steps,
+        needs_open,
+        engine: status.engine,
+        hint: if needs_open { HINT_LOST } else if mode == .Live { HINT_LIVE } else { HINT_HEADLESS },
+    }
+}
+
+/// Session requests that leave another project open.
+priv fn opens(payload: control.RequestPayload) -> bool {
+    match payload {
+        .Session(.New { .. }) | .Session(.Open { .. }) | .Session(.OpenPackage { .. }) | .Session(.ImportFlp { .. })
+            | .Session(.NewFromTemplate { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Requests a headless session may serve before a project is open again.
+priv fn allowed_without_project(payload: control.RequestPayload) -> bool {
+    match payload {
+        .Hello { .. } | .Status | .Catalog(_) | .Library(_) | .Live(_) | .Session(.ListTemplates)
+            | .Session(.EditPreset { .. }) => true,
+        _ => opens(payload),
+    }
+}
+
+/// Headless requests that change the project or write a file. Before each, the server checks that the app
+/// has not started meanwhile.
+priv fn mutates(payload: control.RequestPayload) -> bool {
+    match payload {
+        .Command(_) | .Batch { .. } | .Session(_) => true,
+        _ => false,
+    }
+}
+
+/// Sends one request to the current backend after the path rules pass.
+pub fn Studio.request(mut studio: Studio, payload: control.RequestPayload) -> control.Response
+    needs { World } fails { ToolError } {
+    let samples = check_request(payload)?
+    if samples.len() > 0 {
+        let folders = load_folders()?
+        for sample in samples { let _ = check_in_library(sample, folders)? }
+    }
+    if payload is .Library(read) { return studio.library_query(read)? }
+    studio.connect()?
+    if studio.live.len() > 0 { studio.ask_app(payload)? } else { studio.ask_session(payload)? }
+}
+
+priv fn load_folders() -> library.LibraryConfig needs { std.Log, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    library.load_config() catch { error => fail of_library(error) }
+}
+
+priv fn Studio.ask_app(mut studio: Studio, payload: control.RequestPayload) -> control.Response
+    needs { World } fails { ToolError } {
+    let sent: Result<control.Outcome, ToolError> = try studio.live[0].send(payload)
+    match move sent {
+        .Ok(answer) => settled(answer)?,
+        .Err(.Io(kind)) => {
+            std.Log.warn("live request not delivered; reconnecting once: $kind")
+            studio.reconnect(.Some(payload.clone()))?
+        },
+        .Err(.Unanswered(kind)) => {
+            std.Log.warn("live request unanswered; reconnecting without resend: $kind")
+            let _ = studio.reconnect(.None)?
+            fail .Unanswered(kind)
+        },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn settled(answer: control.Outcome) -> control.Response fails { ToolError } {
+    match answer {
+        .Ok(response) => response.view().to_owned(),
+        .Error(error) => fail .Control(error.clone()),
+    }
+}
+
+priv fn Studio.ask_session(mut studio: Studio, payload: control.RequestPayload) -> control.Response
+    needs { World } fails { ToolError } {
+    let needs_open = studio.needs_open()
+    if needs_open && !allowed_without_project(payload) { fail .NeedsOpen }
+    if mutates(payload) && app_answers() {
+        // Never switch in the middle of a session: a save meant for the headless project must not reach
+        // the project of the app.
+        if !needs_open { fail .AppRunningHeadlessKept }
+        // No headless work to keep: the next call goes to the app.
+        studio.headless = []
+        studio.changed = true
+        fail .AppRunning
+    }
+    if mutates(payload) { studio.changed = true }
+    let response = studio.headless[0].session.handle(payload) catch { error => fail of_control(error) }
+    if opens(payload) { studio.headless[0].needs_open = false }
+    response
+}
+
+/// Reconnects once. With a payload that never reached the app, resends it; without one, only restores the
+/// connection. When the app is gone, switches to headless and requires a project to be opened.
+priv fn Studio.reconnect(mut studio: Studio, payload: Option<control.RequestPayload>) -> control.Response
+    needs { World } fails { ToolError } {
+    studio.hang_up()
+    if studio.redial() {
+        let .Some(again) = payload else { return .Done }
+        let sent: Result<control.Outcome, ToolError> = try studio.live[0].send(again)
+        if sent is .Ok(answer) { return settled(answer)? }
+    }
+    studio.go_headless(true)
+    fail .Disconnected
+}
+
+/// Whether the app answered once more.
+priv fn Studio.redial(mut studio: Studio) -> bool needs { World } {
+    let .Some(path) = socket_place() else { return false }
+    let .Some(fd) = dial(path) else { return false }
+    let greeted: Result<LiveClient, ToolError> = try LiveClient.handshake(move fd)
+    match move greeted {
+        .Ok(client) => {
+            studio.live.push_linear(move client)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// A copy of the open project, for tools that plan against all of it.
+///
+/// Headless: the session's project. Live: the protocol has no full project read, so the copy is loaded from
+/// the project's file, and only when the app reports it saved without unsaved changes. Ids predicted from
+/// the copy then match the app, since the id counter is saved.
+pub fn Studio.project_copy(mut studio: Studio) -> core.Project needs { World } fails { ToolError } {
+    studio.connect()?
+    if studio.needs_open() { fail .NeedsOpen }
+    if studio.headless.len() > 0 { return studio.headless[0].session.project().to_owned() }
+    let status = studio.session_status()?
+    let .Some(path) = status.path else { fail .LiveUnsaved("has never been saved") }
+    if status.dirty { fail .LiveUnsaved("has unsaved changes") }
+    let loaded = project.load_project(path, Installed.packs()) catch { error => fail of_project(error) }
+    if loaded.missing_samples.len() > 0 { fail .MissingSamples(loaded.missing_samples.len()) }
+    loaded.project
+}
+
+/// Library folder list, read fresh from the config file.
+pub fn Studio.library_config(_studio: Studio) -> library.LibraryConfig
+    needs { World } fails { ToolError } { load_folders()? }
+
+/// The scanned library, scanning on first use or when `rescan` is set.
+pub fn Studio.library(mut studio: Studio, rescan: bool) -> view control.library.Library from { studio }
+    needs { World } fails { ToolError } {
+    if rescan || studio.library.is_none() {
+        std.Log.info("scanning the sample library")
+        studio.library = .Some(control.library.Library.scan(load_folders()?))
+    }
+    let .Some(library) = studio.library else { fail .Unexpected("library missing") }
+    library
+}
+
+priv fn Studio.library_query(mut studio: Studio, read: control.LibraryQuery) -> control.Response
+    needs { World } fails { ToolError } {
+    if read is .Folders {
+        let config = load_folders()?
+        return control.library.query_library(config.folders, library.LibraryIndex.new(), read) catch {
+            error => fail of_control(error)
+        }
+    }
+    let found = studio.library(false)?
+    control.library.query_library(found.config.folders, found.index, read) catch { error => fail of_control(error) }
+}
+
+/// The analysis cache on disk.
+pub fn Studio.analysis_cache(mut studio: Studio) -> analysis.AnalysisCache needs { World } fails { ToolError } {
+    if studio.cache is .Some(cache) { return cache.clone() }
+    let cache = analysis.AnalysisCache.open() catch { error => fail of_analysis(error) }
+    studio.cache = .Some(cache.clone())
+    cache
+}

@@ -1,0 +1,272 @@
+/// `check_notes`: reads the notes of patterns that play together and points at wrong notes, clashes and
+/// lifeless parts.
+namespace studio_mcp
+
+/// Arguments of `check_notes`.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct CheckNotesArgs {
+    /// Ids of the patterns that play together, such as the drums, the 808
+    /// and the melody of the hook. Shorter ones loop to the longest.
+    patterns: Vec<u32>
+    /// The song's key; guessed from the notes when left out.
+    key: Option<compose.Key> = .None
+}
+
+/// A lane with where it came from.
+struct ReadLane {
+    channel: core.ChannelId
+    name: str
+    lane: compose.Lane
+    rhythm: compose.Rhythm
+    contour: Option<compose.Contour>
+}
+
+priv fn read_pattern(mut studio: Studio, pattern: u32) -> control.PatternDetail needs { World } fails { ToolError } {
+    match studio.request(.Query(.Pattern { pattern: core.PatternId { raw: pattern } }))? {
+        .Pattern(detail) => detail,
+        other => fail unexpected(other),
+    }
+}
+
+/// What a lane plays, from its channel's name and its notes.
+priv fn lane_role(name: str, drum: bool, notes: [compose.ComposedNote]) -> compose.LaneRole {
+    let one_key = !notes.any({ note => note.key != notes[0].key })
+    let low_end = mixassist.low_end_by_name(name)
+    if low_end == .Some(.Bass) { return .Bass }
+    if drum || low_end.is_some() { return .Drum }
+    if one_key || named(name, EFFECT_WORDS) { .Effect } else { .Melodic }
+}
+
+/// Notes of a lane repeated until `length`.
+priv fn looped(detail: control.PatternDetail, lane: control.LaneDetail, length: u64) -> Vec<compose.ComposedNote> {
+    let own = std.num.max(detail.length.raw, 1)
+    let notes: Vec<compose.ComposedNote> = []
+    for turn in 0..(length + own - 1) / own {
+        for note in lane.notes {
+            let start = note.start.raw + turn * own
+            if note.muted || start >= length { continue }
+            let glide: compose.Glide = match note.glide {
+                .Off => .Off,
+                .Slide => .Slide,
+                .Portamento => .Portamento,
+            }
+            notes.push(compose.ComposedNote {
+                start: core.Tick { raw: start },
+                length: note.length,
+                key: note.key,
+                velocity: note.velocity,
+                glide,
+            })
+        }
+    }
+    notes
+}
+
+/// Name and drum flag of a channel, from the first pattern that has it.
+priv fn known_lane(stats: control.PatternStatsView, channel: core.ChannelId) -> (str, bool) {
+    for pattern in stats.patterns {
+        for lane in pattern.lanes { if lane.channel == channel { return (lane.name.clone(), lane.drum) } }
+    }
+    ("", false)
+}
+
+priv fn read_lanes(
+    patterns: [control.PatternDetail],
+    stats: control.PatternStatsView,
+    meter: compose.Meter,
+) -> Vec<ReadLane> {
+    let lanes: Vec<ReadLane> = []
+    for detail in patterns {
+        for lane in detail.lanes {
+            let notes = looped(detail, lane, meter.length)
+            if notes.is_empty() { continue }
+            let (name, drum) = known_lane(stats, lane.channel)
+            let role = lane_role(name, drum, notes)
+            let pitched = role == .Bass || role == .Melodic
+            let contour: Option<compose.Contour> = if pitched { compose.contour(notes, meter) } else { .None }
+            let rhythm = compose.rhythm(notes, meter)
+            lanes.push(ReadLane { channel: lane.channel, name, rhythm, contour, lane: compose.Lane { role, notes } })
+        }
+    }
+    lanes
+}
+
+/// Bar and beat of a tick, both from 1, such as "3.2.5".
+priv fn place_of(tick: u64, meter: compose.Meter) -> str {
+    let beat = (tick % meter.bar).to_f32() / meter.beat.to_f32() + 1.0
+    "bar ${tick / meter.bar + 1} beat ${utils.plain(rounded2(beat))}"
+}
+
+priv fn listed(places: [str]) -> str {
+    let shown = std.text.join(places[..std.num.min(places.len(), PLACES_MAX)].to_vec(), ", ")
+    if places.len() <= PLACES_MAX { shown } else { "$shown and ${places.len() - PLACES_MAX} more" }
+}
+
+/// Whether a note belongs to `key`. Minor keys also take the raised seventh, which loops lean on.
+priv fn fits_key(key: compose.Key, note: u8) -> bool {
+    key.contains(note) || key.scale == .Minor && compose.PitchClass.of_key(note) == key.root.transposed(-1)
+}
+
+priv const OUTSIDE_REMEDY: str = "keep it only if it is a passing or borrowed note you want; else move it a semitone with edit_notes"
+
+priv const CLASH_REMEDY: str = "wrong note, or tension you want? If wrong, move one to a chord tone or end it before the other starts"
+
+priv fn check_pitch(mut found: Findings, lanes: [ReadLane], plain: [compose.Lane], key: compose.Key, meter: compose.Meter) {
+    for read in lanes {
+        if read.contour.is_none() { continue }
+        let outside: Vec<str> = []
+        for note in read.lane.notes {
+            if fits_key(key, note.key) { continue }
+            outside.push("${compose.note_name(note.key)} at ${place_of(note.start.raw, meter)}")
+        }
+        if outside.is_empty() { continue }
+        let scale = std.text.replace(word_of(key.scale), "_", " ")
+        found.to_check(read.name, "outside ${key.root.name()} $scale: ${listed(outside)}", OUTSIDE_REMEDY)
+    }
+    for clash in compose.clashes(plain, meter) {
+        let beats = digits(clash.ticks.to_f32() / meter.beat.to_f32(), 1)
+        let (low, high) = (compose.note_name(clash.key_a), compose.note_name(clash.key_b))
+        found.to_check(
+            "${lanes[clash.lane_a].name} against ${lanes[clash.lane_b].name}",
+            "$low and $high grind for $beats beats at ${place_of(clash.start, meter)}",
+            CLASH_REMEDY,
+        )
+    }
+}
+
+priv const OVERLAP_REMEDY: str = "end each note where the next starts, or make the channel mono with set_channel_voice"
+
+priv const HIGH_BASS_REMEDY: str = "play it an octave down, or check with audition_sounds where the sound lies"
+
+priv fn has_role(lanes: [ReadLane], role: compose.LaneRole) -> bool {
+    lanes.any({ read => read.lane.role == role })
+}
+
+priv fn check_bass(mut found: Findings, lanes: [ReadLane], meter: compose.Meter) {
+    for read in lanes {
+        if read.lane.role != .Bass { continue }
+        let overlapping: Vec<str> = [place_of(start, meter) for start in compose.overlaps(read.lane.notes, meter)]
+        if !overlapping.is_empty() {
+            found.to_check(read.name, "two bass notes sound at once at ${listed(overlapping)}", OVERLAP_REMEDY)
+        }
+        let lowest: u8 = if read.contour is .Some(contour) { contour.range.0 } else { 0 }
+        if lowest > BASS_LOW_MAX_KEY {
+            let note = compose.note_name(lowest)
+            found.to_check(read.name, "its lowest note is $note, so nothing holds the low end", HIGH_BASS_REMEDY)
+        }
+    }
+    if !has_role(lanes, .Bass) && has_role(lanes, .Melodic) && has_role(lanes, .Drum) {
+        found.to_check(
+            "patterns",
+            "no bass or 808 lane among these patterns",
+            "pass its pattern too, or name the channel 808 or bass",
+        )
+    }
+}
+
+priv const RUN_REMEDY: str = "a scale run sounds like an exercise: break it with a repeat, a leap of a third to a sixth, or a rest"
+
+priv const EVEN_NOTES: str = "even notes, all on the beat: this is what makes a tune sound like a nursery rhyme"
+
+priv const EVEN_REMEDY: str = "start notes between beats, hold some over the bar line, use three or more lengths"
+
+priv fn check_melody(mut found: Findings, read: ReadLane) {
+    let .Some(contour) = read.contour else { return }
+    if contour.voices != 1 { return }
+    if contour.longest_run >= RUN_MAX {
+        found.to_check(read.name, "${contour.longest_run} steps in a row go the same way", RUN_REMEDY)
+    }
+    let rhythm = read.rhythm
+    if rhythm.onsets_per_bar >= BUSY_ONSETS_PER_BAR && rhythm.off_beat < ON_BEAT_MAX && rhythm.lengths <= 2 {
+        found.to_check(read.name, EVEN_NOTES, EVEN_REMEDY)
+    }
+}
+
+priv fn check_drums(mut found: Findings, lanes: [ReadLane], meter: compose.Meter) {
+    let (drums, same): (u64, u64) = (0, 0)
+    for read in lanes {
+        if read.lane.role != .Drum { continue }
+        drums += 1
+        let rhythm = read.rhythm
+        if rhythm.repeated_bars >= SAME_BARS_MAX { same += 1 }
+        if rhythm.onsets_per_bar >= MACHINE_GUN_PER_BAR && rhythm.velocity_spread < MACHINE_GUN_SPREAD {
+            found.to_check(
+                read.name,
+                "${digits(rhythm.onsets_per_bar, 0)} hits a bar at one velocity",
+                "accent the beat and drop the hits between with edit_notes or humanize",
+            )
+        }
+    }
+    let bars = meter.length.to_f32() / meter.bar.to_f32()
+    if bars >= LOOP_BARS_MIN && drums > 0 && same == drums {
+        found.to_check(
+            "drums",
+            "every bar of every drum is the same",
+            "drop a kick, add a hat roll or an open hat at the end of bars 4 and 8",
+        )
+    }
+}
+
+fn check_notes(mut studio: Studio, args: CheckNotesArgs) -> serde.Value needs { World } fails { ToolError } {
+    if args.patterns.is_empty() { fail .Arguments("name at least one pattern id; see project_snapshot") }
+    let info = read_info(mut studio)?
+    let stats = read_stats(mut studio)?
+    let patterns: Vec<control.PatternDetail> = []
+    for id in args.patterns { patterns.push(read_pattern(mut studio, id)?) }
+    let meter = meter_of(info, patterns)
+    let lanes = read_lanes(patterns, stats, meter)
+    if lanes.is_empty() { fail .Arguments("these patterns have no notes") }
+    let plain: Vec<compose.Lane> = [read.lane.clone() for read in lanes]
+    let key = if args.key.is_some() { args.key } else { compose.guess_key(plain) }
+    let found = Findings {}
+    if key is .Some(known) { check_pitch(mut found, lanes, plain, known, meter) }
+    check_bass(mut found, lanes, meter)
+    for read in lanes { if read.lane.role == .Melodic { check_melody(mut found, read) } }
+    check_drums(mut found, lanes, meter)
+    let shown: Vec<serde.Value> = [lane_view(read) for read in lanes]
+    object([
+        ("findings", found.sorted()),
+        ("key", serde.to_value(key)),
+        ("key_guessed", .Bool(args.key.is_none())),
+        ("bars", round2(meter.length.to_f32() / meter.bar.to_f32())),
+        ("lanes", .List(shown)),
+    ])
+}
+
+priv fn meter_of(info: control.ProjectInfo, patterns: [control.PatternDetail]) -> compose.Meter {
+    let bar = std.num.max(info.ticks_per_bar.raw, 1)
+    let longest: u64 = 0
+    for detail in patterns { longest = std.num.max(longest, detail.length.raw) }
+    compose.Meter {
+        beat: std.num.max(bar / std.num.max(info.numerator, 1).to_u64(), 1),
+        bar,
+        length: std.num.clamp(longest, 1, bar * BARS_READ_MAX),
+    }
+}
+
+priv fn lane_view(read: ReadLane) -> serde.Value {
+    let rhythm = read.rhythm
+    let view = object([
+        ("channel", serde.to_value(read.channel)),
+        ("name", .Str(read.name.clone())),
+        ("role", serde.to_value(read.lane.role)),
+        ("grid", serde.to_value(rhythm.grid)),
+        ("onsets_per_bar", round2(rhythm.onsets_per_bar)),
+        ("off_beat", round2(rhythm.off_beat)),
+        ("rest_share", round2(rhythm.rest_share)),
+        ("repeated_bars", round2(rhythm.repeated_bars)),
+        ("velocity_spread", round2(rhythm.velocity_spread)),
+        ("note_lengths", serde.to_value(rhythm.lengths)),
+    ])
+    if read.contour is .Some(contour) {
+        let (low, high) = contour.range
+        view.set("range", .List([.Str(compose.note_name(low)), .Str(compose.note_name(high))]))
+        view.set("voices", serde.to_value(contour.voices))
+        view.set("intervals", .Str(contour.intervals.clone()))
+        view.set("steps", round2(contour.steps))
+        view.set("repeats", round2(contour.repeats))
+        view.set("leaps", round2(contour.leaps))
+    }
+    view
+}

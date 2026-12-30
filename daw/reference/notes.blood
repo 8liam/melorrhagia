@@ -1,0 +1,200 @@
+/// Notes of one section pattern, from the profile and the compose generators. Melodies are generated, never
+/// transcribed.
+namespace reference
+
+/// What every section pattern shares.
+struct SongShape {
+    /// The profile followed.
+    profile: StyleProfile
+    similarity: Similarity
+    /// Sixteenth steps per bar.
+    steps_per_bar: u32
+}
+
+/// One section pattern to fill.
+struct SectionShape {
+    bars: u32
+    /// Parts that play.
+    parts: Vec<Part>
+    /// Energy 0 to 1.
+    energy: f32
+    /// Seed for this section group.
+    seed: u64
+}
+
+/// A drum note with the part it belongs to and its drum key, when the lane differs from the part's default
+/// key.
+@derive(Copy)
+struct DrumHit {
+    /// Part (channel) that plays it.
+    part: Part
+    /// Kit key override, `.None` for the part's own key.
+    key: Option<u8>
+    note: compose.ComposedNote
+}
+
+/// A drum lane of the reference that this section plays.
+priv struct GridSource {
+    part: Part
+    lane: compose.DrumLane
+    steps: Vec<f32>
+}
+
+fn SongShape.close(song: SongShape) -> bool { song.similarity == .Close }
+
+/// The analyzer counts chord lengths in quarter-note beats.
+priv fn SongShape.steps_per_chord(song: SongShape) -> u32 {
+    std.num.max(song.profile.progression.value.beats_per_chord, 1) * STEPS_PER_BEAT.to_u32()
+}
+
+/// How many pieces of `length` cover `steps`.
+priv fn rounds(steps: u32, length: u32) -> u64 { ((steps + length - 1) / length).to_u64() }
+
+/// The chord loop, repeated until it fills `steps`.
+priv fn SongShape.chords_for(song: SongShape, steps: u32) -> Vec<compose.Chord> {
+    let chords = song.profile.progression.value.chords
+    if chords.is_empty() { return [] }
+    [chords[index % chords.len()] for index in 0..rounds(steps, song.steps_per_chord())]
+}
+
+/// One bar of a reference drum lane as groove probabilities, cut or wrapped to this meter's bar: the
+/// reference grid is one 4/4 bar of sixteenths. Solid hits always play in close mode.
+priv fn SongShape.lane(song: SongShape, values: [f32]) -> Vec<f32> {
+    if values.is_empty() { return [] }
+    let steps: Vec<f32> = []
+    for step in 0..song.steps_per_bar.to_u64() {
+        let value = values[step % values.len()]
+        steps.push(if song.close() && value >= SOLID_HIT { 1.0 } else { value })
+    }
+    steps
+}
+
+/// Drum hits of `section`.
+fn SongShape.drums(song: SongShape, section: SectionShape) -> Vec<DrumHit> fails { ReferenceError } {
+    let drums = song.profile.drums.value
+    let sources: Vec<GridSource> = [
+        GridSource { part: .Kick, lane: .Kick, steps: song.lane(drums.kick) },
+        GridSource { part: .Snare, lane: .Snare, steps: song.lane(drums.snare) },
+        GridSource { part: .Hats, lane: .ClosedHat, steps: song.lane(drums.hats) },
+    ]
+    sources.retain({ source => section.parts.contains(source.part) })
+    if sources.is_empty() { return [] }
+    let swing: Option<f32> = if song.close() { .Some(drums.swing) } else { .None }
+    let request = compose.GrooveRequest {
+        genre: song.profile.genre.value,
+        steps: section.bars * song.steps_per_bar,
+        seed: section.seed,
+        fills: .Some(!song.close() && section.bars >= FILL_MIN_BARS),
+        swing,
+        grid: [compose.GridLane { lane: source.lane, steps: source.steps.clone() } for source in sources],
+    }
+    let groove = compose.build_groove(request) catch { error => fail .Compose(error) }
+    let hits: Vec<DrumHit> = []
+    for (lane, notes) in compose.groove_notes(groove, .None, section.seed) {
+        let target: Option<(Part, Option<u8>)> = .None
+        if sources.find({ source => source.lane == lane }) is .Some(source) {
+            target = .Some((source.part, .None))
+        } else if !song.close() {
+            target = loose_lane(lane, section.parts)
+        }
+        let .Some((part, key)) = target else { continue }
+        for note in notes { hits.push(DrumHit { part, key, note: scaled(note, section.energy) }) }
+    }
+    hits
+}
+
+/// Chord notes of `section`.
+fn SongShape.chords(song: SongShape, section: SectionShape) -> Vec<compose.ComposedNote>
+    fails { ReferenceError } {
+    let steps = section.bars * song.steps_per_bar
+    let held = song.close() && song.profile.sounds.value.sustain >= SUSTAINED_TEXTURE
+    let rhythm: Option<compose.ChordRhythm> = if held { .Some(.Sustained) } else { .None }
+    let extension: Option<compose.ChordExtension> = if song.close() { .Some(.None) } else { .None }
+    let request = compose.ChordPartRequest {
+        chords: song.chords_for(steps),
+        steps_per_chord: song.steps_per_chord(),
+        key: .Some(song.profile.key.value),
+        genre: .Some(song.profile.genre.value),
+        voice_leading: .Some(true),
+        rhythm,
+        extension,
+        seed: section.seed,
+    }
+    let part = compose.chord_part(request) catch { error => fail .Compose(error) }
+    fit(part.notes, steps, section.energy)
+}
+
+/// Bass notes of `section`, locked to the reference kick.
+fn SongShape.bass(song: SongShape, section: SectionShape) -> Vec<compose.ComposedNote>
+    fails { ReferenceError } {
+    let steps = section.bars * song.steps_per_bar
+    let bass = song.profile.bass.value
+    let beats: Option<Vec<Option<i8>>> = if song.close() { bass.beats.clone() } else { .None }
+    let request = compose.BassRequest {
+        chords: song.chords_for(steps),
+        steps_per_chord: song.steps_per_chord(),
+        genre: .Some(song.profile.genre.value),
+        kick: .Some(song.lane(song.profile.drums.value.kick)),
+        beats,
+        busyness: .Some(bass.busyness),
+        seed: section.seed,
+    }
+    let notes = compose.bassline(request) catch { error => fail .Compose(error) }
+    fit(notes, steps, section.energy)
+}
+
+/// A new lead motif over one chord loop, repeated through `section`.
+fn SongShape.lead(song: SongShape, section: SectionShape) -> Vec<compose.ComposedNote>
+    fails { ReferenceError } {
+    let steps = section.bars * song.steps_per_bar
+    let chords = song.profile.progression.value.chords.clone()
+    let loop_steps = std.num.max(chords.len(), 1).to_u32() * song.steps_per_chord()
+    let request = compose.MotifRequest {
+        key: song.profile.key.value,
+        seed: section.seed,
+        steps: loop_steps,
+        low: LEAD_LOW,
+        high: LEAD_HIGH,
+        chords: .Some(chords),
+        steps_per_chord: song.steps_per_chord(),
+        genre: .Some(song.profile.genre.value),
+    }
+    let phrase = compose.motif(request) catch { error => fail .Compose(error) }
+    let loop_ticks = loop_steps.to_u64() * TICKS_PER_STEP
+    let notes: Vec<compose.ComposedNote> = []
+    for repeat in 0..rounds(steps, loop_steps) {
+        for note in phrase {
+            notes.push(compose.ComposedNote { start: core.Tick { raw: note.start.raw + repeat * loop_ticks }, ..note })
+        }
+    }
+    fit(notes, steps, section.energy)
+}
+
+/// Where a genre lane outside the reference grid goes in loose mode.
+priv fn loose_lane(lane: compose.DrumLane, parts: [Part]) -> Option<(Part, Option<u8>)> {
+    let target: (Part, Option<u8>) = match lane {
+        .Clap => (.Snare, .Some(CLAP_KEY)),
+        .OpenHat => (.Hats, .Some(OPEN_HAT_KEY)),
+        .Perc => (.Snare, .Some(RIM_KEY)),
+        .Kick | .Snare | .ClosedHat | .Crash => return .None,
+    }
+    if parts.any({ part => part == target.0 }) { .Some(target) } else { .None }
+}
+
+/// The note with its velocity scaled by the energy of the section.
+priv fn scaled(note: compose.ComposedNote, energy: f32) -> compose.ComposedNote {
+    let scale = ENERGY_VELOCITY_FLOOR + (1.0 - ENERGY_VELOCITY_FLOOR) * energy.clamp(0.0, 1.0)
+    compose.ComposedNote { velocity: (note.velocity * scale).clamp(0.0, 1.0), ..note }
+}
+
+/// Notes cut to the pattern's `steps`, with energy-scaled velocity.
+priv fn fit(notes: [compose.ComposedNote], steps: u32, energy: f32) -> Vec<compose.ComposedNote> {
+    let end = steps.to_u64() * TICKS_PER_STEP
+    let kept: Vec<compose.ComposedNote> = []
+    for note in notes {
+        if note.start.raw >= end { continue }
+        let length = std.num.max(std.num.min(note.length.raw, end - note.start.raw), 1)
+        kept.push(compose.ComposedNote { length: core.Tick { raw: length }, ..scaled(note, energy) })
+    }
+    kept
+}

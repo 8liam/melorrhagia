@@ -1,0 +1,149 @@
+/// The key, checked against the chords and the bass.
+namespace reference
+
+/// Pitch classes in an octave.
+const PITCH_CLASSES: u8 = 12
+/// Semitones from a major tonic down to its relative minor's tonic.
+const RELATIVE_MINOR_SHIFT: u8 = 9
+/// Semitones from a minor tonic up to its relative major's tonic.
+const RELATIVE_MAJOR_SHIFT: u8 = 3
+/// A relative key must win by this factor to replace the analyzer's key.
+const KEY_FLIP_MARGIN: f32 = 1.25
+/// Weight of one bass beat on a tonic against one chord beat.
+const BASS_TONIC_WEIGHT: f32 = 0.5
+/// Confidence of a key read from the chord loop, as a share of the loop's.
+const LOOP_KEY_CONFIDENCE: f32 = 0.5
+/// Semitones from the tonic to the third of a minor scale.
+const MINOR_THIRD: u8 = 3
+
+fn heard_key(key: analysis.song.KeyInfo) -> compose.Key {
+    let scale: compose.ScaleKind = if key.mode == .Major { .Major } else { .Minor }
+    compose.Key.new(compose.PitchClass.new(key.tonic % PITCH_CLASSES), scale)
+}
+
+/// `A minor` style name.
+pub fn key_name(key: compose.Key) -> str { "${key.root.name()} ${if is_minor(key) { "minor" } else { "major" }}" }
+
+fn is_minor(key: compose.Key) -> bool {
+    let intervals = key.scale.intervals()
+    intervals.len() > 2 && intervals[2] == MINOR_THIRD
+}
+
+fn minorish(quality: analysis.song.ChordQuality) -> bool {
+    match quality {
+        .Minor | .Minor7 | .Diminished => true,
+        _ => false,
+    }
+}
+
+priv fn fits(chord: analysis.song.ChordSpan, tonic: u8, mode: analysis.song.Mode) -> bool {
+    chord.root % PITCH_CLASSES == tonic && minorish(chord.quality) == (mode == .Minor)
+}
+
+/// What the key checks weigh: chord spans, bass notes, and anchor chords that open phrases (the song's
+/// first and last chords and the chord at each section start).
+struct Harmony {
+    chords: Vec<analysis.song.ChordSpan>
+    bass: Vec<Option<u8>>
+    anchors: Vec<analysis.song.ChordSpan>
+    /// Weight of one anchor: one loop's length in beats.
+    anchor_weight: f32
+}
+
+fn Harmony.of(song: analysis.song.SongAnalysis) -> Harmony {
+    let anchors: Vec<analysis.song.ChordSpan> = []
+    for section in song.sections {
+        let beat = section.start_bar * ANALYZER_BEATS_PER_BAR.to_u32()
+        for chord in song.chords {
+            if chord.start_beat <= beat && beat < chord.start_beat + chord.beats {
+                anchors.push(chord.clone())
+                break
+            }
+        }
+    }
+    if !song.chords.is_empty() {
+        anchors.push(song.chords[0].clone())
+        anchors.push(song.chords[song.chords.len() - 1].clone())
+    }
+    let loop_beats = DEFAULT_BEATS_PER_CHORD * ANALYZER_BEATS_PER_BAR.to_u32()
+    if song.progression is .Some(progression) {
+        loop_beats = progression.chords.len().to_u32() * progression.beats_per_chord
+    }
+    Harmony {
+        chords: song.chords.clone(),
+        bass: song.bass.notes.clone(),
+        anchors,
+        anchor_weight: loop_beats.to_f32(),
+    }
+}
+
+/// How strongly the harmony supports `tonic` in `mode`: beats of chords on the tonic in the mode's quality,
+/// bass notes on the tonic, and anchors on the tonic chord.
+fn Harmony.support(harmony: Harmony, tonic: u8, mode: analysis.song.Mode) -> f32 {
+    let held: f32 = 0.0
+    for chord in harmony.chords { if fits(chord, tonic, mode) { held += chord.beats.to_f32() } }
+    let low: f32 = 0.0
+    for note in harmony.bass { if note is .Some(key) && key % PITCH_CLASSES == tonic { low += 1.0 } }
+    let anchors: f32 = 0.0
+    for chord in harmony.anchors { if fits(chord, tonic, mode) { anchors += 1.0 } }
+    held + BASS_TONIC_WEIGHT * low + harmony.anchor_weight * anchors
+}
+
+/// A key read from the chord loop when the analyzer found none: the loop chord whose root and quality the
+/// chords and bass support most.
+priv fn key_from_loop(song: analysis.song.SongAnalysis) -> Option<(compose.Key, f32)> {
+    let .Some(progression) = song.progression else { return .None }
+    let harmony = Harmony.of(song)
+    let best: Option<(analysis.song.KeyInfo, f32)> = .None
+    for chord in progression.chords {
+        let mode: analysis.song.Mode = if minorish(chord.quality) { .Minor } else { .Major }
+        let tonic = chord.root % PITCH_CLASSES
+        let support = harmony.support(tonic, mode)
+        if best is .Some((_, most)) && most >= support { continue }
+        best = .Some((analysis.song.KeyInfo { tonic, mode, confidence: 0.0 }, support))
+    }
+    let .Some((found, _)) = best else { return .None }
+    .Some((heard_key(found), progression.confidence * LOOP_KEY_CONFIDENCE))
+}
+
+/// The analyzer can swap a key with its relative major or minor, as both share every note. Scores both with
+/// `Harmony.support`: an i-VI-III-VII loop and a I-V-vi-IV loop hold the same chords, so the chords that
+/// open phrases decide.
+fn correct_key(heard: analysis.song.KeyInfo, harmony: Harmony) -> (compose.Key, bool) {
+    let other = if heard.mode == .Major {
+        analysis.song.KeyInfo { tonic: (heard.tonic + RELATIVE_MINOR_SHIFT) % PITCH_CLASSES, mode: .Minor, ..heard }
+    } else {
+        analysis.song.KeyInfo { tonic: (heard.tonic + RELATIVE_MAJOR_SHIFT) % PITCH_CLASSES, mode: .Major, ..heard }
+    }
+    let own = harmony.support(heard.tonic % PITCH_CLASSES, heard.mode)
+    if harmony.support(other.tonic, other.mode) > own * KEY_FLIP_MARGIN { return (heard_key(other), true) }
+    (heard_key(heard), false)
+}
+
+/// The key of the song: the client's, the analyzer's, the loop's, or the first one of the genre.
+fn key_field(
+    song: analysis.song.SongAnalysis,
+    given: Option<compose.Key>,
+    genre: compose.Genre,
+    mut warnings: Vec<str>,
+) -> Field<compose.Key> {
+    if given is .Some(key) { return Field.given(key) }
+    if song.key is .Some(heard) {
+        let (corrected, flipped) = correct_key(heard, Harmony.of(song))
+        if flipped {
+            let (first, second) = (key_name(heard_key(heard)), key_name(corrected))
+            warnings.push(
+                "the analyzer read $first; the chords and bass point to the relative $second instead",
+            )
+        }
+        return Field.new(corrected, heard.confidence, .Analyzed)
+    }
+    if key_from_loop(song) is .Some((key, confidence)) {
+        warnings.push("the analyzer found no key; ${key_name(key)} is read from the chord loop")
+        return Field.new(key, confidence, .Derived)
+    }
+    warnings.push("no key found; using the genre's first key")
+    let keys = compose.genre_profile(genre).keys
+    let fallback = if keys.is_empty() { compose.Key.new(compose.PitchClass.new(0), .Minor) } else { keys[0] }
+    Field.new(fallback, 0.0, .Default)
+}
