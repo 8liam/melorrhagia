@@ -20,7 +20,7 @@ use super::*;
 
 const STEREO: &str = "CLIP_BENCH_STEREO";
 const VOICE: &str = "CLIP_BENCH_VOICE";
-const TICK: Duration = Duration::from_millis(16);
+pub(super) const TICK: Duration = Duration::from_millis(16);
 const FRAMES: usize = 400;
 const WARM: usize = 40;
 /// Frames before a move turns back.
@@ -43,7 +43,7 @@ const POINT_TICKS: u64 = 12;
 /// The point in the middle of the envelope, whose value is one half.
 const MIDDLE_POINT: (f32, f32) = (724.6, 380.5);
 
-fn at(place: (f32, f32)) -> Point<gpui::Pixels> {
+pub(super) fn at(place: (f32, f32)) -> Point<gpui::Pixels> {
     gpui::point(px(place.0), px(place.1))
 }
 
@@ -53,7 +53,7 @@ fn swing(index: usize) -> f32 {
     step.min(2 * TURN - step) as f32
 }
 
-fn direction(index: usize) -> f32 {
+pub(super) fn direction(index: usize) -> f32 {
     if (index / TURN).is_multiple_of(2) {
         1.0
     } else {
@@ -61,7 +61,12 @@ fn direction(index: usize) -> f32 {
     }
 }
 
-fn wheel(stage: &mut Stage, place: (f32, f32), delta: (f32, f32), modifiers: Modifiers) {
+pub(super) fn wheel(
+    stage: &mut Stage,
+    place: (f32, f32),
+    delta: (f32, f32),
+    modifiers: Modifiers,
+) {
     stage.cx.simulate_event(ScrollEvent {
         position: at(place),
         delta: ScrollDelta::Pixels(gpui::point(px(delta.0), px(delta.1))),
@@ -70,7 +75,7 @@ fn wheel(stage: &mut Stage, place: (f32, f32), delta: (f32, f32), modifiers: Mod
     });
 }
 
-fn measure(name: &str, stage: &mut Stage, mut act: impl FnMut(&mut Stage, usize)) {
+pub(super) fn measure(name: &str, stage: &mut Stage, mut act: impl FnMut(&mut Stage, usize)) {
     let mut times = Vec::with_capacity(FRAMES);
     for index in 0..WARM + FRAMES {
         let started = Instant::now();
@@ -80,8 +85,13 @@ fn measure(name: &str, stage: &mut Stage, mut act: impl FnMut(&mut Stage, usize)
             times.push(started.elapsed().as_secs_f64() * 1e6);
         }
     }
+    report(name, times);
+}
+
+/// Prints the shares of times in microseconds.
+pub(super) fn report(name: &str, mut times: Vec<f64>) {
     times.sort_unstable_by(f64::total_cmp);
-    let [p50, p95, p99] = PERCENTILES.map(|percent| times[(FRAMES - 1) * percent / 100]);
+    let [p50, p95, p99] = PERCENTILES.map(|percent| times[(times.len() - 1) * percent / 100]);
     println!("{name}: p50 {p50:.0} us, p95 {p95:.0} us, p99 {p99:.0} us");
 }
 
@@ -107,7 +117,7 @@ fn measure_drag(name: &str, stage: &mut Stage, place: (f32, f32)) {
     stage.settle();
 }
 
-fn picture(stage: &mut Stage, name: &str) {
+pub(super) fn picture(stage: &mut Stage, name: &str) {
     if let Some(folder) = option(SCENES_OUT) {
         let path = PathBuf::from(folder).join(format!("{name}.png"));
         stage.picture().save(path).unwrap();
