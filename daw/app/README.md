@@ -31,11 +31,11 @@ export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
 ../target/blood/melorrhagia song.osp
 ```
 
-The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
+`scripts/package-blood.sh` makes the package for users. The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 
 | Argument | What it does |
 | --- | --- |
-| `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
+| `--audible` | lets the sound out. Without it a build in the source tree plays silence, and meters and playhead are real. The window of an installed app always sounds, see [docs/releasing.md](../../docs/releasing.md#packages-from-the-blood-sources) |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
@@ -55,7 +55,7 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
-The status is 1 when the app could not start, 2 for wrong arguments, 127 when the launcher finds no library, and 134 after a crash.
+The status is 1 when the app could not start, 2 for wrong arguments, 127 when the launcher finds no library, beside it or in its package, and 134 after a crash.
 
 ## Measured
 
@@ -91,5 +91,6 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 - Commands whose panel is not ported say "Not available yet", and so do Edit pitch, Convert to MIDI, Consolidate, Edit automation and the search for a tempo in the playlist. The playlist and the piano roll share the window side by side, because floating panels are not ported. There is no menu bar, no recording and no MIDI input, and no autosave.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
-- It was run on macOS only.
+- On Linux and Windows CI only starts it from its package and lets it draw one picture, without a window.
+- Double-clicking a project on macOS starts the app without it: `ui` does not pass on the event that names the file.
 - Nothing is exposed over MCP: the control server is not ported.

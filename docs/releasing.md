@@ -11,7 +11,8 @@ job, which fails if any other job does.
 Releases are manual. Nothing is published by pushing a tag.
 
 1. Bump `version` under `[workspace.package]` in `Cargo.toml`, run
-   `cargo check` to refresh `Cargo.lock`, and merge that to `main`.
+   `cargo check` to refresh `Cargo.lock`, set the same `version` in
+   `daw/app/launcher/package.blood`, and merge that to `main`.
 2. Open Actions > Release > Run workflow on `main`. Leave "prerelease" on
    for alpha and beta builds.
 3. The run refuses a version whose `v<version>` tag already exists. It builds
@@ -32,6 +33,58 @@ uses `melorrhagia.icns`, Windows embeds `melorrhagia.ico` in the executable,
 and the Linux archive installs `melorrhagia-256.png` and `melorrhagia-512.png`
 into the matching icon theme directories. Local Cargo builds and Unix
 packaging work with an incomplete icon checkout.
+
+## Packages from the Blood sources
+
+One command builds the port in `daw/` and packs it for the system it runs on.
+Nothing in the package comes from `crates/`.
+
+```sh
+scripts/package-blood.sh                    # into target/blood/packages
+scripts/check-package.sh target/blood/packages/melorrhagia-*-macos-arm64.zip
+```
+
+It needs `blood`, and on Windows it runs in Git's bash. Linux also needs
+clang 23 with its lld and the libraries that
+`.github/actions/setup-blood/action.yml` installs. The script fetches
+wgpu-native, which draws the window there, checks its SHA-256 and links it
+into the library. wgpu-native is itself written in Rust. It is the one part of
+the Linux package that is, and Blood's `ui` has no other renderer on Linux.
+
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Program | `Contents/MacOS/melorrhagia` | `bin/melorrhagia` | `melorrhagia.exe` |
+| Library with the app | `Contents/Frameworks` | `lib/melorrhagia` | `melorrhagia.dll` |
+| `melorrhagia-plugin-host` | `Contents/MacOS` | `lib/melorrhagia` | beside the program |
+| `melorrhagia-mcp`, once `daw/mcp/main.blood` exists | `Contents/MacOS` | `bin` | beside the program |
+| `packs`, `presets`, `demo`, `licenses` | `Contents/Resources` | `share/melorrhagia` | beside the program |
+| Oldest system | macOS 15 on Apple Silicon | glibc 2.39, x64 with AVX2 | Windows 10, x64 with AVX2 |
+
+The Rust packages run on x64 processors without AVX2. Blood builds for
+x86-64-v3 by default. `BLOOD_CPU=x86-64 scripts/package-blood.sh` builds for
+all of them.
+
+The window of an installed app makes sound. A build that has no `packs` where
+a package keeps them, and `--capture`, `--bench` and `--script` everywhere,
+stay silent unless `--audible` is given.
+
+On macOS the package declares the file type `.osp`, on Linux the archive has
+its description and icon, and on Windows `install.ps1` registers it.
+
+`check-package.sh` unpacks the archive into a folder with spaces and letters
+of other alphabets, takes away the right to write there, and lets the app draw
+the demo song. On macOS a sandbox also denies it the source tree. It opens no
+window and no sound device. The workflow `blood.yml` does both steps on the
+three systems for each push to `main` and keeps the packages for five days. To
+try a branch, run it by hand with "only_installers" on.
+
+To release these packages, change `PACKAGE_FROM: rust` to `blood` in
+`.github/workflows/release.yml`.
+
+`packaging/blood/licenses/NOTICE.md` lists what the packages contain. Add a
+line when a part of `daw/` follows the code of others. Write
+`wgpu-native.txt` anew when `scripts/install-wgpu-native.sh` gets another
+version.
 
 ## Local builds
 
