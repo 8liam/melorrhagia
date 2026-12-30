@@ -145,7 +145,8 @@ def change_scripts():
 # Repeats what the Rust version of Melorrhagia did, against the files in daw/parity/frozen/data.
 # Everything has to be bit equal. See docs/without-rust.md.
 #
-#   daw/parity.sh [PART]...         every part, or those named
+#   daw/parity.sh [PART]...         every part but mcp, or those named
+#   daw/parity.sh mcp               the MCP server, which needs two more programs
 #   daw/parity.sh record PART...    writes the new answers into those files, after a change of sound or
 #                                   behaviour that was meant
 set -euo pipefail

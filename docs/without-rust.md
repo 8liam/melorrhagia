@@ -46,11 +46,15 @@ The check is stricter than the comparison with Rust. That one allows -120 dBFS a
 | `mcp` | 504 | 542 | The plugins of the system. The comparison inside two running apps, `daw/parity.sh mcp-live` |
 | Total | 16,582 | | `maths` only prints a report |
 
-All parts together take SECONDS_HERE on an Apple Silicon Mac, builds included. The Blood workflow runs them on Linux, macOS and Windows.
+All parts but `mcp` take about half a minute on an Apple Silicon Mac, after one to two minutes for a build from nothing. In the Blood workflow the build and the parts took 2:43 minutes on Linux and 2:35 on Windows. `mcp` is a step of its own and took 1:50 on Linux.
 
 ### What it catches
 
 Three changes were tried, each undone afterwards: 1.0 became 1.0001 in the low-pass of the delay's feedback, one word changed in an error message, and the full scale of 24-bit WAV files moved from 8,388,607 to 8,388,608. The parts `audio`, `preset-sound`, `compile` and `engine` failed for the first, `control` and `session` for the second, `export` and `session` for the third. The peak levels had not moved by a hundredth of a decibel.
+
+The first real catch came before this was merged: a faster Fourier transform changed four sounds of the Convolver. It was meant, and the comparison with Rust showed that they had become bit equal to it.
+
+`mcp` was tried with one letter of an error message: 23 answers differed.
 
 ### What it does not catch
 
@@ -160,4 +164,4 @@ The script ran in a copy of the repository without `crates/` and the Cargo files
 | `pnpm check` and `pnpm build` in `site` | Built |
 | `actionlint` and `shellcheck` on what the script writes | Clean |
 
-303 lines in documents and comments still named the Rust code afterwards. The script lists them.
+385 lines in documents and comments still named the Rust code afterwards. The script lists them.
