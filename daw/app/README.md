@@ -5,7 +5,6 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
-| `desk.blood` | the playlist and the piano roll side by side, their menus, and what is dragged between panels |
 | `app.blood` | the state of the window, its messages, opening and saving |
 | `layout.blood` | the browser beside the desk, and what is dragged between panels |
 | `menus.blood` | the open menu |
@@ -15,7 +14,7 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
 | `unsaved.blood` | the question about unsaved changes |
-| `measure.blood` | pictures and measurements without a window |
+| `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
 | `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
@@ -40,6 +39,7 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
+| `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
 

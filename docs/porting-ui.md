@@ -142,6 +142,8 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
 
+The editors of a clip share the hundred from 0, ten families each.
+
 An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
 
 A message that holds typed text is not `Copy`, and `cmds.scope` refuses it. `pass_on` in [desk.blood](../daw/app/desk.blood) hands the commands of such a panel on instead. [daw/editors/README.md](../daw/editors/README.md) tells what an editor has beside the functions above.
