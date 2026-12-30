@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 use gpui::component::notification::Notification;
 use gpui::{Pixels, Point, TextRun};
 use studio_core::{
-    ClipId, ClipSource, LinkTarget, PanelKind, ProcessorKey, RecordingPosition, Tick,
-    TransportControl,
+    AutomationField, AutomationPoint, ClipId, ClipSource, CurveShape, Edit, LinkTarget, PanelKind,
+    ProcessorKey, RecordingPosition, Tick, TransportControl,
 };
 use studio_state::actions::{ControllerLinks, OpenHelp, OpenSettings, ShowPluginPicker};
 use studio_state::menu::MAIN_MENU;
@@ -18,6 +18,9 @@ use super::stage::Stage;
 use super::*;
 use crate::components::workspace::export::open_progress_dialog;
 use crate::components::workspace::types::{ExportFormat, Pending};
+
+/// Ticks of a segment that `shape_automation` makes.
+const SHAPED_TICKS: u64 = 192;
 
 /// What the window holds when a scene starts.
 #[derive(Clone, Copy)]
@@ -146,6 +149,11 @@ mod at {
     pub(super) const CREATE_ENVELOPE: (f32, f32) = (509.0, 918.0);
     pub(super) const CREATE_KEYBOARD: (f32, f32) = (509.0, 946.0);
     pub(super) const PITCH_SCALE: (f32, f32) = (442.0, 210.0);
+    pub(super) const PITCH_NOTE: (f32, f32) = (595.0, 787.0);
+    pub(super) const PITCH_DRAGGED: (f32, f32) = (640.0, 627.0);
+    /// The point after the held segment of `shape_automation`.
+    pub(super) const ENVELOPE_POINT: (f32, f32) = (714.5, 295.0);
+    pub(super) const ENVELOPE_DRAGGED: (f32, f32) = (752.0, 400.0);
     pub(super) const LAUNCH_BAR: (f32, f32) = (497.0, 155.0);
     pub(super) const RACK_ADD: (f32, f32) = (407.0, 948.0);
     pub(super) const GRAPH_TARGET: (f32, f32) = (595.0, 600.0);
@@ -232,7 +240,7 @@ fn settings(stage: &mut Stage, tab: SettingsTab) {
     });
 }
 
-fn audio_clip(stage: &mut Stage) -> ClipId {
+pub(super) fn audio_clip(stage: &mut Stage) -> ClipId {
     stage.cx.update(|_, cx| {
         let project = AppState::global(cx).project.read(cx).project();
         project
@@ -351,6 +359,10 @@ pub(super) const SCENES: &[Scene] = &[
         show(stage, PanelKind::AudioEditor);
     }),
     scene("pitch-editor", PLAYLIST, open_pitch_editor),
+    scene("pitch-editor-drag", PLAYLIST, |stage| {
+        open_pitch_editor(stage);
+        stage.hold(spot(at::PITCH_NOTE), spot(at::PITCH_DRAGGED));
+    }),
     scene("pitch-editor-empty", PLAYLIST, |stage| {
         show(stage, PanelKind::PitchEditor);
     }),
@@ -588,14 +600,16 @@ pub(super) const SCENES: &[Scene] = &[
         let name = stage.bounds("rack-name-0").center();
         stage.opens_dialog(|stage| stage.click(name));
     }),
-    scene("automation-editor", PLAYLIST, |stage| {
-        stage.opens_dialog(|stage| {
-            stage.act(|_, window, cx| {
-                let project = AppState::global(cx).project.read(cx).project();
-                let id = project.automation[0].id;
-                studio_editors::AutomationEditor::open(id, window, cx);
-            });
-        });
+    scene("automation-editor", PLAYLIST, open_automation_editor),
+    scene("automation-editor-curves", PLAYLIST, |stage| {
+        shape_automation(stage);
+        open_automation_editor(stage);
+        stage.click(spot(at::ENVELOPE_POINT));
+    }),
+    scene("automation-editor-drag", PLAYLIST, |stage| {
+        shape_automation(stage);
+        open_automation_editor(stage);
+        stage.hold(spot(at::ENVELOPE_POINT), spot(at::ENVELOPE_DRAGGED));
     }),
     scene("link-to-controller", PLAYLIST, |stage| {
         stage.opens_dialog(|stage| {
@@ -840,6 +854,46 @@ fn plugin_editor(stage: &mut Stage) {
         stage.act(|_, window, cx| {
             let key = ProcessorKey::Effect(slot);
             studio_panels::ParamEditor::open(key, "Equalizer".to_owned(), window, cx);
+        });
+    });
+}
+
+pub(super) fn open_automation_editor(stage: &mut Stage) {
+    stage.opens_dialog(|stage| {
+        stage.act(|_, window, cx| {
+            let project = AppState::global(cx).project.read(cx).project();
+            let id = project.automation[0].id;
+            studio_editors::AutomationEditor::open(id, window, cx);
+        });
+    });
+}
+
+/// Gives the first envelope a segment of every shape, half a bar each.
+fn shape_automation(stage: &mut Stage) {
+    const POINTS: [(CurveShape, f32, f32); 7] = [
+        (CurveShape::Single, 0.5, 0.1),
+        (CurveShape::DoubleCurve, -0.6, 0.9),
+        (CurveShape::Hold, 0.0, 0.2),
+        (CurveShape::Stairs, 0.0, 0.8),
+        (CurveShape::Smooth, 0.0, 0.3),
+        (CurveShape::Pulse, 0.2, 0.9),
+        (CurveShape::Single, 0.0, 0.4),
+    ];
+    stage.act(|_, _, cx| {
+        let store = AppState::global(cx).project.clone();
+        store.update(cx, |store, cx| {
+            let id = store.project().automation[0].id;
+            let points = (0..)
+                .zip(POINTS)
+                .map(|(index, (shape, tension, value))| AutomationPoint {
+                    time: Tick(index * SHAPED_TICKS),
+                    value,
+                    shape,
+                    tension,
+                })
+                .collect();
+            let field = AutomationField::Points(points);
+            store.apply(Edit::SetAutomation { id, field }, cx).unwrap();
         });
     });
 }

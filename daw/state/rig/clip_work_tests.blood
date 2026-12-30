@@ -1,0 +1,163 @@
+/// Work on the audio of clips: the voice for the pitch editor, notes, the beat, and one clip for many.
+namespace state.rig
+
+const TAKE: str = "/songs/take.wav"
+/// The rate of `analysis.testkit.click_track`.
+const CLICK_RATE: u32 = 44_100
+
+/// Plays a tone of `frames` frames from the start of the song, with its audio loaded.
+fn Bench.place_take(mut b: Bench, frames: u64 = 48_000) -> core.ClipId
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, media.MediaError, std.NotFound } {
+    write_tone(TAKE, frames)?
+    let clip = b.s.place_audio(state.AudioPart { path: TAKE, frames, sample_rate: RATE }, tick(384), "Add take").get()?
+    let _ = b.s.load_sample(TAKE)
+    b.settle()
+    let _ = b.s.take_news()
+    clip
+}
+
+/// The file the pitch editor was asked to open last.
+priv fn Bench.voice_path(b: Bench) -> str {
+    if b.s.workspace.pitch_editor_source is .Some(source) { source.path.clone() } else { "" }
+}
+
+test "the pitch editor opens the recording, or the tuned audio when that is gone" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let clip = b.place_take()?
+        b.s.edit_pitch(clip)
+        b.settle()
+        assert b.s.workspace.pitch_editor_source == .Some(state.PitchSource { path: TAKE, clip: .Some(clip) })
+
+        // Tuned once: the edit remembers what it was made from.
+        write_tone("/songs/tuned.wav", 48_000)?
+        b.lanes.pool.give(.FindVoice { clip, recording: .Some("/songs/gone.wav"), played: "/songs/tuned.wav" })
+        b.settle()
+        assert b.voice_path() == "/songs/tuned.wav"
+        b.lanes.pool.give(.FindVoice { clip, recording: .Some(TAKE), played: "/songs/tuned.wav" })
+        b.settle()
+        assert b.voice_path() == TAKE
+    }
+    host.free()
+}
+
+test "the notes of a clip are written as one undo step" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let clip = b.place_take()?
+        let (history, before) = (b.s.history_len(), b.s.project().to_owned())
+        let ticket = b.s.hear_notes(control.AudioToMidiSpec { source: .Clip { clip }, mode: .Melodic })
+        b.settle()
+        let written: Vec<core.PatternId> = []
+        for each in b.s.take_news() {
+            let .NotesWritten { ticket: answered, pattern, channel, notes } = each else { continue }
+            assert answered == ticket && channel is .Some(_) && notes >= 1
+            written.push(pattern)
+        }
+        assert written.len() == 1 && b.s.project().pattern(written[0]) is .Some(_) && b.s.history_len() == history + 1
+        let _ = b.s.undo_toggle()
+        assert b.s.project().patterns == before.patterns && b.s.project().channels == before.channels
+
+        // A clip that is not there is an answer too.
+        let gone = b.s.hear_notes(control.AudioToMidiSpec { source: .Clip { clip: core.ClipId { raw: 9_999 } }, mode: .Drums })
+        b.settle()
+        assert b.s.take_news().any({ each => each is .Finished { ticket, failure: .Some(_) } && ticket == gone })
+        assert b.s.history_len() == history
+    }
+    host.free()
+}
+
+test "the tempo of a loop is found in the audio that is loaded" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        std.sys.Fs.make_dir_all("/songs")?
+        // Four bars at 100 BPM.
+        let clicks = analysis.testkit.click_track(100.0, 9.6)
+        media.encode_file(TAKE, clicks, 1, CLICK_RATE, .Flac { bits: .Sixteen })?
+        let part = state.AudioPart { path: TAKE, frames: clicks.len(), sample_rate: CLICK_RATE }
+        let clip = b.s.place_audio(part, tick(0), "Add loop").get()?
+        let _ = b.s.load_sample(TAKE)
+        b.settle()
+        let _ = b.s.take_news()
+        let ticket = b.s.find_beat(clip)
+        b.settle()
+        let found = [tempo.raw for each in b.s.take_news() if each is .BeatFound { ticket: own, tempo: .Some(tempo) } && own == ticket]
+        assert found.len() == 1 && (found[0] - 100.0).abs() < 0.01
+        // Nothing to look into is no beat.
+        let none = b.s.find_beat(core.ClipId { raw: 9_999 })
+        b.settle()
+        assert b.s.take_news() == [.BeatFound { ticket: none, tempo: .None }]
+    }
+    host.free()
+}
+
+test "clips become one audio clip in one undo step" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let clip = b.place_take()?
+        assert b.s.consolidate([clip]) is .None
+        let _ = b.s.save(.Some("/songs/test.osp"))
+        b.settle()
+        let _ = b.s.take_news()
+        let (history, before) = (b.s.history_len(), b.s.project().playlist.clone())
+        let ticket = b.s.consolidate([clip]).get()?
+        let _ = b.turn()
+        assert b.lanes.pump_bounces() == 1
+        b.settle()
+        assert b.s.take_news().any({ each => each == .Finished { ticket, failure: .None } })
+        let clips = b.s.project().playlist.clips.clone()
+        assert clips.len() == 1 && clips[0].id != clip && clips[0].start == tick(384) && b.s.history_len() == history + 1
+        let (_, path) = core.clip_file(b.s.project(), clips[0].id)?
+        assert path.starts_with("/songs/${core.RENDERED_DIR}/") && std.sys.Fs.stat(path)?.kind == .File
+        let _ = b.s.undo_toggle()
+        assert b.s.project().playlist == before
+    }
+    host.free()
+}
+
+test "a render that comes too late leaves no file and no change" {
+    let host = audio_io.FakeHost.new()
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Bench.new()
+        defer b.close()
+        let clip = b.place_take()?
+        let _ = b.s.save(.Some("/songs/test.osp"))
+        b.settle()
+        let ticket = b.s.consolidate([clip]).get()?
+        let gone = b.s.consolidate([core.ClipId { raw: 9_999 }]).get()?
+        let _ = b.turn()
+        assert b.lanes.pump_bounces() == 2
+        let _ = b.s.take_news()
+        // Another project is opened before the answer is read.
+        b.s.open_untitled(core.Project.new_default())
+        b.settle()
+        let failed = [own for each in b.s.take_news() if each is .Finished { ticket: own, failure: .Some(_) }]
+        assert failed == [ticket, gone] && b.s.history_len() == 0
+        assert std.sys.Fs.list("/songs/${core.RENDERED_DIR}")?.is_empty()
+    }
+    host.free()
+}

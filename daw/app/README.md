@@ -1,11 +1,10 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view and the dialogs. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the dialogs and the editors of a clip. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
 | `panels.blood` | the panels, and the one file a new panel is added to |
-| `desk.blood` | the playlist and the piano roll side by side, their menus, and what is dragged between panels |
 | `app.blood` | the state of the window, its messages, opening and saving |
 | `layout.blood` | the browser beside the desk, and what is dragged between panels |
 | `menus.blood` | the open menu |
@@ -14,8 +13,8 @@ The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the 
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
-| `unsaved.blood` | the question about unsaved changes |
-| `measure.blood` | pictures and measurements without a window |
+| `autosave.blood`, `files.blood`, `patterns.blood` | backups, the commands for files, and those for patterns |
+| `measure.blood`, `clip_scenes.blood` | pictures and measurements without a window |
 | `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
@@ -39,8 +38,10 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | --- | --- |
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
+| `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
+| `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
 
 A script has one step in each line. `301.1` is the middle of the canvas with that family and index, and `301.1+4+8` is 4 across and 8 down from its corner.
@@ -92,7 +93,7 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet", and so do Edit pitch, Convert to MIDI, Consolidate, Edit automation and the search for a tempo in the playlist. The playlist and the piano roll share the window side by side, because floating panels are not ported. There is no menu bar, no recording and no MIDI input, and no autosave.
+- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.
