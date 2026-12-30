@@ -1,6 +1,6 @@
 # The app
 
-The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack and the mixer. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. So far it has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the dialogs and the editors of a clip. The other panels join it as they are ported. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
@@ -92,7 +92,7 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Link to controller has no dialog yet, so its button in the automation editor only waits for a moved control. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
+- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.
