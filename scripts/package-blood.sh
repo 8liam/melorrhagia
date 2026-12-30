@@ -70,8 +70,8 @@ build() { blood build "$1" --release "${@:3}" -o "$built/$2"; }
 programs() {
     build app.launcher.main "melorrhagia$exe"
     build hosting.helper.main "$helper$exe"
-    # The MCP server joins the package as soon as its package has a program.
-    if [[ -e daw/mcp/main.blood ]]; then build studio_mcp.main "melorrhagia-mcp$exe"; fi
+    # The MCP server joins the package as soon as its program is there.
+    if [[ -e daw/mcp/server/main.blood ]]; then build studio_mcp.server.main "melorrhagia-mcp$exe"; fi
 }
 programs &
 small=$!
