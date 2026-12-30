@@ -4,6 +4,7 @@ namespace app
 const USAGE: str = "usage: melorrhagia [--audible] [--capture FOLDER | --scenes FOLDER SCRIPT WORDS | --script FILE | --bench] [PROJECT.osp]"
 const FAILED: u8 = 1
 const BAD_ARGUMENTS: u8 = 2
+const NO_SESSION: str = "there is no room for plugins"
 
 /// Added to the status for the launcher, because a trap makes the call return 0.
 const LIBRARY_RETURNED: u32 = 100
@@ -13,15 +14,27 @@ const LIBRARY_RETURNED: u32 = 100
 /// hands them over, each followed by a zero byte.
 @export("melorrhagia_run")
 pub fn run_library(words: [u8]) -> u32 {
-    provide {
+    provide { std.Unsafe } { provide {
         std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.NativeHost, ui.desktop.DesktopSys, Live, Core, MutedCallbacks,
         StandardError, audio_io.CoreAudio, audio_io.MacCallbacks, audio_io.Alsa, audio_io.LinuxSystem,
-        audio_io.LinuxCallbacks, audio_io.WinSystem, audio_io.WinCallbacks, engine.driver.Callbacks
+        audio_io.LinuxCallbacks, audio_io.WinSystem, audio_io.WinCallbacks, engine.driver.Callbacks,
+        engine.hosted.HostedCallbacks, engine.hosted.Calls, hosting.Native
     } {
-        provide {
-            LogLines, audio_io.SystemAudio, engine.NoGuests, project.processors.NoPlugins, ui.desktop.Host.Live
-        } { start(arguments(words)).to_u32() + LIBRARY_RETURNED }
-    }
+        provide { LogLines, audio_io.SystemAudio, engine.hosted.HostedGuests, ui.desktop.Host.Live } {
+            let args = arguments(words)
+            // The app starts itself again to look into a plugin, and to run one apart.
+            if hosting.run_scan_child(args) is .Some(code) { return code + LIBRARY_RETURNED }
+            if hosting.run_sandbox_helper(args) is .Some(code) { return code + LIBRARY_RETURNED }
+            let nothing = hosting.plugins_of(hosting.PluginCatalog { entries: [] }, .None)
+            // It keeps the plugins for as long as the app runs.
+            let .Some(session) = project.hosted.Session.new(nothing, host.Modules.new()) else {
+                std.sys.Stdio.eprintln(NO_SESSION)
+                return FAILED.to_u32() + LIBRARY_RETURNED
+            }
+            defer session.close()
+            provide { project.hosted.HostedPlugins(session) } { start(args, session).to_u32() + LIBRARY_RETURNED }
+        }
+    } }
 }
 
 fn arguments(words: [u8]) -> Vec<str> {
@@ -37,17 +50,17 @@ fn arguments(words: [u8]) -> Vec<str> {
 }
 
 /// Reads the arguments and runs the app. Returns the status of the process.
-priv fn start(args: Vec<str>) -> u8
+priv fn start(args: Vec<str>, session: project.hosted.Session) -> u8
     needs {
-        ui.WindowHost, ui.NativeHost, Live, Core, MutedCallbacks, engine.driver.Callbacks, audio_io.AudioHost, engine.Guests,
-        project.processors.Plugins, ui.desktop.Host,
-        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks
+        ui.WindowHost, ui.NativeHost, Live, Core, MutedCallbacks, engine.hosted.HostedCallbacks, audio_io.AudioHost, engine.Guests,
+        project.processors.Plugins, hosting.Native, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.Unsafe
     } {
     let options = Options.of(args.view_of()) ?? {
         std.sys.Stdio.eprintln(USAGE)
         return BAD_ARGUMENTS
     }
-    run(move options) catch { why => {
+    run(move options, session) catch { why => {
         std.sys.Stdio.eprintln("$APP_TITLE: $why")
         return FAILED
     } }
@@ -55,39 +68,46 @@ priv fn start(args: Vec<str>) -> u8
 }
 
 /// Opens the engine, the workers and the window, and closes them in that order when the window is gone.
-priv fn run(move options: Options)
+priv fn run(move options: Options, session: project.hosted.Session)
     needs {
-        ui.WindowHost, ui.NativeHost, Live, Core, MutedCallbacks, engine.driver.Callbacks, audio_io.AudioHost, engine.Guests,
-        project.processors.Plugins, ui.desktop.Host,
-        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks
+        ui.WindowHost, ui.NativeHost, Live, Core, MutedCallbacks, engine.hosted.HostedCallbacks, audio_io.AudioHost, engine.Guests,
+        project.processors.Plugins, hosting.Native, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.Unsafe
     } fails { bloodkit.KitError } {
     let Options { path, audible, mode } = move options
     let program = (try std.sys.Process.self_path()).unwrap_or("")
-    let render = if audible { engine.driver.Callbacks.render() } else { MutedCallbacks.render() }
+    let render = if audible { engine.hosted.HostedCallbacks.render() } else { MutedCallbacks.render() }
     let crews = Crews.new()
+    crews.session = .Some(session)
     defer crews.release()
     let rig = state.rig.Rig.new(state.rig.Places.find(program), render)
     defer rig.close()
     let studio = state.Studio.new(seconds_now())
     rig.read_settings(mut studio)
-    let a = App.new(move studio)
+    let a = App.new(move studio, program)
+    a.open_plugin_from_environment()
     a.panels.audio.set_home((try utils.paths.config_dir()).ok())
     if path is .Some(file) { a.open(file) }
     let (files, pool) = (crews.rig.files.jobs(), crews.rig.pool.jobs())
     let (files_done, pool_done, scan) = (crews.rig.files.done(), crews.rig.pool.done(), crews.rig.scan())
-    let (bounces, bounces_done) = (crews.rig.bounces.jobs(), crews.rig.bounces.done())
+    let (renders, renders_done) = (crews.rig.renders.jobs(), crews.rig.renders.done())
     let (voices, voices_done) = (crews.pitch.jobs(), crews.pitch.done())
     let (waves, waves_done) = (crews.audio.jobs(), crews.audio.done())
+    let (slices, slices_done) = (crews.slices.jobs(), crews.slices.done())
+    let (scans, scans_done) = (crews.scans.jobs(), crews.scans.done())
     let failure: Option<bloodkit.KitError> = .None
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         workers.push(fork { state.rig.work(files, files_done, scan) })
         for _ in 0..state.rig.pool_workers() { workers.push(fork { state.rig.work(pool, pool_done, scan) }) }
-        workers.push(fork { state.rig.work_bounces(bounces, bounces_done) })
+        workers.push(fork { state.rig.work_renders(renders, renders_done) })
         workers.push(fork { editors.pitch.work(voices, voices_done) })
         workers.push(fork { editors.audio.work(waves, waves_done) })
+        workers.push(fork { param_editor.work(slices, slices_done) })
+        workers.push(fork { scan_plugins(scans, scans_done) })
         show(move a, mut rig, crews, mode) catch { why => failure = .Some(why) }
         // The scope waits for the workers, so they have to hear of the end, also after a failure.
+        rig.stop_renders()
         crews.stop()
         Vec.drain_with(move workers, { move worker => worker.join_ok() })
     }
@@ -97,14 +117,16 @@ priv fn run(move options: Options)
 /// Shows the app in the way that was asked for, until it is done.
 priv fn show(move a: App, mut rig: state.rig.Rig, crews: Crews, mode: Mode)
     needs {
-        ui.WindowHost, ui.NativeHost, Live, Core, audio_io.AudioHost, engine.Guests, project.processors.Plugins, ui.desktop.Host,
-        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+        ui.WindowHost, ui.NativeHost, Live, Core, audio_io.AudioHost, engine.Guests, project.processors.Plugins, hosting.Native, ui.desktop.Host,
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.Unsafe
     } fails { bloodkit.KitError } {
+    // Closed before the main window goes, in the loop of the window.
+    let w = Editors.new(a.plugins.program, if mode is .Window { .Window } else { .Picture })
     match mode {
-        .Capture(folder) => capture(move a, mut rig, crews, folder)?
-        .Bench => bench(move a, mut rig, crews)?
-        .Script(file) => play_script(move a, mut rig, crews, file)?
-        .Scenes { folder, script, words } => capture_scenes(move a, mut rig, crews, folder, script, words)?
+        .Capture(folder) => capture(move a, mut w, mut rig, crews, folder)?
+        .Bench => bench(move a, mut w, mut rig, crews)?
+        .Script(file) => play_script(move a, mut w, mut rig, crews, file)?
+        .Scenes { folder, script, words } => capture_scenes(move a, mut w, mut rig, crews, folder, script, words)?
         .Window => {
             let window = ui.SurfaceMode.Standard { min_w_pt: LEAST_W, min_h_pt: LEAST_H }
             let host = bloodkit.Host.open<Msg, App>(a.title(), WINDOW_W, WINDOW_H, window, move a)?
@@ -113,7 +135,10 @@ priv fn show(move a: App, mut rig: state.rig.Rig, crews: Crews, mode: Mode)
             let _ = host.frame()
             if !rig.start(mut host.app.studio) { host.app.studio.set_hint(NO_AUDIO) }
             rig.open_library(mut host.app.studio, crews.rig)
-            run_window(move host, mut rig, crews)
+            // What was found last time is there at once. Then a thread looks for what is new.
+            host.app.install_plugins(mut w, mut rig, crews, hosting.scan(.CacheOnly))
+            host.app.rescan_plugins(crews, false)
+            run_window(move host, mut w, mut rig, crews)
         }
     }
 }
@@ -126,8 +151,14 @@ extern service Live {
 }
 
 @c_fn("app_live")
-pub fn on_live(_window: u64, event: ui.engine.HostEvent, state: u64) -> u64 needs { ui.WindowHost } {
-    bloodkit.live_frame<Msg, App>(event, state)
+pub fn on_live(window: u64, event: ui.engine.HostEvent, state: u64) -> u64 needs { ui.WindowHost } {
+    if state == 0 || !bloodkit.is_live(event) { return 0 }
+    let hosts = std.hot.box_take<Vec<bloodkit.Host<Msg, App>>>(state)
+    // The editors of plugins are out of reach here, and wait until the hand lets go.
+    let ours = hosts[0].number() == window
+    if ours { hosts[0].live(event) }
+    std.hot.box_put<Vec<bloodkit.Host<Msg, App>>>(state, move hosts)
+    if ours { 1 } else { 0 }
 }
 
 /// The callback of a device that shall stay silent.
@@ -139,9 +170,9 @@ extern service MutedCallbacks {
 /// The driver's callback with silence in place of its audio. The meters and the playhead are real.
 @c_fn("app_muted_render")
 pub fn render_muted(state: u64, mut out: [f32], info: audio_io.BlockInfo) -> u32 {
-    provide { engine.NoGuests } {
+    provide { engine.hosted.Calls } { provide { engine.hosted.HostedGuests } {
         let answer = engine.driver.fill(state, mut out, info)
         for i in 0..out.len() { out[i] = 0.0 }
         answer
-    }
+    } }
 }
