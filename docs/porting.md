@@ -792,6 +792,8 @@ The next section says how to add a processor.
 | `mix_analyze` | 20,086 | 11,919 |
 | `reference_analyze` | 421 | 443 |
 
+One answer is an accepted exception. `mix_analyze` stages the gain so that the master input peaks 0.25 dB under its target, which for trap is exactly -3.25 dBFS, and its summary prints one decimal. With a loud 808 Rust measures -3.25000024 and says -3.3, Blood measures -3.24999952 and says -3.2. Neither is wrong: both are within three steps of an `f32` of the level that was asked for, and both round the way Rust does. The step comes from decoding. The tool measures at 32 kHz, the samples have 48 kHz, and the two resamplers differ by -150.7 dBFS there, where the limit for decoding at another rate is -120. With the same samples marked as 32 kHz, so that nothing is resampled, every number and the summary are equal to the last bit.
+
 To compare something else, add a module to the Rust example that writes plain files (little-endian `f32` for audio, JSON for the rest) and a `<name>_report.blood` in `daw/parity` that reads them. Then add the name to the default list in `daw/parity.sh`.
 
 ## Port a processor family, step by step
