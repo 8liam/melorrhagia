@@ -10,16 +10,23 @@ pub trait Painter {
     /// another frame. The window sleeps when it is false.
     fn advance(mut s: Self, _now_ns: u64) -> bool { false }
     fn look(s: Self) -> Look
+    /// A frame was drawn, and this is what it cost.
+    fn drawn(mut s: Self, _cost: Cost, _now_ns: u64) {}
     /// The view was laid out anew: every canvas with its place. For what depends on the size of a box, such
     /// as how far a list can scroll. It comes after the frame is painted and must not change what shows.
     fn placed(mut s: Self, _spots: [ui.CanvasSpot]) {}
     /// Hears about the menu bar and dropped files. True when the view changed.
     fn told(mut s: Self, _note: ui.NativeNote, _window: ui.Window) -> bool { false }
-    /// An event of the window before the view gets it, for keys that go up as well as down. True takes it
-    /// away from the view. `writing` says that a field has the keyboard.
-    fn heard(mut s: Self, _event: ui.engine.HostEvent, _writing: bool) -> bool { false }
-    /// A frame went out, and this is what it cost. It must not change what shows.
-    fn drew(mut s: Self, _cost: Cost, _now_ns: u64) {}
+    /// Hears what `ui.App` does not: a key comes up, a modifier key changes, or the window loses the
+    /// keyboard. The kinds are `EV_KEY_UP`, `EV_MODS` and `EV_BLUR`.
+    fn let_go(mut s: Self, _event: ui.engine.HostEvent) {}
+}
+
+/// Tells `app` about the events it would not hear of otherwise.
+fn pass_let_go<A: Painter>(mut app: A, event: ui.engine.HostEvent) {
+    if event.kind == ui.engine.EV_KEY_UP || event.kind == ui.engine.EV_MODS || event.kind == ui.engine.EV_BLUR {
+        Painter.let_go(mut app, event)
+    }
 }
 
 /// How the window looks as a whole.
@@ -41,6 +48,8 @@ pub struct Host<Msg, A> {
     pub stage: Stage
     pub app: A
     pub cost: Cost = Cost {}
+    /// The window has the keyboard.
+    pub focused: bool = false
     priv offscreen: bool
     /// The last present asked for more frames.
     priv awake: bool = false
@@ -59,6 +68,16 @@ pub fn Host.open<Msg, A: ui.App<Msg> + Painter>(title: str, w: f32, h: f32, mode
     Host {
         window: move window, scene: ui.Scene.open<Msg>(SCENE_NODES, w, h), stage: Stage.new(atlas), app: move app
         offscreen: mode is .Headless { .. }, paper: look.paper
+    }
+}
+
+/// A host without a window or a graphics card, for the tests of an app with several windows. It lays out,
+/// paints and takes events like any other.
+pub fn Host.unseen<Msg, A: ui.App<Msg> + Painter>(w: f32, h: f32, move app: A) -> Host<Msg, A> {
+    let look = Painter.look(app)
+    Host {
+        window: ui.Window.headless(window_theme(look)), scene: ui.Scene.open<Msg>(SCENE_NODES, w, h)
+        stage: Stage.new(ui.ImageId { raw: 1 }), app: move app, offscreen: true, paper: look.paper
     }
 }
 
@@ -94,7 +113,7 @@ pub fn Host.frame<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>)
     h.present(kind, active)
     let _ = h.window.set_cursor(look.cursor)
     h.cost = Cost { layout: laid_out - began, paint: painted - laid_out, present: std.perf.now_ns() - painted }
-    Painter.drew(mut h.app, h.cost, painted)
+    Painter.drawn(mut h.app, h.cost, painted)
     true
 }
 
@@ -124,16 +143,27 @@ pub fn Host.place_of<Msg, A>(h: Host<Msg, A>, id: ui.CanvasId) -> Option<ui.Rect
     .None
 }
 
+/// The canvas on top at a point of the window.
+pub fn Host.canvas_at<Msg, A>(h: Host<Msg, A>, x: f32, y: f32) -> Option<ui.CanvasId> { canvas_under(h.stage.spots(), x, y) }
+
+/// The last of `spots`, which lie in the order they are drawn, that shows at a point.
+pub fn canvas_under(spots: [ui.CanvasSpot], x: f32, y: f32) -> Option<ui.CanvasId> {
+    let under: Option<ui.CanvasId> = .None
+    for spot in spots {
+        let seen = meet(spot.at, spot.clip)
+        if x >= seen.x && y >= seen.y && x < seen.x + seen.w && y < seen.y + seen.h { under = .Some(spot.id) }
+    }
+    under
+}
+
 /// Hands one event of the window to the view. False when the window closes.
 pub fn Host.route<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>, event: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if event.kind == ui.engine.EV_FOCUS { h.focused = true } else if event.kind == ui.engine.EV_BLUR { h.focused = false }
     if ui.NativeNote.of(event) is .Some(note) {
         if Painter.told(mut h.app, note, h.window) { h.scene.invalidate() }
         return true
     }
-    if Painter.heard(mut h.app, event, h.scene.field_route(h.scene.focused()) is .Some(_)) {
-        h.scene.invalidate()
-        return true
-    }
+    pass_let_go(mut h.app, event)
     h.window.route_event(event, mut h.scene, mut h.app) && !h.scene.quit
 }
 
@@ -211,13 +241,33 @@ pub fn Rounds.end<Msg: std.Storable, A: std.Storable>(r: Rounds) -> Option<Host<
     .Some(move last)
 }
 
+/// The window that a `Host` shows, as the system numbers it. A callback for all windows of an app finds its own with it.
+pub fn Host.number<Msg, A>(h: Host<Msg, A>) -> u64 { h.window.host_handle() }
+
+/// Takes the events that wait for this window and hands them to the view. False when it closes. For a window
+/// beside the one whose rounds wait for the system.
+pub fn Host.take_events<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>) -> bool needs { ui.WindowHost } {
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let count = h.window.poll(0, mut events)
+    for i in 0..count { if !h.route(events[i]) { return false } }
+    true
+}
+
+/// Whether an event is one that a window gets while a hand holds its edge.
+pub fn is_live(event: ui.engine.HostEvent) -> bool { event.kind == ui.engine.EV_RESIZE || event.kind == ui.engine.EV_TICK }
+
+/// Draws a window that a hand holds at its edge.
+pub fn Host.live<Msg: std.Clone, A: ui.App<Msg> + Painter>(mut h: Host<Msg, A>, event: ui.engine.HostEvent) needs { ui.WindowHost } {
+    let _ = h.route(event)
+    let _ = h.frame()
+}
+
 /// Draws a frame while a hand holds the edge of the window and the loop of `run` stands still. Gives
 /// 1 when it drew.
 pub fn live_frame<Msg: std.Clone + std.Storable, A: ui.App<Msg> + Painter + std.Storable>(event: ui.engine.HostEvent, state: u64) -> u64 needs { ui.WindowHost } {
-    if state == 0 || (event.kind != ui.engine.EV_RESIZE && event.kind != ui.engine.EV_TICK) { return 0 }
+    if state == 0 || !is_live(event) { return 0 }
     let hosts = std.hot.box_take<Vec<Host<Msg, A>>>(state)
-    let _ = hosts[0].route(event)
-    let _ = hosts[0].frame()
+    hosts[0].live(event)
     std.hot.box_put<Vec<Host<Msg, A>>>(state, move hosts)
     1
 }

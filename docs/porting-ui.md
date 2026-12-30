@@ -142,9 +142,8 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 | 300 | channel rack | 800 | performance |
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
-| 960 | the frame times | | |
 
-The editors of a clip share the hundred from 0, ten families each. The browser takes 701 for its menu. In the hundred of the dialogs, 900 to 908 are the controls of the forms (907 a list, 908 its rows, with the index `list * 100_000 + row`), 910 to 912 belong to "Convert to MIDI", 920 to 923 to the pictures of a controller, 930 to 933 to notices and the request for a star, 950 to the edge of the browser. Of the kit, 1004 is `ICONS` and 1005 `DIALOGS`.
+The editors of a clip share the hundred from 0, ten families each. The browser takes 701 for its menu. In the hundred of the dialogs, 900 to 908 are the controls of the forms (907 a list, 908 its rows; the right column of the plugin picker counts from `PICKER_COLUMN`), 910 to 912 belong to "Convert to MIDI", 920 to 923 to the pictures of a controller, 930 to 933 to notices and the request for a star, 950 to the edge of the browser, 951 to the glass over the window. Of the kit, 1004 is `ICONS` and 1005 `DIALOGS`.
 
 An editor window counts on its own, because it is a window of its own. [daw/panels/param_editor/README.md](../daw/panels/param_editor/README.md) says how the app opens the one of a plugin and what it calls in each turn.
 
@@ -244,8 +243,8 @@ if touch.press(e) { s.ask(.PlayStop) }
 
 A command that nobody has written yet says "Not available yet" in the hint bar. The task that ports the panel behind it takes it out of that last arm.
 
-- **Keys.** The app puts the table `KEYS` into `v.key`. What a panel hears by itself is listed in `PANEL_KEYS` of [catalogue.blood](../daw/app/catalogue.blood), so that the list of shortcuts has it. A key that has to be heard when it goes up, as for the typing keyboard, comes through `heard` of the [painter](#a-panel-from-start-to-end). The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
-- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. `App.menu_view` draws the one open menu, which `touch.menu` keeps, and gives the pick to the panel that the hundred of its canvas names. `editors.Editor.menu` is an example with submenus.
+- **Keys.** The app puts the table `KEYS` into `v.key`. What a panel hears by itself is listed in `PANEL_KEYS` of [panel_keys.blood](../daw/app/panel_keys.blood), so that the list of shortcuts has it. A key that has to be heard when it goes up, as for the typing keyboard, comes through `let_go` of the [painter](#a-panel-from-start-to-end). The control with the focus hears a key first, so letters go into a text field. A key that means something only inside one panel is that panel's own `v.key`, inside its scope.
+- **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas. `App.menu_view` draws it and gives the pick to its panel. `editors.Editor.menu` is an example with submenus.
 - **Dialogs.** They all live in [daw/panels/dialogs](../daw/panels/dialogs/dialogs.blood), one open at a time, drawn over the panels, and nothing below hears input. [rename.blood](../daw/panels/dialogs/rename.blood) is a short one, [settings_view.blood](../daw/panels/dialogs/settings_view.blood) has every control of a form. The kit has the parts: `Dialog`, `FormButton`, `Check`, `Selector`, `LineTab`, `field_spec` and `icon_view`. What a dialog wants of the app it leaves in `asks`, and `App` carries it out after the message. The first control gets the keyboard with `Dialogs.take_first`. A panel asks for a dialog through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
 - **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The panel it starts in calls `s.carry(..)` with each move and `s.drop_carried()` at the end. The app draws the name at the pointer, looks for the panel on top under it, and calls `dropped(what, mut s)` of that panel. Files from another program take the same way.
@@ -301,6 +300,12 @@ A trap on the UI thread ends the app: the launcher sees that the library did not
 ### Several windows
 
 `Host` owns its app struct, and a `Studio` cannot be in two of them. The loop holds the `Studio` of the main window and lends it: before it turns a second window it swaps the `Studio` into that window's struct with `std.mem.swap`, and back afterwards. `bloodkit.Rounds.lift` takes the `Host` of a window out of its rounds for that, and `lower` puts it back. That moves a few kilobytes and copies nothing the `Studio` points at. A second window therefore draws the same project, and an edit there raises the counts the main window looks at.
+
+The editors of plugins use this. [windows.blood](../daw/app/windows.blood) keeps them in `Editors`, beside the `App` and not in it, because a `Host` is a resource and the `App` is plain data. `turn` hands them the news of the turn (`hear`), lends them the `Studio` and draws them (`serve`), and closes the ones whose plugin is gone. They close before the main window does. The Rust app shows the editor of a built-in plugin as a dialog inside its window, and here it is a window of the system. On macOS its picture stretches while the user drags an edge and is drawn again afterwards.
+
+The window of a hosted plugin belongs to the plugin. `project.processors.Plugins.open_editor` opens it on the main thread, and `turn` waits for a shorter time while one is open, because the plugin lives on the turns of this loop.
+
+Three things follow from hosted plugins for work beside the main thread. A worker may not reach a plugin host, so the rig makes the processors of an export or a consolidated clip on the main thread, `state.rig.work_renders` renders with them, and the main thread closes them. The environment belongs to the main thread as well, so a scan first collects its folders there with `hosting.ScanPlaces.find()` and then runs on a thread. A plugin that the engine lets go of is freed by `Plugins.collect()`, once in each turn.
 
 ## Round and wet
 
@@ -400,7 +405,7 @@ impl bloodkit.Painter for Mixer {
 }
 ```
 
-Two more functions of `Painter` have a default. `heard(event, writing)` gets each event of the window before the view does and answers true to keep it. `writing` says that a text field has the keyboard. `drew(cost, now_ns)` hears after each frame what it cost.
+Two more functions of `Painter` have a default. `let_go(event)` hears that a key came up, that a modifier changed or that the window lost the keyboard. `drawn(cost, now_ns)` hears after each frame what it cost.
 
 `paper` must change with everything that no `rev` tells of: the theme and the accent.
 

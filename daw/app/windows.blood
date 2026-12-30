@@ -1,0 +1,188 @@
+/// The windows beside the main one: an editor for each plugin that is open. The app owns them and lends
+/// each the `Studio` while it has its turn, so an editor changes the same project as the panels.
+namespace app
+
+/// How the app shows its windows.
+@derive(Copy, Eq, Show)
+enum Glass {
+    /// On the screen.
+    Window,
+    /// Into pictures, for scripts.
+    Picture,
+    /// Nowhere, for tests.
+    Nowhere,
+}
+
+/// The open editors. They stand beside the `App` and not in it, because the layout of a plugin holds
+/// functions, and those cannot lie where the callback of the system finds the main window. So while a hand
+/// holds the edge of an editor its picture stretches, and it is drawn anew when the hand lets go.
+struct Editors {
+    open: Vec<bloodkit.Host<param_editor.Msg, param_editor.EditorWindow>> = []
+    /// The one that had the keyboard last. Only its plugin reports live values.
+    front: Option<core.ProcessorKey> = .None
+    glass: Glass = .Window
+    /// The presets and packs that editors offer.
+    shelf: param_editor.Shelf
+}
+
+/// `program` is the path of the program, beside which its presets and packs lie.
+fn Editors.new(program: str, glass: Glass) -> Editors needs { std.sys.Fs } { Editors { glass, shelf: param_editor.Shelf.new(program) } }
+
+/// The editor of `key`, if it is open.
+fn Editors.find(w: Editors, key: core.ProcessorKey) -> Option<u64> { w.open.find_index({ each => each.app.editor.key == key }) }
+
+/// What stands in the title of the editor of `key`: the name of the channel, or that of the plugin.
+fn App.editor_title(a: App, key: core.ProcessorKey) -> str {
+    let model = a.studio.project()
+    if key is .Channel(id) && model.channel(id) is .Some(channel) { return channel.name.clone() }
+    let .Some(config) = model.processor(key) else { return "" }
+    for info in a.studio.catalog { if info.id == config.processor { return info.name.clone() } }
+    config.processor.text.clone()
+}
+
+/// Opens the editor of `key`, or brings it to the front.
+fn Editors.show(mut w: Editors, mut a: App, key: core.ProcessorKey, title: str) needs { ui.WindowHost, ui.NativeHost } {
+    if w.find(key) is .Some(at) {
+        w.open[at].window.set_visible(true)
+        w.front = .Some(key)
+        return
+    }
+    let editor = param_editor.ParamEditor.new(key, title)
+    editor.follow(a.studio)
+    let processor = if a.studio.project().processor(key) is .Some(config) { config.processor.clone() } else { return }
+    let wide = if a.studio.engine.slots.params(key) is .Some(list) { param_editor.editor_width(processor, list[0..list.len()]) } else {
+        param_editor.editor_width(processor, [])
+    }
+    let size = ui.Size {
+        w: wide
+        h: std.f32.min(editor.full_height(), EDITOR_MOST_H)
+    }
+    let face = param_editor.EditorWindow.new(move editor, state.Studio.new(), a.theme.choice, size)
+    for bound in KEYS {
+        if bound.serves(std.os.target_os()) && bound.reaches_editors() { face.keys.push((bound.key, bound.mods, bound.command)) }
+    }
+    let mode: ui.SurfaceMode = if w.glass == .Picture { .Headless { scale: .Retina2x } } else {
+        .Standard { min_w_pt: EDITOR_LEAST_W, min_h_pt: EDITOR_LEAST_H }
+    }
+    if w.glass == .Nowhere {
+        w.open.push(bloodkit.Host.unseen<param_editor.Msg, param_editor.EditorWindow>(size.w, size.h, move face))
+    } else {
+        let host = bloodkit.Host.open<param_editor.Msg, param_editor.EditorWindow>(title, size.w, size.h, mode, move face) catch { why => {
+            a.studio.set_hint("$EDITOR_FAILED: $why")
+            return
+        } }
+        let _ = host.window.accept_files(w.glass == .Window)
+        w.open.push(move host)
+    }
+    w.front = .Some(key)
+}
+
+/// Whether a key does the same in the window of an editor. The others belong to the panels there.
+fn Binding.reaches_editors(b: Binding) -> bool {
+    match b.key {
+        .Space | .F { .. } => true
+        .Char { .. } => b.mods.cmd
+        _ => false
+    }
+}
+
+/// Closes the editor at `at`.
+fn Editors.close(mut w: Editors, at: u64) needs { ui.WindowHost, ui.NativeHost } {
+    let host = w.open.remove(at) catch { std.NotFound { .. } => return }
+    if w.front == .Some(host.app.editor.key) { w.front = if w.open.is_empty() { .None } else { .Some(w.open[w.open.len() - 1].app.editor.key) } }
+    host.window.close()
+}
+
+/// Closes every editor, before the main window goes.
+fn Editors.close_all(mut w: Editors) needs { ui.WindowHost, ui.NativeHost } { while !w.open.is_empty() { w.close(w.open.len() - 1) } }
+
+/// Closes the editors of processors that are gone, and all of them when another project is open.
+priv fn Editors.close_strays(mut w: Editors, s: state.Studio, news: [state.News]) needs { ui.WindowHost, ui.NativeHost } {
+    if news.any({ each => each is .Loaded }) { return w.close_all() }
+    let at: u64 = 0
+    while at < w.open.len() {
+        if s.project().processor(w.open[at].app.editor.key) is .None { w.close(at) } else { at += 1 }
+    }
+}
+
+/// Lends the project to the editor at `at`, or takes it back.
+fn Editors.lend(mut w: Editors, mut a: App, at: u64) { std.mem.swap(mut a.studio, mut w.open[at].app.studio) }
+
+/// Takes the events of the editors. Those the user closed go away.
+fn Editors.hear(mut w: Editors, mut a: App) needs { ui.WindowHost, ui.NativeHost } {
+    let at: u64 = 0
+    while at < w.open.len() {
+        w.lend(mut a, at)
+        let stays = w.open[at].take_events()
+        if std.mem.replace(mut w.open[at].app.fallen, .None) is .Some((x, y)) {
+            let files = w.open[at].window.dropped_files()
+            if w.open[at].canvas_at(x, y) is .Some(on) && !files.is_empty() { w.open[at].app.editor.dropped(on, files[0]) }
+        }
+        w.lend(mut a, at)
+        if w.open[at].focused { w.front = .Some(w.open[at].app.editor.key) }
+        if stays { at += 1 } else { w.close(at) }
+    }
+}
+
+/// Lets every editor look at its plugin, do its work and draw. Call it after `Rig.serve`. True when one of
+/// them did something the main window has to look at.
+fn Editors.serve(mut w: Editors, mut a: App, mut rig: state.rig.Rig, crews: Crews, now: u64) -> bool
+    needs { ui.WindowHost, ui.NativeHost, project.processors.Plugins, std.Log, std.sys.Env, std.sys.Fs } {
+    let busy = false
+    while crews.slices.collect() is .Some(done) {
+        let at = w.find(done.job.key) ?? continue
+        w.lend(mut a, at)
+        w.open[at].app.editor.sliced(done, mut w.open[at].app.studio)
+        w.lend(mut a, at)
+        w.open[at].scene.invalidate()
+        busy = true
+    }
+    let news = std.mem.replace(mut a.for_editors, [])
+    w.close_strays(a.studio, news)
+    rig.watch_live(w.front)
+    for at in 0..w.open.len() {
+        w.lend(mut a, at)
+        let face = w.open[at].app.theme.choice
+        if face != a.theme.choice { w.open[at].app.theme = bloodkit.Theme.of(a.theme.choice) }
+        w.open[at].app.size = w.open[at].size()
+        if w.front == .Some(w.open[at].app.editor.key) { w.open[at].app.look(rig.processors(), rig.live(), now) } else {
+            w.open[at].app.look(rig.processors(), .None, now)
+        }
+        if w.open[at].app.turn(news, mut rig.processors, mut w.shelf, now) {
+            w.open[at].scene.invalidate()
+            busy = true
+        }
+        if w.glass == .Window { let _ = w.open[at].frame() }
+        w.lend(mut a, at)
+        let key = w.open[at].app.editor.key
+        let asks = w.open[at].app.editor.take_asks()
+        for ask in move asks { a.wishes.push(.Editor { key, ask }) }
+        let cuts = w.open[at].app.editor.take_slices()
+        for cut in move cuts { crews.slices.give(cut) }
+    }
+    busy || !a.wishes.is_empty()
+}
+
+/// Answers what an editor asked for. A dialog of the system holds the windows up.
+fn Editors.answer(mut w: Editors, mut a: App, key: core.ProcessorKey, ask: param_editor.Ask)
+    needs { ui.WindowHost, ui.NativeHost, ui.desktop.Host } {
+    match ask {
+        .Close => if w.find(key) is .Some(at) { w.close(at) }
+        .Open { key: inner, title } => w.show(mut a, inner, title)
+        .Link(target) => a.studio.start_controller_learn(target)
+        .PickFile { prompt, then } => {
+            let options = ui.desktop.OpenFileOptions { title: .Some(prompt.clone()), prompt: .Some(OPEN_PROMPT) }
+            let picked = ui.desktop.open_files(options) catch { why => return a.studio.set_hint("$DIALOG_FAILED: $why") }
+            if picked is .Some(paths) && !paths.is_empty() { w.picked(key, then, paths[0]) }
+        }
+        .PickSave { folder, name, then } => {
+            let options = ui.desktop.SaveFileOptions { directory: .Some(folder.clone()), default_name: .Some(name.clone()) }
+            let picked = ui.desktop.save_file(options) catch { why => return a.studio.set_hint("$DIALOG_FAILED: $why") }
+            if picked is .Some(path) { w.picked(key, then, path) }
+        }
+    }
+}
+
+priv fn Editors.picked(mut w: Editors, key: core.ProcessorKey, then: param_editor.Picked, path: str) {
+    if w.find(key) is .Some(at) { w.open[at].app.editor.picked(then, path) }
+}

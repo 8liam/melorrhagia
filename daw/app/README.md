@@ -1,6 +1,6 @@
 # The app
 
-The window of Melorrhagia in Blood. It has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the editors of a clip, and every dialog with all pages of the settings. The window of a plugin is still to come. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
+The window of Melorrhagia in Blood. It has the toolbar, the browser, the playlist, the piano roll, the channel rack, the mixer, the performance view, the editors of a clip, the windows of plugins, and every dialog with all pages of the settings. [docs/porting-ui.md](../../docs/porting-ui.md#how-the-app-fits-together) explains the design.
 
 | File | What is in it |
 | --- | --- |
@@ -9,15 +9,25 @@ The window of Melorrhagia in Blood. It has the toolbar, the browser, the playlis
 | `layout.blood` | the browser beside the desk, and what is dragged between panels |
 | `menus.blood` | the open menu |
 | `desk.blood` | the playlist behind the others, and the messages of the editors and the rack |
-| `catalogue.blood` | every command with its name and keys, for the palette and the list of shortcuts |
-| `typing.blood` | the letters of the keyboard as piano keys |
-| `overlay.blood`, `star.blood` | the frame times on the screen, and the request for a star |
 | `floating.blood` | the panels that float, their order and who has the keyboard |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
-| `autosave.blood`, `files.blood`, `patterns.blood` | backups, the commands for files, and those for patterns |
-| `measure.blood`, `scenes.blood`, `clip_scenes.blood`, `clip_bench.blood`, `panel_bench.blood` | pictures and measurements without a window |
+| `files.blood` | templates, packages, MIDI and FL Studio files, and the next version |
+| `autosave.blood` | backups, and the offer to open one after a crash |
+| `patterns.blood` | the commands that find, add, move and copy patterns |
+| `to_midi.blood` | the dialog that turns audio into notes |
+| `windows.blood` | the editors of plugins, each in a window of its own |
+| `plugins.blood` | the plugins on this computer, the scan and the presets |
+| `crews.blood` | the workers and what they answered |
+| `live/`, `live_half.blood` | recording, MIDI input, the devices and the letters as piano keys, and what the window tells them |
+| `catalog.blood`, `panel_keys.blood` | every command and key by name, for the palette and the list of shortcuts |
+| `exports.blood` | exports of audio, and audio rendered back into the project |
+| `launch.blood`, `logo.blood` | the first view, the request for a star, and the icon it shows |
+| `bar.blood` | the menu bar of macOS |
+| `overlay.blood`, `glass.blood` | the frame times on the screen, and the glass over the window |
+| `log.blood` | warnings and errors on the standard error output |
+| `measure.blood`, `scenes.blood`, `scene_plugins.blood`, `clip_scenes.blood`, `clip_bench.blood`, `panel_bench.blood` | pictures and measurements without a window |
 | `script.blood` | poses from a text file, for pictures and frame times that always show the same |
 | `main.blood` | services, workers, the way in for the launcher |
 | `launcher/` | the program. It opens the library beside it |
@@ -41,11 +51,11 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | --- | --- |
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
-| `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
+| `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
+| `--bench-panels SOUNDS FOLDER` | prints frame times of the browser with this folder of sounds and of the settings, and puts a picture of each into the folder. No window |
 | `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
-| `--bench-panels SOUNDS FOLDER` | prints frame times of the browser with a folder of 50,000 sounds and of the settings, and puts a picture of each into the folder. The folder of sounds holds `Claps`, `Hats`, `Kicks`, `Loops` and `Snares` with 10,000 files each. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |
 
 A script has one step in each line. `301.1` is the middle of the canvas with that family and index, and `301.1+4+8` is 4 across and 8 down from its corner.
@@ -97,7 +107,7 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- The scan for plugins, the sandbox setting and Minimize say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
+- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.

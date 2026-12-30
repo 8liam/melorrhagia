@@ -1,92 +1,111 @@
-/// The box with the frame times and the load of the engine. It never asks for a frame of its own, so a window
-/// at rest stays at rest.
+/// The debug overlay: how many frames the last second had, what they cost, and how the engine keeps up. It
+/// counts always and shows when asked. It never asks for a frame of its own, so a window at rest stays at
+/// rest. Port of `debug_overlay` of the Rust app.
 namespace app
+
+/// How long a frame counts, and how often the numbers go to the log while the overlay shows.
+const RATE_NS: u64 = 1_000_000_000
+const OVERLAY_LOG_NS: u64 = 5_000_000_000
+const OVERLAY_INSET: f32 = 8.0
+const OVERLAY_PAD: f32 = 6.0
+const OVERLAY_TEXT: f32 = 12.0
+const OVERLAY_HEIGHT: f32 = 31.4
+const NS_PER_MS_F: f64 = 1_000_000.0
+
+@derive(Copy)
+struct Drawn { end_ns: u64, cost_ns: u64 }
+
+/// What the frames of the last second were like.
+@derive(Copy, Eq, Show)
+struct FrameSummary { fps: u64 = 0, average_ns: u64 = 0, slowest_ns: u64 = 0 }
 
 struct Overlay {
     shown: bool = false
-    /// When each frame of the last second ended, and what it cost.
-    priv recent: Vec<(u64, u64)> = []
-    /// Frames since the start, and how many of them the log knows.
-    priv total: u64 = 0
-    priv logged: u64 = 0
-    priv log_due_ns: u64 = 0
-    /// The number of letters that the box was laid out for.
-    priv letters: u64 = 0
-    /// Made-up times for pictures.
-    fixed: Option<Summary> = .None
+    /// The frames of the last second, the oldest first.
+    recent: std.VecDeque<Drawn> = std.VecDeque.new<Drawn>()
+    total: u64 = 0
+    text: str = ""
+    logged_ns: u64 = 0
+    logged_total: u64 = 0
+    /// Made-up times, for pictures that can be compared.
+    fixed: Option<FrameSummary> = .None
 }
 
-@derive(Copy, Eq, Show)
-struct Summary { frames: u64 = 0, average_ns: u64 = 0, slowest_ns: u64 = 0 }
-
-/// Counts a frame. The numbers are kept while the box is hidden too.
-fn Overlay.count(mut o: Overlay, cost_ns: u64, now_ns: u64) {
+fn Overlay.count(mut o: Overlay, end_ns: u64, cost_ns: u64) {
     o.total += 1
-    o.recent.push((now_ns, cost_ns))
-    o.recent.retain({ each => now_ns <= each.0 + NS_PER_SECOND })
+    o.recent.push_back(Drawn { end_ns, cost_ns })
+    o.trim(end_ns)
 }
 
-/// The frames of the second before `now_ns`.
-fn Overlay.summary(o: Overlay, now_ns: u64) -> Summary {
+priv fn Overlay.trim(mut o: Overlay, now_ns: u64) {
+    while o.recent.front() is .Some(oldest) {
+        if now_ns - std.num.min(oldest.end_ns, now_ns) <= RATE_NS { return }
+        let _ = o.recent.pop_front()
+    }
+}
+
+fn Overlay.summary(mut o: Overlay, now_ns: u64) -> FrameSummary {
     if o.fixed is .Some(made_up) { return made_up }
-    let (sum, found) = (0u64, Summary {})
-    for (ended, cost) in o.recent {
-        if now_ns > ended + NS_PER_SECOND { continue }
-        sum += cost
-        found.frames += 1
-        found.slowest_ns = std.num.max(found.slowest_ns, cost)
+    o.trim(now_ns)
+    let fps = o.recent.len()
+    let (total, slowest): (u64, u64) = (0, 0)
+    for i in 0..fps {
+        let frame = o.recent.get(i) ?? break
+        total += frame.cost_ns
+        slowest = std.num.max(slowest, frame.cost_ns)
     }
-    if found.frames > 0 { found.average_ns = sum / found.frames }
-    found
+    FrameSummary { fps, average_ns: if fps == 0 { 0 } else { total / fps }, slowest_ns: slowest }
 }
 
-priv fn in_ms(ns: u64) -> str { std.text.fmt_f64_fixed_ties_even(ns.to_f64() / NS_PER_MS.to_f64(), 2) }
-
-fn Overlay.words(o: Overlay, s: state.Studio, now_ns: u64) -> str {
-    let found = o.summary(now_ns)
-    let load = std.text.fmt_f64_fixed_ties_even(s.engine.state.cpu_load.to_f64() * 100.0, 1)
-    "${found.frames} fps  ui avg ${in_ms(found.average_ns)} ms  max ${in_ms(found.slowest_ns)} ms  audio load $load%  xruns ${s.engine.state.xruns}"
+fn FrameSummary.describe(s: FrameSummary, state: core.EngineState) -> str {
+    let average = fixed_places(s.average_ns.to_f64() / NS_PER_MS_F, 2)
+    let slowest = fixed_places(s.slowest_ns.to_f64() / NS_PER_MS_F, 2)
+    let load = fixed_places(state.cpu_load.to_f64() * 100.0, 1)
+    "${s.fps} fps  ui avg $average ms  max $slowest ms  audio load $load%  xruns ${state.xruns}"
 }
 
-/// True when the numbers got longer or shorter, so that the box needs another size. It is only asked after
-/// other work, and the frame it causes changes no length twice.
-fn Overlay.reshaped(mut o: Overlay, s: state.Studio) -> bool {
-    if !o.shown { return false }
-    let letters = o.words(s, std.perf.now_ns()).len()
-    std.mem.replace(mut o.letters, letters) != letters
+fn App.show_overlay(mut a: App, shown: bool) {
+    a.overlay.shown = shown
+    a.overlay.text = ""
 }
 
-/// Writes the numbers to the log every few seconds while the box shows.
-fn Overlay.report(mut o: Overlay, s: state.Studio, now_ns: u64) needs { std.Log } {
-    if !o.shown {
-        o.log_due_ns = 0
-        return
+/// Brings the numbers up to date. True when the box has to be drawn again: the engine moved, so that a frame
+/// comes anyway, or it opened just now.
+fn App.watch_frames(mut a: App, now_ns: u64) -> bool needs { std.Log } {
+    if !a.overlay.shown { return false }
+    if !a.overlay.text.is_empty() && a.studio.revs.playhead + a.studio.revs.meters == a.live { return false }
+    let text = a.overlay.summary(now_ns).describe(a.studio.engine.state)
+    if now_ns - a.overlay.logged_ns >= OVERLAY_LOG_NS {
+        std.Log.info("overlay: $text, ${a.overlay.total - a.overlay.logged_total} drawn, at ${a.studio.engine.state.playhead.raw}")
+        a.overlay.logged_ns = now_ns
+        a.overlay.logged_total = a.overlay.total
     }
-    if o.log_due_ns == 0 { o.log_due_ns = now_ns + OVERLAY_LOG_NS }
-    if now_ns < o.log_due_ns { return }
-    o.log_due_ns = now_ns + OVERLAY_LOG_NS
-    std.Log.info("overlay: ${o.words(s, now_ns)}, ${o.total - o.logged} drawn, playhead ${s.engine.state.playhead.raw}")
-    o.logged = o.total
+    let changed = text != a.overlay.text
+    a.overlay.text = move text
+    changed
 }
-
-/// How long until the next line of the log.
-fn Overlay.rest_ns(o: Overlay, now_ns: u64) -> u64 { if o.log_due_ns == 0 { OVERLAY_LOG_NS } else { o.log_due_ns.saturating_sub(now_ns) } }
 
 fn App.overlay_view(a: App, mut v: ui.View<Msg>) {
     if !a.overlay.shown { return }
-    let words = a.overlay.words(a.studio, std.perf.now_ns())
-    let w = bloodkit.length(mut v, words, bloodkit.Type { size: OVERLAY_TEXT }) + 2.0 * (OVERLAY_PADDING + 1.0)
-    let size = ui.Size { w, h: OVERLAY_LINE + 2.0 * (OVERLAY_PADDING + 1.0) }
-    let through = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.col("overlay", ui.Box { style: through, w: .Fill, h: .Fill, align: .End, pad: ui.Insets.all(OVERLAY_INSET) }) { mut v =>
-        v.painted("numbers", size, ui.CanvasId { family: OVERLAY }, 1, true)
+    let theme = a.theme
+    let layer = v.style(ui.Style { blocks_input: false, pad: ui.Insets.all(OVERLAY_INSET) })
+    let edge = v.style(ui.Style { bg: .Some(theme.accent.color()), pad: ui.Insets.all(1.0), blocks_input: false })
+    let face = v.style(ui.Style { bg: .Some(theme.panel_header.color()), pad: ui.Insets.all(OVERLAY_PAD), blocks_input: false })
+    let words = v.style(ui.Style { color: .Some(theme.text.color()), font: ui.Font.sized(OVERLAY_TEXT, ui.FACE_REGULAR) })
+    v.row("overlay", ui.Box { style: layer, w: .Fill, h: .Fill, justify: .End, align: .Start }) { mut v =>
+        v.row("edge", ui.Box { style: edge, w: .Hug, h: .Hug }) { mut v =>
+            v.row("face", ui.Box { style: face, w: .Hug, h: ui.Sizing.Fixed { pt: OVERLAY_HEIGHT }, align: .Center }) { mut v =>
+                v.text("numbers", a.overlay.text, words)
+            }
+        }
     }
 }
 
-fn App.overlay_paint(a: App, mut b: bloodkit.Brush, spot: ui.CanvasSpot) {
-    let (w, h) = (spot.at.w, spot.at.h)
-    b.fill(0.0, 0.0, w, h, a.theme.accent)
-    b.fill(1.0, 1.0, w - 2.0, h - 2.0, a.theme.panel_header)
-    let left = OVERLAY_PADDING + 1.0
-    b.words(a.overlay.words(a.studio, std.perf.now_ns()), left, 0.0, w - left, h, bloodkit.Type { size: OVERLAY_TEXT }, a.theme.text)
+/// `value` with this many decimals.
+priv fn fixed_places(value: f64, places: u64) -> str {
+    let unit: u64 = 1
+    for _ in 0..places { unit *= 10 }
+    let all = std.f64.round(std.f64.max(value, 0.0) * unit.to_f64()).to_u64()
+    let rest = "${all % unit + unit}"
+    "${all / unit}.${rest[1..]}"
 }

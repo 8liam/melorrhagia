@@ -8,19 +8,22 @@ const SCENE_H: f32 = 1000.0
 /// Time for the workers to read samples and folders.
 const SCENE_LOAD_NS: u64 = 1_500_000_000
 const SCENE_STEP_NS: u64 = 60_000_000
+/// Long enough for a tooltip.
+const SCENE_WAIT_NS: u64 = 1_200_000_000
 const SCENE_COMMENT: str = "#"
 const SCENE_LIVE_NS: u64 = 600_000_000
 /// Bar 22, beat 3 of the reference song at 124 BPM.
 const SCENE_PLAYHEAD: u64 = 21 * 384 + 2 * 96
-/// How far the export of the picture is.
-const SCENE_SHARE: f32 = 0.62
 const SCENE_SECONDS: f64 = 41.613
 const SCENE_BAR: u64 = 384
+const SCENE_PROGRESS: f32 = 0.62
+/// How far a drag is at each step.
+const SCENE_DRAG: [f32; 3] = [0.1, 0.5, 1.0]
 
 /// Draws the scenes of the script whose names hold one of the words of `wanted`, or all of them.
-fn capture_scenes(move a: App, mut rig: state.rig.Rig, crews: Crews, folder: str, script: str, wanted: str)
+fn capture_scenes(move a: App, mut w: Editors, mut gear: Gear, crews: Crews, folder: str, script: str, wanted: str)
     needs {
-        ui.WindowHost, audio_io.AudioHost, engine.Guests, midi_io.MidiHost, project.processors.Plugins, ui.desktop.Host,
+        ui.WindowHost, ui.NativeHost, audio_io.AudioHost, midi_io.MidiHost, engine.driver.Callbacks, engine.Guests, project.processors.Plugins, ui.desktop.Host,
         std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
     } fails { bloodkit.KitError } {
     let text = std.sys.Fs.read_text(script) catch { _ => {
@@ -29,8 +32,8 @@ fn capture_scenes(move a: App, mut rig: state.rig.Rig, crews: Crews, folder: str
     } }
     let host = bloodkit.Host.open<Msg, App>(APP_TITLE, SCENE_W, SCENE_H, .Headless { scale: .Retina2x }, move a)?
     defer host.window.close()
-    rig.open_library(mut host.app.studio, crews.rig)
-    pass(mut host, mut rig, crews, SCENE_LOAD_NS)
+    gear.rig.open_library(mut host.app.studio, crews.rig)
+    pass(mut host, mut w, mut gear, crews, SCENE_LOAD_NS)
     let song: core.Project = host.app.studio.project().to_owned()
     let name = ""
     let words: Vec<str> = [word.clone() for word in wanted.split(" ") if !word.is_empty()]
@@ -43,33 +46,33 @@ fn capture_scenes(move a: App, mut rig: state.rig.Rig, crews: Crews, folder: str
             name = if words.is_empty() || words.view_of().any({ word => parts[1].contains(word) }) { parts[1].clone() } else { "" }
             if !name.is_empty() {
                 host.app.begin_scene(song.clone())
+                host.app.install_plugins(mut w, mut gear.rig, crews, hosting.PluginCatalog { entries: [] })
                 // What a step points at has to lie there.
-                pass(mut host, mut rig, crews, SCENE_STEP_NS)
+                pass(mut host, mut w, mut gear, crews, SCENE_STEP_NS)
             }
-        } else if !name.is_empty() {
+        } else if name.is_empty() { continue }
+        else if parts[0] == "plugins" { host.app.install_plugins(mut w, mut gear.rig, crews, scene_catalog()) }
+        else {
             act_out(mut host, parts)
-            host.scene.invalidate()
-            if parts[0] != "play" && parts[0] != "launch" { pass(mut host, mut rig, crews, SCENE_STEP_NS) }
+            if parts[0] != "play" && parts[0] != "launch" { pass(mut host, mut w, mut gear, crews, if parts[0] == "move" || parts[0] == "wait" { SCENE_WAIT_NS } else { SCENE_STEP_NS }) }
         }
     }
     keep_scene(mut host, folder, name)
 }
 
 priv fn keep_scene(mut host: bloodkit.Host<Msg, App>, folder: str, name: str)
-    needs { ui.WindowHost, std.Log, std.sys.Stdio } {
+    needs { ui.WindowHost, ui.NativeHost, std.Log, std.sys.Stdio } {
     if name.is_empty() { return }
     // The load of the engine is read a few times a second.
     let until = std.perf.now_ns() + if host.app.studio.engine.state.playing { SCENE_LIVE_NS } else { 0 }
     while std.perf.now_ns() < until { let _ = host.frame() }
+    if host.app.panels.dialogs.shows_progress() { host.app.studio.set_exporting(.Some(SCENE_PROGRESS)) }
     // The second frame knows how large the canvases of the first were.
     for _ in 0..3 {
         let _ = host.app.settle()
         host.scene.invalidate()
         let _ = host.frame()
     }
-    // What slides or fades in has to arrive.
-    let arrived = std.perf.now_ns() + NS_PER_SECOND
-    while host.scene.wants_frame() && std.perf.now_ns() < arrived { let _ = host.frame() }
     if !host.capture("$folder/$name.png") { std.sys.Stdio.eprintln("no picture of $name") }
 }
 
@@ -79,10 +82,10 @@ priv fn App.begin_scene(mut a: App, move song: core.Project) {
     a.panels.toolbar.keys = chords()
     a.touch = bloodkit.Touch.new()
     a.asking = .None
-    a.overlay = Overlay {}
     a.to_midi = .None
-    a.automation = .None
     a.machine = .Some(scene_machine())
+    a.overlay = Overlay {}
+    a.studio.set_hint("")
     a.studio.stop_carrying()
     a.studio.set_browser_lists(library.BrowserLists {})
     a.studio.open_untitled(move song)
@@ -99,11 +102,18 @@ priv fn amount(parts: [str], at: u64) -> f32 {
 }
 
 /// One step of a script.
-priv fn act_out(mut host: bloodkit.Host<Msg, App>, parts: [str]) needs { ui.WindowHost, std.Log, std.sys.Clock, std.sys.Stdio } {
+priv fn act_out(mut host: bloodkit.Host<Msg, App>, parts: [str]) needs { ui.WindowHost, ui.NativeHost, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let at: [f32; 2] = [amount(parts, 1), amount(parts, 2)]
     match parts[0] {
         "show" => for word in parts[1..] {
             for kind in core.DEFAULT_PANELS { if "${kind.kind}".ends_with(word) { host.app.studio.show_panel(kind.kind) } }
+        }
+        "hide" => for own in core.DEFAULT_PANELS { host.app.studio.set_panel_visible(own.kind, false) }
+        "focus" => for own in core.DEFAULT_PANELS { if "${own.kind}".ends_with(parts[1]) { host.app.studio.focus_panel(.Some(own.kind)) } }
+        "new" => {
+            host.app.studio.open_untitled(core.Project.new_default())
+            host.app.studio.settings.panels = [own.kind for own in core.DEFAULT_PANELS if own.visible]
+            host.app.begin(Launch {})
         }
         "ask" => {
             let wish = std.text.join(parts[1..].to_vec(), " ")
@@ -117,6 +127,16 @@ priv fn act_out(mut host: bloodkit.Host<Msg, App>, parts: [str]) needs { ui.Wind
             linger(mut host)
         }
         "down" => send_at(mut host, ui.engine.EV_DOWN, at, 0)
+        "double" => {
+            press_at(mut host, at, 0)
+            press_at(mut host, at, 0)
+        }
+        "drag" => {
+            let to: [f32; 2] = [amount(parts, 3), amount(parts, 4)]
+            send_at(mut host, ui.engine.EV_MOVE, at, 0)
+            send_at(mut host, ui.engine.EV_DOWN, at, 0)
+            for share in SCENE_DRAG { send_at(mut host, ui.engine.EV_MOVE, [at[0] + (to[0] - at[0]) * share, at[1] + (to[1] - at[1]) * share], 0) }
+        }
         "on" | "menu" => {
             let id = ui.CanvasId { family: at[0].to_u32(), index: at[1].to_u32() }
             if host.place_of(id) is .Some(place) {
@@ -131,19 +151,27 @@ priv fn act_out(mut host: bloodkit.Host<Msg, App>, parts: [str]) needs { ui.Wind
             let _ = host.route(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: parts[1].byte(i).to_i32(), t_ns: 0 })
         }
         "open" => host.app.open_scene(parts)
-        "new" => host.app.studio.open_untitled(core.Project.new_default())
         "say" => host.app.notice_scene(parts[1], std.text.join(parts[2..].to_vec(), " "))
+        "star" => {
+            let logo = upload_logo(mut host.window) catch { why => {
+                std.sys.Stdio.eprintln("no logo: $why")
+                ui.ImageId.none()
+            } }
+            host.app.panels.dialogs.ask_star(logo)
+        }
         "play" => host.app.play_scene()
         "launch" => host.app.launch_scene()
+        // Only time passes.
+        "wait" => {}
         _ => std.sys.Stdio.eprintln("no step ${parts[0]}")
     }
 }
 
-priv fn send_at(mut host: bloodkit.Host<Msg, App>, kind: u32, at: [f32; 2], mods: u32) needs { ui.WindowHost } {
+priv fn send_at(mut host: bloodkit.Host<Msg, App>, kind: u32, at: [f32; 2], mods: u32) needs { ui.WindowHost, ui.NativeHost } {
     let _ = host.route(ui.engine.HostEvent { kind, mods, a: (at[0] * 16.0).to_i32(), b: (at[1] * 16.0).to_i32(), t_ns: 0 })
 }
 
-priv fn press_at(mut host: bloodkit.Host<Msg, App>, at: [f32; 2], mods: u32) needs { ui.WindowHost } {
+priv fn press_at(mut host: bloodkit.Host<Msg, App>, at: [f32; 2], mods: u32) needs { ui.WindowHost, ui.NativeHost } {
     send_at(mut host, ui.engine.EV_MOVE, at, 0)
     send_at(mut host, ui.engine.EV_DOWN, at, mods)
     send_at(mut host, ui.engine.EV_UP, at, mods)
@@ -164,41 +192,22 @@ priv fn App.open_scene(mut a: App, parts: [str]) needs { std.sys.Stdio } {
         "settings" => for tab in state.SettingsTab.ALL {
             if tab.label() == parts[2] { a.panels.dialogs.open_settings(tab, scene_machine(), a.studio) }
         }
+        "to-midi" => if first_audio(a) is .Some((clip, _)) { a.to_midi = .Some(MidiDialog { clip }) }
         "unsaved" => a.panels.dialogs.ask_unsaved()
         "recovery" => a.panels.dialogs.offer_backup()
-        "export" => a.panels.dialogs.open_export(if parts[2] == "24" { .Pcm24 } else { .Pcm16 }, a.studio)
-        "exporting" => {
-            a.panels.dialogs.begin_export()
-            let _ = a.panels.dialogs.set_export_share(SCENE_SHARE)
-        }
         "rename" => a.run(.RenamePattern)
         "controller" => a.controller_scene(parts[2])
-        "plugins" => {
-            a.panels.dialogs.set_scan(scene_plugins())
-            a.panels.dialogs.open_plugins()
+        "progress" => {
+            a.panels.dialogs.open_progress()
         }
-        "to-midi" => for clip in a.studio.project().playlist.clips {
-            if clip.source is .Audio { .. } {
-                a.to_midi = .Some(MidiDialog { clip: clip.id })
-                break
-            }
+        "overlay" => {
+            a.overlay.fixed = .Some(FrameSummary { fps: 60, average_ns: 1_840_000, slowest_ns: 4_210_000 })
+            a.show_overlay(true)
         }
-        "star" => a.panels.dialogs.ask_star()
-        "overlay" => a.overlay = Overlay { shown: true, fixed: .Some(Summary { frames: 60, average_ns: 1_840_000, slowest_ns: 4_210_000 }) }
+        "mp3" => a.panels.dialogs.open_export(.Mp3, a.studio)
         "link" => a.studio.start_controller_learn(.Action(.Transport(.Play)))
         _ => std.sys.Stdio.eprintln("no dialog ${parts[1]}")
     }
-}
-
-/// The plugins of the pictures of the Rust app.
-priv fn scene_plugins() -> dialogs.Scan {
-    let found: Vec<dialogs.FoundPlugin> = []
-    for (format, name, vendor, category, instrument) in [
-        ("CLAP", "Artery", "Haema Audio", "Synth", true), ("CLAP", "Capillary", "Haema Audio", "Delay", false)
-        ("VST3", "Plasma", "Serum and Sons", "Sampler", true), ("VST3", "Ventricle", "Serum and Sons", "Compressor", false)
-        ("VST3", "Tourniquet", "", "Limiter", false),
-    ] { found.push(dialogs.FoundPlugin { format: format.clone(), name: name.clone(), vendor: vendor.clone(), category: category.clone(), instrument }) }
-    dialogs.Scan { found, failed: [("/Plugins/Embolism.vst3", "the plugin crashed while it was scanned")], sandboxed: .Some(false) }
 }
 
 /// The editor of a controller that the menu of mixer track 3 or of the first channel makes.
