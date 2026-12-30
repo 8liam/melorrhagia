@@ -20,7 +20,9 @@ The window of Melorrhagia in Blood. It has the toolbar, the browser, the playlis
 | `windows.blood` | the editors of plugins, each in a window of its own |
 | `plugins.blood` | the plugins on this computer, the scan and the presets |
 | `crews.blood` | the workers and what they answered |
-| `live/`, `live_half.blood` | recording, MIDI input, the devices and the letters as piano keys, and what the window tells them |
+| `live_half.blood` | what the window passes to recording, the keyboards and the control server, and what they say back |
+| `live/` | recording of sound and notes, MIDI keyboards, monitoring, and devices that come and go |
+| `control_server/` | the socket through which the MCP server works in the open project |
 | `catalog.blood`, `panel_keys.blood` | every command and key by name, for the palette and the list of shortcuts |
 | `exports.blood` | exports of audio, and audio rendered back into the project |
 | `launch.blood`, `logo.blood` | the first view, the request for a star, and the icon it shows |
@@ -45,11 +47,11 @@ export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
 ../target/blood/melorrhagia song.osp
 ```
 
-The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
+`scripts/package-blood.sh` makes the package for users. The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 
 | Argument | What it does |
 | --- | --- |
-| `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
+| `--audible` | lets the sound out. Without it a build in the source tree plays silence, and meters and playhead are real. The window of an installed app always sounds, see [docs/releasing.md](../../docs/releasing.md#packages-from-the-blood-sources) |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
@@ -73,7 +75,7 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
-The status is 1 when the app could not start, 2 for wrong arguments, 127 when the launcher finds no library, and 134 after a crash.
+The status is 1 when the app could not start, 2 for wrong arguments, 127 when the launcher finds no library, beside it or in its package, and 134 after a crash.
 
 ## Measured
 
@@ -105,9 +107,30 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 [docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
 
+## Recording, devices and the control server
+
+The loop in `loop.blood` drives both packages. A program that wants them without this window calls the same things:
+
+| When | Call |
+| --- | --- |
+| Before the loop | `Gear.new(rig)`, then `gear.start(mut studio)`, which opens the sound output and the keyboards |
+| On workers | `state.rig.write_takes` as often as `WRITERS` says, `app.control_server.listen` once and `app.control_server.work` as often as `WORKERS` says |
+| Each turn, before `rig.serve` | `app.serve_live(mut gear, crews, now)` |
+| Each turn, after `rig.serve` | `app.serve_clients(mut gear, crews, now)` |
+| Before the workers stop | `gear.stop(crews)`, which ends a take and keeps it |
+| Last | `app.control_server.close_door(door)`, which removes the socket, and `gear.close()` |
+
+What saves or replaces the project ends a running take first, with `Cue.Finish`.
+
+The audio thread writes the input into a ring that has its memory beforehand. A worker writes it to the file, and the window reads the levels from it to draw the clip that grows. A test calls the callbacks and fails when one allocates.
+
+A request of a client goes through `control.apply` and `Studio.apply`, as a click does. `daw/parity.sh live` sends the same 563 requests to this server and to that of the Rust app and compares the answers.
+
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
-- It was run on macOS only.
-- Nothing is exposed over MCP: the control server is not ported.
+- On Linux and Windows CI only starts it from its package and lets it draw one picture, without a window.
+- Double-clicking a project on macOS starts the app without it: `ui` does not pass on the event that names the file.
+- Recording, live input and keyboards were tested with made-up devices only. No real microphone or keyboard was opened.
+- The control server needs a Unix socket, so there is none on Windows. The Rust app has none there either.
+- A client of the control server is told the look that is shown. With the theme "System" that is always the dark one.

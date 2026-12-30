@@ -1,0 +1,234 @@
+/// Requests that work on files: templates, imports, presets, pitch, edits of recordings and bounces.
+namespace app.control_server
+
+/// A request about the project as a whole. The text goes on after `'op':`.
+fn session(rest: str) -> str { "{'session':{'op':$rest}}" }
+
+/// One second of A3 with a few harmonics.
+priv fn voice() -> Vec<f32> {
+    [((sung(at) + sung(at * 2) / 2.0 + sung(at * 3) / 3.0) * 0.4).to_f32() for at in 0..48_000]
+}
+
+priv fn sung(frame: u64) -> f64 { (frame.to_f64() / 48_000.0 * 220.0 * std.f64.TAU).sin() }
+
+/// A pitch request that moves every note of a clip up by five keys.
+priv fn higher(b: Booth, op: str, clip: u64) -> str {
+    let out = std.path.join(b.dir, "out")
+    session("'edit_pitch','spec':{'op':'$op','clip':$clip,'edits':[{'semitones':5}],'dir':'$out'}")
+}
+
+/// A small FL Studio 9 file: one sampler channel at 140 BPM.
+priv fn flp(name: str) -> Vec<u8> {
+    let events: Vec<u8> = [199, 6]
+    events.push_str("9.0.0")
+    // The tempo in thousandths, a new channel, and its type.
+    events.append_copy([0, 156])
+    events.push_u32_le(140_000)
+    events.append_copy([64, 0, 0, 21, 0, 192, (name.len() + 1).to_u8()])
+    events.push_str(name)
+    events.push(0)
+    let file: Vec<u8> = []
+    file.push_str("FLhd")
+    file.push_u32_le(6)
+    file.append_copy([0, 0, 0, 0, 96, 0])
+    file.push_str("FLdt")
+    file.push_u32_le(events.len().to_u32())
+    file.append_copy(events)
+    file
+}
+
+test "templates are listed and opened" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let listed = b.ok(mut c, session("'list_templates'"))?
+        let .Templates { builtin, .. } = listed else { fail control.ControlError.LiveOnly }
+        assert builtin.len() == 5
+        let from = "'new_from_template','template':{'kind':'builtin','name':"
+        assert b.ok(mut c, session("$from'trap'}"))? == .Done
+        assert b.s.project().tempo.raw == 140.0 && b.s.path() == .None && !b.s.is_dirty()
+        // With unsaved changes the app refuses and does not ask.
+        let _ = b.ok(mut c, command("'set_tempo','bpm':150"))?
+        assert b.refused(mut c, session("$from'empty'}"))?.code == .Unavailable
+        // `discard_unsaved` drops the changes, for templates and a plain new project.
+        assert b.ok(mut c, session("$from'empty'},'discard_unsaved':true"))? == .Done
+        let _ = b.ok(mut c, command("'set_tempo','bpm':150"))?
+        assert b.refused(mut c, session("'new'"))?.code == .Unavailable
+        assert b.ok(mut c, session("'new','name':'Fresh','discard_unsaved':true"))? == .Done
+        assert b.s.project().meta.name == "Fresh" && !b.s.is_dirty()
+    } }
+    host.free()
+}
+
+test "pitch edits render into the clip and open in the editor" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let file = b.write("vox.wav", voice())?
+        let clip = b.place(file, voice().len())?
+        let answer = b.ok(mut c, higher(b, "render", clip.raw))?
+        let tuned = std.path.join(b.dir, "out/vox tuned.wav")
+        let .Pitch { notes: sung, path: .Some(path), .. } = answer else { fail control.ControlError.LiveOnly }
+        assert path == tuned && (sung[0].pitch - 62.0).abs() < 0.05
+        let written = b.ok(mut c, higher(b, "to_midi", clip.raw))?
+        let .Pitch { pattern: .Some(pattern), midi_notes: .Some(1), .. } = written else {
+            fail control.ControlError.LiveOnly
+        }
+        assert b.refused(mut c, higher(b, "render", std.u64.MAX))?.code == .NotFound
+        let _ = b.ok(mut c, live("'open_pitch_editor','clip':${clip.raw}"))?
+        let ui = b.ui(mut c)?
+        // The recording and not the render: the edits were saved with the clip.
+        assert ui.pitch_editor_file == .Some(file.clone()) && ui.open_panels.contains(.PitchEditor)
+        assert b.refused(mut c, live("'open_pitch_editor'"))?.code == .InvalidArgument
+        assert core.clip_file(b.s.project(), clip)?.1 == tuned && b.s.project().pattern(pattern) is .Some(_)
+        let _ = b.s.undo()
+        let _ = b.s.undo()
+        assert core.clip_file(b.s.project(), clip)?.1 == file
+    } }
+    host.free()
+}
+
+test "an FL Studio file opens untitled" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let path = std.path.join(b.dir, "beat.flp")
+        std.sys.Fs.write(path, flp("FL kick"))?
+        let import = "'import_flp','path':'$path'"
+        let _ = b.ok(mut c, add("Remote synth", plugin.SYNTH_ID))?
+        assert b.refused(mut c, session(import))?.code == .Unavailable
+        let answer = b.ok(mut c, session("$import,'discard_unsaved':true"))?
+        assert answer is .FlpImported { channels: 1, .. } && b.s.path() == .None
+        let model = b.s.project()
+        assert model.tempo.raw == 140.0 && model.channels.len() == 1 && model.channels[0].name == "FL kick"
+    } }
+    host.free()
+}
+
+test "a processor is randomized, and its preset saved and deleted" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let added = b.ok(mut c, add("Synth", plugin.SYNTH_ID))?
+        let .ChannelAdded { channel, .. } = added else { fail control.ControlError.LiveOnly }
+        let owner = "'owner':{'owner':'channel','channel':${channel.raw}}"
+        let before = b.s.history_len()
+        assert b.ok(mut c, command("'randomize_processor',$owner,'amount':'wild','seed':11"))? == .Done
+        assert b.s.history_len() == before + 1
+        let answer = b.ok(mut c, session("'save_preset',$owner,'name':'App Live Preset','tags':['live']"))?
+        let .PresetSaved { path, .. } = answer else { fail control.ControlError.LiveOnly }
+        let saved = project.presets.load_preset(path)?
+        let .Some(config) = b.s.project().processor(.Channel(channel)) else { fail control.ControlError.LiveOnly }
+        assert saved.config.state.params.len() == config.state.params.len() && saved.tags == ["live"]
+        for i in 0..config.state.params.len() {
+            let (kept, now) = (saved.config.state.params[i], config.state.params[i])
+            assert kept.id == now.id && (kept.value - now.value).abs() < 1e-9
+        }
+        let file = "'preset':{'kind':'file','path':'$path'}"
+        assert b.ok(mut c, session("'edit_preset',$file,'change':{'action':'delete'}"))? == .Done
+        assert (try std.sys.Fs.stat(path)).is_err()
+    } }
+    host.free()
+}
+
+test "an edited recording goes into the clip, and back" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let ramp = [frame.to_f32() / 4_800.0 for frame in 0..4_800]
+        let take = b.write("take.wav", ramp.clone())?
+        let clip = b.place(take, 4_800)?
+        let steps = b.s.history_len()
+        let output = std.path.join(b.dir, "out.wav")
+        let edit = "'edit_audio_file','ops':[{'op':'reverse'}],'replace':{'clip':${clip.raw}}"
+        let _ = b.ok(mut c, session("$edit,'output':'$output'"))?
+        // A project without a file has no folder to choose a name in.
+        let _ = b.refused(mut c, session(edit))?
+        assert core.clip_file(b.s.project(), clip)?.1 == output && b.s.history_len() == steps + 1
+        let reversed = media.load_audio(output)?.planes[0].clone()
+        assert media.load_audio(take)?.planes[0] == ramp && reversed.len() == ramp.len()
+        for i in 0..4_800 { assert reversed[i] == ramp[4_799 - i] }
+        // The command alone points it back.
+        let _ = b.ok(mut c, command("'replace_sample','target':{'clip':${clip.raw}},'sample':'$take'"))?
+        assert core.clip_file(b.s.project(), clip)?.1 == take
+    } }
+    host.free()
+}
+
+test "audio is measured, chopped, turned into notes and resampled" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let source = "'source':{'from':'file','path':'${b.loop_file()?}'}"
+        let measured = b.ok(mut c, session("'analyze_audio',$source"))?
+        let .AudioAnalyzed(view) = measured else { fail control.ControlError.LiveOnly }
+        assert !view.onsets.is_empty()
+        let before = b.s.history_len()
+        let chopped = b.ok(mut c, session("'chop_audio',$source,'slicing':{'mode':'grid','slices':4}"))?
+        let .AudioChopped { channel, slices, .. } = chopped else { fail control.ControlError.LiveOnly }
+        assert slices.len() == 4 && b.s.history_len() == before + 1
+        let written = b.ok(mut c, command("'chop_pattern','channel':${channel.raw},'length':384"))?
+        let .ChopsWritten { pattern, .. } = written else { fail control.ControlError.LiveOnly }
+        let unheard = b.s.history_len()
+        let heard = b.ok(mut c, session("'audio_to_midi',$source,'mode':'drums'"))?
+        let .AudioToMidi { pattern: beat, parts } = heard else { fail control.ControlError.LiveOnly }
+        assert !parts.is_empty() && b.s.history_len() == unheard + 1
+        let .Some(drums) = b.s.project().pattern(beat) else { fail control.ControlError.LiveOnly }
+        let .Some(lane) = drums.lane(parts[0].channel) else { fail control.ControlError.LiveOnly }
+        assert !lane.notes.is_empty()
+        let track = b.s.project().playlist.tracks[0].id.raw
+        let place = "'clips':[{'track':$track,'pattern':${pattern.raw},'start':38400}]"
+        let _ = b.ok(mut c, command("'place_pattern_clips',$place"))?
+        let from = "'source':{'from':'channel','channel':${channel.raw}},'range':{'ticks':{'start':38400,'end':38784}}"
+        let bounced = b.ok(mut c, session("'resample',$from,'mode':'replace','dir':'${b.dir}'"))?
+        let .Resampled { path, peak, clip: .Some(clip), replaced, .. } = bounced else {
+            fail control.ControlError.LiveOnly
+        }
+        assert control.outside.is_file(path) && peak > 0.01 && replaced.len() == 1 && b.s.history_len() == before + 5
+        let .Some(new) = b.s.project().clip(clip) else { fail control.ControlError.LiveOnly }
+        assert new.start.raw == 38_400 && b.s.project().clip(replaced[0]) is .None
+    } }
+    host.free()
+}

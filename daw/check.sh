@@ -22,6 +22,12 @@ fi
 echo "== packages"
 find daw -name package.blood | sort
 failed=()
+# These split at `/` alone, also on Windows, where the system writes a backslash.
+if grep -rnE 'std\.path\.(parent|file_name|extension|with_extension)(_view)?\(' daw --include='*.blood' |
+    grep -vE '^daw/ui-fork/|_tests\.blood:'; then
+    echo 'use the ones that end in _in, with std.path.host_flavor()' >&2
+    failed+=("paths")
+fi
 # The output of the tests says which device was missing where a test ended early.
 for step in check lint "test --show-output"; do
     echo "== blood $step"
