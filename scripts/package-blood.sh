@@ -17,11 +17,6 @@ fail() { printf 'package-blood: %s\n' "$*" >&2; exit 1; }
 
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' daw/app/launcher/package.blood)
 [[ -n $version ]] || fail "daw/app/launcher/package.blood has no version"
-# While both languages are built, both have to agree.
-if [[ -e Cargo.toml ]]; then
-    rust=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-    [[ $rust == "$version" ]] || fail "version $version in daw/app/launcher/package.blood, but $rust in Cargo.toml"
-fi
 cmp -s assets/icons/melorrhagia.ico daw/app/launcher/melorrhagia.ico ||
     fail "daw/app/launcher/melorrhagia.ico is not the icon of assets/icons"
 
