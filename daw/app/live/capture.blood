@@ -1,0 +1,90 @@
+/// Takes of audio on their way to a file. The device or the engine fills a queue, a thread writes it, and
+/// the window starts and stops both.
+namespace app.live
+
+/// A take that runs: of the input of the device, or of a mixer track after its effects. `id` finds its file
+/// among the finished ones. The parts are lists, because a linear value in an enum cannot be changed.
+linear struct Capture {
+    id: u64
+    input: Vec<engine.driver.InputCapture>
+    print: Vec<engine.driver.PrintStop>
+}
+
+priv fn Capture.new(id: u64) -> Capture {
+    Capture { id, input: Vec.new_linear<engine.driver.InputCapture>(), print: Vec.new_linear<engine.driver.PrintStop>() }
+}
+
+/// The input of the settings.
+fn input_config(s: state.Studio) -> engine.driver.InputConfig {
+    let audio = s.settings.audio
+    engine.driver.InputConfig {
+        device: audio.input_device_name.clone(), rate: audio.sample_rate, buffer_frames: audio.buffer_frames
+    }
+}
+
+/// Starts to record the stereo input `pair`. Nothing is kept until [[Capture.mark_start]].
+fn Live.capture_input(mut live: Live, s: state.Studio, lanes: state.rig.Lanes, pair: u8) -> Capture
+    needs { audio_io.AudioHost, engine.driver.Callbacks, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { engine.driver.InputError } {
+    let path = engine.driver.take_path(s.path())?
+    let offset = s.settings.audio.record_offset_us
+    let (input, writer) = engine.driver.capture_input(input_config(s), pair.to_u32(), offset, path)?
+    let capture = Capture.new(live.write(lanes, move writer))
+    capture.input.push(move input)
+    capture
+}
+
+/// Gets ready to record mixer track `track` after its effects. The first part goes to the engine.
+fn Live.capture_print(
+    mut live: Live, s: state.Studio, lanes: state.rig.Lanes, track: core.MixerTrackIndex,
+) -> (engine.PrintCapture, Capture)
+    needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { engine.driver.InputError } {
+    let path = engine.driver.take_path(s.path())?
+    let (sink, stop, writer) = engine.driver.capture_track(track.raw, s.engine.sample_rate, path)
+    let capture = Capture.new(live.write(lanes, move writer))
+    capture.print.push(move stop)
+    (sink, capture)
+}
+
+/// Hands a writer to the threads.
+priv fn Live.write(mut live: Live, lanes: state.rig.Lanes, move writer: engine.driver.TakeWriter) -> u64 needs { std.sys.Fs } {
+    live.last_take += 1
+    lanes.takes.give(state.rig.TakeJob { id: live.last_take, writer: writer.park() })
+    live.last_take
+}
+
+/// Says when the first frame to keep was heard. Only the first call counts.
+fn Capture.mark_start(capture: Capture, heard_ns: u64) {
+    if !capture.input.is_empty() { capture.input[0].mark_start(heard_ns) }
+}
+
+/// Whether the input device went away.
+fn Capture.lost(mut capture: Capture) -> bool { !capture.input.is_empty() && capture.input[0].lost() }
+
+/// Lets go of the input and returns the number of the take. Its thread writes the rest and closes the file.
+fn Capture.stop(move capture: Capture) -> u64 needs { audio_io.AudioHost } {
+    let Capture { id, input, print } = move capture
+    Vec.drain_with(move input, { move stream => stream.stop() })
+    Vec.drain_with(move print, { move stop => stop.stop() })
+    id
+}
+
+/// Waits until the file of the stopped take `id` is closed. Its thread has only the last moments left to
+/// write. Without a thread it is written here.
+fn Live.written(mut live: Live, lanes: state.rig.Lanes, id: u64) -> state.rig.Written needs { std.sys.Clock, std.sys.Fs } {
+    let since = std.perf.now_ns()
+    while std.perf.now_ns() - since < WRITE_LIMIT_NS {
+        if lanes.takes.waiting() is .Some(job) {
+            if job.id == id { return state.rig.write_take(job) }
+            // Another take that still runs.
+            lanes.takes.give(job)
+        }
+        while lanes.takes.collect() is .Some(done) { live.finished.push(done) }
+        if live.finished.find_index({ done => done.id == id }) is .Some(at) {
+            let done = live.finished.swap_remove(at) catch { std.NotFound { .. } => return .Failed(TOO_SLOW) }
+            return done.written
+        }
+        std.sys.Clock.sleep(std.time.nanos(WRITE_LOOK_NS))
+    }
+    .Failed(TOO_SLOW)
+}

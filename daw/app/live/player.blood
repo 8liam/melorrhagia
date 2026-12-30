@@ -1,0 +1,268 @@
+/// Playing notes: on the typing keyboard, on MIDI keyboards, and into the take that runs.
+namespace app.live
+
+/// The channel that plays a held note. A song that comes later may give it another index.
+@derive(Copy, Eq)
+struct LiveChannel { id: core.ChannelId, index: u32 }
+
+@derive(Copy, Eq)
+struct HeldNote {
+    source: NoteSource
+    channel: LiveChannel
+    /// Its key is up, and the sustain pedal holds it.
+    sustained: bool = false
+}
+
+/// The port a linked control was last heard on, so that its feedback goes back to the same device.
+@derive(Copy, Eq)
+struct HeardControl { source: core.LinkSource, number: u8, channel: u8, port: u64 }
+
+/// Every key that is down, the pedals and wheels, and the take that records them.
+struct Player {
+    held: Vec<HeldNote> = []
+    /// Launch slots that MIDI keys hold. They play no notes, and the pedal does not hold them.
+    launched: Vec<(NoteSource, core.LaunchTarget)> = []
+    pedals: Vec<Pedal> = []
+    /// The channel the wheel left off its center, and the port that did it.
+    bent: Option<(LiveChannel, u64)> = .None
+    mpe: midi_io.Mpe = midi_io.Mpe.new()
+    heard: Vec<HeardControl> = []
+    /// The take that runs, or nothing. A list, because a value in an `Option` cannot be changed where it is.
+    take: Vec<Take> = []
+    /// Transport buttons that a controller pressed.
+    pressed: Vec<core.TransportControl> = []
+}
+
+/// Whether no key is held and the wheel is centered.
+fn Player.is_idle(p: Player) -> bool { p.held.is_empty() && p.bent is .None }
+
+/// Tells the take where the engine is.
+fn Player.sync(mut p: Player, s: state.Studio) {
+    if p.take.is_empty() { return }
+    if s.engine.state.recording is .Some(position) { p.take[0].sync(position) }
+}
+
+/// The first selected channel, unless it plays audio clips.
+priv fn live_target(s: state.Studio) -> Option<LiveChannel> {
+    if s.workspace.selected_channels.is_empty() { return .None }
+    let id = s.workspace.selected_channels[0]
+    let index = s.project().channel_index(id)?
+    if s.project().channels[index].kind is .AudioClip { .. } { return .None }
+    .Some(LiveChannel { id, index: index.to_u32() })
+}
+
+priv fn Player.find(p: Player, source: NoteSource) -> Option<u64> {
+    p.held.find_index({ note => note.source == source })
+}
+
+priv fn Player.sounds(p: Player, channel: LiveChannel, key: u8) -> bool {
+    p.held.any({ note => note.channel == channel && note.source.key() == key })
+}
+
+/// Starts a note on the selected channel. A key that another source holds there goes on sounding. `at` is
+/// when it was struck, `.None` for now.
+fn Player.down(mut p: Player, mut s: state.Studio, source: NoteSource, velocity: f32, at: Option<u64> = .None) {
+    if p.find(source) is .Some(_) { return }
+    let channel = live_target(s) ?? return
+    let key = source.key()
+    let sounding = p.sounds(channel, key)
+    p.held.push(HeldNote { source, channel })
+    p.sync(s)
+    if !p.take.is_empty() { p.take[0].down(source, channel.id, velocity, at) }
+    if !sounding { s.send(.NoteOn { channel: channel.index, key, velocity }) }
+}
+
+/// Ends a note, unless another source holds its key on the same channel.
+fn Player.up(mut p: Player, mut s: state.Studio, source: NoteSource, at: Option<u64> = .None) {
+    let i = p.find(source) ?? return
+    let channel = p.held[i].channel
+    p.held.remove(i) ?? return
+    p.sync(s)
+    if !p.take.is_empty() { p.take[0].up(source, at) }
+    if !p.sounds(channel, source.key()) { s.send(.NoteOff { channel: channel.index, key: source.key() }) }
+}
+
+/// Plays and records one value of expression of a held note.
+priv fn Player.express(
+    mut p: Player, mut s: state.Studio, note: HeldNote, kind: plugin.ExpressionKind, value: f32, at: Option<u64>,
+) {
+    p.sync(s)
+    if !p.take.is_empty() { p.take[0].express(note.source, kind, value, at) }
+    s.send(.NoteExpression { channel: note.channel.index, key: note.source.key(), kind, value })
+}
+
+/// Ends the notes and launches that `ends` picks.
+fn Player.release(mut p: Player, mut s: state.Studio, ends: NoteSource -> bool, at: Option<u64> = .None) {
+    p.release_launched(mut s, ends)
+    for source in [note.source for note in p.held if ends(note.source)] { p.up(mut s, source, at) }
+}
+
+/// Lets go of launch slots, which ends gate slots.
+priv fn Player.release_launched(mut p: Player, mut s: state.Studio, ends: NoteSource -> bool) {
+    for (source, target) in p.launched { if ends(source) { s.release_launch(target) } }
+    p.launched = [each for each in p.launched if !ends(each.0)]
+}
+
+/// Ends everything that is held, also by a pedal.
+fn Player.release_all(mut p: Player, mut s: state.Studio) {
+    p.release(mut s, { _ => true })
+    p.pedals.clear()
+}
+
+/// Ends the notes whose channel is gone or has another index now. The engine still has the song before that
+/// change, so it hears of the ends by the old index, and before anything else that was asked of it.
+fn Player.release_moved(mut p: Player, mut s: state.Studio) {
+    for note in p.held.clone() {
+        if s.project().channel_index(note.channel.id) == .Some(note.channel.index.to_u64()) { continue }
+        let i = p.find(note.source) ?? continue
+        p.held.remove(i) ?? continue
+        p.sync(s)
+        if !p.take.is_empty() { p.take[0].up(note.source, .None) }
+        let key = note.source.key()
+        if !p.sounds(note.channel, key) { s.send_first(.NoteOff { channel: note.channel.index, key }) }
+    }
+}
+
+/// Centers the channel that the wheel left bent.
+priv fn Player.center(mut p: Player, mut s: state.Studio) {
+    let (channel, _) = p.bent ?? return
+    p.bent = .None
+    if s.project().channel_index(channel.id) is .Some(index) {
+        s.send(.PitchBend { channel: index.to_u32(), value: 0.0 })
+    }
+}
+
+/// Bends the selected channel. One that an earlier selection left bent goes back to its center first.
+priv fn Player.bend(mut p: Player, mut s: state.Studio, value: f32, port: u64) {
+    let target = live_target(s)
+    if p.bent is .Some((channel, _)) && target != .Some(channel) { p.center(mut s) }
+    let channel = target ?? return
+    s.send(.PitchBend { channel: channel.index, value })
+    p.bent = if value == 0.0 { .None } else { .Some((channel, port)) }
+}
+
+/// Lets go of everything the ports held. They were unplugged, so nobody can lift those keys any more.
+fn Player.forget_ports(mut p: Player, mut s: state.Studio, ports: Vec<u64>) {
+    if ports.is_empty() { return }
+    for port in ports { p.mpe.forget(port) }
+    p.heard.retain({ control => !ports.contains(control.port) })
+    p.release(mut s, { source => if source.pedal() is .Some(pedal) { ports.contains(pedal.port) } else { false } })
+    p.pedals.retain({ pedal => !ports.contains(pedal.port) })
+    if p.bent is .Some((_, port)) && ports.contains(port) { p.center(mut s) }
+}
+
+/// Lets go of every MIDI note: messages were lost, and the ends of these may be among them.
+fn Player.lost_messages(mut p: Player, mut s: state.Studio) {
+    p.release(mut s, { source => source is .Midi { .. } })
+    p.pedals.clear()
+}
+
+/// Takes in a MIDI message that arrived at `at`.
+fn Player.hear(mut p: Player, mut s: state.Studio, event: midi_io.MidiEvent, at: u64) {
+    let message = event.voice() ?? return
+    let pedal = Pedal { port: event.source, channel: message.channel }
+    let zones = mpe_settings(s.project().mpe)
+    match p.mpe.read(pedal.port, message, zones) {
+        .Plain => {}
+        .Setup => return,
+        .Note { kind, value } => {
+            for note in [note for note in p.held if note.source.pedal() == .Some(pedal)] {
+                p.express(mut s, note, expression_kind(kind), value, .Some(at))
+            }
+            return
+        }
+    }
+    if p.linked(mut s, pedal, message.voice, at) { return }
+    match message.voice {
+        .NoteOn { key, velocity } => p.key_down(mut s, pedal, key, velocity, zones, at)
+        .NoteOff { key } => {
+            s.workspace.score_log.note_off(key, std.time.Instant { ns: at })
+            let source: NoteSource = .Midi { port: pedal.port, channel: pedal.channel, key }
+            p.release_launched(mut s, { held => held == source })
+            let i = p.find(source) ?? return
+            if p.pedals.contains(pedal) || p.pedals.contains(p.master(pedal, zones)) {
+                p.held[i].sustained = true
+            } else { p.up(mut s, source, .Some(at)) }
+        }
+        .Sustain { down: true } => if !p.pedals.contains(pedal) { p.pedals.push(pedal) }
+        .Sustain { down: false } => p.let_go(mut s, pedal, zones, false, at)
+        .AllNotesOff => {
+            p.release_launched(mut s, { source => source.pedal() == .Some(pedal) })
+            p.let_go(mut s, pedal, zones, true, at)
+        }
+        .PitchBend { value, .. } => p.bend(mut s, value, pedal.port)
+        // Links had their chance at the controller, and pressure outside of an MPE zone plays nothing.
+        .Pressure { .. } | .Controller { .. } => {}
+    }
+}
+
+priv fn Player.key_down(
+    mut p: Player, mut s: state.Studio, pedal: Pedal, key: u8, velocity: f32, zones: midi_io.MpeSettings, at: u64,
+) {
+    s.workspace.score_log.note_on(key, velocity, std.time.Instant { ns: at })
+    let source: NoteSource = .Midi { port: pedal.port, channel: pedal.channel, key }
+    // A key that the pedal holds is struck again.
+    p.up(mut s, source, .Some(at))
+    if s.learn_launch_key(key) { return }
+    if s.press_launch_key(key) is .Some(target) {
+        p.launched.push((source, target))
+        return
+    }
+    p.down(mut s, source, velocity, .Some(at))
+    let i = p.find(source) ?? return
+    let note = p.held[i]
+    for start in p.mpe.current(pedal.port, pedal.channel, zones) {
+        p.express(mut s, note, expression_kind(start.kind), start.value, .Some(at))
+    }
+}
+
+/// The channel whose pedal also holds the notes of `pedal`.
+priv fn Player.master(p: Player, pedal: Pedal, zones: midi_io.MpeSettings) -> Pedal {
+    Pedal { port: pedal.port, channel: p.mpe.master(pedal.port, pedal.channel, zones) }
+}
+
+/// Lifts a pedal and ends the notes it holds, or `all` notes it reaches.
+priv fn Player.let_go(
+    mut p: Player, mut s: state.Studio, pedal: Pedal, zones: midi_io.MpeSettings, all: bool, at: u64,
+) {
+    p.pedals.retain({ other => other != pedal })
+    let ended: Vec<NoteSource> = []
+    for note in p.held {
+        let own = note.source.pedal() ?? continue
+        if (own == pedal || p.master(own, zones) == pedal) && (all || note.sustained) { ended.push(note.source) }
+    }
+    for source in ended { p.up(mut s, source, .Some(at)) }
+}
+
+/// Offers a message to the controller links and to the "Link to controller" dialog. True when they took it,
+/// so that a linked key does not play as well. The end of a note always goes on.
+priv fn Player.linked(mut p: Player, mut s: state.Studio, pedal: Pedal, voice: midi_io.Voice, at: u64) -> bool {
+    let (source, number, value) = match voice {
+        .Controller { cc, value } => (core.LinkSource.Cc, cc, value.to_u16())
+        // At least 1, so that it is on.
+        .NoteOn { key, velocity } => (
+            core.LinkSource.Note, key,
+            std.num.max((velocity * core.MIDI_DATA_MAX.to_f32()).round().to_u16(), 1),
+        )
+        .NoteOff { key } => (core.LinkSource.Note, key, 0u16)
+        .PitchBend { raw, .. } => (core.LinkSource.PitchBend, 0u8, raw.to_u16())
+        .Sustain { .. } | .AllNotesOff | .Pressure { .. } => return false
+    }
+    let outcome = s.control_input(core.ControlInput { channel: pedal.channel, source, number, value }, at)
+    if outcome.consumed {
+        let known = HeardControl { source, number, channel: pedal.channel, port: pedal.port }
+        p.heard.retain({ other => HeardControl { port: pedal.port, ..other } != known })
+        p.heard.push(known)
+    }
+    for button in outcome.transport { p.pressed.push(button) }
+    outcome.consumed && !(voice is .NoteOff { .. })
+}
+
+/// The port that a linked control was last heard on.
+fn Player.port_of(p: Player, link: core.ControllerLink) -> Option<u64> {
+    for each in p.heard {
+        let input = core.ControlInput { channel: each.channel, source: each.source, number: each.number, value: 0 }
+        if link.hears(input) { return .Some(each.port) }
+    }
+    .None
+}

@@ -1,0 +1,136 @@
+/// The app's side of `app.live`: what the window heard for it, and what it has to say to the panels.
+namespace app
+
+/// The parts that change with each turn and are not the app's own state: the engine with its processors, and
+/// recording with keyboards and devices.
+linear struct Gear {
+    rig: state.rig.Rig
+    live: app.live.Live
+}
+
+fn Gear.new(move rig: state.rig.Rig) -> Gear { Gear { rig, live: app.live.Live.new() } }
+
+/// Opens the sound output, then the keyboards. The hint says when there is no sound.
+fn Gear.start(mut gear: Gear, mut s: state.Studio)
+    needs { audio_io.AudioHost, engine.driver.Callbacks, engine.Guests, midi_io.MidiHost, project.processors.Plugins, std.Log } {
+    let _ = gear.rig.start(mut s)
+    gear.live.start(mut s)
+}
+
+/// Stops renders and lets go of keyboards and inputs. Call it before the workers stop.
+fn Gear.stop(mut gear: Gear, crews: Crews)
+    needs { audio_io.AudioHost, engine.driver.Callbacks, engine.Guests, midi_io.MidiHost, std.sys.Clock, std.sys.Fs } {
+    gear.rig.stop_renders()
+    gear.live.stop(mut gear.rig, crews.rig)
+}
+
+fn Gear.close(move gear: Gear)
+    needs { audio_io.AudioHost, engine.driver.Callbacks, engine.Guests, midi_io.MidiHost, project.processors.Plugins } {
+    let Gear { rig, live } = move gear
+    live.close()
+    rig.close()
+}
+
+/// Something for the live half, in the order it happened.
+@derive(Eq, Show)
+enum Cue {
+    Run(state.Command),
+    Device(state.DeviceEvent),
+    /// A key of the typing keyboard goes down or up.
+    KeyDown(u8), KeyUp(u8),
+    /// Every typed note ends.
+    LetGo,
+    /// The record button of the audio editor.
+    EditorTake,
+    /// End the recording, then go on with this.
+    Finish(Afterwards),
+}
+
+/// What waits until a recording is in the project.
+@derive(Eq, Show)
+enum Afterwards { Request(Next), Save(Option<Next>), SaveAs(str, Option<Next>) }
+
+/// Gives the live half its turn, before that of the rig. Returns how long the window may wait, and whether
+/// its view has to be built again.
+fn App.serve_live(mut a: App, mut gear: Gear, crews: Crews, now: u64) -> (u64, bool)
+    needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, midi_io.MidiHost, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    let was_recording = a.recording
+    let cues = std.mem.replace(mut a.cues, [])
+    let changed = !cues.is_empty()
+    // A dialog has the keys, so nobody hears a typed key end.
+    if a.has_dialog() { cues.push(.LetGo) }
+    for cue in move cues {
+        match move cue {
+            .Run(command) => gear.live.run(mut a.studio, mut gear.rig, crews.rig, command, now)
+            .Device(event) => gear.live.device(event)
+            .KeyDown(key) => gear.live.type_down(mut a.studio, key)
+            .KeyUp(key) => gear.live.type_up(mut a.studio, key)
+            .LetGo => gear.live.release_typed(mut a.studio)
+            .EditorTake => {
+                let news = gear.live.toggle_editor_take(a.studio, crews.rig)
+                a.editor_told(news)
+            }
+            .Finish(next) => {
+                gear.live.finish_take(mut a.studio, mut gear.rig, crews.rig, now)
+                a.recording = false
+                match move next {
+                    .Request(then) => a.request(then)
+                    .Save(then) => a.save(then)
+                    .SaveAs(path, then) => a.save_as(path, then)
+                }
+            }
+        }
+    }
+    let wait = gear.live.turn(mut a.studio, mut gear.rig, crews.rig, now)
+    for news in gear.live.take_editor_news() {
+        a.editor_told(news)
+        changed = true
+    }
+    if gear.live.take_sound() is .Some(news) {
+        a.sound_told(news)
+        changed = true
+    }
+    a.recording = gear.live.is_recording()
+    (wait, changed || a.recording != was_recording)
+}
+
+/// Whether a dialog takes the keys.
+fn App.has_dialog(a: App) -> bool { a.panels.dialogs.is_open() || a.to_midi is .Some(_) || a.automation is .Some(_) }
+
+/// Says what became of the sound. The notice before it goes.
+priv fn App.sound_told(mut a: App, news: app.live.SoundNews) {
+    a.panels.dialogs.notices.withdraw(.RestartAudio)
+    match news {
+        .Silent(text) => a.audio_failed(text)
+        .Crashed(text) => a.panels.dialogs.error(text)
+        .Elsewhere(text) => a.panels.dialogs.warn(text)
+        .Plays(text) => a.panels.dialogs.inform(text)
+        .Fine => {}
+    }
+}
+
+priv fn App.editor_told(mut a: App, news: app.live.EditorNews) {
+    match news {
+        .Started(failure) => a.panels.audio.recording_started(failure)
+        .Finished(take) => a.panels.audio.recording_finished(take)
+    }
+}
+
+/// The keys that play notes. They come before all others, except those of a text field.
+fn App.piano_keys(a: App, mut v: ui.View<Msg>) {
+    if !a.studio.workspace.typing_piano || a.has_dialog() { return }
+    for (letter, _) in app.live.PIANO_KEYS { v.key(.Char { ch: letter }, NONE, .Piano(letter)) }
+}
+
+/// A key came up, a modifier changed, or the window lost the keyboard. macOS tells of no key that comes up
+/// while Command is down, so the notes end when Command goes down.
+fn App.let_go_of(mut a: App, event: ui.engine.HostEvent) {
+    if event.kind == ui.engine.EV_KEY_UP {
+        if event.a > 0 && app.live.piano_key(event.a.to_u32()) is .Some(key) { a.cues.push(.KeyUp(key)) }
+    } else if event.kind == ui.engine.EV_BLUR || event.kind == ui.engine.EV_MODS && ui.engine.mac_mods(event.mods).cmd {
+        a.cues.push(.LetGo)
+    }
+}

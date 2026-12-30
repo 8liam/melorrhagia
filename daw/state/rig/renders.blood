@@ -35,7 +35,7 @@ pub struct RenderJob { number: u64, box: u64 }
 /// Renders the files of the job.
 fn RenderJob.run(job: RenderJob) -> Done needs { engine.Guests, std.sys.Fs, std.tasks.Tasks } {
     let .Some(parcel) = std.hot.try_box_into_inner<RenderParcel>(job.box) else {
-        return .Rendered { render: job.number, reports: .Err(RENDER_LOST) }
+        return .Rendered { render: job.number, reports: .Err(broken(RENDER_LOST)) }
     }
     let RenderParcel { files, options, batch } = move parcel
     let outcome = batch.with<engine.export.Batch, Result<Option<Vec<engine.export.ExportReport>>, engine.export.ExportError>>({ shared =>
@@ -46,7 +46,7 @@ fn RenderJob.run(job: RenderJob) -> Done needs { engine.Guests, std.sys.Fs, std.
     batch.release()
     .Rendered { render: job.number, reports: match outcome {
         .Ok(reports) => .Ok(reports.clone()),
-        .Err(error) => .Err("${control.outside.of_export(error)}"),
+        .Err(error) => .Err(control.outside.of_export(error).on_wire()),
     } }
 }
 
@@ -65,19 +65,52 @@ priv fn drop_parcel(move parcel: RenderParcel) needs { engine.Guests } {
 struct RenderPlan { path: str, model: core.Project }
 
 /// What an order for audio in the project asks for.
-enum BounceOrder {
-    Consolidate { ticket: state.Ticket, clips: Vec<core.ClipId>, dir: str },
+pub enum BounceOrder {
+    Consolidate { ticket: state.Ticket, clips: Vec<core.ClipId>, dir: str, tail: control.TailSpec },
+    Pattern { ticket: state.Ticket, clip: control.PatternClipSpec, dir: str, tail: control.TailSpec },
     Resample { ticket: state.Ticket, spec: control.ResampleSpec, dir: str },
 }
 
 fn BounceOrder.ticket(order: BounceOrder) -> state.Ticket {
-    match order { .Consolidate { ticket, .. } => ticket, .Resample { ticket, .. } => ticket }
+    match order {
+        .Consolidate { ticket, .. } => ticket,
+        .Pattern { ticket, .. } => ticket,
+        .Resample { ticket, .. } => ticket,
+    }
+}
+
+/// What came of a bounce that the control server asked for.
+struct BounceAnswer { ticket: state.Ticket, outcome: Result<control.Response, control.WireError> }
+
+/// Renders and places what a request of the control server asks for. `Rig.bounced` has the answer.
+pub fn Rig.bounce_asked(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: BounceOrder)
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    rig.asked_bounces.push(order.ticket())
+    rig.bounce(mut s, lanes, order)
+}
+
+/// What came of the request with `ticket`, once.
+pub fn Rig.bounced(mut rig: Rig, ticket: state.Ticket) -> Option<Result<control.Response, control.WireError>> {
+    let at = rig.bounces.find_index({ each => each.ticket == ticket })?
+    let BounceAnswer { outcome, .. } = rig.bounces.remove(at) ?? return .None
+    .Some(outcome)
+}
+
+/// The end of a bounce, for the one who asked for it.
+priv fn Rig.bounce_ended(
+    mut rig: Rig, mut s: state.Studio, ticket: state.Ticket, move outcome: Result<control.Response, control.WireError>,
+) {
+    if rig.asked_bounces.find_index({ each => each == ticket }) is .Some(at) {
+        let _ = rig.asked_bounces.remove(at) ?? return
+        return rig.bounces.push(BounceAnswer { ticket, outcome })
+    }
+    s.finished(ticket, if outcome is .Err(error) { .Some(error.message.clone()) } else { .None })
 }
 
 /// Renders clips, a channel or a mixer track to audio that goes back into the project. A file that is still
 /// analyzed is part of the sound, so the order waits for it.
 fn Rig.bounce(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: BounceOrder)
-    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     if s.engine.analyzing() {
         rig.waiting.push(order)
         return
@@ -93,7 +126,7 @@ fn Rig.bounce(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: Bounc
         }
         let options = control.render.export_settings(settings, .Some(song.range))?
         (plan, options)
-    } catch { error => return s.finished(ticket, .Some("$error")) }
+    } catch { error => return rig.bounce_ended(mut s, ticket, .Err(wire_of(s, order is .Resample { .. }, error))) }
     let (plan, options) = move ready
     let files: Vec<RenderPlan> = [RenderPlan { path: plan.song().path.clone(), model: plan.song().project.clone() }]
     let generation = s.samples.generation()
@@ -102,10 +135,14 @@ fn Rig.bounce(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: Bounc
 
 /// Works out the render and makes its folder.
 priv fn plan_bounce(model: core.Project, order: BounceOrder, packs: Option<str>)
-    -> (control.render.Bounce, control.TailSpec) needs { std.sys.Fs } fails { control.ControlError } {
+    -> (control.render.Bounce, control.TailSpec) needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
     let (dir, plan, tail): (str, control.render.Bounce, control.TailSpec) = match order {
-        .Consolidate { clips, dir, .. } => {
-            (dir.clone(), .Consolidation(control.render.plan_consolidation(model, clips, dir)?), .Leave)
+        .Consolidate { clips, dir, tail, .. } => {
+            (dir.clone(), .Consolidation(control.render.plan_consolidation(model, clips, dir)?), tail)
+        }
+        .Pattern { clip, dir, tail, .. } => {
+            let files = control.apply.Files.new(packs.clone())
+            (dir.clone(), .Consolidation(control.render.plan_pattern_bounce(model, clip, dir, files)?), tail)
         }
         .Resample { spec, dir, .. } => {
             let files = control.apply.Files.new(packs.clone())
@@ -118,7 +155,7 @@ priv fn plan_bounce(model: core.Project, order: BounceOrder, packs: Option<str>)
 
 /// Begins the bounces that waited for an analysis.
 fn Rig.bounce_waiting(mut rig: Rig, mut s: state.Studio, lanes: Lanes)
-    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks } {
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     if rig.waiting.is_empty() || s.engine.analyzing() { return }
     for order in std.mem.replace(mut rig.waiting, []) { rig.bounce(mut s, lanes, order.clone()) }
 }
@@ -215,16 +252,16 @@ pub fn Rig.stop_renders(rig: Rig) { for each in rig.renders { each.batch.with { 
 
 /// The worker is through with render `number`: closes its processors and does what it was for.
 fn Rig.rendered(
-    mut rig: Rig, mut s: state.Studio, number: u64, reports: Result<Option<Vec<engine.export.ExportReport>>, str>,
+    mut rig: Rig, mut s: state.Studio, number: u64, reports: Result<Option<Vec<engine.export.ExportReport>>, control.WireError>,
 ) needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs } {
     let at = rig.renders.find_index({ each => each.number == number }) ?? return
     let ended = rig.renders.remove(at) catch { std.NotFound { .. } => return }
     let Rendering { goal, paths, hosts, batch, .. } = move ended
     batch.release()
-    let failure: Option<str> = if reports is .Err(why) { .Some(why.clone()) } else { .None }
+    let failure: Option<control.WireError> = if reports is .Err(why) { .Some(why.clone()) } else { .None }
     for host in hosts {
         let checked = try control.render.check_plugins(host)
-        if checked is .Err(error) && failure is .None { failure = .Some("$error") }
+        if checked is .Err(error) && failure is .None { failure = .Some(error.on_wire()) }
     }
     Vec.drain_with(move hosts, { move host => host.close() })
     if failure is .Some(_) { for path in paths { control.render.remove_quietly(path) } }
@@ -232,40 +269,39 @@ fn Rig.rendered(
         if reports is .Ok(.Some(all)) && !all.is_empty() { .Some(all[0]) } else { .None }
     match goal {
         .Export { ticket } => {
-            if failure is .Some(why) { return s.finished(ticket, .Some(why)) }
+            if failure is .Some(why) { return s.finished(ticket, .Some(why.message.clone())) }
             let loudness: Option<control.LoudnessReport> =
                 if first is .Some(report) { .Some(control.render.loudness_report(report)) } else { .None }
             s.tell(.Exported { ticket, loudness })
         }
         .Bounce { ticket, plan, generation, rate } => {
-            if failure is .None {
-                // Only `stop_renders` stops these.
-                let report = first ?? return
-                let same = s.samples.generation() == generation
-                let rendered = control.render.Rendered { frames: report.frames, peak: report.peak, sample_rate: rate }
-                failure = if same { s.place_bounce(plan, rendered, rig.places.packs) } else { .Some(OTHER_PROJECT) }
-                if failure is .Some(_) { control.render.remove_quietly(paths[0]) }
+            if failure is .Some(why) { return rig.bounce_ended(mut s, ticket, .Err(why)) }
+            // Only `stop_renders` stops these.
+            let report = first ?? return
+            if s.samples.generation() != generation {
+                control.render.remove_quietly(paths[0])
+                return rig.bounce_ended(mut s, ticket, .Err(broken(OTHER_PROJECT)))
             }
-            s.finished(ticket, failure)
+            let rendered = control.render.Rendered { frames: report.frames, peak: report.peak, sample_rate: rate }
+            let files = control.apply.Files.new(rig.places.packs.clone())
+            let outcome: Result<control.Response, control.WireError> = match try commit(mut s, { mut model => try plan.apply(mut model, rendered, files) }) {
+                .Ok(done) => .Ok(done.response),
+                .Err(error) => {
+                    control.render.remove_quietly(paths[0])
+                    .Err(wire_of(s, plan is .Resample(_), error))
+                }
+            }
+            rig.bounce_ended(mut s, ticket, outcome)
         }
     }
 }
 
-/// Puts rendered audio into the project as one undo step. Returns why that was not possible.
-priv fn state.Studio.place_bounce(
-    mut s: state.Studio, plan: control.render.Bounce, rendered: control.render.Rendered, packs: Option<str>,
-) -> Option<str> needs { std.Log, std.sys.Clock, std.sys.Fs } {
-    let placed = s.apply_with<(), control.ControlError>({ mut model =>
-        match (try plan.apply(mut model, rendered, control.apply.Files.new(packs.clone()))) {
-            .Ok(applied) => {
-                let undo: Option<(core.EditLabel, core.Edit)> = .None
-                if applied.undo is .Some(step) { undo = .Some((step.label, step.inverse)) }
-                .Ok(state.Undoable { value: (), undo })
-            }
-            .Err(error) => .Err(error),
-        }
-    })
-    if placed is .Err(error) { .Some("$error") } else { .None }
+/// A failure that is nobody's request.
+priv fn broken(message: str) -> control.WireError { control.WireError { code: .Internal, message: message.clone() } }
+
+/// The error of a bounce as the control server gives it: with what the project has instead, for a resample.
+priv fn wire_of(s: state.Studio, resample: bool, move error: control.ControlError) -> control.WireError {
+    if resample { control.explain(s.project(), error).on_wire() } else { error.on_wire() }
 }
 
 /// Closes what the workers left. They have ended by now.

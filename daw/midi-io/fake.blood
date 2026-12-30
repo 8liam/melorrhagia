@@ -1,0 +1,183 @@
+/// Made-up MIDI ports, for the tests of packages that listen to controllers. Nothing arrives by itself:
+/// [[FakePorts.play]] plays the part of the system's MIDI thread, on the thread that calls it.
+namespace midi_io
+
+@derive(Copy)
+pub struct FakePorts {
+    /// The hot box with the ports and connections.
+    priv state: u64
+}
+
+/// An open input. The words are hot boxes with its queue and its status.
+@derive(Copy)
+priv struct FakeQueue { client: u64, events: u64, status: u64 }
+
+priv struct FakeWire { client: u64, tag: u64, id: str }
+
+priv struct FakePortState {
+    ports: Vec<MidiPort> = []
+    queues: Vec<FakeQueue> = []
+    wires: Vec<FakeWire> = []
+    outputs: Vec<str> = []
+    sent: Vec<(str, Vec<u8>)> = []
+    next: u64 = 1
+}
+
+pub fn FakePorts.new() -> FakePorts { FakePorts { state: std.hot.box_new<FakePortState>(FakePortState {}) } }
+
+/// Frees the ports. Close the inputs and outputs first.
+pub fn FakePorts.free(ports: FakePorts) { std.hot.box_drop<FakePortState>(ports.state) }
+
+priv fn FakePorts.with<T>(ports: FakePorts, use: |mut FakePortState| -> T) -> T {
+    let state = std.hot.box_take<FakePortState>(ports.state)
+    let answer = move use(mut state)
+    std.hot.box_put(ports.state, state)
+    answer
+}
+
+/// Adds a device with an input and an output.
+pub fn FakePorts.plug(ports: FakePorts, id: str, name: str) {
+    ports.with({ mut state => {
+        state.ports.push(MidiPort { id: id.clone(), name: name.clone() })
+        for queue in state.queues { raise_change(queue.status) }
+    } })
+}
+
+pub fn FakePorts.unplug(ports: FakePorts, id: str) {
+    ports.with({ mut state => {
+        state.ports.retain { port => port.id != id }
+        for queue in state.queues { raise_change(queue.status) }
+    } })
+}
+
+priv fn raise_change(status: u64) {
+    match std.hot.try_box_lease<std.sync.Shared<InputStatus>>(status, FAKE_STATUS) {
+        .Claimed(pair) => {
+            let (lease, held) = move pair
+            held.with { it => it.ports_changed.store(true, .Release) }
+            std.hot.box_restore(move lease, move held)
+        }
+        .Busy | .Invalid => {}
+    }
+}
+
+/// Sends one whole message from the port `id`, as heard at `time_ns`. Returns whether anybody listens.
+pub fn FakePorts.play(ports: FakePorts, id: str, bytes: [u8], time_ns: u64 = 0) -> bool {
+    let packed: u64 = 0
+    for i in 0..bytes.len() { packed |= bytes[i].to_u64() << (i * 8) }
+    let heard: Vec<(FakeQueue, u64)> = ports.with({ mut state =>
+        let found: Vec<(FakeQueue, u64)> = []
+        for wire in state.wires {
+            if wire.id != id { continue }
+            for queue in state.queues { if queue.client == wire.client { found.push((queue, wire.tag)) } }
+        }
+        found
+    })
+    for (queue, source) in heard {
+        let words = MidiEvent { bytes: packed, length: bytes.len(), kind: .Short, source, time_ns }.to_words()
+        match std.hot.try_box_lease<std.sync.Shared<realtime.Spsc>>(queue.events, FAKE_EVENTS) {
+            .Claimed(pair) => {
+                let (lease, held) = move pair
+                let fits = held.with { it => it.push(words) }
+                std.hot.box_restore(move lease, move held)
+                if !fits { count_fake_loss(queue.status) }
+            }
+            .Busy | .Invalid => {}
+        }
+    }
+    !heard.is_empty()
+}
+
+priv fn count_fake_loss(status: u64) {
+    match std.hot.try_box_lease<std.sync.Shared<InputStatus>>(status, FAKE_STATUS) {
+        .Claimed(pair) => {
+            let (lease, held) = move pair
+            count_lost(held)
+            std.hot.box_restore(move lease, move held)
+        }
+        .Busy | .Invalid => {}
+    }
+}
+
+/// Every message sent to an output so far, with the name of its device.
+pub fn FakePorts.sent(ports: FakePorts) -> Vec<(str, Vec<u8>)> { ports.with({ mut state => state.sent.clone() }) }
+
+priv const FAKE_EVENTS: std.hot.BoxKey<std.sync.Shared<realtime.Spsc>> = std.hot.box_key<std.sync.Shared<realtime.Spsc>>()
+priv const FAKE_STATUS: std.hot.BoxKey<std.sync.Shared<InputStatus>> = std.hot.box_key<std.sync.Shared<InputStatus>>()
+
+/// Puts a second handle where `play` finds it. 0 when the process has no hot box left.
+priv fn park_shared<T>(held: std.sync.Shared<T>) -> u64 {
+    match std.hot.try_box_new_shared<std.sync.Shared<T>>(held.share()) {
+        .Ok(box) => box
+        .Err(back) => {
+            back.release()
+            0
+        }
+    }
+}
+
+/// `ports` as the MIDI of the system.
+pub layer FakeMidi(ports: FakePorts): MidiHost {
+    fn inputs() -> Vec<MidiPort> fails { MidiError } { ports.with({ mut state => state.ports.clone() }) }
+    fn outputs() -> Vec<MidiPort> fails { MidiError } { ports.with({ mut state => state.ports.clone() }) }
+    fn open(capacity: u64) -> MidiInput fails { MidiError } {
+        let events = std.sync.Shared.new(realtime.Spsc.new(capacity))
+        let status = std.sync.Shared.new(new_input_status())
+        let queue = park_shared<realtime.Spsc>(events)
+        let state = park_shared<InputStatus>(status)
+        let client = ports.with({ mut all =>
+            all.next += 1
+            all.queues.push(FakeQueue { client: all.next, events: queue, status: state })
+            all.next
+        })
+        MidiInput { client, port: 0, contexts: [queue, state], connected: [], last_tag: 0, events, status }
+    }
+    fn connect(mut input: MidiInput, id: str) -> u64 fails { MidiError } {
+        let tag = next_tag(input.connected, input.last_tag)?
+        let client = input.client
+        let there = ports.with({ mut state =>
+            let found = state.ports.any({ port => port.id == id })
+            if found { state.wires.push(FakeWire { client, tag, id: id.clone() }) }
+            found
+        })
+        if !there { fail MidiError.NoPort }
+        input.last_tag = tag
+        input.connected.push(Connection { tag, native: 0 })
+        tag
+    }
+    fn disconnect(mut input: MidiInput, source: u64) {
+        let _ = take_connection(mut input.connected, source)
+        let client = input.client
+        ports.with({ mut state => state.wires.retain { wire => wire.client != client || wire.tag != source } })
+    }
+    fn ports_changed(mut input: MidiInput) -> bool { input.status.with { s => s.take_change() } }
+    fn close(move input: MidiInput) {
+        let client = input.client
+        let (queue, state) = (input.contexts[0], input.contexts[1])
+        ports.with({ mut all => {
+            all.wires.retain { wire => wire.client != client }
+            all.queues.retain { each => each.client != client }
+        } })
+        if std.hot.try_box_into_inner<std.sync.Shared<realtime.Spsc>>(queue) is .Some(held) { held.release() }
+        if std.hot.try_box_into_inner<std.sync.Shared<InputStatus>>(state) is .Some(held) { held.release() }
+        forget_input(move input)
+    }
+    fn open_output(id: str) -> MidiOutput fails { MidiError } {
+        let made = ports.with({ mut state =>
+            let name = Option<str>.None
+            for port in state.ports { if port.id == id { name = .Some(port.name.clone()) } }
+            if name is .Some(found) {
+                state.outputs.push(found)
+                Option<u64>.Some(state.outputs.len() - 1)
+            } else { Option<u64>.None }
+        })
+        let .Some(at) = made else { fail MidiError.NoPort }
+        MidiOutput { client: at, port: 0, target: 0, coder: 0 }
+    }
+    fn send(mut output: MidiOutput, bytes: [u8]) -> bool {
+        let at = output.client
+        ports.with({ mut state => state.sent.push((state.outputs[at].clone(), bytes.to_vec())) })
+        true
+    }
+    fn close_output(move output: MidiOutput) { let MidiOutput { .. } = move output }
+}

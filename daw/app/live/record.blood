@@ -1,0 +1,191 @@
+/// Starting a recording, and turning it into one step of the history when it ends. Port of the half of
+/// `recording.rs` that talks to the window.
+namespace app.live
+
+/// The mixer track that is armed, with the input pair it records.
+@derive(Copy)
+priv struct Armed { track: core.MixerTrackIndex, pair: u8, wet: bool, monitoring: bool, route_to: core.MixerTrackIndex }
+
+/// The first insert that is armed and has an input. The master records nothing.
+priv fn armed_track(model: core.Project) -> Option<Armed> {
+    for i in 1..model.mixer.tracks.len() {
+        let track = model.mixer.tracks[i]
+        if !track.armed { continue }
+        let pair = track.input ?? continue
+        return .Some(Armed {
+            track: core.MixerTrackIndex { raw: i.to_u16() }, pair, wet: track.record_wet
+            monitoring: track.monitoring(), route_to: track.route_to
+        })
+    }
+    .None
+}
+
+/// What to record, as the workspace and the project say now.
+priv fn take_of_now(s: state.Studio, armed: Option<Armed>) -> Take needs { std.Log } {
+    let w = s.workspace
+    let model = s.project()
+    let options = w.record_filter
+    let song = w.play_mode == .Song
+    let signature = model.time_signature
+    let selection = model.playlist.loop_region
+    // A song goes round its selection only from a playhead before its end: playback would jump back at once.
+    let around: Option<core.LoopRegion> = match selection {
+        .Some(range) if song && options.loop_takes && s.engine.state.playhead < range.end => .Some(range)
+        _ => .None
+    }
+    let punch: Option<core.LoopRegion> = if !song { .None } else {
+        match options.punch {
+            .Off => .None
+            .Selection => selection
+            .Range(range) => .Some(range)
+        }
+    }
+    let length = match model.pattern(w.current_pattern) {
+        .Some(pattern) => pattern.length_ticks(signature)
+        .None => core.ticks_per_bar(signature)
+    }
+    Take {
+        pattern: w.current_pattern, mode: w.play_mode, pattern_length: length, signature
+        snap: if options.quantize { w.snap } else { .None }
+        pace: if song && options.notes { Pace.of(s) } else { Pace { base: model.tempo } }
+        notes_enabled: options.notes, song_loop: around, punch
+        loop_takes: options.loop_takes && (!song || around is .Some(_))
+        input_track: if armed is .Some(from) { .Some(from.track) } else { .None }
+        automation: options.automation && song
+    }
+}
+
+/// Starts to record what the record button's menu says, unless a take runs. The transport counts in first
+/// when that is on.
+fn Live.begin_take(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64)
+    needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    if !live.player.take.is_empty() { return }
+    let options = s.workspace.record_filter
+    let armed = armed_track(s.project())
+    let take = take_of_now(s, armed)
+    let song = take.mode == .Song
+    let hints: Vec<str> = []
+    if options.automation && !song { hints.push(AUTOMATION_SONG_ONLY.clone()) }
+    if options.punch != .Off && !song { hints.push(PUNCH_SONG_ONLY.clone()) }
+    if options.audio {
+        let wet = armed is .Some(from) && from.wet
+        let failure: Option<str> = .None
+        if armed is .Some(from) && from.wet && from.monitoring {
+            take.printed_to = .Some(from.route_to)
+            match try live.capture_print(s, lanes, from.track) {
+                .Ok(pair) => {
+                    let (sink, capture) = move pair
+                    live.capture.push(move capture)
+                    // What the engine still has to do comes first.
+                    rig.carry_out(mut s, lanes, now)
+                    let _ = rig.set_print_capture(.Some(move sink))
+                }
+                .Err(why) => failure = .Some("$why")
+            }
+        } else {
+            if wet { hints.push(PRINT_NEEDS_MONITOR.clone()) }
+            let pair: u8 = if armed is .Some(from) { from.pair } else { 0 }
+            match try live.capture_input(s, lanes, pair) {
+                .Ok(capture) => live.capture.push(move capture)
+                .Err(why) => failure = .Some("$why")
+            }
+        }
+        if failure is .Some(why) { hints.push("$NOT_CAPTURED $why") }
+    }
+    if !options.notes && live.capture.is_empty() && !take.automation {
+        if !hints.is_empty() { s.set_hint(std.text.join(hints, " ")) }
+        return
+    }
+    let count_in: u8 = if s.workspace.count_in { s.workspace.count_in_bars } else { 0 }
+    let printed = take.printed_to is .Some(_)
+    if rig.start_recording(mut s, lanes, count_in, take.song_loop is .Some(_), now) {
+        if take.automation { s.start_automation_capture() }
+        live.player.take.push(take)
+        hints.push(if count_in > 0 { RECORDING_COUNT_IN.clone() } else { RECORDING.clone() })
+    } else {
+        if printed { let _ = rig.set_print_capture(.None) }
+        for id in live.stop_capture() { let _ = live.written(lanes, id) }
+        hints.push(NOT_STARTED.clone())
+    }
+    s.set_hint(std.text.join(hints, " "))
+}
+
+/// Stops the audio of the take. Returns its number, if it has any.
+fn Live.stop_capture(mut live: Live) -> Vec<u64> needs { audio_io.AudioHost } {
+    let ids: Vec<u64> = []
+    let running = std.mem.replace(mut live.capture, Vec.new_linear<Capture>())
+    Vec.drain_with(move running, { move capture => ids.push(capture.stop()) })
+    ids
+}
+
+/// Ends the take that runs, and adds what it recorded as one step of the history. The transport plays on.
+pub fn Live.finish_take(
+    mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64,
+) needs {
+        audio_io.AudioHost, engine.Guests, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    if live.player.take.is_empty() { return }
+    rig.refresh(mut s, now)
+    live.player.sync(s)
+    live.mark_start(s)
+    let take = live.player.take.pop() catch { std.NotFound { .. } => return }
+    s.send(.EndRecording)
+    rig.carry_out(mut s, lanes, now)
+    if take.printed_to is .Some(_) { let _ = rig.set_print_capture(.None) }
+    let moves = s.finish_automation_capture()
+    take.lift_all()
+
+    let hints: Vec<str> = []
+    for i in 0..live.capture.len() { if live.capture[i].lost() { hints.push(INPUT_LOST.clone()) } }
+    let audio: Option<engine.driver.AudioTake> = .None
+    for id in live.stop_capture() {
+        match live.written(lanes, id) {
+            .Kept(kept) => audio = .Some(kept)
+            .Empty => {}
+            .Failed(why) => hints.push("$NOT_WRITTEN $why")
+        }
+    }
+    hints.push(add_take(mut s, take, audio, moves))
+    s.set_hint(std.text.join(hints, " "))
+}
+
+/// Adds everything a take recorded as one step of the history. Returns what to tell the user.
+priv fn add_take(
+    mut s: state.Studio, move take: Take, audio: Option<engine.driver.AudioTake>, moves: Vec<state.AutomationCapture>,
+) -> str needs { std.Log, std.sys.Fs } {
+    let start = if take.position is .Some(position) { position.origin } else { core.Tick.ZERO }
+    let around: Option<core.LoopRegion> = if take.song_loop is .Some(range) { .Some(range) }
+        else if take.loop_takes { core.LoopRegion.between(core.Tick.ZERO, take.pattern_length) }
+        else { .None }
+    let layout = AudioLayout { around, punch: take.punch }
+    // A printed take holds the effects of its track already, so it plays past them.
+    let plays_on = if take.printed_to is .Some(_) { take.printed_to } else { take.input_track }
+
+    let edits: Vec<core.Edit> = []
+    note_edits(mut s, take, mut edits)
+    let sample: Option<core.SampleId> = .None
+    if audio is .Some(kept) {
+        sample = audio_edits(mut s, kept, start, Pace.of(s), layout, mut edits)
+        // Nothing of it lies in the punch range.
+        if sample is .None { std.sys.Fs.remove(kept.path) catch { why => std.Log.warn("${kept.path}: $why") } }
+        if plays_on is .Some(track) { route_new_channels(mut edits, track) }
+    }
+    for edit in move s.recorded_automation_edits(moves) { edits.push(edit) }
+    if edits.is_empty() { return NOTHING_CAPTURED }
+    s.apply_all(TAKE_LABEL, edits) catch { why => return "$NOT_ADDED $why" }
+    if sample is .Some(id) {
+        for each in s.project().samples.clone() { if each.id == id { s.load_project_sample(each) } }
+    }
+    TAKE_RECORDED
+}
+
+/// Tells the audio of the take when its first frame was heard, once the engine knows.
+fn Live.mark_start(live: Live, s: state.Studio) {
+    let position = s.engine.state.recording ?? return
+    let heard = position.started_at ?? return
+    for i in 0..live.capture.len() { live.capture[i].mark_start(heard) }
+}

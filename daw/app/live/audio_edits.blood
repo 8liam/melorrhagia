@@ -1,0 +1,88 @@
+/// Turning recorded audio into edits.
+namespace app.live
+
+/// How the audio of a take becomes clips.
+@derive(Copy)
+struct AudioLayout {
+    /// The loop that playback went round. A take of more than one pass becomes a clip for each, on tracks of
+    /// their own, grouped as takes with the last one active.
+    around: Option<core.LoopRegion> = .None
+    /// Clips are cut to this range.
+    punch: Option<core.LoopRegion> = .None
+}
+
+/// Adds the audio of a take as clips on the playlist. Returns the new sample, or `.None` when nothing falls
+/// into the punch range.
+fn audio_edits(
+    mut s: state.Studio, take: engine.driver.AudioTake, start: core.Tick, pace: Pace, layout: AudioLayout,
+    mut edits: Vec<core.Edit>,
+) -> Option<core.SampleId> {
+    // The last frame lies inside the clip already, as with an imported loop.
+    let seconds = take.frames.saturating_sub(1).to_f64() / take.rate.to_f64()
+    let (ticks, rest) = pace.advance(start, seconds)
+    let length = tick_of(std.num.max(ticks + (if rest > 0.0 { 1 } else { 0 }), 1))
+    let whole: Vec<LoopPass> = [LoopPass { start, offset: core.Tick.ZERO, length }]
+    let all = if layout.around is .Some(around) { loop_passes(start, length, around) } else { whole }
+    let passes = punch_passes(all, layout.punch)
+    if passes.is_empty() { return .None }
+    let first = passes[0]
+    let per_tick = core.frames_per_tick(take.rate, pace.base)
+    let track = take_track(mut s, first.start, first.length, mut edits)
+    let sample = s.allocate({ mut model => model.allocate_sample_id() })
+    let part = state.AudioPart {
+        path: take.path.clone(),
+        offset: frames_at(first.offset, per_tick),
+        frames: take.frames,
+        sample_rate: take.rate,
+    }
+    let made: Option<core.Clip> = .None
+    for edit in move s.audio_clip_edits(sample, part, track, first.start) {
+        if edit is .AddClips { clips } {
+            let clip = core.Clip { length: first.length, ..clips[0] }
+            made = .Some(clip)
+            edits.push(.AddClips { clips: [clip] })
+        } else { edits.push(edit) }
+    }
+    if passes.len() > 1 && made is .Some(clip) { take_clip_edits(mut s, clip, passes[1..], per_tick, mut edits) }
+    .Some(sample)
+}
+
+priv fn frames_at(offset: core.Tick, per_tick: f64) -> u64 { (offset.raw.to_f64() * per_tick).round().to_u64() }
+
+/// Adds a clip for each pass after the first, mutes all but the last and groups them as takes.
+priv fn take_clip_edits(
+    mut s: state.Studio, first: core.Clip, later: [LoopPass], per_tick: f64, mut edits: Vec<core.Edit>,
+) {
+    let .Audio { channel, audio, .. } = first.source else { return }
+    let ids: Vec<core.ClipId> = [first.id]
+    for pass in later {
+        let track = take_track(mut s, pass.start, pass.length, mut edits)
+        let id = s.allocate({ mut model => model.allocate_clip_id() })
+        ids.push(id)
+        let source: core.ClipSource = .Audio { channel, offset_frames: frames_at(pass.offset, per_tick), audio }
+        let clip = core.Clip { id, track, start: pass.start, length: pass.length, source, muted: false }
+        edits.push(.AddClips { clips: [clip] })
+    }
+    let last = ids[ids.len() - 1]
+    for i in 0..edits.len() {
+        if !(edits[i] is .AddClips { .. }) { continue }
+        let old = std.mem.replace(mut edits[i], .AddClips { clips: [] })
+        let .AddClips { clips } = move old else { continue }
+        for j in 0..clips.len() { if ids.contains(clips[j].id) { clips[j].muted = clips[j].id != last } }
+        edits[i] = .AddClips { clips }
+    }
+    let id = s.allocate({ mut model => model.allocate_take_group_id() })
+    let group = core.TakeGroup { id, active: (ids.len() - 1).to_u32(), source: .Audio { clips: ids } }
+    edits.push(.AddTakeGroup { group, index: s.project().takes.len() })
+}
+
+/// Sends the channels that `edits` add to `track`, so that a recording plays through the track it came in on.
+fn route_new_channels(mut edits: Vec<core.Edit>, track: core.MixerTrackIndex) {
+    for i in 0..edits.len() {
+        if !(edits[i] is .AddChannel { .. }) { continue }
+        let old = std.mem.replace(mut edits[i], .AddClips { clips: [] })
+        let .AddChannel { channel, index } = move old else { continue }
+        channel.mixer_track = track
+        edits[i] = .AddChannel { channel, index }
+    }
+}
