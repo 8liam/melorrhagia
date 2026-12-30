@@ -60,7 +60,7 @@ const TURNS: [&str; 10] = [
 const TURN_AMOUNT: f64 = 0.3;
 
 /// The sampled patch of an Atlas case.
-const ATLAS_SFZ: &str = "examples/goldens/atlas.sfz";
+const ATLAS_SFZ: &str = "../../daw/parity/atlas.sfz";
 
 /// The wavetable file of Prism and Wavetable: frames, and channels that differ.
 const TABLE_FILE: &str = "../../target/goldens";

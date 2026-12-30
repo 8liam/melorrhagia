@@ -25,7 +25,7 @@ if [[ -n $end ]]; then place=$(cygpath -m "$work"); fi
 # Two at a time, because each takes several gigabytes.
 programs=("studio_mcp.proof proof" "studio_mcp.trapping trapping")
 # Windows has no control socket, so the proof with the app says so and needs no app.
-if [[ " ${parts[*]} " == *" app "* && -z $end ]]; then programs+=("studio_mcp.server server" "parity.live app"); fi
+if [[ " ${parts[*]} " == *" app "* && -z $end ]]; then programs+=("studio_mcp.server server" "parity app"); fi
 for ((i = 0; i < ${#programs[@]}; i += 2)); do
     jobs=()
     for program in "${programs[@]:i:2}"; do
