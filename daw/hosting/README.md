@@ -11,6 +11,7 @@ Hosts CLAP, VST3 and Audio Unit plugins from Blood, without C. Project files, pl
 | `daw/host-common` | `host` | Descriptors, folders, loaded files, parameter changes |
 | `daw/host-clap`, `host-vst3`, `host-au` | `host.clap`, `host.vst3`, `host.au` | One format each |
 | `daw/hosting` | `hosting` | Scanner, catalog and its cache, both halves of a plugin, sandbox |
+| `daw/hosting/helper` | `hosting.helper` | `melorrhagia-plugin-host`, the program that scans and hosts for the app |
 | `daw/hosting/proof` | `hosting.proof` | The command that hosts real plugins |
 | `daw/hosting/fixtures` | `tone`, `clap_tone`, `vst3_tone` | A small synth, as a CLAP and as a VST3 plugin |
 
@@ -23,7 +24,7 @@ let modules = host.Modules.new()
 let (processor, controller) = plugins.create(mut modules, config, setup)?
 ```
 
-`main` provides `hosting.Native` once, and hands its arguments to `run_scan_child` and `run_sandbox_helper` before anything else: the program is its own scanner and helper.
+`main` provides `hosting.Native` once, and hands its arguments to `run_scan_child` and `run_sandbox_helper` before anything else: the program is its own scanner and helper. The app is a library and cannot be that, so it uses `melorrhagia-plugin-host`, which every package has: `hosting.helper_of(program)` finds it. Give the path to `.Child { program }` and to `Helper { program }`.
 
 - `Processor` belongs to the audio thread: `process`, `reset`, `set_param`. It takes no lock and allocates nothing, and neither do the callbacks a plugin may make there. They write to a queue in C memory.
 - `Controller` belongs to the main thread: parameters, texts, state, window. Call `idle` often.

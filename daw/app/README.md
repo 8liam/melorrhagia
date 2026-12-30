@@ -14,6 +14,7 @@ The window of Melorrhagia in Blood, with every panel, dialog and editor of the a
 | `floating.blood` | the panels that float, their order and who has the keyboard |
 | `run.blood` | what each command does |
 | `keys.blood` | which key makes which command |
+| `controls.blood` | the keys that walk through the controls, and the way back from a dialog |
 | `panel_keys.blood` | the keys that the panels hear themselves, for the list of the shortcuts |
 | `launch.blood` | what happens at the start: a file, a first project, `--play` and `--song` |
 | `loop.blood` | a turn: commands, engine, files, dialogs |
@@ -49,14 +50,14 @@ export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
 ../target/blood/melorrhagia song.osp
 ```
 
-The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
+`scripts/package-blood.sh` makes the package for users. The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 
 | Argument | What it does |
 | --- | --- |
 | `--play` | plays the project at once |
 | `--song` | starts in song mode |
 | `--debug-overlay` | shows the frame times |
-| `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
+| `--audible` | lets the sound out. Without it a build in the source tree plays silence, and meters and playhead are real. The window of an installed app always sounds, see [docs/releasing.md](../../docs/releasing.md#packages-from-the-blood-sources) |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
@@ -88,7 +89,7 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 
 `--capture` and `--bench` still need a graphics card and an output device.
 
-The status is 1 when the app could not start, 2 for wrong arguments, 127 when the launcher finds no library, and 134 after a crash.
+The status is 1 when the app could not start, 2 for wrong arguments, 127 when the launcher finds no library, beside it or in its package, and 134 after a crash.
 
 ## Measured
 
@@ -142,8 +143,8 @@ A request of a client goes through `control.apply` and `Studio.apply`, as a clic
 ## Limits
 
 - "Wait for input", "Blend recording" and "Step editing" say "Not available yet", as in the Rust app.
-- The theme "System" is dark, because nothing tells the app yet whether the system is light.
-- It was run on macOS only.
+- The theme "System" follows macOS and Windows. On Linux it is always dark, because only the desktop portal knows and the app does not ask it.
+- On Linux and Windows CI only starts it from its package and lets it draw one picture, without a window.
+- Double-clicking a project on macOS starts the app without it: `ui` does not pass on the event that names the file.
 - Recording, live input and keyboards were tested with made-up devices only. No real microphone or keyboard was opened.
 - The control server needs a Unix socket, so there is none on Windows. The Rust app has none there either.
-- A client of the control server is told the look that is shown. With the theme "System" that is always the dark one.
