@@ -503,7 +503,7 @@ Do not test colors with numbers from a picture. Compare inks from the theme, or 
 
 For a panel of the app, `melorrhagia --capture FOLDER PROJECT.osp` opens a project, plays it without sound for three seconds and saves the window in all four themes. No window appears.
 
-`melorrhagia --scenes FOLDER daw/app/scenes.txt WORDS SONG.osp` saves any state of the window: [scenes.txt](../daw/app/scenes.txt) lists clicks, keys and dialogs for each picture. Add a scene for whatever your panel can show.
+`FOLDER` has to exist. `melorrhagia --scenes FOLDER daw/app/scenes.txt WORDS SONG.osp` saves any state of the window: [scenes.txt](../daw/app/scenes.txt) lists clicks, keys and dialogs for each picture. Add a scene for whatever your panel can show.
 
 Look at the picture in all four themes. Then run `python3 scripts/blood/check-hue.py` on each.
 

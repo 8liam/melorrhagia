@@ -129,6 +129,7 @@ daw/parity.sh engine                                   # whole songs, against th
 `--scenes` draws any state of the window into PNG files, without opening one:
 
 ```sh
+mkdir -p OUT
 target/blood/melorrhagia --scenes OUT daw/app/scenes.txt "mixer piano-roll" assets/demo/black-ice.osp
 python3 scripts/blood/check-hue.py OUT/*.png
 ```
@@ -140,6 +141,7 @@ python3 scripts/blood/check-hue.py OUT/*.png
 Marks and widgets on their own:
 
 ```sh
+mkdir -p FOLDER
 blood run daw/blood-kit/gallery -- FOLDER
 ```
 
