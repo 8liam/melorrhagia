@@ -425,9 +425,9 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 | `cx.request_animation_frame` | `advance` returns true while something moves, and the canvas is `live` |
 | `cx.subscribe`, `cx.emit` | a message, or a return value of the function that handled the event |
 | `Tooltip` | `touch.tip_owner()` and `bloodkit.Tip` |
-| `PopupMenu`, `ContextMenu` | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control` |
+| `PopupMenu`, `ContextMenu` | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control`. A glyph before a label is `m.picture(bloodkit.picture_of(glyph))` |
 | `Dropdown` | an `Lcd` with `menu: true`, and `touch.drop_down(e)` |
-| `TextInput` | `v.field` with `theme.field(..)` |
+| `TextInput` | `v.field` with `theme.field(..)`, and three points of room around it for the glow of the focus |
 | `FloatingPanel` | `bloodkit.Panel` |
 | `uniform_list` | one canvas that paints the rows that show, see [Speed](#speed) |
 | `overflow_y_scroll` | `v.scroll` for boxes, an offset in the state for a canvas |
@@ -539,7 +539,7 @@ Things that cost us time.
 10. **`Theme` moves.** Make it again with `Theme.of(choice)`, or clone it.
 11. **`loop` and `region` are keywords.** Arrays need their length written out.
 12. **A window that is resized by hand stands still** without the callback in the README of the kit.
-13. **Project colors are stored as the user picked them** and shown as blood by `theme.project_color(stored)`. Do not port the lift in `channel_row.rs`: it made candy.
+13. **Project colors are stored as the user picked them** and shown as blood by `theme.project_color(stored)`. A channel button lifts it to a light tint with `Ink.lifted`, as `channel_row.rs` does.
 
 14. **Each event runs the view an extra time**, to find out who wants it. Do no work in `draw` that a message could do once.
 15. **A message with a `str` cannot be `@derive(Copy)`.** Send a number and look the text up.

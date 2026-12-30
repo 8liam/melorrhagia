@@ -39,6 +39,7 @@ The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows.
 | `--audible` | lets the sound out. Without it the device plays silence, and meters and playhead are real |
 | `--capture FOLDER` | saves a picture in each theme after three seconds of playing. No window |
 | `--capture-clips FOLDER` | draws the pitch, audio and automation editors as the scenes of the Rust app show them, each theme in a folder of its own. `--voice WAV` puts another file into the pitch and audio editors |
+| `--scenes FOLDER SCRIPT WORDS` | saves the pictures of a script such as [scenes.txt](scenes.txt), those whose names hold one of the words. No window |
 | `--bench` | prints frame times while playing, and what is drawn and spent at rest. No window |
 | `--bench-clips STEREO VOICE FOLDER` | prints frame times of the pitch, audio and automation editors with these two files and 5,000 points, and puts a picture of each into the folder. No window |
 | `--script FILE` | carries out the steps in the file at 1600 x 1000 points. No window, no engine |

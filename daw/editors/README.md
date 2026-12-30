@@ -61,15 +61,15 @@ Time of the main thread for an event and its frame in ms. `melorrhagia --bench-c
 
 | | Rust, p50 / p95 / p99 | Blood, p50 / p95 / p99 |
 | --- | ---: | ---: |
-| Audio editor, ten minutes of stereo, scroll | 1.36 / 2.05 / 2.30 | 0.52 / 0.85 / 1.03 |
-| The same, zoom | 1.47 / 2.15 / 2.28 | 0.39 / 0.67 / 0.92 |
+| Audio editor, ten minutes of stereo, scroll | 1.36 / 2.05 / 2.30 | 0.52 / 0.94 / 1.06 |
+| The same, zoom | 1.47 / 2.15 / 2.28 | 0.44 / 1.09 / 1.18 |
 | Pitch editor, five minutes of voice, scroll | 2.46 / 3.25 / 3.87 | 1.60 / 2.64 / 2.72 |
 | The same, drag a note | 1.79 / 3.00 / 4.52 | 1.23 / 2.21 / 2.26 |
-| The same, drag all notes | 1.83 / 2.77 / 3.15 | 1.21 / 2.08 / 2.30 |
-| Automation editor, 5,000 points, drag a point | 7.23 / 9.05 / 10.78 | 0.97 / 1.63 / 1.70 |
-| The same, drag all points | 7.09 / 8.01 / 8.51 | 0.66 / 0.94 / 1.32 |
+| The same, drag all notes | 1.83 / 2.77 / 3.15 | 1.21 / 2.12 / 2.30 |
+| Automation editor, 5,000 points, drag a point | 7.23 / 9.05 / 10.78 | 1.58 / 1.68 / 1.70 |
+| The same, drag all points | 7.09 / 8.01 / 8.51 | 0.92 / 1.62 / 1.68 |
 
-Release builds, a window of 1600 x 1000 points, 400 frames of each move, on a Mac busy with other builds. Rust is the quietest of three runs and Blood the slowest of three. Rust is measured on the clock, Blood by the time its thread spent on a core, so a busy Mac counts against Rust only. In the quietest run of all, with the profile `quick`, Rust had a 95th percentile of 1.56, 1.75, 2.72 and 8.05 ms for the two moves of the audio editor, the scroll of the pitch editor and the drag of all points. The graphics card is in neither column. At rest Blood draws 0 of 400 frames.
+Release builds, a window of 1600 x 1000 points, 400 frames of each move, on a Mac busy with other builds. Rust is the quietest of three runs and Blood the slowest of four. Rust is measured on the clock, Blood by the time its thread spent on a core, so a busy Mac counts against Rust only. In the quietest run of all, with the profile `quick`, Rust had a 95th percentile of 1.56, 1.75, 2.72 and 8.05 ms for the two moves of the audio editor, the scroll of the pitch editor and the drag of all points. The graphics card is in neither column. At rest Blood draws 0 of 400 frames.
 
 A dense envelope was 7.6 ms at the median until the editor left out the handles that the squares of the points hide. The picture is the same to the pixel.
 
@@ -81,6 +81,6 @@ A dense envelope was 7.6 ms at the median until the editor left out the handles 
 
 - `Editor.asks` holds what the app has to do: open the pitch editor or the automation editor, turn audio into notes, consolidate, find the tempo. `App.answer_asks` orders it from the rig. The search for a tempo gives its result to `tempo_found`.
 - A press on another panel does not close an open property popover.
-- The entry "Glue" in a menu has no glyph, because `ui.MenuNode` has none.
 - An edit that is refused says why in the hint of the app.
-- Menus, text fields and the colors of a project are drawn by the kit and differ a little from the Rust app: menus have a texture, smaller rows and a splat as the check mark, and pools have no dark streak.
+- The streaks in a clip and the smear of its caption are the same pictures as in the Rust app, but another seed picks them, so each clip has another one of them.
+- Glyphs show their whole brush edge. The Rust app cuts it off at the box of the glyph.
