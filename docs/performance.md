@@ -189,8 +189,8 @@ Whole songs, rendered in callbacks of 64 frames, which last 1,333 µs. The callb
 
 | Demo song | Render, ms | Median callback | 99th percentile | Longest |
 |---|---:|---:|---:|---:|
-| `night-drive` | 1,544 | 23.7 | 33.4 | 47.5 |
-| `black-ice` | 4,518 | 45.7 | 50.9 | 72.0 |
+| `night-drive` | 1,211 | 18.6 | 25.9 | 33.5 |
+| `black-ice` | 7,840 | 79.0 | 93.1 | 108.5 |
 
 What made the engine faster:
 
@@ -202,14 +202,14 @@ What made the engine faster:
 - Run the left and the right side of a fader in one vector, and add up the squares for the meter in frame order, so the readings keep their bits.
 - Work out the gains of a clip or a gliding voice for 32 frames first, then read the sample.
 
-An edit takes 48 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
+An edit takes 39 µs on its way to the engine in a project with 5,000 notes: a new channel volume with its undo step, the processors, the new song, the queue, and a callback that takes the song.
 
 | Work | Time |
 |---|---:|
-| Open a project with 5,000 notes in 50 patterns | 0.94 ms |
-| Compile it, as after every edit | 33 µs |
-| Compile 4,000 audio clips, half of them stretched | 317 µs |
-| Compile eight envelopes of 1,000 points with 100 clips each | 18 µs |
-| Read the 543 factory presets | 9.4 ms |
-| Import an FL Studio project with 400,000 notes | 29 ms |
+| Open a project with 5,000 notes in 50 patterns | 0.66 ms |
+| Compile it, as after every edit | 31 µs |
+| Compile 4,000 audio clips, half of them stretched | 199 µs |
+| Compile eight envelopes of 1,000 points with 100 clips each | 17 µs |
+| Read the 543 factory presets | 6.7 ms |
+| Import an FL Studio project with 400,000 notes | 18 ms |
 | Decode 33 s of stereo from FLAC, Vorbis, AAC | 13.1, 15.2, 10.5 ms |
