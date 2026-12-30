@@ -710,7 +710,7 @@ Before the first session, add at least one sample folder in the Melorrhagia brow
 - `backend/` picks the mode and carries requests, `tools/` has one file for each group of tools.
 - The mix assistant is `daw/mixassist` and the analysis of reference songs is `daw/reference`.
 
-The program runs as two processes. The one that the client starts speaks the protocol. With the first tool call it starts itself once more, as a worker that runs the tools. Blood cannot catch a trap inside a process, and this way a bug in a tool, or a crash of a hosted plugin, ends the worker alone. The client gets the error `unexpected reply from the app: the tool call panicked; the server keeps running`. Calls that waited behind it are answered by a new worker.
+The program runs as two processes. The one that the client starts speaks the protocol. It starts itself once more, as a worker that runs the tools, so that the worker is ready when the first call comes. Blood cannot catch a trap inside a process, and this way a bug in a tool, or a crash of a hosted plugin, ends the worker alone. The client gets the error `unexpected reply from the app: the tool call panicked; the server keeps running`. Calls that waited behind it are answered by a new worker.
 
 The worker owns the open project in headless mode. After each call that changed something, and before it answers, it hands the project, its file and the whole undo history to the server, and a new worker goes on from there. In live mode the app holds the project, and the new worker connects to it again. This is lost with a worker:
 
