@@ -44,7 +44,6 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `session`, `render`, `chop`, `query` and `catalog` of `crates/control` | `daw/control/{session,render,chop,query,catalog}` | Done. The ignored timing tests of `tests/stems.rs` are left out: `daw/parity.sh session-speed` times a render |
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done, without the JSON schemas of the results (E7). The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
-| `crates/panels/src/{channel_rack,mixer}` | `daw/panels/{channel_rack,mixer}`, shared parts in `daw/panels/parts` | Done. Dropping samples on them waits for the browser |
 | `crates/editors/src` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits) |
 | `crates/hosting` | `daw/hosting` | Done. `daw/engine/hosted` plays its processors in the engine. `tests/export_render.rs` is `daw/project/hosted/real_plugin_tests.blood` |
 | `crates/engine`: renderer, voice, mixer, processors, handle, monitor, preview, metronome, and `renderer/tests` | `daw/engine` | Done. |
@@ -286,7 +285,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 | Task | Content | Lines | Tests | Needs |
 |---|---|---:|---:|---|
 | F1 | `app/components/workspace` without tests | 8,000 | 0 | E1 to E5 |
-| F2 | `app/control_server`, commands, keymap, menus, audio, autosave, startup | 11,800 | 100 | F1, D3 |
+| F2, recording and `app/control_server` done | `app/control_server`, commands, keymap, menus, audio, autosave, startup | 11,800 | 100 | F1, D3 |
 | F3 | workspace tests, packaging, removal of `crates/` | 5,100 | 78 | F2 |
 
 Test counts of tasks that split a crate are estimates; the counts per crate are exact:

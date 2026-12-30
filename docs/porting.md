@@ -98,6 +98,8 @@ daw/editors/automation  the dialog with the envelope of an automation clip
 daw/editors/strip     the small buttons and knobs of the clip editors' toolbars
 daw/editors/bench     pictures of both, and what their frames cost in a long song
 daw/app               the window, the loop, the keys and the commands
+daw/app/live          recording, keyboards, monitoring, and devices that come and go
+daw/app/control_server  the socket through which the MCP server works in the open project
 daw/app/launcher      the small program that opens the library of the app
 daw/testkit           test signals, measurements, an offline rig for processors
 daw/parity            the comparison with the Rust code
@@ -590,6 +592,7 @@ test "output never passes the threshold" {
 | `analysis` | 156 samples and five odd files through every function, six songs, 8,000 paths and names for the class, 27 pictures, and a cache folder that Rust filled | see below |
 | `control` | the JSON Schemas of commands, requests and responses, 16,570 request lines and 8,000 response lines, half of them damaged, and 270 samples of errors. Then 6,000 random scripts with about 23,700 commands on four projects: a new one, one with something of every kind, `night-drive` and `black-ice`. A twelfth of them run as one batch. A program of its own, `parity.control.main` | the same schemas as JSON, the same bytes written back, the same answers and messages, and the same bytes of the project after each command and after its undo. Randomized values may differ in the last bit, and for a file that is no sound each side has the words of its own decoder |
 | `session` | 14 sessions without a window with 1,971 requests, of which 583 are refused: the demos, every kind of processor, renders in all formats, stems, bounces, isolation, resampling, templates, presets, packages, MIDI and FL Studio files, and four stories of random chops, transcriptions, audio edits and pitch edits. Also the project after each request and the 513 files they leave. A program of its own, `parity.session.main` | the same answers, messages and projects byte for byte. Measured numbers may differ by 1e-5, a 16-bit file by one step, other sounds by -120 dBFS, and MP3 and Ogg files by a power of -40 dBFS, because the encoders are other programs |
+| `live` | 563 requests through the socket of the app without a window: every kind of command, the panels and the focus, transport, undo, renders, bounces, presets, files, and broken lines. The Rust answers come from a test of the app, `control_server::parity`. A program of its own, `parity.live.main` | the same answers byte for byte. Measured levels may differ by 1e-5. The theme "System" is left out, because the Rust test runs on a light system |
 
 Results so far:
 

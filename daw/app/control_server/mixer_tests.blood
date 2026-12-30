@@ -1,0 +1,267 @@
+/// Commands of clients for the mixer: strips, sends, effects, controllers and automation.
+namespace app.control_server
+
+/// A command that changes one setting of insert 1.
+fn set_track(setting: str) -> str { command("'set_mixer_track','track':1,'setting':{'setting':$setting}") }
+
+/// Adds an effect to insert 1.
+fn Booth.effect(mut b: Booth, mut c: Caller, processor: str) -> core.EffectSlotId
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net
+        std.sys.Poll, std.tasks.Tasks, std.test.Asserts
+    } fails { control.ControlError, std.sys.IoError } {
+    let answer = b.ok(mut c, command("'add_effect','track':1,'processor':'$processor'"))?
+    let .EffectAdded { slot } = answer else { fail control.ControlError.LiveOnly }
+    slot
+}
+
+test "stereo tools and unmute all reach the strip" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        for setting in [
+            "'phase_inverted','value':true", "'stereo_separation','value':-0.25", "'effects_bypassed','value':true"
+            "'solo','value':true"
+        ] { let _ = b.ok(mut c, set_track(setting))? }
+        let _ = b.ok(mut c, command("'unmute_all_mixer_tracks'"))?
+        let _ = b.ok(mut c, set_track("'icon','value':'voice'"))?
+        let strip = b.s.project().mixer.tracks[1]
+        assert strip.phase_inverted && strip.effects_bypassed && strip.stereo_separation == -0.25
+        assert !strip.solo && strip.icon == .Some(.Voice)
+    } }
+    host.free()
+}
+
+test "a sidechain send and a peak controller reach the project" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let _ = b.ok(mut c, command("'set_mixer_send','track':1,'to':2,'level':1,'sidechain':true"))?
+        let target = "{'target':'mixer_volume','track':2}"
+        let made = b.ok(mut c, command("'create_peak_controller','source':1,'targets':[$target]"))?
+        let .PeakControllerCreated { controller } = made else { fail control.ControlError.LiveOnly }
+        let release = "'setting':{'setting':'release_ms','value':80}"
+        let _ = b.ok(mut c, command("'set_peak_controller','controller':${controller.raw},$release"))?
+        let model = b.s.project()
+        assert model.mixer.tracks[1].sends.any({ send => send.to.raw == 2 && send.sidechain })
+        let .Some(linked) = model.controller(controller) else { fail control.ControlError.LiveOnly }
+        let .Some(peak) = linked.as_peak() else { fail control.ControlError.LiveOnly }
+        assert peak.source.raw == 1 && peak.release_ms == 80.0 && linked.targets.len() == 1
+    } }
+    host.free()
+}
+
+test "an internal controller reaches the project" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let link = "{'target':{'target':'mixer_volume','track':1},'output':1,'min':0.2}"
+        let xy = "'create_internal_controller','kind':{'kind':'xy'},'name':'Pad'"
+        let made = b.ok(mut c, command("$xy,'targets':[$link]"))?
+        let .ControllerCreated { controller } = made else { fail control.ControlError.LiveOnly }
+        let set = "'setting':{'setting':'y','value':0.9}"
+        let _ = b.ok(mut c, command("'set_internal_controller','controller':${controller.raw},$set"))?
+        let .Some(pad) = b.s.project().controller(controller) else { fail control.ControlError.LiveOnly }
+        let .Xy(xy) = pad.kind else { fail control.ControlError.LiveOnly }
+        assert (xy.x, xy.y) == (0.5, 0.9) && (pad.targets[0].output, pad.targets[0].min) == (1, 0.2)
+    } }
+    host.free()
+}
+
+test "a stutter pattern reaches the effect" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let slot = b.effect(mut c, plugin.STUTTER_ID)?
+        let _ = b.ok(mut c, command("'set_stutter_pattern','slot':${slot.raw},'pattern':2,'time':[[0,0],[1,0.5]]"))?
+        let bank = plugin.stutter.StutterPatterns.from_blob(blob_of(b.s.project(), .Effect(slot)))?
+        assert bank.patterns()[1].time == [[0.0, 0.0], [1.0, 0.5]]
+        assert bank.patterns()[0] == plugin.stutter.StutterPatterns.factory().patterns()[0]
+    } }
+    host.free()
+}
+
+test "edits of a chain reach the project and read back" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let slot = b.effect(mut c, plugin.WEAVE_ID)?
+        let owner = "'owner':{'owner':'effect','slot':${slot.raw}}"
+        let cables = "{'op':'connect','from':0,'to':2},{'op':'connect','from':2,'to':1}"
+        let ops = "{'op':'add','processor':'${plugin.COMPRESSOR_ID}'},$cables"
+        assert b.ok(mut c, command("'edit_chain',$owner,'ops':[$ops]"))? == .ChainEdited { added: [2] }
+        let answer = b.ok(mut c, "{'catalog':{'query':'chain',$owner}}")?
+        let .Chain(chain) = answer else { fail control.ControlError.LiveOnly }
+        assert (chain.nodes.len(), chain.cables.len()) == (3, 3)
+        let key: core.ProcessorKey = .Effect(slot)
+        let .Some(node) = b.s.project().processor(key.with_node(plugin.NodeId { raw: 2 })) else {
+            fail control.ControlError.LiveOnly
+        }
+        assert node.processor.text == plugin.COMPRESSOR_ID
+    } }
+    host.free()
+}
+
+test "an impulse file reaches the convolver" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let file = b.write("impulse.wav", [0.6, 0.27, -0.12, 0.03])?
+        let slot = b.effect(mut c, plugin.CONVOLVER_ID)?
+        let _ = b.ok(mut c, command("'set_effect_impulse','slot':${slot.raw},'file':'$file','stretch':1.5"))?
+        let .Some(config) = b.s.project().processor(.Effect(slot)) else { fail control.ControlError.LiveOnly }
+        let .Some(settings) = plugin.convolver.ImpulseSettings.from_blob(config.state.blob) else {
+            fail control.ControlError.LiveOnly
+        }
+        assert settings.file == .Some(file) && settings.stretch == 1.5
+        assert config.state.param(plugin.ParamId { raw: 0 }) == .Some(plugin.convolver.IMPULSE_FILE.to_f64())
+    } }
+    host.free()
+}
+
+test "a wavetable file reaches Prism" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let cycle = [((n.to_f64() / 2_048.0 * std.f64.TAU).sin() * 0.6).to_f32() for n in 0..2_048]
+        let file = b.write("table.wav", cycle)?
+        let added = b.ok(mut c, add("Prism", plugin.PRISM_ID))?
+        let .ChannelAdded { channel, .. } = added else { fail control.ControlError.LiveOnly }
+        let _ = b.ok(mut c, set_channel(channel, "'prism_wavetable','value':{'oscillator':'a','file':'$file'}"))?
+        let .Some(config) = b.s.project().processor(.Channel(channel)) else { fail control.ControlError.LiveOnly }
+        let .Some(tables) = plugin.wavetable_file.WavetableFiles.from_blob(config.state.blob) else {
+            fail control.ControlError.LiveOnly
+        }
+        assert tables.a == .Some(file) && tables.b == .None
+        assert config.state.param(plugin.ParamId { raw: 1 }) == .Some(10.0)
+    } }
+    host.free()
+}
+
+test "the answer of a controller follows values set over the socket" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let target = "'target':{'target':'mixer_pan','track':1}"
+        let link = "'link_controller','cc':7,'midi_channel':2,$target,'feedback':true"
+        let _ = b.ok(mut c, command(link))?
+        assert b.s.project().controller_links[0].feedback
+        let now = std.perf.now_ns()
+        let first = b.s.controller_feedback(now)
+        assert first.len() == 1 && first[0].message == [0xb2, 7, 64]
+        let _ = b.ok(mut c, set_track("'pan','value':-1"))?
+        let moved = b.s.controller_feedback(now)
+        assert moved.len() == 1 && moved[0].message == [0xb2, 7, 0]
+        assert b.s.controller_feedback(now).is_empty()
+    } }
+    host.free()
+}
+
+test "sends and effect slots are automated" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let _ = b.ok(mut c, command("'set_mixer_send','track':1,'to':2,'level':1"))?
+        let slot = b.effect(mut c, plugin.DELAY_ID)?
+        let points = "'points':[{'time':0,'value':0.5},{'time':96,'value':0.5}]"
+        for target in [
+            "'send_level','track':1,'to':2", "'effect_mix','slot':${slot.raw}", "'effect_enabled','slot':${slot.raw}"
+        ] { let _ = b.ok(mut c, command("'create_automation','target':{'target':$target},$points"))? }
+        let targets = [automation.target for automation in b.s.project().automation]
+        let (from, to) = (core.MixerTrackIndex { raw: 1 }, core.MixerTrackIndex { raw: 2 })
+        assert targets == [
+            .SendLevel { track: from, to }, .EffectSlot { slot, param: .Mix }, .EffectSlot { slot, param: .Enabled }
+        ]
+    } }
+    host.free()
+}
+
+test "automation of an effect starts at its value and takes an LFO" {
+    if !has_sockets() { return }
+    let host = audio_io.FakeHost.new()
+    provide { std.sys.Host, engine.driver.Callbacks } { provide {
+        std.sys.Env.Test, std.tasks.PoolTasks, std.Log.Null, audio_io.FakeAudio(host), engine.NoGuests
+        project.processors.NoPlugins
+    } {
+        let b = Booth.new()?
+        defer b.close()
+        let c = b.greeted()?
+        defer c.hang_up()
+        let slot = b.effect(mut c, plugin.DELAY_ID)?
+        let owner = "'owner':{'owner':'effect','slot':${slot.raw}}"
+        let made = b.ok(mut c, command("'create_automation','target':{'target':'processor_param',$owner,'param':0}"))?
+        let .AutomationCreated { automation, .. } = made else { fail control.ControlError.LiveOnly }
+        let lfo = "'lfo':{'start':0,'end':192,'shape':'saw','rate':1}"
+        let _ = b.ok(mut c, command("'set_automation_points','automation':${automation.raw},'points':[],$lfo"))?
+        let .Some(envelope) = b.s.project().automation(automation) else { fail control.ControlError.LiveOnly }
+        let points = envelope.points
+        // A saw of two cycles, then the end of the bar still at the delay's own value.
+        assert points.len() == 5 && [points[i].value for i in 0..4] == [0.0, 1.0, 0.0, 1.0]
+        assert points[4].time.raw == 384 && points[4].value > 0.0 && points[4].value < 1.0
+        assert points.all({ point => point.shape == .Single }) && b.s.history_len() >= 3
+    } }
+    host.free()
+}

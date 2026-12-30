@@ -1,0 +1,123 @@
+/// The thread of the socket: it takes connections and lines, and sends the answers.
+namespace app.control_server
+
+/// Serves the clients behind `door` until `stopping` is set and the waker rings.
+pub fn listen(
+    door: std.sync.Mutex<Door>, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>,
+    stopping: std.sync.Atomic<bool>,
+) needs { std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    door.with { mut held =>
+        while !stopping.load(.Acquire) {
+            if !held.turn(asks, answers, .None) { break }
+        }
+        held.say_goodbye(answers)
+        held.shut()
+    }
+}
+
+/// Waits for something to happen, at most `limit_ns`, and deals with it. False when there is no socket or it
+/// cannot be watched any more.
+fn Door.turn(
+    mut door: Door, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, limit_ns: Option<u64>,
+) -> bool needs { std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    let before = std.perf.now_ns()
+    let wait = limit_ns
+    for i in 0..door.clients.len() {
+        let end = door.clients[i].deadline() ?? continue
+        let left = end.saturating_sub(before)
+        wait = .Some(std.num.min(wait ?? left, left))
+    }
+    if door.poller.is_empty() { return false }
+    let _ = std.sys.Poll.wait(mut door.poller[0], mut events, wait) catch { why => {
+        std.Log.warn("control socket stopped: $why")
+        return false
+    } }
+    let now = std.perf.now_ns()
+    while answers.try_recv() is .Ok(answer) { door.pass_on(answer, asks, now) }
+    for event in events {
+        if event.token.raw == LISTENER { door.accept(now) }
+        else if door.clients.find_index({ each => each.number == event.token.raw }) is .Some(at) {
+            let alive = if door.clients[at].has_output() { door.clients[at].write(now) }
+                else if door.clients[at].waiting is .Some(_) { true }
+                else { door.clients[at].read(now) }
+            if !alive || !door.clients[at].advance(asks, now) { door.hang_up(at) }
+        }
+    }
+    let at: u64 = 0
+    while at < door.clients.len() {
+        let late = door.clients[at].deadline() is .Some(end) && now >= end
+        if late || !door.watch(at) { door.hang_up(at) } else { at += 1 }
+    }
+    true
+}
+
+/// Sends an answer of the main thread, and goes on with the lines that the client sent meanwhile.
+priv fn Door.pass_on(mut door: Door, move answer: Answer, asks: std.sync.Channel<Ask>, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Answer { client, id, reply } = move answer
+    // The client may have gone.
+    let at = door.clients.find_index({ each => each.number == client }) ?? return
+    door.clients[at].answer(id, reply)
+    if !door.clients[at].write(now) || !door.clients[at].advance(asks, now) { door.hang_up(at) }
+}
+
+/// Takes the connections that wait. Those over the limit are closed.
+priv fn Door.accept(mut door: Door, now: u64) needs { std.Log, std.sys.Net } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(door.listener[0]) catch { why => {
+            if why.kind != .WouldBlock { std.Log.warn("control socket accept failed: $why") }
+            return
+        } }
+        if door.clients.len() >= MAX_CONNECTIONS {
+            std.Log.warn("too many control connections; closing a new one")
+            let _ = try std.sys.Net.close(move fd)
+            continue
+        }
+        door.clients.push_linear(Client { fd, number: door.next, active_ns: now })
+        door.next += 1
+    }
+}
+
+/// Tells the poller what the client is watched for now. False when it cannot.
+priv fn Door.watch(mut door: Door, at: u64) -> bool needs { std.Log, std.sys.Poll } {
+    let (wish, had) = (door.clients[at].wish(), door.clients[at].watched)
+    if wish == had { return true }
+    let token = std.sys.Token { raw: door.clients[at].number }
+    let done: Result<(), std.sys.IoError> = try {
+        let fd = door.clients[at].fd.borrow()
+        match wish {
+            .Some(flag) if had is .Some(_) =>
+                std.sys.Poll.modify_fd(mut door.poller[0], fd, token, std.sys.Interest.of(flag))?
+            .Some(flag) => std.sys.Poll.register_fd(mut door.poller[0], fd, token, std.sys.Interest.of(flag))?
+            .None => std.sys.Poll.deregister_fd(mut door.poller[0], fd)?
+        }
+    }
+    door.clients[at].watched = wish
+    if done is .Err(why) {
+        std.Log.warn("control connection closed: $why")
+        return false
+    }
+    true
+}
+
+/// Closes the connection at `at`.
+priv fn Door.hang_up(mut door: Door, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let gone = door.clients.remove(at) catch { std.NotFound { .. } => return }
+    if gone.watched is .Some(_) { let _ = try std.sys.Poll.deregister_fd(mut door.poller[0], gone.fd.borrow()) }
+    gone.close()
+}
+
+/// The app closes: sends what is done, and tells those who wait that nothing more comes.
+priv fn Door.say_goodbye(mut door: Door, answers: std.sync.Channel<Answer>) needs { std.sys.Net } {
+    let now = std.perf.now_ns()
+    while answers.try_recv() is .Ok(answer) {
+        if door.clients.find_index({ each => each.number == answer.client }) is .Some(at) {
+            door.clients[at].answer(answer.id, answer.reply)
+        }
+    }
+    for i in 0..door.clients.len() {
+        if door.clients[i].waiting is .Some(id) { door.clients[i].answer(id, .Err(Refusal.AppGone.wire())) }
+        let _ = door.clients[i].write(now)
+    }
+}

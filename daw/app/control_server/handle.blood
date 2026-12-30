@@ -1,0 +1,168 @@
+/// The requests one by one.
+namespace app.control_server
+
+/// Handles one request. Hello is answered by the socket thread.
+fn Desk.handle(
+    mut d: Desk, move payload: control.RequestPayload, move probes: Map<str, media.AudioFileInfo>, mut s: state.Studio,
+    mut rig: state.rig.Rig, lanes: state.rig.Lanes, crew: state.rig.Crew<Job, Done>, now: u64,
+) -> Handled
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } fails { control.WireError } {
+    match move payload {
+        .Hello { .. } | .Status => .Ready(status(s, now))
+        .Command(command) => d.change(Change.one(command, probes), mut s, mut rig)?
+        .Batch { label, commands } => {
+            d.change(Change { commands, label, alone: false, probes }, mut s, mut rig)?
+        }
+        .Query(read) => .Ready(control.query.query(s.project(), read) catch { why => fail why.on_wire() })
+        .Catalog(read) => {
+            d.files.packs = rig.packs()
+            let known = control.catalog.known_processors(s.engine.plugins)
+            .Ready(control.catalog.query_catalog(known, s.project(), read, d.files) catch { why => fail why.on_wire() })
+        }
+        .Library(read) => {
+            .Ready(control.library.query_library(s.library.folders().view_of(), s.library.index, read) catch {
+                why => fail why.on_wire()
+            })
+        }
+        .Session(command) => d.session(command, mut s, mut rig, lanes, crew)?
+        .Live(command) => d.live(command, mut s, mut rig, now)?
+    }
+}
+
+/// Gives work to a worker and waits for it.
+priv fn Desk.give(mut d: Desk, crew: state.rig.Crew<Job, Done>, move work: Work) -> Handled {
+    let number = d.next
+    d.next += 1
+    crew.give(Job { number, work })
+    .Later(.Work(number))
+}
+
+fn Desk.session(
+    mut d: Desk, move command: control.SessionCommand, mut s: state.Studio, mut rig: state.rig.Rig,
+    lanes: state.rig.Lanes, crew: state.rig.Crew<Job, Done>,
+) -> Handled
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } fails { control.WireError } {
+    let packs = rig.packs()
+    d.files.packs = packs.clone()
+    let files = control.apply.Files.new(packs.clone())
+    match move command {
+        .Undo => {
+            let label = s.undo()
+            if label is .Some(name) { s.set_hint("$UNDO_HINT_PREFIX $name") }
+            .Ready(.History { label })
+        }
+        .Redo => {
+            let label = s.redo()
+            if label is .Some(name) { s.set_hint("$REDO_HINT_PREFIX $name") }
+            .Ready(.History { label })
+        }
+        .Save { path } => {
+            if path is .None && s.path() is .None { fail of_failure(.NoPath) }
+            .Later(.Save(s.save(path)))
+        }
+        .Open { path } => {
+            if s.is_dirty() { fail Refusal.Unsaved.wire() }
+            .Later(.Open(s.open(path)))
+        }
+        .OpenPackage { path, dir } => {
+            if s.is_dirty() { fail Refusal.Unsaved.wire() }
+            d.give(crew, .Unpack { path, dir })
+        }
+        .New { name, discard_unsaved } => {
+            check_unsaved(s, discard_unsaved)?
+            s.open_untitled(control.session.new_project(name))
+            .Ready(.Done)
+        }
+        .NewFromTemplate { template, discard_unsaved } => {
+            check_unsaved(s, discard_unsaved)?
+            let dir = templates_dir()?
+            let model = control.session.template_project(template, dir, packs) catch { why => fail why.on_wire() }
+            s.open_untitled(model)
+            .Ready(.Done)
+        }
+        .ImportFlp { path, discard_unsaved } => {
+            check_unsaved(s, discard_unsaved)?
+            d.give(crew, .Flp { path, packs })
+        }
+        .ListTemplates => .Ready(control.session.list_templates(templates_dir()?))
+        .SaveTemplate { name } => {
+            let dir = templates_dir()?
+            d.give(crew, .Template { model: rig.snapshot(mut s), dir, name, packs })
+        }
+        .SavePreset { owner, name, tags } => {
+            let config = rig.live_config(s, owner.key()) ?? {
+                fail control.explain(s.project(), .Edit(.NoProcessor(owner.key()))).on_wire()
+            }
+            .Ready(control.session.save_user_preset(config, name, tags) catch { why => fail why.on_wire() })
+        }
+        .EditPreset { preset, change } => {
+            .Ready(control.session.edit_preset(preset, change, packs) catch { why => fail why.on_wire() })
+        }
+        .ExportMidi { path, pattern } => d.give(crew, .Midi { model: s.project().to_owned(), path, pattern })
+        .ExportPackage { path } => d.give(crew, .Package { model: rig.snapshot(mut s), path })
+        .Render(spec) => {
+            let settings = control.session.render_settings(spec, core.DEFAULT_SAMPLE_RATE) catch {
+                why => fail why.on_wire()
+            }
+            d.give(crew, .Render { model: s.project().to_owned(), settings, files })
+        }
+        .RenderStems(spec) => {
+            let settings = control.session.stem_settings(spec, s.project().meta.name, core.DEFAULT_SAMPLE_RATE)
+            d.give(crew, .Stems { model: s.project().to_owned(), settings, files })
+        }
+        .Consolidate(spec) => {
+            let (ticket, dir) = (s.next_ticket(), render_dir(s, spec.dir)?)
+            let tail = spec.tail ?? .Leave
+            rig.bounce_asked(mut s, lanes, .Consolidate { ticket, clips: spec.clips.clone(), dir, tail })
+            .Later(.Bounce(ticket))
+        }
+        .BouncePattern(spec) => {
+            let (ticket, dir) = (s.next_ticket(), render_dir(s, spec.dir)?)
+            let clip = control.PatternClipSpec { track: spec.track, pattern: spec.pattern, start: spec.start }
+            rig.bounce_asked(mut s, lanes, .Pattern { ticket, clip, dir, tail: spec.tail ?? .Leave })
+            .Later(.Bounce(ticket))
+        }
+        .Resample(spec) => {
+            let (ticket, dir) = (s.next_ticket(), render_dir(s, spec.dir)?)
+            rig.bounce_asked(mut s, lanes, .Resample { ticket, spec, dir })
+            .Later(.Bounce(ticket))
+        }
+        .AnalyzeAudio(spec) => d.give(crew, .Analyze { model: s.project().to_owned(), spec, files })
+        .ChopAudio(spec) => d.give(crew, .Chop { model: s.project().to_owned(), spec, files })
+        .AudioToMidi(spec) => d.give(crew, .Hear { model: s.project().to_owned(), spec, files })
+        .EditAudioFile(spec) => {
+            let job = control.session.AudioEditJob.plan(s.project(), s.path(), spec) catch {
+                why => fail control.explain(s.project(), why).on_wire()
+            }
+            d.give(crew, .Edit(job))
+        }
+        .EditPitch { spec } => {
+            let job = control.session.PitchJob.plan(s.project(), s.path(), spec) catch { why => fail why.on_wire() }
+            d.give(crew, .Pitch(job))
+        }
+    }
+}
+
+/// A new project takes the place of an unsaved one only when the client says so.
+priv fn check_unsaved(s: state.Studio, discard: bool) fails { control.WireError } {
+    let error: control.ControlError = .UnsavedNew
+    if !discard && s.is_dirty() { fail error.on_wire() }
+}
+
+priv fn templates_dir() -> str needs { std.Log, std.sys.Env, std.sys.Fs } fails { control.WireError } {
+    project.templates.user_templates_dir() catch {
+        utils.paths.PathsError.NoBaseDir { variable } =>
+            fail control.outside.of_paths(.NoBaseDir { variable: variable.clone() }).on_wire()
+        utils.paths.PathsError.Create { path, reason } =>
+            fail control.outside.of_paths(.Create { path: path.clone(), reason: reason.clone() }).on_wire()
+        why => fail control.outside.of_project(why).on_wire()
+    }
+}
+
+priv fn render_dir(s: state.Studio, dir: Option<str>) -> str fails { control.WireError } {
+    control.session.render_dir(dir, s.path()) catch { why => fail why.on_wire() }
+}

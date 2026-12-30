@@ -1,0 +1,144 @@
+/// Turning recorded notes into edits.
+namespace app.live
+
+/// Adds the edits that put the notes of `take` into its pattern and, in song mode, on the playlist.
+fn note_edits(mut s: state.Studio, move take: Take, mut edits: Vec<core.Edit>) {
+    let pattern = take.pattern
+    let signature = take.signature
+    let song = take.mode == .Song
+    let start: Option<core.Tick> = if take.position is .Some(position) { .Some(take.anchor(position)) } else { .None }
+    let old_length = match s.project().pattern(pattern) {
+        .Some(found) => found.length_ticks(signature),
+        .None => return,
+    }
+    let Take { notes: recorded, .. } = move take
+    let passes: Vec<u64> = []
+    for lane in recorded { if !passes.contains(lane.pass) { passes.push(lane.pass) } }
+    let end = core.Tick.ZERO
+    if passes.len() > 1 {
+        for lane in recorded { end = std.num.max(end, end_of(lane.notes)) }
+        take_note_edits(mut s, pattern, recorded, mut edits)
+        // Takes of a pattern play in it. Those of the song still need a clip.
+        if !song { return }
+    } else {
+        for lane in move recorded {
+            let PassNotes { channel, notes, .. } = move lane
+            if s.project().channel_index(channel) is .None { continue }
+            s.name_notes(mut notes)
+            end = std.num.max(end, end_of(notes))
+            edits.push(.AddNotes { pattern, channel, notes })
+        }
+    }
+    let length = old_length
+    if song && end > old_length {
+        let bar = core.ticks_per_bar(signature).raw
+        length = tick_of(((end.raw + bar - 1) / bar).saturating_mul(bar))
+        edits.push(.SetPattern { id: pattern, field: .Length(.Auto) })
+    }
+    if !song || end == core.Tick.ZERO { return }
+    let .Some(at) = start else { return }
+    s.show_pattern(pattern, at, length, end, mut edits)
+}
+
+/// Gives each note an id of its own.
+priv fn state.Studio.name_notes(mut s: state.Studio, mut notes: Vec<core.Note>) {
+    for i in 0..notes.len() { notes[i].id = s.allocate({ mut model => model.allocate_note_id() }) }
+}
+
+priv fn end_of(notes: [core.Note]) -> core.Tick {
+    let end = core.Tick.ZERO
+    for note in notes { end = std.num.max(end, note.start.saturating_add(note.length)) }
+    end
+}
+
+/// Makes the pattern play at `start` until `end` at least: a clip that is there grows, else one is added.
+priv fn state.Studio.show_pattern(
+    mut s: state.Studio, pattern: core.PatternId, start: core.Tick, length: core.Tick, end: core.Tick,
+    mut edits: Vec<core.Edit>,
+) {
+    let source: core.ClipSource = .Pattern { pattern, offset: core.Tick.ZERO }
+    for clip in s.project().playlist.clips {
+        if clip.start != start || clip.source != source { continue }
+        if clip.length < end {
+            edits.push(.ReplaceClips { clips: [core.Clip { length: std.num.max(clip.length, length), ..clip }] })
+        }
+        return
+    }
+    let track = take_track(mut s, start, length, mut edits)
+    let id = s.allocate({ mut model => model.allocate_clip_id() })
+    edits.push(.AddClips { clips: [core.Clip { id, track, start, length, source, muted: false }] })
+}
+
+/// Adds the edits that keep the notes of each pass as a take. The last pass is the active one, and its notes
+/// go into the pattern. Every take also holds what the recorded channels had before.
+priv fn take_note_edits(
+    mut s: state.Studio, pattern: core.PatternId, move recorded: Vec<PassNotes>, mut edits: Vec<core.Edit>,
+) {
+    let kept: Vec<PassNotes> = []
+    for lane in move recorded { if s.project().channel_index(lane.channel) is .Some(_) { kept.push(lane) } }
+    if kept.is_empty() { return }
+    for i in 0..kept.len() { s.name_notes(mut kept[i].notes) }
+    let channels: Vec<core.ChannelId> = []
+    let passes: Vec<u64> = []
+    for lane in kept {
+        if !channels.contains(lane.channel) { channels.push(lane.channel) }
+        if !passes.contains(lane.pass) { passes.push(lane.pass) }
+    }
+    channels.sort()
+    let last = passes[passes.len() - 1]
+    let takes: Vec<core.NoteTake> = []
+    for pass in passes {
+        let lanes: Vec<core.PatternLane> = []
+        for channel in channels {
+            let notes = notes_before(s.project(), pattern, channel)
+            for lane in kept {
+                if lane.pass != pass || lane.channel != channel { continue }
+                if pass == last { edits.push(.AddNotes { pattern, channel, notes: lane.notes.clone() }) }
+                for note in lane.notes { notes.push(note.clone()) }
+            }
+            notes.sort_by_key({ note => (note.start, note.id) })
+            if !notes.is_empty() { lanes.push(core.PatternLane { channel, notes }) }
+        }
+        takes.push(core.NoteTake { lanes })
+    }
+    let active = (takes.len() - 1).to_u32()
+    let id = s.allocate({ mut model => model.allocate_take_group_id() })
+    let group = core.TakeGroup { id, active, source: .Notes { pattern, takes } }
+    edits.push(.AddTakeGroup { group, index: s.project().takes.len() })
+}
+
+priv fn notes_before(model: core.Project, pattern: core.PatternId, channel: core.ChannelId) -> Vec<core.Note> {
+    if model.pattern(pattern) is .Some(found) {
+        if found.lane(channel) is .Some(lane) { return lane.notes.clone() }
+    }
+    []
+}
+
+/// The first track that is free from `start` on for `length`, also after `edits`. Adds one when all are taken.
+fn take_track(
+    mut s: state.Studio, start: core.Tick, length: core.Tick, mut edits: Vec<core.Edit>,
+) -> core.PlaylistTrackId {
+    let end = start.saturating_add(length)
+    for track in s.project().playlist.tracks {
+        if track.muted || overlaps(s.project().playlist.clips, track.id, start, end) { continue }
+        let taken = false
+        for edit in edits {
+            match edit {
+                .AddClips { clips } | .ReplaceClips { clips } => {
+                    taken = taken || overlaps(clips, track.id, start, end)
+                }
+                _ => {}
+            }
+        }
+        if !taken { return track.id }
+    }
+    let index = s.project().playlist.tracks.len()
+    for edit in edits { if edit is .AddPlaylistTrack { .. } { index += 1 } }
+    let id = s.allocate({ mut model => model.allocate_playlist_track_id() })
+    edits.push(.AddPlaylistTrack { track: core.PlaylistTrack.numbered(id, index + 1), index })
+    id
+}
+
+priv fn overlaps(clips: [core.Clip], track: core.PlaylistTrackId, start: core.Tick, end: core.Tick) -> bool {
+    clips.any({ clip => clip.track == track && clip.start < end && start < clip.start.saturating_add(clip.length) })
+}

@@ -104,6 +104,18 @@ pub(crate) fn init_with(
     }
 }
 
+/// Keeps the default settings for stores that run already, on a system
+/// without any device.
+#[cfg(test)]
+pub(crate) fn init_without_devices(cx: &mut App) {
+    cx.set_global(Audio {
+        engine: None,
+        settings: AudioSettings::default(),
+        backend: Arc::new(studio_engine::fake::FakeBackend::new(&[])),
+        monitor: Arc::new(|_| Err(EngineError::NoDevice.into())),
+    });
+}
+
 /// Tells the bridge what it cannot see through `EngineControl`.
 fn describe(
     engine: &AudioEngine,

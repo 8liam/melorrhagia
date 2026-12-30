@@ -1,0 +1,125 @@
+/// The audio of a take on the playlist.
+namespace app.live
+
+const LOW_RATE: u32 = 1000
+
+/// A take of `frames` frames that says it lies in `path`. Edits never look at the file.
+fn audio_take(frames: u64, path: str = "/takes/take.wav") -> engine.driver.AudioTake {
+    engine.driver.AudioTake { path: path.clone(), rate: LOW_RATE, channels: 1, frames }
+}
+
+fn pace_of(s: state.Studio) -> Pace { Pace { base: s.project().tempo } }
+
+/// Places the take as one step of the history. Returns whether anything was left of it.
+fn place(mut s: state.Studio, take: engine.driver.AudioTake, start: u64, pace: Pace, layout: AudioLayout) -> bool
+    fails { core.EditError } {
+    let edits: Vec<core.Edit> = []
+    let sample = audio_edits(mut s, take, tick_of(start), pace, layout, mut edits)
+    if sample is .None {
+        assert edits.is_empty()
+        return false
+    }
+    s.apply_all("Record take", edits)?
+    true
+}
+
+/// Frames that end `ticks` ticks after the start.
+fn frames_for(ticks: u64, pace: Pace) -> u64 {
+    (ticks.to_f64() * core.frames_per_tick(LOW_RATE, pace.base)).to_u64() + 1
+}
+
+fn offset_of(clip: core.Clip) -> Option<u64> {
+    if clip.source is .Audio { offset_frames, .. } { .Some(offset_frames) } else { .None }
+}
+
+test "captured audio becomes a clip on the playlist" {
+    let s = state.Studio.new()
+    assert place(mut s, audio_take(2), 192, pace_of(s), AudioLayout {})?
+    let clip = s.project().playlist.clips[0]
+    assert clip.start.raw == 192
+    let .Audio { channel, offset_frames, .. } = clip.source else { assert false; return }
+    assert offset_frames == 0
+    let owner = s.project().channel(channel).get()?
+    let .AudioClip { sample } = owner.kind else { assert false; return }
+    assert s.project().sample(sample).get()?.path == "/takes/take.wav"
+    let _ = s.undo()
+    assert s.project().playlist.clips.is_empty()
+}
+
+test "the length of a take follows tempo changes from its start" {
+    provide { std.Log.Null } {
+        let s = state.Studio.new()
+        s.apply(.SetTempo { tempo: core.Bpm { raw: 120.0 } })?
+        let scale = project.compile.automation_scale(.Tempo, .None).get()?
+        let change = tick_of(192 + core.PPQ.to_u64())
+        let made = s.automation_clip_edits(.Tempo, "Tempo", scale.to_normalized(180.0).to_f32(), change)
+        s.apply_all("Automate tempo", made.edits)?
+        let pace = Pace.of(s)
+        assert place(mut s, audio_take(1000), 192, pace, AudioLayout {})?
+        let clips = [clip for clip in s.project().playlist.clips if clip.source is .Audio { .. }]
+        assert clips[0].start.raw == 192 && clips[0].length.raw == 240
+    }
+}
+
+test "punched audio keeps only the punch range" {
+    let s = state.Studio.new()
+    let pace = pace_of(s)
+    let take = audio_take(frames_for(768, pace))
+    assert place(mut s, take, 384, pace, AudioLayout { punch: .Some(between(384 + 96, 384 + 288)) })?
+    let clip = s.project().playlist.clips[0]
+    assert clip.start.raw == 480 && clip.length.raw == 192
+    assert offset_of(clip) == .Some((96.0 * core.frames_per_tick(LOW_RATE, pace.base)).round().to_u64())
+    // A take wholly outside of it adds nothing.
+    assert !place(mut s, take, 384, pace, AudioLayout { punch: .Some(between(0, 96)) })?
+}
+
+test "audio of a looping song from a pre-roll stacks a take for each pass over the selection" {
+    let s = state.Studio.new()
+    let pace = pace_of(s)
+    let take = audio_take(frames_for(96 + 384 * 2, pace))
+    let selection = Option<core.LoopRegion>.Some(between(384, 768))
+    assert place(mut s, take, 288, pace, AudioLayout { around: selection, punch: selection })?
+    let model = s.project()
+    let .Audio { clips: ids } = model.takes[0].source else { assert false; return }
+    // The pre-roll is punched out.
+    assert ids.len() == 2
+    for i in 0..ids.len() {
+        let clip = model.clip(ids[i]).get()?
+        assert clip.start.raw == 384 && clip.length.raw == 384
+        let offset = (96 + 384 * i).to_f64() * core.frames_per_tick(LOW_RATE, pace.base)
+        assert offset_of(clip) == .Some(offset.round().to_u64())
+        assert clip.muted == (i == 0)
+    }
+}
+
+test "looped audio stacks a clip for each pass" {
+    let s = state.Studio.new()
+    let pace = pace_of(s)
+    // Two and a half loops.
+    assert place(mut s, audio_take(frames_for(960, pace)), 0, pace, AudioLayout { around: .Some(between(0, 384)) })?
+    let model = s.project()
+    let clips = model.playlist.clips.clone()
+    assert clips.len() == 3
+    assert clips[0].track != clips[1].track && clips[1].track != clips[2].track && clips[0].track != clips[2].track
+    let group = model.takes[0].clone()
+    assert group.active == 2
+    let .Audio { clips: ids } = group.source.clone() else { assert false; return }
+    let (one, two, three) = (model.clip(ids[0]).get()?.clone(), model.clip(ids[1]).get()?.clone(), model.clip(ids[2]).get()?.clone())
+    assert one.muted && two.muted && !three.muted
+    assert two.length.raw == 384 && three.length.raw == 192
+    assert offset_of(two) == .Some((384.0 * core.frames_per_tick(LOW_RATE, pace.base)).round().to_u64())
+    s.apply(.SelectTake { group: group.id, take: 1 })?
+    let muted: Vec<bool> = [s.project().clip(id).get()?.muted for id in ids]
+    assert muted == [true, false, true]
+}
+
+test "a printed take plays past the track it was printed from" {
+    let s = state.Studio.new()
+    let edits: Vec<core.Edit> = []
+    let _ = audio_edits(mut s, audio_take(2), core.Tick.ZERO, pace_of(s), AudioLayout {}, mut edits)
+    // The armed insert goes to bus 3, so the printed clip does too.
+    route_new_channels(mut edits, core.MixerTrackIndex { raw: 3 })
+    s.apply_all("Record take", edits)?
+    let .Audio { channel, .. } = s.project().playlist.clips[0].source else { assert false; return }
+    assert s.project().channel(channel).get()?.mixer_track.raw == 3
+}

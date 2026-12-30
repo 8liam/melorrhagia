@@ -1,0 +1,142 @@
+/// Keeps the sound running while devices come and go: replaces a stream that failed, falls back to the
+/// default output, and returns to the chosen device when it is back. Port of `device_watch.rs`.
+namespace app.live
+
+/// Why the output was opened, for what to tell the user.
+@derive(Copy, Eq)
+priv enum Reason {
+    /// "Restart audio" or new settings.
+    Asked,
+    /// The chosen device is back, or there is one again.
+    Returned,
+    /// The system plays on another device now.
+    Rerouted,
+}
+
+/// What became of the sound, for a notice. Each one takes the place of the one before.
+@derive(Eq, Show)
+pub enum SoundNews {
+    /// There is no sound until somebody or something opens a device.
+    Silent(str),
+    /// The engine failed and runs again.
+    Crashed(str),
+    /// Another device than the chosen one plays.
+    Elsewhere(str),
+    Plays(str),
+    /// Nothing to say any more.
+    Fine,
+}
+
+/// What became of the sound since the last call.
+pub fn Live.take_sound(mut live: Live) -> Option<SoundNews> { std.mem.replace(mut live.sound, .None) }
+
+/// The device did something: `state` heard of it from the rig. It is dealt with in the next turn.
+pub fn Live.device(mut live: Live, event: state.DeviceEvent) {
+    // A stream that failed is replaced anyway.
+    if event == .Rerouted { live.rerouted = true } else { live.fault = .Some(event) }
+}
+
+/// Deals with what the devices did, and looks now and then for those that are missing.
+fn Live.watch_devices(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64)
+    needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    if std.mem.replace(mut live.fault, .None) is .Some(event) {
+        live.rerouted = false
+        live.replace_output(mut s, mut rig, lanes, event, now)
+    }
+    // A take keeps the device it started on.
+    if live.rerouted && live.player.take.is_empty() {
+        live.rerouted = false
+        live.reopen(mut s, mut rig, .Rerouted)
+    }
+    if now < live.next_look { return }
+    live.next_look = now + DEVICE_POLL_NS
+    if live.waiting {
+        if has_output(.None) { live.reopen(mut s, mut rig, .Returned) }
+    } else if s.engine.missing_device is .Some(name) && live.player.take.is_empty() && has_output(.Some(name.clone())) {
+        live.reopen(mut s, mut rig, .Returned)
+    }
+    live.watch_monitor(mut s, mut rig)
+    live.watch_editor_take(lanes)
+}
+
+/// Whether the device `name` is there, or any output without a name.
+priv fn has_output(name: Option<str>) -> bool needs { audio_io.AudioHost } {
+    let devices = audio_io.AudioHost.devices() catch { audio_io.AudioError.NoDevice | audio_io.AudioError.WrongDirection | audio_io.AudioError.System { .. } => return false }
+    for device in devices {
+        if device.output_channels == 0 { continue }
+        let wanted = name ?? return true
+        if device.name == wanted || device.id == wanted { return true }
+    }
+    false
+}
+
+/// Replaces a stream that failed.
+priv fn Live.replace_output(
+    mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, event: state.DeviceEvent, now: u64,
+) needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    live.finish_take(mut s, mut rig, lanes, now)
+    live.player.release_all(mut s)
+    match rig.recover(mut s, event, now) {
+        .Restarted => {
+            live.waiting = false
+            live.restart_monitor(mut s, mut rig)
+            live.sound = .Some(
+                if event == .RendererFailed { .Crashed(AUDIO_CRASHED.clone()) }
+                else if s.engine.missing_device is .Some(missing) { .Elsewhere(fell_back(missing, s)) }
+                else { .Plays("$AUDIO_RESTARTED ${device_of(s)} (${s.engine.sample_rate} Hz).") }
+            )
+        }
+        .NoDevice => {
+            live.waiting = true
+            live.close_monitor()
+            live.sound = .Some(.Silent(NO_AUDIO.clone()))
+        }
+        .GaveUp => {
+            if !s.engine.attached { live.close_monitor() }
+            live.sound = .Some(.Silent(AUDIO_GAVE_UP.clone()))
+        }
+    }
+}
+
+/// Opens the output again, for "Restart audio" and new settings, which it reads.
+fn Live.restart_audio(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64)
+    needs {
+        audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
+    live.finish_take(mut s, mut rig, lanes, now)
+    live.player.release_all(mut s)
+    rig.take_device(s)
+    let running = rig.restart(mut s)
+    live.opened(mut s, mut rig, .Asked, running)
+}
+
+priv fn Live.reopen(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, reason: Reason)
+    needs { audio_io.AudioHost, engine.Guests, engine.driver.Callbacks, project.processors.Plugins, std.Log } {
+    live.player.release_all(mut s)
+    let running = rig.reopen(mut s)
+    live.opened(mut s, mut rig, reason, running)
+}
+
+priv fn Live.opened(mut live: Live, mut s: state.Studio, mut rig: state.rig.Rig, reason: Reason, running: bool)
+    needs { audio_io.AudioHost, engine.Guests, engine.driver.Callbacks } {
+    live.waiting = !running
+    live.restart_monitor(mut s, mut rig)
+    live.sound = .Some(
+        if !running { .Silent(if reason == .Asked { AUDIO_FAILED.clone() } else { NO_AUDIO.clone() }) }
+        else if s.engine.missing_device is .Some(missing) { .Elsewhere(fell_back(missing, s)) }
+        else if reason == .Returned { .Plays("$AUDIO_BACK ${device_of(s)}.") }
+        // Whoever asked for it hears that it worked.
+        else { .Fine }
+    )
+}
+
+priv fn device_of(s: state.Studio) -> str { s.engine.device.clone() ?? DEFAULT_DEVICE.clone() }
+
+fn fell_back(missing: str, s: state.Studio) -> str { "$missing ${FELL_BACK.0} ${device_of(s)} ${FELL_BACK.1}" }
