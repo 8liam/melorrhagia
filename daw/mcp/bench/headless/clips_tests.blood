@@ -1,0 +1,125 @@
+/// Audio clips: gain, fades, stretch, pitch and tempo.
+namespace studio_mcp.bench
+
+priv fn audio_clip(mut c: Client, sample: str, start: u64) -> Json needs { studio_mcp.World } fails { Refused } {
+    c.call("place_audio_clip", "{'track':$FIRST_TRACK,'sample':'$sample','start':$start}")?
+}
+
+priv fn stretch(mut c: Client, clip: u64, fields: str) -> Json needs { studio_mcp.World } fails { Refused } {
+    c.call("set_audio_clip_stretch", "{'clip':$clip,$fields}")?.at("clip")
+}
+
+test "gain, mute, stretch mode and tempo of an audio clip" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        // Four bars of 4/4 at 100 BPM: a click every 0.6 s for 9.6 s.
+        let file = clicks("Loop 100.wav", 9.6, 0.6)?
+        register_library()?
+        c.call("set_tempo", "{'bpm':120}")?
+        let clip = audio_clip(mut c, file, 0)?.id("clip")
+        let fitted = c.call("fit_audio_clip_to_tempo", "{'clip':$clip}")?
+        assert fitted.is("detected", "true") && (fitted.number("source_bpm") - 100.0).abs() < 0.05
+        assert (fitted.number("clip.length") - 1536.0).abs() <= 2.0
+        assert fitted.is("clip.audio.stretch.mode", "'tempo'")
+        let given = c.call("fit_audio_clip_to_tempo", "{'clip':$clip,'source_bpm':120.0,'resize':false}")?
+        assert given.is("detected", "false") && given.is("clip.audio.stretch.source_bpm", "120")
+
+        let tape = stretch(mut c, clip, "'stretch':{'mode':'ratio','ratio':2.0},'stretch_mode':'resample'")?
+        assert tape.is("audio.stretch_mode", "'resample'")
+        let gained = c.call("set_audio_clip_gain", "{'clip':$clip,'gain_db':-4.5}")?
+        assert gained.is("clip.audio.gain_db", "-4.5") && gained.is("clip.audio.stretch_mode", "'resample'")
+        assert c.refuses("set_audio_clip_gain", "{'clip':$clip,'gain_db':40.0}", "clip gain")
+        let muted = c.call("set_clips_muted", "{'clips':[$clip],'muted':true}")?
+        assert muted.is("state.clips.0.muted", "true")
+        let saved = c.call("project_snapshot")?.row("clips", "id", "$clip")
+        assert saved.is("muted", "true") && saved.is("audio.gain_db", "-4.5")
+    }
+}
+
+test "audio clips fade, stretch, shift their pitch and crossfade" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let file = tone("Pad.wav", 220.0, 1.0, 0.5)?
+        register_library()?
+        c.call("set_tempo", "{'bpm':120}")?
+        let placed = audio_clip(mut c, file, 0)?
+        let clip = placed.id("clip")
+        // One second at 120 BPM is two beats.
+        assert placed.id("length") == 192
+
+        let faded = c.call("set_audio_clip_fades", "{'clip':$clip,'fade_in':24,'fade_out':48,
+            'fade_out_curve':'s_curve'}")?
+        for (path, wanted) in [
+            ("clip.audio.fade_in", "24"), ("clip.audio.fade_out", "48"), ("clip.audio.fade_in_curve", "'linear'"),
+            ("clip.audio.fade_out_curve", "'s_curve'"), ("state.audio.fade_in", "24"),
+        ] { assert faded.is(path, wanted) }
+
+        let longer = stretch(mut c, clip, "'stretch':{'mode':'ratio','ratio':2.0},'semitones':7,'cents':-20")?
+        for (path, wanted) in [
+            ("length", "384"), ("audio.pitch_cents", "680"), ("audio.stretch.mode", "'ratio'"),
+            ("audio.stretch.ratio", "2"), ("audio.fade_out", "48"),
+        ] { assert longer.is(path, wanted) }
+        // Without `resize` the length stays, and the pitch stays in any case.
+        let fitted = stretch(mut c, clip, "'stretch':{'mode':'tempo','source_bpm':60.0},'resize':false")?
+        assert fitted.id("length") == 384 && fitted.is("audio.stretch.source_bpm", "60")
+        assert fitted.id("audio.pitch_cents") == 680
+        // Semitones alone keep the 20 cents below.
+        assert stretch(mut c, clip, "'semitones':5")?.id("audio.pitch_cents") == 480
+        stretch(mut c, clip, "'semitones':7")?
+
+        // With varispeed the shift also speeds the clip up. The tempo fit above plays at half length, and an
+        // octave of varispeed without a stretch halves it too.
+        let tape = stretch(
+            mut c, clip, "'stretch':{'mode':'off'},'semitones':12,'cents':0,'varispeed':true,'reverse':true",
+        )?
+        assert tape.id("length") == 384 && tape.is("audio.varispeed", "true") && tape.is("audio.reverse", "true")
+        assert stretch(mut c, clip, "'varispeed':false")?.id("length") == 768
+        let back = stretch(
+            mut c, clip, "'stretch':{'mode':'tempo','source_bpm':60.0},'semitones':7,'cents':-20,'reverse':false",
+        )?
+        assert back.id("length") == 384
+
+        // A second clip over the end of the first crossfades in the render.
+        audio_clip(mut c, file, 288)?
+        c.render()?
+        assert c.refuses("set_audio_clip_fades", "{'clip':$clip,'fade_in':5000}", "longer than the clip")
+        assert c.refuses("set_audio_clip_stretch", "{'clip':$clip,'semitones':13}", "pitch shift of 1280 cents")
+        let far = "{'clip':$clip,'stretch':{'mode':'ratio','ratio':9.0}}"
+        assert c.refuses("set_audio_clip_stretch", far, "stretch ratio 9")
+        let pattern_clip = c.make(
+            "place_pattern_clips", "{'clips':[{'pattern':$FIRST_PATTERN,'track':$FIRST_TRACK,'start':1536}]}",
+            "clips.0",
+        )?
+        assert c.refuses("set_audio_clip_fades", "{'clip':$pattern_clip,'fade_in':1}", "is not an audio clip")
+    }
+}
+
+test "an audio clip plays at its gain and follows the tempo" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let file = tone("Loop.wav", 220.0, 2.0, 0.5)?
+        register_library()?
+        c.call("set_tempo", "{'bpm':120}")?
+        let clip = audio_clip(mut c, file, 0)?.id("clip")
+        let plain = c.render()?.number("measured.peak_dbfs")
+        let quiet = c.call("set_audio_clip_gain", "{'clip':$clip,'gain_db':-12.0}")?
+        assert quiet.is("state.audio.gain_db", "-12")
+        assert (c.render()?.number("measured.peak_dbfs") - plain + 12.0).abs() < 0.2
+
+        assert c.refuses("set_audio_clip_stretch", "{'clip':$clip,'follow_tempo':true}", "no source tempo")
+        let declared = stretch(mut c, clip, "'source_bpm':60.0")?
+        assert declared.id("length") == 384 && declared.is("audio.source_bpm", "60")
+        assert declared.is("audio.stretch.mode", "'off'")
+        let on = stretch(mut c, clip, "'follow_tempo':true")?
+        assert on.id("length") == 192 && on.is("audio.stretch.mode", "'tempo'")
+        // A clip that follows keeps its length in beats at another tempo.
+        c.call("set_tempo", "{'bpm':90}")?
+        assert c.call("project_snapshot")?.id("clips.0.length") == 192
+        c.call("set_tempo", "{'bpm':120}")?
+        let off = stretch(mut c, clip, "'follow_tempo':false")?
+        assert off.id("length") == 384 && off.is("audio.source_bpm", "60")
+    }
+}

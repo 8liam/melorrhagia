@@ -1,0 +1,150 @@
+/// Pitch correction and the vocoder, also played by the notes of another channel.
+namespace studio_mcp.bench
+
+priv fn correct(mut c: Client, slot: u64, fields: str) -> Json needs { studio_mcp.World } fails { Refused } {
+    c.call("set_pitch_correction", "{'slot':$slot,$fields}")?
+}
+
+priv fn values_are(params: Json, wanted: Vec<(str, str)>) -> bool {
+    wanted.all({ pair => params.row("params", "name", "'${pair.0}'").is("value", pair.1) })
+}
+
+test "pitch correction is set by musical names" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let slot = c.effect(1, "pitch_corrector")?
+        let params = correct(mut c, slot, "'key':'Bb','scale':'dorian','retune_ms':0.0,'humanize':0.25,
+            'low_latency':true,'range':'soprano'")?
+        assert values_are(params, [
+            ("Key", "10"), ("Scale", "7"), ("Speed", "0"), ("Humanize", "0.25"), ("Low latency", "1"),
+            ("Range", "4"),
+        ])
+        // The other settings stay.
+        let custom = correct(mut c, slot, "'notes':['C','Eb','G']")?
+        assert values_are(custom, [
+            ("Scale", "12"), ("Note C", "1"), ("Note D#", "1"), ("Note D", "0"), ("Speed", "0"),
+        ])
+        assert c.refuses("set_pitch_correction", "{'slot':$slot,'scale':'bebop'}", "Dorian")
+        assert c.refuses("set_pitch_correction", "{'slot':$slot,'key':'H'}", "not a note")
+        let reverb = c.effect(1, "reverb")?
+        let wrong = "{'slot':$reverb,'key':'C'}"
+        assert c.refuses("set_pitch_correction", wrong, "not an openstudio.pitch_corrector")
+    }
+}
+
+priv fn track_setting(track: u64, name: str, value: str) -> str {
+    "{'track':$track,'setting':{'setting':'$name','value':$value}}"
+}
+
+test "wet recording and the icon of a mixer track are set and cleared" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        for (name, value) in [("armed", "true"), ("input", "0"), ("monitor", "'auto'"), ("record_wet", "true")] {
+            c.call("set_mixer_track", track_setting(1, name, value))?
+        }
+        assert c.call("get_mixer_track", "{'track':1}")?.is("record_wet", "true")
+        // Dry is the default, so it is left out.
+        c.call("set_mixer_track", track_setting(1, "record_wet", "false"))?
+        assert !c.call("get_mixer_track", "{'track':1}")?.has("record_wet")
+        assert c.refuses("set_mixer_track", track_setting(0, "record_wet", "true"), "master")
+        c.call("set_mixer_track", track_setting(0, "icon", "'star'"))?
+        assert c.call("get_mixer_track", "{'track':0}")?.is("icon", "'star'")
+        c.call("set_mixer_track", track_setting(0, "icon", "'none'"))?
+        assert !c.call("get_mixer_track", "{'track':0}")?.has("icon")
+    }
+}
+
+/// A voice of 450 Hz on a mixer track with an effect, and the notes of a synth to play that effect.
+struct Played { voice: u64, melody: u64, track: u64, slot: u64 }
+
+priv fn voice_and_melody(mut c: Client, effect: str, key: u64) -> Played
+    needs { studio_mcp.World } fails { Refused, std.sys.IoError } {
+    let file = tone("Voice.wav", 450.0, 2.0, 0.0)?
+    register_library()?
+    c.call("set_tempo", "{'bpm':120}")?
+    let voice = c.sampler(file)?
+    let melody = c.instrument("synth")?
+    c.write(voice, "0 384 60")?
+    c.write(melody, "0 384 $key")?
+    c.place(FIRST_PATTERN, 0)?
+    let track = c.route(voice)?
+    Played { voice, melody, track, slot: c.effect(track, effect)? }
+}
+
+priv fn note_target(channel: u64, track: str) -> str {
+    "{'channel':$channel,'setting':{'setting':'note_target','value':$track}}"
+}
+
+test "a note target drives the pitch corrector" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let on = voice_and_melody(mut c, "pitch_corrector", 72)?
+        let params = correct(mut c, on.slot, "'target':'midi','no_note':'pass_through','retune_ms':0.0,
+            'keep_formants':false")?
+        assert values_are(params, [("Target", "1"), ("No note", "1")])
+        assert c.refuses("set_pitch_correction", "{'slot':${on.slot},'target':'chord'}", "MIDI")
+        let routed = c.call("set_channel", note_target(on.melody, "${on.track}"))?
+        assert routed.id("state.voice.note_target") == on.track
+        // Only the corrected voice should sound.
+        c.call("set_channel", "{'channel':${on.melody},'setting':{'setting':'muted','value':true}}")?
+        let left = c.listen()?
+        // C5 is 523.25 Hz.
+        let cents = 1_200.0 * (tone_frequency(left[24_000..72_000]) / 523.25).log2()
+        assert cents.abs() < 10.0
+        assert c.refuses("set_channel", note_target(on.voice, "${on.track}"), "instrument channels only")
+        let cleared = c.call("set_channel", note_target(on.melody, "null"))?
+        assert cleared.is("state.voice.note_target", "null")
+    }
+}
+
+/// The voice speaks through the carrier at A3, 220 Hz, whose second harmonic is beside the 450 Hz of the
+/// voice.
+test "a note target plays the vocoder" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let on = voice_and_melody(mut c, "vocoder", 57)?
+        assert c.set_id(of_effect(on.slot), 12, "2")?.is("display", "'MIDI'")
+        c.call("set_channel", note_target(on.melody, "${on.track}"))?
+        c.call("set_channel", "{'channel':${on.melody},'setting':{'setting':'muted','value':true}}")?
+        let left = c.listen()?
+        assert power_at(left[24_000..72_000], 440.0) > power_at(left[24_000..72_000], 450.0) * 10.0
+        // Without notes it plays nothing.
+        c.call("set_channel", note_target(on.melody, "null"))?
+        assert c.call("render_wav", "{'path':'$RENDERED'}")?.is("silent", "true")
+    }
+}
+
+test "the visualizers are added, tuned and leave the sound alone" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let file = tone("Tone.wav", 330.0, 1.0, 1.0)?
+        register_library()?
+        let known = c.call("list_processors", "{'kind':'effect'}")?
+        let channel = c.sampler(file)?
+        let track = c.route(channel)?
+        let slots: Vec<u64> = []
+        for (name, param, value) in [("visualizer", 0u64, "80"), ("spectrum", 3, "4.5")] {
+            assert known.has_row("processors", "id", "'openstudio.$name'")
+            let slot = c.effect(track, name)?
+            assert std.text.contains(c.set_id(of_effect(slot), param, value)?.text("display"), value)
+            slots.push(slot)
+        }
+        c.write(channel, "0 96 60")?
+        c.place(FIRST_PATTERN, 0)?
+        let with = c.render()?
+        let sound = std.sys.Fs.read(RENDERED)?
+        for slot in slots { c.call("remove_effect", "{'slot':$slot}")? }
+        assert with.number("peak") > 0.0 && c.render()?.is("peak", "${with.at("peak")}")
+        assert std.sys.Fs.read(RENDERED)? == sound
+        for (tool, args) in [
+            ("read_visualizer", "{'slot':${slots[0]}}"), ("read_effect_meters", "{'slot':${slots[0]}}"),
+            ("open_audio_editor", "{'path':'$file'}"), ("open_pitch_editor", "{'path':'$file'}"),
+            ("show_panel", "{'panel':'audio_editor'}"),
+        ] { assert c.refuses(tool, args, "live_only") }
+    }
+}
