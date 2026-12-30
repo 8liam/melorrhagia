@@ -52,7 +52,7 @@ export const table = {
     { topic: "Price", melorrhagia: "Free", flStudio: "From $99" },
     {
       topic: "Source code",
-      melorrhagia: "Open, MIT license",
+      melorrhagia: "Open, MIT license, written in Blood",
       flStudio: "Closed, commercial license",
     },
     {
@@ -112,12 +112,12 @@ export const questions: FaqProps = {
     {
       question: "Will my plugins work?",
       answer:
-        "Melorrhagia loads CLAP and VST3 plugins, plus Audio Units on macOS. Support is new and only tested on macOS. On Windows and Linux most plugins use Melorrhagia's knob editor, because only CLAP plugins with a floating window can open their own.",
+        "Melorrhagia loads CLAP and VST3 plugins, plus Audio Units on macOS. Support is new and only tested on macOS. Every plugin has a knob editor. Its own window opens on macOS, and on Windows and Linux nobody has tried one yet.",
     },
     {
       question: "Does it run on Linux?",
       answer:
-        "Yes, on x64 with Ubuntu 24.04 or compatible. The Windows and Linux builds are the least proven, because Melorrhagia was built on macOS.",
+        "Yes, on x64 with Ubuntu 24.04 or compatible. The Windows and Linux builds are the least proven, because Melorrhagia was built on macOS and nobody has used their window yet.",
     },
     {
       question: "Is Melorrhagia connected to Image-Line?",

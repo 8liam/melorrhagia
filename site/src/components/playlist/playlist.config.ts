@@ -5,7 +5,7 @@ export const playlist: Feature = {
   title: "Playlist",
   shortcut: "F5",
   text: "Draw pattern clips, drop in audio and shape automation. Stretch a clip past its pattern and it repeats.",
-  alt: "The playlist arranged into intro, verse and hook, with melody, chord, bass, drum, audio and automation clips.",
+  alt: "The playlist arranged into intro, verse and hook, with melody, chord, bass and drum clips.",
 };
 
 export const themes = {
