@@ -13,6 +13,10 @@ pub struct Desk {
     talk_ns: u64 = 0
     /// A client switched the sandbox of all plugins, and the app has to move them.
     sandbox: Option<bool> = .None
+    /// Whether the user records just now. The app says so before each turn.
+    pub recording: bool = false
+    /// A request that replaces the project. It waits until the recording is in the project.
+    held: Option<Ask> = .None
 }
 
 /// A request without its answer.
@@ -53,13 +57,19 @@ pub fn Desk.serve(
     } {
     let count: u64 = 0
     while server.crew.collect() is .Some(done) {
-        d.worked(done, mut s, mut rig, server)
+        d.worked(done, mut s, mut rig, lanes, server, now)
         count += 1
     }
     count += d.look(mut s, mut rig, server, now)
-    while server.asks.try_recv() is .Ok(ask) {
+    while d.held is .None || !d.recording {
+        let held = std.mem.replace(mut d.held, .None)
+        let ask = move held ?? next_ask(server) ?? break
         d.talk_ns = now + TALK_NS
         count += 1
+        if d.recording && replaces(s, ask.payload) {
+            d.held = .Some(ask)
+            break
+        }
         let Ask { client, id, payload, probes } = move ask
         let handled = try d.handle(payload, probes, mut s, mut rig, lanes, server.crew, now)
         match move handled {
@@ -72,6 +82,25 @@ pub fn Desk.serve(
     count += d.look(mut s, mut rig, server, now)
     let busy = now < d.talk_ns || !d.pending.is_empty()
     (if busy { BUSY_MS } else if server.bell.is_empty() { std.u64.MAX } else { REST_MS }, count > 0)
+}
+
+/// Whether a request waits for the recording. The app ends that one, so that it is in the project, and gives
+/// the desk another turn.
+pub fn Desk.wants_take(d: Desk) -> bool { d.held is .Some(_) }
+
+/// Whether this request puts another project in place of the open one, or starts to. One that is refused
+/// anyway ends no recording.
+priv fn replaces(s: state.Studio, payload: control.RequestPayload) -> bool {
+    match payload {
+        .Session(.Open { .. }) | .Session(.OpenPackage { .. }) => !s.is_dirty()
+        .Session(.New { discard_unsaved, .. }) | .Session(.NewFromTemplate { discard_unsaved, .. })
+        | .Session(.ImportFlp { discard_unsaved, .. }) => discard_unsaved || !s.is_dirty()
+        _ => false
+    }
+}
+
+priv fn next_ask(server: Server) -> Option<Ask> {
+    match server.asks.try_recv() { .Ok(ask) => .Some(ask), .Err(_) => .None }
 }
 
 /// Whether plugins shall move into helpers or back, once after a client asked for it.
@@ -168,8 +197,12 @@ fn of_failure(why: state.Failure) -> control.WireError {
 }
 
 /// Puts what a worker made into the project, and answers.
-priv fn Desk.worked(mut d: Desk, move done: Done, mut s: state.Studio, mut rig: state.rig.Rig, server: Server)
-    needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs } {
+priv fn Desk.worked(
+    mut d: Desk, move done: Done, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, server: Server,
+    now: u64,
+) needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    } {
     let Done { number, made } = move done
     let at = d.pending.find_index({ each => each.wait is .Work(other) && other == number }) ?? return
     let gone = d.pending.remove(at) ?? return
@@ -178,7 +211,7 @@ priv fn Desk.worked(mut d: Desk, move done: Done, mut s: state.Studio, mut rig: 
         made.discard()
         return server.reply(Answer { client, id, reply: .Err(Refusal.OtherProject.wire()) })
     }
-    let finished = try d.finish(made, mut s, mut rig)
+    let finished = try d.finish(made, mut s, mut rig, lanes, now)
     match move finished {
         .Ok(.Ready(response)) => server.reply(Answer { client, id, reply: .Ok(response) })
         .Ok(.Later(wait)) => d.pending.push(Pending { client, id, wait, project })
@@ -186,8 +219,12 @@ priv fn Desk.worked(mut d: Desk, move done: Done, mut s: state.Studio, mut rig: 
     }
 }
 
-priv fn Desk.finish(mut d: Desk, move made: Made, mut s: state.Studio, mut rig: state.rig.Rig) -> Handled
-    needs { project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs }
+priv fn Desk.finish(
+    mut d: Desk, move made: Made, mut s: state.Studio, mut rig: state.rig.Rig, lanes: state.rig.Lanes, now: u64,
+) -> Handled
+    needs {
+        engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    }
     fails { control.WireError } {
     match move made {
         .Answer(response) => .Ready(response)
@@ -211,12 +248,15 @@ priv fn Desk.finish(mut d: Desk, move made: Made, mut s: state.Studio, mut rig: 
             .Ready(placed.response)
         }
         .Unpacked(path) => {
-            // The user may have edited while the worker read the file.
+            // The user may have edited or begun to record while the worker read the file.
+            if d.recording { fail Refusal.Recording.wire() }
             if s.is_dirty() { fail Refusal.Unsaved.wire() }
             .Later(.Open(s.open(path)))
         }
         .Imported { found, discard_unsaved } => {
+            if d.recording { fail Refusal.Recording.wire() }
             check_unsaved(s, discard_unsaved)?
+            rig.carry_out(mut s, lanes, now)
             s.open_untitled(found.project)
             .Ready(found.response)
         }
