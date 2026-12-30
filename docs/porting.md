@@ -298,6 +298,7 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
 | Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
 | Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+| Keep what the lines become in the codebook, not the numbers they are sent as, and make one loop of the window and the overlap | AAC file | 12.1 | 10.5 |
 
 **Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took trisquash from 35 % behind Rust to 3 % and the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
 
@@ -348,6 +349,8 @@ A sum that needs the result of the last frame should not share a vector with one
 
 **Straight saws.** A saw needs its smoothing only next to the wrap. Where a whole control tick lies clear of it, one test before the loop replaces two in every frame. A hyper saw is seven or nine such ramps: `ramp` in [Stack's voice](../daw/plugin/stack/voice.blood).
 
+**Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread, where Rust takes 20.9 on two.
+
 **Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
 
 Measure with `daw/parity.sh speed openstudio.delay kit.voices`. Both programs take turns of one second of audio, 12 each, and the fastest turn counts, so other work on the machine does little harm. Set `ROUNDS` for more turns. Defaults hide slow paths, so measure other settings as well: `openstudio.delay@high` plays a golden case, which is `default`, `low`, `high`, `mixed` or `moving`. Keep the program from before your change (`cp target/parity target/before`) and pass `BEFORE=target/before` to see both side by side. Measure each change alone. Forcing the helpers of the compressor inline looked right in the machine code and changed nothing.
@@ -358,9 +361,9 @@ Measure with `daw/parity.sh speed openstudio.delay kit.voices`. Both programs ta
 |---|---:|---:|---:|---:|
 | FLAC | 11.9 | 22.8 | 13.1 | 1.10 |
 | Vorbis | 13.5 | 23.0 | 15.2 | 1.13 |
-| AAC | 8.9 | 19.1 | 10.7 | 1.20 |
+| AAC | 10.5 | 12.1 | 10.5 | 1.00 |
 
-What AAC still loses is spread over its parts: 4.4 ms for the transform and windows, 3.1 for reading codewords, 1.1 for scaling lines and 0.6 for scale factors. No single cause is proven.
+The AAC row is from a later and busier day than the others, the fastest of 180 decodes.
 
 The last column is the slowest of the cases `low`, `high` and `mixed`, against Rust in the same case.
 
@@ -739,7 +742,7 @@ Rust picks any of several chord loops that cover a song equally well, so its ans
 
 | Work | Rust | Blood | Change |
 |---|---:|---:|---:|
-| Decode a song of 36 bars | 16.5 | 22.2 | +34 % |
+| Decode a song of 36 bars | 17.3 | 17.8 | +3 % |
 | Analyze it, from the file | 407 | 402 | -1 % |
 | Analyze it as a sample | 288 | 210 | -27 % |
 | Notes / chords / drum hits | 81 / 44.3 / 35.1 | 51 / 41.8 / 24.9 | -37 / -6 / -29 % |
@@ -749,7 +752,7 @@ Rust picks any of several chord loops that cover a song equally well, so its ans
 | Scan a folder | 246 | 144 | -42 % |
 | Scan it again, from the cache | 1.8 | 1.4 | -20 % |
 
-Decoding belongs to `media` and is 5 % of the time a song takes, so it is left as it is.
+The row for decoding was measured again later, the fastest of four runs of each program in turns. An earlier table had it 34 % behind, from runs that did not take turns. Most of the time goes to memory that is touched for the first time.
 
 `presets` finds no difference in 55,367 parameter values, 71 browser lists, 8,393 search hits, 1,350 rankings and 255 chains. Of the 568 randomized states, 16 differ from Rust by at most 4.74e-16, from `ln` and `pow` in logarithmic knobs. In `preset-sound`, 346 of 543 sounds are bit equal, and the levels of the others are within 0.094 dB. There are no exceptions.
 
