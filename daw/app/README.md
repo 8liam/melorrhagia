@@ -93,31 +93,27 @@ The status is 1 when the app could not start, 2 for wrong arguments, 127 when th
 
 ## Measured
 
-A release build on an Apple Silicon Mac that other programs were using, `night-drive` with 13 channels, a window of then 1280 x 800 points at two pixels each, without a screen. Playing means 900 frames through the real CoreAudio device with silence going out. The times of a turn and a frame are what the thread of the window spent on a core.
+Release builds on an Apple Silicon Mac that was busy with other builds (a load of 35 to 44), December 2026. The window has 1440 x 900 points. `black-ice` is the demo song. The large project is made up, with 100 channels and 4,000 clips. Each row is 1250 frames.
 
-| What | Time |
-| --- | ---: |
-| Start of the process to the first frame, five runs | 32 to 77 ms |
-| The same, first run after a build | 375 ms |
-| First frame to the project in the engine | 13 to 20 ms |
-| Turn and frame while playing, median of two runs | 0.21 and 0.24 ms |
-| The same, 95th percentile | 0.30 and 0.29 ms |
-| Of that the turn alone, median | 7 to 8 us |
-| The same frame on the clock, with the graphics card, median and 95th percentile | 2.7 and 5.4 ms |
-| Frames drawn in 3 s at rest | 0 |
-| Processor time in these 3 s | 0 to 1 ms |
+| Milliseconds per frame | Rust p50 | p95 | p99 | Blood p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `black-ice`, playing | 4.59 | 15.8 | 34.1 | 0.053 | 0.060 | 0.175 |
+| `black-ice`, scrolling | 4.84 | 23.0 | 54 | 1.64 | 5.2 | 16.8 |
+| `black-ice`, zooming | 4.34 | 42.5 | 73 | 1.68 | 4.3 | 6.7 |
+| Large project, playing | 53.6 | 134 | 180 | 0.062 | 0.067 | 0.153 |
+| Large project, scrolling | 25.4 | 90 | 151 | 1.82 | 2.65 | 9.4 |
+| Large project, zooming | 24.0 | 54.5 | 70 | 1.81 | 5.3 | 11.0 |
 
-The two longest frames on the clock were 12.6 and 65 ms. The window counts as at rest when the tail of the reverb is over, about 6 s after Stop in this song.
+Both columns are a turn of the app with layout and paint, without the graphics card: `frame_bench` of `crates/app` has none in it (`FRAME_BENCH_PROJECT` names the song). With the graphics card on the clock, Blood played `black-ice` at 5.0 ms (p95 12.0) and the large project at 5.6 ms (p95 8.0). There is no Rust number for that. At rest none of 1250 frames was drawn.
 
-100 channels, all 33 mixer tracks and 24 of them with four sends, rack and mixer open, a window of 1600 x 1000 points, 1250 frames in which every level and the playhead move, on a Mac busy with other builds:
+| `black-ice` | Rust | Blood |
+| --- | ---: | ---: |
+| Start of the process to a window | 241 to 267 ms | 253 to 279 ms |
+| The same, first run after a build | 2295 ms | 344 ms |
+| Memory after 3 s | 131 MB | 150 MB |
+| Largest amount of memory | 165 MB | 184 MB |
 
-| | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: |
-| Rust, one tick with layout and paint, the quietest of six runs | 5.9 ms | 10.9 ms | 13.6 ms |
-| Blood, turn, layout and paint, median of three runs | 0.10 ms | 0.11 ms | 0.13 ms |
-| Blood with the graphics card, on the clock, the same three runs | 3.9 ms | 8.4 ms | 14.6 ms |
-
-The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so compare the first two rows. The third row depends on what else the Mac does: two quieter runs had 3.6 and 4.0 ms for the 95th percentile. No frame is drawn after Stop once the marks of the meters have fallen.
+A song made with `--script` from an empty project (drums, notes, mixer, reverb, automation, arrangement) and exported as 32-bit float has the same bits as the file that the Rust engine renders from the saved project.
 
 [docs/porting.md](../../docs/porting.md#opening-and-compiling-a-project) has the time from an edit to the engine.
 
