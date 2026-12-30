@@ -39,6 +39,7 @@ The numbers are nanoseconds per frame on an Apple M6, before and after that chan
 | Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
 | Leave out the work whose input is zero or whose result nobody reads, and give the compiler ranges it can prove | formant warp | 141.8 | 93.9 |
 | Put the left and the right channel into the lanes of one vector when they run the same filters | band engine | 59.2 | 46.9 |
+| Let the next frame follow one stage behind through a long row of stages that wait for each other, and hand it the state in a register | Spring, 120 stages | 155.5 | 103.6 |
 | Remember which segment of a curve was read last, and search only when the phase has left it | Shift, everything high | 27.8 | 18.9 |
 
 The codecs follow the same rules, and their output kept every bit. These numbers are milliseconds for a file of 33 seconds in stereo, so 1 ms is 0.7 ns per frame:
@@ -53,6 +54,8 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | Take three or four codewords from one look at the bits. Only the first one waits for the data, the others for a shift | FLAC file | 13.7 | 9.3 |
 | The same for residue vectors, and draw a line with one fixed point sum instead of an error that is compared in every step | Vorbis file | 15.7 | 11.8 |
 | Keep what the lines become in the codebook, not the numbers they are sent as, and make one loop of the window and the overlap | AAC file | 12.1 | 10.5 |
+| Read two codewords from one look at the bits | AAC file | 8.9 | 8.3 |
+| Give a zero no sign with a mask instead of a branch, turn rows into columns in vectors, and add up two window sums side by side | MP3 file | 16.6 | 13.2 |
 
 **Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
 
@@ -93,7 +96,7 @@ A feedback path can run in chunks too, as long as a chunk is no longer than the 
 
 **Inlining.** `@inline` is a hint. `@inline(always)` is a promise only for a function that the loop calls directly. The compiler gives all chains of such functions in one part of the program a common budget, and past it calls them without a word: the band engine made 24 calls of `Biquad.process` per frame although every function on the way was marked. So force the small functions at the bottom, and leave a big one that runs once per frame (`BandSplitter.split`) unmarked. Forcing everything made the soft clipper slower, 16.7 to 21.3 ns, because it used up the budget. Thin link-time optimisation inlines after that step and brought it back to 17.4. `scripts/package-blood.sh` does not turn it on yet. Linux needs `ld.lld` for it. It is not free: `kit.voices` lost 6 %. `otool -tV PROGRAM` shows each call that is left, if the program is built with `--symbols`.
 
-**Waiting.** The processor hands a load the value of a write that has not reached the cache yet, but not when one load covers several writes, or a write and older memory. It then waits, and for how long depends on where the data happens to lie. `let heard = split` on a `[f32; 5]` that was filled one by one costs 10 ns. In the oversampler the newest sample was written alone and then loaded together with three older ones. The same program took from 32 to 113 ns, depending on the length of its command line. Now the first vector is made from the sample itself, and the time stays between 25 and 31 ns. When a number moves from run to run, look for this first.
+**Waiting.** The processor hands a load the value of a write that has not reached the cache yet, but not when one load covers several writes, or a write and older memory. It then waits, and for how long depends on where the data happens to lie. `let heard = split` on a `[f32; 5]` that was filled one by one costs 10 ns. In the oversampler the newest sample was written alone and then loaded together with three older ones. The same program took from 32 to 113 ns, depending on the length of its command line. Now the first vector is made from the sample itself, and the time stays between 25 and 31 ns. When a number moves from run to run, look for this first. The Sampler took from 11.9 to 17.3 ns in one program, by the length of its environment, until it read, filtered and mixed 32 frames at a time: 9.8 ns every time. The Ducker took 2.9 ns alone and 3.9 after other processors, until its gains no longer waited for writes to the output.
 
 A sum that needs the result of the last frame should not share a vector with one that does not: then no two frames can overlap. The compiler may put them in one by itself when two lines have the same shape. In the voice of the synth it packed both states of the filter and moved them in and out of the vector in every frame, 15.7 ns. Written as `fma(2.0, x, -y)`, which gives the same bits as `2.0 * x - y`, one state no longer looks like the other: 12.3 ns.
 
@@ -168,19 +171,19 @@ One processor with its defaults, in nanoseconds for each stereo frame. A frame a
 | Atlas, four notes | 33.4 | Pitch Shifter | 7.2 |
 | Bass Drum, struck | 6.0 | Plate | 26.1 |
 | Bellwood, four struck | 25.4 | Prism, four notes | 62.9 |
-| Chorus | 11.3 | Reelcut | 10.4 |
+| Chorus | 9.1 | Reelcut | 10.4 |
 | Compressor | 5.2 | Reverb | 17.5 |
 | Convolver | 44.7 | Rotary | 19.6 |
-| Crusher | 1.5 | Sampler, four struck | 13.2 |
+| Crusher | 1.5 | Sampler, four struck | 9.8 |
 | De-esser | 10.9 | Shift | 8.3 |
-| Delay | 2.8 | Shimmer | 66.4 |
+| Delay | 2.4 | Shimmer | 66.4 |
 | Descant | 166.9 | Slackline | 4.7 |
 | Distortion | 15.3 | Soft Clipper | 16.2 |
 | Doubler | 10.5 | Spectrum, Visualizer | 2.0 |
-| Drawbar, four notes | 41.8 | Spring | 155.4 |
+| Drawbar, four notes | 41.8 | Spring | 103.6 |
 | Drum Pads, four struck | 10.7 | Stack, four notes | 96.3 |
 | Drum Synth, four struck | 21.0 | Step Bass | 24.6 |
-| Ducker | 2.9 | Stereo | 0.9 |
+| Ducker | 2.8 | Stereo | 0.9 |
 | Dust Deck | 39.2 | Strand, four struck | 23.1 |
 | Equalizer | 10.0 | Synth, four notes | 11.9 |
 | Filament | 76.1 | Tape | 23.9 |
@@ -190,12 +193,12 @@ One processor with its defaults, in nanoseconds for each stereo frame. A frame a
 | FM, four notes | 19.9 | Transient | 9.1 |
 | Formant Shifter | 19.2 | Tremolo | 5.2 |
 | Gate | 2.9 | Tri Osc, four notes | 48.1 |
-| Grain Cloud, four notes | 45.2 | Trisquash | 32.6 |
+| Grain Cloud, four notes | 45.2 | Trisquash | 26.9 |
 | Grain Haze, four notes | 12.8 | Tuner | 17.9 |
 | Grit | 20.2 | Undertow | 28.8 |
 | Hex FM, four notes | 58.4 | Vocal Rider | 4.7 |
 | Limiter | 5.7 | Vocoder | 52.4 |
-| Loop Slicer, four slices | 11.4 | Waveshaper | 23.8 |
+| Loop Slicer, four slices | 11.4 | Waveshaper | 15.7 |
 | Maximizer | 37.5 | Wavetable, four notes | 35.5 |
 | Multiband | 34.6 | Weave | 1.3 |
 | Phaser | 13.1 | Weave Synth, four notes | 13.8 |
@@ -228,4 +231,4 @@ An edit takes 39 µs on its way to the engine in a project with 5,000 notes: a n
 | Compile eight envelopes of 1,000 points with 100 clips each | 17 µs |
 | Read the 543 factory presets | 6.7 ms |
 | Import an FL Studio project with 400,000 notes | 18 ms |
-| Decode 33 s of stereo from FLAC, Vorbis, AAC | 9.3, 11.8, 10.5 ms |
+| Decode 33 s of stereo from FLAC, Vorbis, AAC, MP3 | 9.3, 11.8, 8.3, 13.2 ms |

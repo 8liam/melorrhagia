@@ -51,10 +51,10 @@ Rust stands for the code that Melorrhagia took over from FeatherDAW. The last co
 |---|---|---|---|
 | Decode WAV | 2.40 ms | 1.80 ms | -25 % |
 | Decode FLAC | 13.02 ms | 9.30 ms | -29 % |
-| Decode MP3 | 17.18 ms | 17.42 ms | +1 % |
+| Decode MP3 | 17.69 ms | 13.97 ms | -21 % |
 | Decode Vorbis | 14.58 ms | 11.82 ms | -19 % |
 | Decode Apple Lossless | 47.43 ms | 24.24 ms | -49 % |
-| Decode AAC | 9.63 ms | 9.46 ms | -2 % |
+| Decode AAC | 9.64 ms | 8.79 ms | -9 % |
 | Decode WAV and resample to 48 kHz | 21.01 ms | 10.26 ms | -51 % |
 | Peaks | 1.28 ms | 0.37 ms | -71 % |
 | Loudness | 8.45 ms | 7.93 ms | -6 % |

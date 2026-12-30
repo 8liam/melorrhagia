@@ -98,21 +98,41 @@ priv fn dct32(x: [simd<f32, 4>; 32]) -> [simd<f32, 4>; 32] {
 
 /// Spreads transform output over the 64 values of a vector: `cos((16 + i)(2k + 1) pi / 64)` for `i`
 /// from 0 to 63 folds back onto the first 32 frequencies.
-@inline
+@inline(always)
 priv fn store_vectors(c: [simd<f32, 4>; 32], mut ring: [f32], first: u64, count: u64) {
-    for lane in 0..count {
-        let v = first + lane * VECTOR
-        for i in 0..16 {
-            ring[v + i] = std.simd.f32x4.lane(c[16 + i], lane)
-            ring[v + 48 + i] = -std.simd.f32x4.lane(c[i], lane)
+    let zero = std.simd.f32x4.splat(0.0)
+    let at: u64 = 0
+    while at < 16 {
+        let parts = [
+            columns(c[16 + at], c[17 + at], c[18 + at], c[19 + at]),
+            columns(if at == 0 { zero } else { -c[32 - at] }, -c[31 - at], -c[30 - at], -c[29 - at]),
+            columns(-c[16 - at], -c[15 - at], -c[14 - at], -c[13 - at]),
+            columns(-c[at], -c[at + 1], -c[at + 2], -c[at + 3]),
+        ]
+        for part in 0..4 {
+            for lane in 0..count {
+                std.simd.f32x4.store_slice(parts[part][lane], mut ring, first + lane * VECTOR + part * 16 + at)
+            }
         }
-        ring[v + 16] = 0.0
-        for i in 1..16 {
-            ring[v + 16 + i] = -std.simd.f32x4.lane(c[32 - i], lane)
-            ring[v + 32 + i] = -std.simd.f32x4.lane(c[16 - i], lane)
-        }
-        ring[v + 32] = -std.simd.f32x4.lane(c[16], lane)
+        at += 4
     }
+}
+
+/// Four rows as four columns.
+@inline(always)
+priv fn columns(
+    a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>,
+) -> [simd<f32, 4>; 4] {
+    let low = std.simd.f32x4.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1)])
+    let high = std.simd.f32x4.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3)])
+    let low2 = std.simd.f32x4.from_array([c.lane(0), d.lane(0), c.lane(1), d.lane(1)])
+    let high2 = std.simd.f32x4.from_array([c.lane(2), d.lane(2), c.lane(3), d.lane(3)])
+    [
+        .from_array([low.lane(0), low.lane(1), low2.lane(0), low2.lane(1)]),
+        .from_array([low.lane(2), low.lane(3), low2.lane(2), low2.lane(3)]),
+        .from_array([high.lane(0), high.lane(1), high2.lane(0), high2.lane(1)]),
+        .from_array([high.lane(2), high.lane(3), high2.lane(2), high2.lane(3)]),
+    ]
 }
 
 /// Windows one slot: 32 output samples from the newest vector at `newest` and the 15 before it.
@@ -120,24 +140,23 @@ priv fn store_vectors(c: [simd<f32, 4>; 32], mut ring: [f32], first: u64, count:
 priv fn window_slot(ring: [f32], newest: u64, mut out: [f32]) {
     let at: u64 = 0
     while at < SUBBANDS {
-        let sum = std.simd.f32x8.splat(0.0)
+        // Two sums side by side: each waits for its own last step.
+        let (sum, sum2) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
         for pair in 0..8 {
             let near = newest - pair * 2 * VECTOR + at
             let far = near - VECTOR + SUBBANDS
             let tap = pair * VECTOR + at
-            sum = std.simd.f32x8.fma(
-                std.simd.f32x8.load_slice(ring, near),
-                std.simd.f32x8.load_slice(SYNTHESIS_WINDOW, tap),
-                sum,
-            )
-            sum = std.simd.f32x8.fma(
-                std.simd.f32x8.load_slice(ring, far),
-                std.simd.f32x8.load_slice(SYNTHESIS_WINDOW, tap + SUBBANDS),
-                sum,
-            )
+            // One look at each length for both.
+            let (near, far) = (ring[near..near + 2 * LANES], ring[far..far + 2 * LANES])
+            let (taps, taps2) = (SYNTHESIS_WINDOW[tap..tap + 2 * LANES], SYNTHESIS_WINDOW[tap + SUBBANDS..tap + SUBBANDS + 2 * LANES])
+            sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(near, 0), std.simd.f32x8.load_slice(taps, 0), sum)
+            sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(far, 0), std.simd.f32x8.load_slice(taps2, 0), sum)
+            sum2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(near, LANES), std.simd.f32x8.load_slice(taps, LANES), sum2)
+            sum2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(far, LANES), std.simd.f32x8.load_slice(taps2, LANES), sum2)
         }
         std.simd.f32x8.store_slice(sum, mut out, at)
-        at += LANES
+        std.simd.f32x8.store_slice(sum2, mut out, at + LANES)
+        at += 2 * LANES
     }
 }
 
@@ -154,12 +173,19 @@ priv fn synthesize(slots: [f32], mut ring: [f32], mut out: [f32]) {
         let step1 = if count > 1 { SUBBANDS } else { 0 }
         let step2 = if count > 2 { SUBBANDS * 2 } else { 0 }
         let step3 = if count > 3 { SUBBANDS * 3 } else { 0 }
-        for k in 0..SUBBANDS {
-            x[k] = std.simd.f32x4.from_array([
-                slots[at + k], slots[at + step1 + k], slots[at + step2 + k], slots[at + step3 + k],
-            ])
+        for k in 0..SUBBANDS / 4 {
+            let from = at + 4 * k
+            let turned = columns(
+                std.simd.f32x4.load_slice(slots, from),
+                std.simd.f32x4.load_slice(slots, from + step1),
+                std.simd.f32x4.load_slice(slots, from + step2),
+                std.simd.f32x4.load_slice(slots, from + step3),
+            )
+            for i in 0..4 { x[4 * k + i] = turned[i] }
         }
-        store_vectors(dct32(x), mut ring, (HISTORY_SLOTS + first) * VECTOR, count)
+        let vectors = dct32(x)
+        let newest = (HISTORY_SLOTS + first) * VECTOR
+        if count == 4 { store_vectors(vectors, mut ring, newest, 4) } else { store_vectors(vectors, mut ring, newest, count) }
         first += count
     }
     for slot in 0..SLOTS {
