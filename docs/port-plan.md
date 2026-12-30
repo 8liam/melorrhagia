@@ -45,7 +45,7 @@ Lines are lines of Rust, tests and comments included, counted on 0641b40d. The w
 | `crates/analysis` | `daw/analysis`, with `daw/analysis/{features,slices,notes,scan,picture,song}` below it | Done. The two ignored timing tests are `daw/parity.sh analysis-speed` |
 | `crates/mixassist`, `crates/reference` | `daw/mixassist`, `daw/reference` | Done |
 | `crates/mcp` | `daw/mcp`, the program in `daw/mcp/server` | Done. A bug in a tool ends the server, where Rust catches the panic: [mcp.md](mcp.md#the-server-in-blood) |
-| `crates/mcp/tests` | `daw/mcp/bench`, `daw/mcp/client` | `headless.rs` and `cli.rs` are done, `live.rs` in part, the others are open |
+| `crates/mcp/tests` | `daw/mcp/bench`, `daw/mcp/client` | All files are done, except that `live.rs` is done in part |
 | `crates/ui`, and the patched `ui` package under it | `daw/blood-kit`, `daw/ui-fork` | Done. Nobody has looked at a frame on Windows or Linux. [porting-ui.md](porting-ui.md) tells how to port a panel |
 | `crates/panels/src/{channel_rack,mixer}` | `daw/panels/{channel_rack,mixer}`, shared parts in `daw/panels/parts` | Done. Dropping samples on them waits for the browser |
 | `crates/editors/src` | `daw/editors` | Done, except what other editors or `state` have to do first: [limits](../daw/editors/README.md#limits) |
@@ -282,7 +282,7 @@ Hosting needs no C, see [daw/hosting](../daw/hosting/README.md). A trait in Bloo
 | E5 | `panels`: browser, toolbar, controllers, performance, presets, dialogs | 9,600 | 36 | B17, D1 |
 | E6, done | `mixassist`, `reference` | 7,791 | 33 | D3, D4 |
 | E7, done | `mcp`: backend, config, server, paths and `tools` | 10,439 | 32 | D3, D4, E6 |
-| E8 | `mcp/tests` | 14,446 | 233 | E7 |
+| E8, done but for a part of `live.rs` | `mcp/tests` | 14,446 | 233 | E7 |
 
 ### Wave F: the app
 
