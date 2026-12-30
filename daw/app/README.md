@@ -92,7 +92,7 @@ The Rust bench (`frame_bench`, profile `quick`) has no graphics card in it, so c
 
 ## Limits
 
-- Commands whose panel is not ported say "Not available yet". Link to controller has no dialog yet, so its button in the automation editor only waits for a moved control. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input, and no autosave.
+- Commands whose panel is not ported say "Not available yet". Link to controller has no dialog yet, so its button in the automation editor only waits for a moved control. Consolidate renders on a worker with the plugins of the app, which has none yet: a clip that plays one is refused. There is no menu bar, no recording, also not in the audio editor, which says so, and no MIDI input.
 - The theme "System" is dark, because nothing tells the app yet whether the system is light.
 - It was run on macOS only.
 - Nothing is exposed over MCP: the control server is not ported.
