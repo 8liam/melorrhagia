@@ -15,18 +15,21 @@ Left out of the copy: `android/`, `app/`, `examples/`, `terminal/`, `web/` and `
 | An unknown image id stops the program | `view.blood` | The hosts throw the whole frame away without a word when an instance names an image they do not have |
 | `ui.engine.RUN_OVERLAY` | `painting.blood` | Text over a menu needs a bit that had no name |
 | Eight more cursors | `host/abi.blood`, `ui_host_abi.h`, `mac/shell_mac.m`, `linux/{shell,x11,wayland}_linux.c`, `linux/shell_linux.h`, `win/shell_win.c`, `win/ui_win.h` | Cross, move, open and closed hand, diagonal, forbidden, pencil, scissors |
-| Focus of canvases | `routing/projection.blood`, `routing/routes.blood` | A canvas that hears the pointer and no keys was a stop of Tab, and a focused one got a ring over its own focus line |
+| Focus of canvases | `routing/projection.blood`, `routing/routes.blood` | A canvas or a box that hears the pointer and no keys was a stop of Tab, and a focused one got a ring over its own focus line |
 | Selected text in the color of the caret | `slab/field.blood` | It was always blue. A field that sets `Style.caret_ink` now selects in that color |
 | Text as heavy as in other Mac programs | `mac/metal_mac.m` | CoreGraphics thickens glyphs by the lightness of their ink (font smoothing), and gpui does the same. `ui` had it switched off, so light text on dark looked thin. A glyph is now cached once for each of the five weights in use. `defaults write -g AppleFontSmoothing -int 0` turns it off, as everywhere |
 | A focus ring in the ink of the app | `style.blood`, `gpu/encode.blood` | gpui-component draws a glow of three points at half the strength of the focus color right around a field. `Style.focus_glow` gives that ring in the color of the caret, with the opacity it says. The control draws it itself, without `focus_for`. Without it the ring of `ui` stays |
 | A picture before a menu item | `menu.blood` | Some items have a glyph. `Menu.picture` keeps its number for the app that draws the menu. It is not in the wire format |
+| Shortcuts on every layout | `step.blood`, `window/core.blood`, `mac/shell_mac.m`, `linux/{shell,x11}_linux.c` | A letter that is not Latin was no shortcut, and with Caps Lock no letter was. When no shortcut has the typed letter, the one the key has on a Latin layout counts, unless something with the focus wants text. gpui does the same. The hosts now send that letter in `EV_TEXT.a` and with chords |
+| The end of a key on Linux | `linux/{shell,x11,wayland}_linux.c`, `linux/shell_linux.h` | Linux never sent `EV_KEY_UP`, so a note played on the typing keyboard did not end. X11 also asks for repeats without made-up releases |
+| F11 goes to the app | `linux/shell_linux.c`, `win/shell_win.c` | The hosts kept it for full screen, and the app has a command on it. `-DUI_WIN_F11_FULLSCREEN=1` brings it back on Windows, for the tests of that code |
 | Menu bar, dropped files, plugin views | `native.blood`, `native.h`, `mac/native_mac.m`, `linux/native_linux.c`, `win/native_win.c`, `package.blood` | `ui` builds menus and encodes them, but no host shows them. The other two do not exist |
 
 | Four tests end early on Windows | `win_shell_tests.blood`, `gpu/rounded_clip_tests.blood` | The two smoke programs and the drawn part of the rounded clip fail on GitHub's machines, which have no display, with Blood's own files too. A Windows PC still runs them. The fourth checks a build script of the Mac |
 | Three checks of text on the Mac | `mac/smoke_mac.m`, `mac_smoke_tests.blood`, `quick_wins_tests.blood` | They expected glyphs without font smoothing: one upload for each letter in every ink, capitals centered to half a point, and a semibold that is at most 6 % darker than CoreText's own. Smoothing makes up to five pictures of a letter, adds a pixel on top and darkens thin strokes |
 | Tints in the snapping test | `win/smoke_win.c` | It used the flag bits 6 and 7 as "reserved". They are marks now |
 
-New tests are in `painting_tests.blood`, `native_tests.blood` and `host/pointer_cursor_tests.blood`. `mac/smoke_mac.m` checks the new cursors as well.
+New tests are in `painting_tests.blood`, `native_tests.blood`, `latin_key_tests.blood` and `host/pointer_cursor_tests.blood`. `mac/smoke_mac.m` checks the new cursors as well.
 
 ## What each system has
 

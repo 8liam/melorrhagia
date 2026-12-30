@@ -25,7 +25,7 @@ scripts/remove-rust.py
 """.split()
 
 # Records of the past may name Rust paths. The rest should say what is true now.
-HISTORY = ("docs/port-plan.md", "docs/porting", "docs/without-rust.md", "docs/fl-parity.md", "docs/fl-visual-qa.md")
+HISTORY = ("docs/port-plan.md", "docs/porting", "docs/without-rust.md")
 MENTION = r"crates/|[Cc]argo[ .-]|rustup|rustfmt|cargo-slot|parity\.sh (speed|[a-z]+-speed|instances|device)"
 
 

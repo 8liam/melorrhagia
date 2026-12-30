@@ -44,20 +44,20 @@ The tests need no installed plugin and no display: the fixtures are built into t
 
 `compare` checks that both languages give the same descriptors, parameters, value texts, saved states and sound, and write the same catalog file. The sound is that of 240 blocks with a note, pitch bend, the three note expressions, a parameter change and both ways to end a note.
 
-Measured on 30 December 2026 on an Apple M6 with macOS 27, blocks of 128 frames at 48 kHz, with other builds running. Each number is the lowest mean of 9 rounds of 3,000 calls, both languages in turns. The clock ticks every 42 ns, and 128 frames last 2,667 µs.
+Measured on 30 December 2026 on an Apple M6 with macOS 27, blocks of 128 frames at 48 kHz, with other builds running. Each number is the lowest mean of 40 rounds of 3,000 calls, both languages in turns. The clock ticks every 42 ns, and 128 frames last 2,667 µs.
 
 | Plugin, in process | Rust ns | Blood ns | Change | Allocations, Rust and Blood | Same results |
 |---|---:|---:|---:|---|---|
-| ClapTone.clap | 369 | 382 | +4% | 0, 0 | 15 of 15 |
-| clack-plugin-gain-gui.clap | 76 | 82 | +8% | 0, 0 | 9 of 9 |
-| clack-plugin-gain.clap | 72 | 80 | +11% | 0, 0 | 9 of 9 |
-| clack-plugin-polysynth.clap | 122 | 144 | +18% | 0, 0 | 9 of 9 |
-| adelay.vst3 | 220 | 238 | +8% | 0, 0 | 12 of 12 |
-| again.vst3 | 163 | 199 | +22% | 0, 0 | 24 of 24 |
-| note-expression-synth.vst3 | 1783 | 1626 | -9% | 0, 0 | 111 of 111 |
-| aufx:dely:appl | 910 | 930 | +2% | 0, 0 | 18 of 18 |
-| aufx:lpas:appl | 476 | 496 | +4% | 0, 0 | 12 of 12 |
-| aumu:0x646c7320:appl | 7419 | 7476 | +1% | 0, 0 | 15 of 15 |
+| ClapTone.clap | 337 | 344 | +2% | 0, 0 | 15 of 15 |
+| clack-plugin-gain-gui.clap | 68 | 66 | -3% | 0, 0 | 9 of 9 |
+| clack-plugin-gain.clap | 65 | 64 | -2% | 0, 0 | 9 of 9 |
+| clack-plugin-polysynth.clap | 130 | 124 | -5% | 0, 0 | 9 of 9 |
+| adelay.vst3 | 208 | 224 | +8% | 0, 0 | 12 of 12 |
+| again.vst3 | 149 | 168 | +13% | 0, 0 | 24 of 24 |
+| note-expression-synth.vst3 | 1474 | 1481 | +0% | 0, 0 | 111 of 111 |
+| aufx:dely:appl | 793 | 774 | -2% | 0, 0 | 18 of 18 |
+| aufx:lpas:appl | 395 | 422 | +7% | 0, 0 | 12 of 12 |
+| aumu:0x646c7320:appl | 7301 | 8166 | +12% | 0, 0 | 15 of 15 |
 
 The catalog file of these 35 plugins, 13,506 bytes, is equal byte for byte, and each side reads that of the other.
 
@@ -65,16 +65,18 @@ The catalog file of these 35 plugins, 13,506 bytes, is equal byte for byte, and 
 
 A plugin runs in a helper process on macOS and Linux. Each block goes through a ring in shared memory, and a futex or `__ulock` wakes the other side. State, texts, parameter changes and the window go over a pipe.
 
-One block through AULowpass in a helper. "Back to back" asks for the next block at once, so nobody sleeps. "Paced" waits for each block period as a device does, so the helper has to wake. Medians of 3 rounds of 3,000 blocks:
+One block through AULowpass in a helper. "Back to back" asks for the next block at once, so nobody sleeps. "Paced" waits for each block period as a device does, so the helper has to wake. Lowest of 9 rounds of 3,000 blocks, since a round on slow cores takes up to twice as long. The longest block is a single one and says little:
 
 | aufx:lpas:appl, sandbox | Rust ns | Blood ns | Change |
 |---|---:|---:|---:|
-| back to back, median | 958 | 917 | -4% |
-| back to back, p99 | 1000 | 1000 | +0% |
-| back to back, longest | 2375 | 3041 | +28% |
-| paced, median | 7667 | 9167 | +20% |
-| paced, p99 | 19792 | 22834 | +15% |
-| paced, longest | 39458 | 29958 | -24% |
+| back to back, mean | 761 | 834 | +10% |
+| back to back, median | 750 | 833 | +11% |
+| back to back, p99 | 792 | 875 | +10% |
+| back to back, longest | 1459 | 2208 | +51% |
+| paced, mean | 5120 | 5417 | +6% |
+| paced, median | 4917 | 4959 | +1% |
+| paced, p99 | 8791 | 9834 | +12% |
+| paced, longest | 23500 | 15917 | -32% |
 
 The spike before this port had a worse p99 than Rust: 79 against 31 µs in its worst run. The time was split into steps in both languages, in two runs each:
 
@@ -88,6 +90,7 @@ The spike before this port had a worse p99 than Rust: 79 against 31 µs in its w
 
 - Most of a slow block is macOS waking the helper. That part is equal in both languages. It changes from run to run with the load of the machine: over 5 rounds in random order the p99 of Rust was between 16.6 and 25.2 µs, and that of Blood between 16.9 and 26.7 µs.
 - Our own steps cost about 0.3 µs more in the median and 1 to 2 µs more in the p99. The helper copies the audio out of the shared memory and back, where Rust renders in place, and the atomics are function calls.
+- After a raise each side only reads whether the other sleeps. It used to add 0 to that word, which took the line away from the core that spins on it: the mean back to back was 871 ns then, against 739 in Rust and 794 now, lowest of 8 rounds in turns. What is left are the copies in the helper, since Blood has no slice over memory that C chose.
 - The app no longer clears the output before each block, only when a block is late. A helper without a window no longer starts AppKit. Neither changed the p99 by more than the noise.
 
 ## Different from the Rust hosts

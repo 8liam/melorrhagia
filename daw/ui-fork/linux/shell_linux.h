@@ -187,6 +187,7 @@ typedef struct LinuxShell {
     struct xkb_state     *xkb_st;
     struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
     bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
+    int32_t               key_base; // the letter of the key being typed, for `EV_TEXT.a`
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
     bool                  rep_active;
@@ -204,6 +205,8 @@ typedef struct LinuxShell {
     uint32_t          x11_last_rel_time;
     uint8_t           x11_last_rel_detail;
     bool              x11_has_rel;
+    bool              x11_real_up; // the server sends a release only when the key comes up
+    uint8_t           x11_down[32]; // the keys that are down, one bit each
     // Latched by X11 expose/map and Wayland frame_done on skipped frames; drained as EV_RESIZE
     // with the current dimensions.
     bool              repaint_pending;
@@ -321,6 +324,7 @@ UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
+UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes,
                                                             uint32_t len, bool composed,

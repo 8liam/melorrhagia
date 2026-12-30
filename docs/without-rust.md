@@ -101,9 +101,10 @@ While Rust is here, change it too, or let `daw/parity.sh` say how far both are a
 | `workspace.blood` | A comment | Script: rewritten |
 | `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `docs/development.md`, `docs/releasing.md` | Say how to build, test and release with cargo | By hand, in the same pull request |
 | `site/src/components/mcp/mcp.config.ts`, `mcp-guide.config.ts` | Tell visitors to build the MCP server with cargo | By hand, in the same pull request |
-| `docs/architecture.md`, `blood.md`, `design.md`, `mcp.md`, `plugins.md`, `flp-import.md`, `fl-features.md` | Name Rust files | By hand: name the Blood files. A test in `crates/mcp` reads `mcp.md` and goes with it |
+| `docs/architecture.md`, `blood.md`, `design.md`, `mcp.md`, `plugins.md`, `flp-import.md` | Name Rust files | By hand: name the Blood files. A test in `crates/mcp` reads `mcp.md` and goes with it |
 | `site/src/assets/plugins/README.md` | Names the Rust gallery | By hand. `daw/panels/param_editor/gallery` replaces it |
-| `docs/porting*.md`, `port-plan.md`, `fl-parity.md`, `fl-visual-qa.md` | Records of the port | Stay as they are |
+| `docs/porting*.md`, `port-plan.md` | Records of the port | Stay until #69 replaces them with `parity.md` and `writing-blood.md` |
+| `docs/fl-parity.md`, `fl-features.md`, `fl-visual-qa.md` | Records of the port | Go with #69 |
 | Comments in `daw/` | Name the Rust file that a package or a test comes from | Stay, or change when the file is touched. No test reads `crates/` |
 | `packaging/blood/licenses/` | Names two crates whose tables the port took | Stays: the licences go on |
 | `LICENSE`, `CODEOWNERS`, issue templates, `install.sh`, `install.ps1`, the code of the site | Nothing | Stay |
@@ -124,7 +125,7 @@ The script stops where a file no longer looks as it expects. Afterwards:
 
 ### Before it
 
-- [ ] The app, the panels and the MCP server in Blood are on `main`, with their tests (open: #52, #59, #67, #68).
+- [x] The app, the panels and the MCP server in Blood are on `main`, with their tests.
 - [ ] A release was built with `PACKAGE_FROM: blood` and tried on all three systems.
 - [ ] `daw/parity.sh` passes in full one last time, and the frozen files are from that state. Run `files` in a call without `session`: in one call the Rust program saves the preset "Session bell" where `files` then lists it, and one preset list differs.
 - [ ] `scripts/blood/build-sprites.py` writes the Blood table.

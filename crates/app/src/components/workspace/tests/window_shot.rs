@@ -37,6 +37,7 @@ use super::*;
 
 mod clip_bench;
 mod demo;
+mod panel_bench;
 mod plugins;
 mod scenes;
 mod stage;
