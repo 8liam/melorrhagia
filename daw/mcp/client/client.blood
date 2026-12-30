@@ -1,0 +1,154 @@
+/// The server as a child process, spoken to in lines of JSON-RPC.
+namespace studio_mcp.client
+
+/// How long one answer may take.
+const ANSWER_NS: u64 = 120_000_000_000
+/// How long the server may take to end after its input closed.
+const END_NS: u64 = 10_000_000_000
+const VERSION: str = "2025-06-18"
+priv const LINE_END: u8 = 10
+
+/// Why a call has no result.
+pub enum ClientError {
+    /// The server ended, or sent nothing in time.
+    Silent(str),
+    /// The answer is no JSON-RPC.
+    Garbled(str),
+    /// The server refused the request itself.
+    Refused(str),
+    /// The tool failed. This is what the model reads.
+    Tool(str),
+}
+
+impl Show for ClientError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Silent(why) => s.push("no answer: $why"),
+            .Garbled(line) => s.push("not JSON-RPC: $line"),
+            .Refused(why) => s.push("refused: $why"),
+            .Tool(why) => s.push(why),
+        }
+    }
+}
+
+/// A running server.
+pub linear struct Client {
+    child: std.sys.IoChild
+    inbox: std.bytes.Bytes
+    last_id: u64
+}
+
+/// Variables that a program may need to start at all.
+const PASSED_ON: [str; 7] = ["HOME", "PATH", "TMPDIR", "SystemRoot", "TEMP", "TMP", "USERPROFILE"]
+
+/// Starts `program` with these variables and few others. Its log goes to our error output, or is kept for
+/// `Client.outlived`.
+pub fn Client.start(program: str, variables: Vec<(str, str)>, args: Vec<str>, keep_log: bool = false) -> Client
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    let environment = ["$name=$value" for (name, value) in variables]
+    for name in PASSED_ON {
+        if variables.any({ own => own.0 == name }) { continue }
+        if std.sys.Env.var(name) is .Some(value) { environment.push("$name=$value") }
+    }
+    command.env = .Some(environment)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: if keep_log { .Capture } else { .Inherit }, own_group: false, reset_sigpipe: true,
+    })?
+    Client { child, inbox: std.bytes.Bytes.new(), last_id: 0 }
+}
+
+/// Introduces the client. Returns the answer.
+pub fn Client.initialize(mut client: Client) -> serde.Value fails { ClientError } {
+    let about = "{\"name\":\"studio-mcp-test\",\"version\":\"0.0.1\"}"
+    let params = "{\"protocolVersion\":\"$VERSION\",\"capabilities\":{},\"clientInfo\":$about}"
+    let answer = client.request("initialize", params)?
+    client.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    answer
+}
+
+/// Sends one line.
+pub fn Client.send(mut client: Client, line: str) fails { ClientError } {
+    client.child.write_all(std.bytes.of_str("$line\n").view_of()) catch { error => fail .Silent("$error") }
+}
+
+/// The next line of the server.
+pub fn Client.receive(mut client: Client) -> str fails { ClientError } {
+    let searched: u64 = 0
+    loop {
+        let bytes = client.inbox.view_of()
+        for i in searched..bytes.len {
+            if bytes[i] != LINE_END { continue }
+            let line = std.text.from_utf8_lossy(bytes[0..i])
+            client.inbox = std.bytes.Bytes.from_vec(bytes[i + 1..].to_vec())
+            return line
+        }
+        searched = bytes.len
+        let got = client.child.read_stdout_within(mut client.inbox, ANSWER_NS) catch { error => fail .Silent("$error") }
+        if got == 0 { fail .Silent("the server ended") }
+    }
+}
+
+/// Sends a request and waits for its answer. `params` is JSON.
+pub fn Client.request(mut client: Client, method: str, params: str) -> serde.Value fails { ClientError } {
+    client.last_id += 1
+    let id = "${client.last_id}"
+    client.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")?
+    loop {
+        let line = client.receive()?
+        let answer = serde.Value.parse(line) catch { error => fail .Garbled(line) }
+        if answer.get("id") != .Some(.Number(id.clone())) { continue }
+        if answer.get("error") is .Some(error) { fail .Refused(serde.json_text(error)) }
+        return answer.get("result") ?? .Null
+    }
+}
+
+/// Calls a tool. `arguments` is a JSON object. Returns the text of the result.
+pub fn Client.call_text(mut client: Client, tool: str, arguments: str) -> str fails { ClientError } {
+    let result = client.request("tools/call", "{\"name\":\"$tool\",\"arguments\":$arguments}")?
+    let .Some(.List(blocks)) = result.get("content") else { fail .Garbled("no content") }
+    if blocks.is_empty() { fail .Garbled("empty content") }
+    let .Some(.Str(text)) = blocks[0].get("text") else { fail .Garbled("no text") }
+    if result.get("isError") == .Some(.Bool(true)) { fail .Tool(text.clone()) }
+    text.clone()
+}
+
+/// Calls a tool and reads its result.
+pub fn Client.call(mut client: Client, tool: str, arguments: str) -> serde.Value fails { ClientError } {
+    let text = client.call_text(tool, arguments)?
+    serde.Value.parse(text) catch { error => fail .Garbled(text) }
+}
+
+/// Closes the input and waits for the end of the server, which is stopped when it takes too long.
+pub fn Client.close(move client: Client) needs { std.sys.Process } {
+    let Client { child, .. } = move client
+    child.close_stdin()
+    let ended: Option<Option<std.sys.Exit>> = try child.wait_within(END_NS)
+    if ended is .Some(.Some(_)) { let _ = try child.wait() } else { child.abort() }
+}
+
+/// Ends the server, by force or by closing its input, and says whether every process that it started ended
+/// with it within `limit_ns`. Needs `keep_log`: all of them hold the pipe of the log open.
+pub fn Client.leaves_nobody(move client: Client, by_force: bool, limit_ns: u64) -> bool needs { std.sys.Process } {
+    let Client { child, .. } = move client
+    // Only this one process, so not `abort`, which takes those below it along.
+    if by_force { let _killed: Option<std.sys.Output> = try std.sys.Process.run(kill_command(child.pid())) } else { child.close_stdin() }
+    let end = std.perf.now_ns() + limit_ns
+    let log = std.bytes.Bytes.new()
+    let silent = loop {
+        let got: Option<u64> = try child.read_stderr_within(mut log, end.saturating_sub(std.perf.now_ns()))
+        if got == .Some(0) { break true }
+        if got is .None { break false }
+        log.clear()
+    }
+    child.abort()
+    silent
+}
+
+priv fn kill_command(pid: u32) -> std.sys.Command {
+    let windows = std.os.target() is .Windows
+    let command = std.sys.command(if windows { "taskkill" } else { "kill" })
+    command.args = if windows { ["/F", "/PID", "$pid"] } else { ["-9", "$pid"] }
+    command
+}

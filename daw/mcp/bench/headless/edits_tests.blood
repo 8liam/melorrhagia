@@ -1,0 +1,129 @@
+/// What edits answer: the state they left, and errors that help.
+namespace studio_mcp.bench
+
+test "mixer tools set the stereo tools and edit effect slots" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        for (setting, value) in [
+            ("phase_inverted", "true"), ("swap_stereo", "true"), ("stereo_separation", "-0.5"),
+            ("effects_bypassed", "true"), ("muted", "true"),
+        ] { c.call("set_mixer_track", "{'track':1,'setting':{'setting':'$setting','value':$value}}")? }
+        let wide = c.refused("set_mixer_track", "{'track':1,'setting':{'setting':'stereo_separation','value':2.0}}")
+        assert std.text.contains(wide, "separation")
+
+        let reverb = c.make("add_effect", "{'track':1,'processor':'openstudio.reverb'}", "slot")?
+        let delay = c.make("add_effect", "{'track':1,'processor':'openstudio.delay'}", "slot")?
+        c.call("move_effect", "{'slot':$delay,'index':0}")?
+        c.call("replace_effect", "{'slot':$reverb,'processor':'openstudio.eq'}")?
+        c.refused("replace_effect", "{'slot':$reverb,'processor':'nope.missing'}")
+        c.call("set_effect", "{'slot':$reverb,'setting':{'setting':'name','value':'Tone'}}")?
+
+        let track = c.call("get_mixer_track", "{'track':1}")?
+        for (path, wanted) in [
+            ("phase_inverted", "true"), ("swap_stereo", "true"), ("stereo_separation", "-0.5"),
+            ("effects_bypassed", "true"), ("effects.0.slot", "$delay"), ("effects.1.processor", "'openstudio.eq'"),
+            ("effects.1.name", "'Tone'"),
+        ] { assert track.is(path, wanted) }
+        c.call("unmute_all_mixer_tracks")?
+        assert c.call("get_mixer_track", "{'track':1}")?.is("muted", "false")
+    }
+}
+
+test "errors name the field, the value and valid ids" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        assert c.refused("set_channel", "{'channel':999,'setting':{'setting':'volume','value':0.5}}")
+            == "not_found: channel 999 not found; valid channel ids: 1, 2, 3, 4"
+        for (tool, args, part) in [
+            (
+                "set_mixer_track", "{'track':0,'setting':{'setting':'volume','value':3.0}}",
+                "volume 3 is outside 0..=2",
+            ),
+            (
+                "write_notes",
+                "{'pattern':5,'channel':1,'notes':[{'start':0,'length':24,'key':60},{'start':24,'length':0,'key':60}]}",
+                "notes[1]: length",
+            ),
+            ("set_tempo", "{'tempo':120}", "set_tempo: unknown field `tempo`"),
+            ("set_chanel", "{}", "did you mean set_channel"),
+        ] { assert std.text.contains(c.refused(tool, args), part) }
+    }
+}
+
+priv fn envelopes_of(mut c: Client, pattern: u64) -> u64 needs { studio_mcp.World } fails { Refused } {
+    let count: u64 = 0
+    for row in c.call("project_snapshot")?.rows("automation") { if row.is("pattern", "$pattern") { count += 1 } }
+    count
+}
+
+test "edits read back the state they left" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        assert c.call("set_tempo", "{'bpm':121.0}")?.is("state.tempo_bpm", "121")
+        let panned = c.call("set_channel", "{'channel':2,'setting':{'setting':'pan','value':-0.5}}")?
+        assert panned.id("state.id") == 2 && panned.is("state.pan", "-0.5")
+
+        let created = c.call("create_pattern", "{'name':'Read','length_steps':32}")?
+        let pattern = created.id("pattern")
+        assert created.id("state.length") == 768
+        let steps = c.call("set_steps", "{'pattern':$pattern,'channel':1,'steps':[true,false,true,false]}")?
+        assert steps.id("state.lane.notes") == 2 && steps.id("state.pattern") == pattern
+        assert c.call("clear_notes", "{'pattern':$pattern,'channel':1}")?.is("state.lane", "null")
+
+        let added = c.call("add_playlist_track", "{'name':'Lead'}")?
+        let track = added.id("track")
+        assert added.is("state.name", "'Lead'")
+        let placed = c.call("place_pattern_clips", "{'clips':[{'track':$track,'pattern':$pattern,'start':384}]}")?
+        assert placed.id("state.clips.0.start") == 384
+        let clip = placed.id("clips.0")
+        assert c.call("move_clips", "{'moves':[{'clip':$clip,'start':768}]}")?.id("state.clips.0.start") == 768
+        let resized = c.call("resize_clips", "{'resizes':[{'clip':$clip,'length':1536}]}")?
+        assert resized.id("state.clips.0.length") == 1536 && resized.id("state.clips.0.start") == 768
+
+        let effect = c.call("add_effect", "{'track':1,'processor':'openstudio.delay'}")?
+        let slot = effect.id("slot")
+        assert effect.id("state.effects.0.slot") == slot
+        let mix = c.call("set_effect", "{'slot':$slot,'setting':{'setting':'mix','value':0.25}}")?
+        assert mix.is("state.effect.mix", "0.25") && mix.id("state.mixer_track") == 1
+        let removed = c.call("remove_effect", "{'slot':$slot}")?
+        assert removed.id("state.index") == 1 && removed.is("state.effects", "[]")
+        let mixer = c.call("set_mixer_track", "{'track':0,'setting':{'setting':'volume','value':0.5}}")?
+        assert mixer.is("state.volume", "0.5")
+
+        let automation = c.call("create_automation", "{'target':{'target':'tempo'},
+            'points':[{'time':0,'value':0.0},{'time':384,'value':1.0}],'place':{'track':$track,'start':0}}")?
+        assert automation.id("state.automation.points") == 2 && automation.id("state.clip.start") == 0
+
+        // The envelope of a pattern has no clip and plays with the pattern.
+        let target = "{'target':'channel_pan','channel':1}"
+        let points = "[{'time':0,'value':0.0},{'time':96,'value':1.0}]"
+        let events = c.call("create_automation", "{'target':$target,'points':$points,'pattern':$pattern}")?
+        assert events.id("state.automation.pattern") == pattern && events.is("state.clip", "null")
+        let both = c.refused("create_automation", "{'target':$target,'points':$points,'pattern':$pattern,
+            'place':{'track':$track,'start':0}}")
+        assert std.text.contains(both, "not both")
+
+        // It goes with its pattern, and undo brings both back.
+        assert envelopes_of(mut c, pattern)? == 1
+        assert !c.call("delete_pattern", "{'pattern':$pattern}")?.has("state")
+        assert envelopes_of(mut c, pattern)? == 0
+        c.call("undo")?
+        assert envelopes_of(mut c, pattern)? == 1
+    }
+}
+
+test "moves read back the order and the chain" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let pattern = c.make("create_pattern", "{'name':'Second'}", "pattern")?
+        assert c.call("move_pattern", "{'pattern':$pattern,'to':0}")?.id("state.patterns.0") == pattern
+        let slot = c.make("add_effect", "{'track':2,'processor':'openstudio.delay'}", "slot")?
+        c.call("add_effect", "{'track':2,'processor':'openstudio.eq'}")?
+        let chain = c.call("move_effect", "{'slot':$slot,'index':1}")?
+        assert chain.id("state.index") == 2 && chain.id("state.effects.1.slot") == slot
+    }
+}

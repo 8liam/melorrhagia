@@ -1,0 +1,129 @@
+/// Tools that write new sound files: the pitch editor and the audio editor.
+namespace studio_mcp.bench
+
+priv fn plain(path: str) -> str { std.text.replace(path, "\\", "/") }
+
+test "the pitch editor finds notes, renders edits and writes a pattern" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let voice = tone("Voice.wav", 220.0, 1.0, 1.0)?
+        register_library()?
+        let before = std.sys.Fs.read(voice)?
+        let clip = c.make("place_audio_clip", "{'track':$FIRST_TRACK,'sample':'$voice','start':0}", "clip")?
+        let found = c.call("edit_pitch", "{'op':'detect','clip':$clip}")?
+        assert found.count("notes") == 1 && (found.number("notes.0.sung") - 57.0).abs() < 0.05
+        assert found.is("path", "null")
+
+        // Split in half, with the first half up a fourth and the second tuned to C.
+        let edits = "[{'note':0,'split_at':0.5},{'note':0,'semitones':5},
+            {'note':1,'key':60,'vibrato':0,'formant':-1,'gain_db':-3}]"
+        let done = c.call("edit_pitch", "{'op':'render','clip':$clip,'edits':$edits}")?
+        assert plain(done.text("path")) == "/w/cache/Renders/Voice tuned.wav"
+        assert std.sys.Fs.read(voice)? == before
+        let heard = c.call("edit_pitch", "{'op':'detect','clip':$clip}")?
+        assert [note.number("pitch").round() for note in heard.rows("notes")] == [62.0, 60.0]
+        // The edits were saved with the clip, so they start from the recording.
+        assert plain(heard.text("source")) == voice && (heard.number("notes.0.sung") - 57.0).abs() < 0.05
+        let again = c.call("edit_pitch", "{'op':'render','clip':$clip,'edits':[{'note':1,'key':59}]}")?
+        assert plain(again.text("path")) == "/w/cache/Renders/Voice tuned 2.wav"
+        assert [note.number("pitch").round() for note in again.rows("notes")] == [62.0, 59.0]
+        c.call("undo")?
+
+        let made = c.call("edit_pitch", "{'op':'to_midi','source':'$voice','edits':$edits,'name':'Double'}")?
+        assert made.id("midi_notes") == 2
+        let detail = c.call("get_pattern", "{'pattern':${made.id("pattern")}}")?
+        assert detail.column("lanes.0.notes", "key").is("", "[62,60]")
+        for _ in 0..2 { c.call("undo")? }
+        assert plain(c.call("edit_pitch", "{'op':'detect','clip':$clip}")?.text("source")) == voice
+
+        std.sys.Fs.write("/w/outside.wav", before)?
+        assert c.refuses("edit_pitch", "{'op':'detect','source':'/w/outside.wav'}", "outside the library")
+        let far = "{'op':'render','clip':$clip,'edits':[{'note':7,'semitones':1}]}"
+        assert c.refuses("edit_pitch", far, "edits[0]: note 7")
+    }
+}
+
+test "the audio editor writes a new file and places it" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let file = tone("Tone.wav", 220.0, 0.5, 4.0)?
+        register_library()?
+        let before = std.sys.Fs.read(file)?
+        let edited = c.call("edit_audio_file", "{'source':'$file','output':'/w/edited.wav','ops':[
+            {'op':'trim','range':{'start':0,'end':12000}},{'op':'copy','range':{'start':0,'end':2000}},
+            {'op':'paste','at':12000},{'op':'reverse'},{'op':'fade_out','range':{'start':13000,'end':14000}},
+            {'op':'insert_silence','at':0,'frames':1000},{'op':'normalize','peak_db':-6.0}]}")?
+        assert edited.id("frames") == 15_000 && edited.id("sample_rate") == 48_000 && edited.id("channels") == 1
+        assert (edited.number("peak") - 0.501).abs() < 0.01 && edited.is("clip", "null")
+        assert std.sys.Fs.exists("/w/edited.wav")?
+        assert std.sys.Fs.read(file)? == before
+
+        // The source is only replaced with `overwrite`, and a bad step writes nothing.
+        let same = "{'source':'$file','output':'$file','ops':[{'op':'silence'}]}"
+        assert c.refuses("edit_audio_file", same, "overwrite")
+        assert std.sys.Fs.read(file)? == before
+        let bad = "{'source':'$file','output':'/w/none.wav','ops':[{'op':'paste','at':0}]}"
+        assert c.refuses("edit_audio_file", bad, "nothing to paste")
+        assert !std.sys.Fs.exists("/w/none.wav")?
+
+        // Sent to the playlist, the new file becomes an audio clip in one undo step.
+        let clip = c.make("edit_audio_file", "{'source':'$file','output':'/w/placed.wav',
+            'ops':[{'op':'gain','db':-3.0}],'place':{'track':$FIRST_TRACK,'start':384}}", "clip")?
+        assert c.call("project_snapshot")?.row("clips", "id", "$clip").id("start") == 384
+        c.call("undo")?
+        assert !c.call("project_snapshot")?.rows("clips").any({ row => row.is("id", "$clip") })
+    }
+}
+
+test "the audio editor cleans loops and swaps the file of clips and samplers" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let file = tone("Tone.wav", 220.0, 0.5, 4.0)?
+        register_library()?
+        let place = "'track':$FIRST_TRACK,'sample':'$file'"
+        let first = c.make("place_audio_clip", "{$place,'start':0}", "clip")?
+        let second = c.make("place_audio_clip", "{$place,'start':768}", "clip")?
+        let sampler = c.sampler(file)?
+        // The usual folder lies beside the project, so there has to be a file.
+        let trim = "{'ops':[{'op':'trim','range':{'start':0,'end':6000}}],'replace':{'clip':$first}}"
+        c.refused("edit_audio_file", trim)
+        c.call("save_project", "{'path':'/w/song.osp'}")?
+
+        // Without a source the file of the clip is read. Only this clip changes, and is cut to the new length.
+        let edited = c.call("edit_audio_file", trim)?
+        assert plain(edited.text("path")) == "/w/Samples/Tone edit.wav" && edited.id("frames") == 6000
+        let snapshot = c.call("project_snapshot")?
+        let changed = snapshot.row("clips", "id", "$first")
+        let kept = snapshot.row("clips", "id", "$second")
+        assert changed.id("length") < kept.id("length")
+        assert changed.id("source.channel") != kept.id("source.channel")
+        c.call("undo")?
+        let undone = c.call("project_snapshot")?.row("clips", "id", "$first")
+        assert undone.id("source.channel") == kept.id("source.channel")
+
+        // The other steps on the sampler, whose file gets the next number.
+        let cleaned = c.call("edit_audio_file", "{'snap':true,'replace':{'channel':$sampler},'ops':[
+            {'op':'remove_dc'},{'op':'learn_noise','range':{'start':0,'end':4000}},{'op':'reduce_noise','amount':0.0},
+            {'op':'crossfade_loop','fade':1000},{'op':'fade_in','range':{'start':0,'end':500},'curve':'s_curve'},
+            {'op':'normalize','lufs':-18.0}]}")?
+        assert plain(cleaned.text("path")) == "/w/Samples/Tone edit 2.wav" && cleaned.id("frames") == 23_000
+        let channel = c.call("project_snapshot")?.row("channels", "id", "$sampler")
+        assert std.text.contains("$channel", "Tone edit 2.wav")
+        let on_sampler = "'replace':{'channel':$sampler}"
+        for (args, why) in [
+            ("{'ops':[]}", "give source"),
+            ("{'ops':[{'op':'normalize','lufs':-14.0,'peak_db':0.0}],$on_sampler}", "not both"),
+            ("{'ops':[{'op':'reduce_noise'}],$on_sampler}", "learn the noise"),
+            ("{'ops':[],$on_sampler,'place':{'track':$FIRST_TRACK,'start':0}}", "not both"),
+            ("{'ops':[],'replace':{'clip':999999}}", "999999"),
+        ] { assert c.refuses("edit_audio_file", args, why) }
+        assert !std.sys.Fs.exists("/w/Samples/Tone edit 3.wav")?
+
+        // The same swap without an edit, as a command in a batch.
+        c.call("apply_batch", "{'commands':[{'op':'replace_sample','target':{'channel':$sampler},'sample':'$file'}]}")?
+        assert !std.text.contains("${c.call("project_snapshot")?}", "Tone edit 2.wav")
+    }
+}

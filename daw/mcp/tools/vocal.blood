@@ -1,0 +1,126 @@
+/// The pitch corrector, set by name.
+namespace studio_mcp
+
+/// Arguments of `set_pitch_correction`. Omitted fields keep their value.
+@derive(serde.Json)
+@serde.Json(deny_unknown_fields: true)
+struct PitchCorrectionArgs {
+    /// Effect slot of an openstudio.pitch_corrector, from add_effect.
+    slot: u64
+    /// Key root: C, C#, Db ... B.
+    key: Option<str> = .None
+    /// A Scale choice from get_processor_params, such as major or dorian.
+    scale: Option<str> = .None
+    /// Allowed notes, such as ["C", "Eb"]: the custom scale.
+    notes: Option<Vec<str>> = .None
+    /// Retune ms, 0 (robotic) to 500 (natural).
+    retune_ms: Option<f64> = .None
+    /// Vibrato kept, 0 to 1.
+    humanize: Option<f64> = .None
+    /// Keep formants.
+    keep_formants: Option<bool> = .None
+    /// Under 10 ms, for live monitoring.
+    low_latency: Option<bool> = .None
+    /// wide, bass, tenor, alto or soprano.
+    range: Option<str> = .None
+    /// Wet, 0 to 1.
+    mix: Option<f64> = .None
+    /// scale, or midi: pull to the newest note held on a channel whose
+    /// note_target is this track.
+    target: Option<str> = .None
+    /// In midi mode with no note held: scale, or pass_through.
+    no_note: Option<str> = .None
+}
+
+/// The sharp name of a pitch class written `name`, ignoring case.
+priv fn sharp_name(name: str) -> str fails { ToolError } {
+    let wanted = std.text.trim(name).clone()
+    for (flat, sharp) in PITCH_FLAT_NAMES { if flat.eq_ignore_ascii_case(wanted) { wanted = sharp.clone() } }
+    for class in PITCH_CLASS_NAMES { if class.eq_ignore_ascii_case(wanted) { return class.clone() } }
+    fail .Arguments("\"$name\" is not a note; use one of ${std.text.join(PITCH_CLASS_NAMES[..].to_vec(), ", ")}")
+}
+
+/// Builds one parameter command at a time against the slot's parameters.
+priv struct Corrector {
+    owner: control.ProcessorOwner
+    params: Vec<control.ParamView>
+    commands: Vec<control.Command> = []
+}
+
+/// The parameters of the slot, checked to be a pitch corrector's.
+priv fn Corrector.of(mut studio: Studio, slot: u64) -> Corrector needs { World } fails { ToolError } {
+    let owner: control.ProcessorOwner = .Effect { slot: core.EffectSlotId { raw: slot } }
+    let params = owner_params(mut studio, owner)?
+    for name in [PITCH_KEY_PARAM, PITCH_SCALE_PARAM, "$PITCH_NOTE_PREFIX${PITCH_CLASS_NAMES[0]}"] {
+        if !params.any({ param => param.name == name }) {
+            fail .Arguments("that slot is not an openstudio.pitch_corrector")
+        }
+    }
+    Corrector { owner, params }
+}
+
+priv fn Corrector.find(corrector: Corrector, name: str) -> u64 fails { ToolError } {
+    corrector.params.find_index({ param => param.name == name }) ?? fail .Unexpected("no $name parameter")
+}
+
+priv fn Corrector.push(mut corrector: Corrector, param: u32, value: f64) {
+    corrector.commands.push(.SetProcessorParam { owner: corrector.owner, param, value: .Some(value) })
+}
+
+priv fn Corrector.number(mut corrector: Corrector, name: str, value: Option<f64>) fails { ToolError } {
+    let .Some(number) = value else { return }
+    let at = corrector.find(name)?
+    let (id, low, high) = (corrector.params[at].id, corrector.params[at].min, corrector.params[at].max)
+    if !(number >= low && number <= high) {
+        fail .Arguments("$name takes ${utils.plain(low)} to ${utils.plain(high)}, not ${utils.plain(number)}")
+    }
+    corrector.push(id, number)
+}
+
+priv fn Corrector.switch(mut corrector: Corrector, name: str, value: Option<bool>) fails { ToolError } {
+    let .Some(on) = value else { return }
+    let id = corrector.params[corrector.find(name)?].id
+    corrector.push(id, if on { 1.0 } else { 0.0 })
+}
+
+priv fn Corrector.label(mut corrector: Corrector, name: str, value: Option<str>) fails { ToolError } {
+    let .Some(label) = value else { return }
+    let at = corrector.find(name)?
+    let .Some(index) = choice_index(corrector.params[at], label) else {
+        let choices = std.text.join(corrector.params[at].choices, ", ")
+        fail .Arguments("$name has no choice \"$label\"; choices: $choices")
+    }
+    let (id, low) = (corrector.params[at].id, corrector.params[at].min)
+    corrector.push(id, low + index.to_f64())
+}
+
+/// Turns on the notes named, which makes the scale a custom one.
+priv fn Corrector.notes(mut corrector: Corrector, notes: Vec<str>) fails { ToolError } {
+    let wanted: Vec<str> = []
+    for note in notes { wanted.push(sharp_name(note)?) }
+    corrector.label(PITCH_SCALE_PARAM, .Some(PITCH_CUSTOM_SCALE))?
+    for class in PITCH_CLASS_NAMES { corrector.switch("$PITCH_NOTE_PREFIX$class", .Some(wanted.contains(class)))? }
+}
+
+fn set_pitch_correction(mut studio: Studio, args: PitchCorrectionArgs) -> serde.Value
+    needs { World } fails { ToolError } {
+    let corrector = Corrector.of(mut studio, args.slot)?
+    if args.key is .Some(key) { corrector.label(PITCH_KEY_PARAM, .Some(sharp_name(key)?))? }
+    corrector.label(PITCH_SCALE_PARAM, args.scale)?
+    if args.notes is .Some(notes) { corrector.notes(notes)? }
+    corrector.number(PITCH_SPEED_PARAM, args.retune_ms)?
+    corrector.number(PITCH_HUMANIZE_PARAM, args.humanize)?
+    corrector.switch(PITCH_FORMANTS_PARAM, args.keep_formants)?
+    corrector.switch(PITCH_LOW_LATENCY_PARAM, args.low_latency)?
+    corrector.label(PITCH_RANGE_PARAM, args.range)?
+    corrector.number(PITCH_MIX_PARAM, args.mix)?
+    corrector.label(PITCH_TARGET_PARAM, args.target)?
+    if args.no_note is .Some(fallback) {
+        corrector.label(PITCH_NO_NOTE_PARAM, .Some(std.text.replace(fallback, "_", " ")))?
+    }
+    if corrector.commands.len() == 0 { fail .Arguments("nothing to set") }
+    let owner = corrector.owner
+    let Corrector { commands, .. } = move corrector
+    let _ = studio.request(.Batch { label: .Some(PITCH_CORRECTION_UNDO_LABEL), commands })?
+    ask(mut studio, .Catalog(.OwnerParams { owner }))?
+}

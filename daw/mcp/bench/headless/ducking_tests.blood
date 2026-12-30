@@ -1,0 +1,191 @@
+/// Effects and controllers that move the level of a held pad, heard in a render.
+namespace studio_mcp.bench
+
+test "a sidechain send lets the kick duck the pad through a compressor" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let PadAndKick { pad, kick } = c.pad_and_kick()?
+        let owner = of_effect(c.effect(pad, "compressor")?)
+        // Threshold, ratio, attack and release.
+        for (id, value) in [(0u64, "-40"), (1, "20"), (2, "0.1"), (3, "40")] { c.set_id(owner, id, value)? }
+        let send = c.call("set_mixer_send", "{'track':$kick,'to':$pad,'level':1.0,'sidechain':true}")?
+        assert send.is("state.sidechain_sends", "[$pad]")
+        // Listening to itself, the steady pad has no dips.
+        assert duck_ratio(c.listen()?) > 0.9
+        assert c.set_id(owner, 7, "1")?.is("display", "'External'")
+        assert duck_ratio(c.listen()?) < 0.3
+        // Another level keeps the send a sidechain send.
+        let releveled = c.call("set_mixer_send", "{'track':$kick,'to':$pad,'level':0.8}")?
+        assert releveled.is("state.sidechain_sends", "[$pad]")
+    }
+}
+
+test "the ducker pumps on the beat of the song and on hits of a sidechain" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let PadAndKick { pad, kick } = c.pad_and_kick()?
+        let owner = of_effect(c.effect(pad, "ducker")?)
+        // The gate holds the first 40 % of each quarter down, and follows the tempo.
+        assert c.set(owner, "Shape", "2")?.is("display", "'Gate'")
+        assert duck_ratio(c.listen()?) < 0.3
+        // Without a key nothing starts a cycle.
+        assert c.set(owner, "Trigger", "1")?.is("display", "'Sidechain'")
+        assert duck_ratio(c.listen()?) > 0.9
+        c.call("set_mixer_send", "{'track':$kick,'to':$pad,'level':1.0,'sidechain':true}")?
+        assert duck_ratio(c.listen()?) < 0.3
+    }
+}
+
+test "the tremolo chops on the beat, and the rotary spins the pad" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let PadAndKick { pad, .. } = c.pad_and_kick()?
+        let dry = c.listen()?
+        let slot = c.effect(pad, "tremolo")?
+        // A hard square once a beat: open for the first half and shut for the second.
+        for (name, value, shown) in [
+            ("Sync", "8", "1/4"), ("Shape", "2", "Square"), ("Smooth", "0", "0%"), ("Depth", "1", "100%"),
+        ] { assert c.set(of_effect(slot), name, value)?.text("display") == shown }
+        let chopped = c.listen()?
+        for beat in 1u64..4 {
+            let start = beat * BEAT_FRAMES
+            let open = rms(chopped, start + 1_200, start + 10_800)
+            assert open > 0.002 && rms(chopped, start + 13_200, start + 22_800) < 0.02 * open
+        }
+
+        // The rotary on fast keeps the level of the pad but moves it.
+        c.call("remove_effect", "{'slot':$slot}")?
+        let rotary = c.effect(pad, "rotary")?
+        c.set(of_effect(rotary), "Fast", "1")?
+        let spun = c.listen()?
+        let span = 4 * BEAT_FRAMES
+        let (level, wet) = (rms(dry, 0, span), rms(spun, 0, span))
+        assert wet > 0.3 * level && wet < 2.0 * level
+        let moved = 0.0
+        for i in 0..span { moved += (dry[i] - spun[i]).abs() }
+        assert moved / span.to_f64() > 0.1 * level
+    }
+}
+
+test "the vocal chain builds on a track, and the vocal effects render" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let PadAndKick { pad, .. } = c.pad_and_kick()?
+        let presets = c.call("list_presets", "{'text':'vocal chain'}")?
+        assert presets.column("presets", "processor").is("", "['openstudio.pitch_corrector','openstudio.deesser',
+            'openstudio.compressor','openstudio.eq','openstudio.doubler']")
+        for preset in presets.rows("presets") {
+            let slot = c.make("add_effect", "{'track':$pad,'processor':${preset.at("processor")}}", "slot")?
+            c.call("load_preset", "{'owner':${of_effect(slot)},'preset':${preset.at("id")}}")?
+        }
+        let chained = c.listen()?
+        assert chained.all({ x => x.is_finite() })
+        // The rider takes the pad down to its lowest target.
+        let rider = of_effect(c.effect(pad, "rider")?)
+        for (name, value) in [("Target", "-40"), ("Range", "24"), ("Speed", "1")] { c.set(rider, name, value)? }
+        let ridden = c.listen()?
+        assert rms(ridden, 0, ridden.len()) < rms(chained, 0, chained.len()) * 0.5
+    }
+}
+
+test "a band of Tideline ducks the pad from a sidechain send" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let PadAndKick { pad, kick } = c.pad_and_kick()?
+        let owner = of_effect(c.effect(pad, "tideline")?)
+        c.call("set_mixer_send", "{'track':$kick,'to':$pad,'level':1.0,'sidechain':true}")?
+        // A low shelf over the kick at 55 Hz and the pad at 220 Hz.
+        for (name, value) in [
+            ("Frequency", "1000"), ("Dynamics", "1"), ("Threshold", "-50"), ("Ratio", "20"), ("Attack", "0.1"),
+            ("Release", "40"), ("Range", "-24"),
+        ] { c.set(owner, "Band 1 $name", value)? }
+        assert duck_ratio(c.listen()?) > 0.9
+        assert c.set(owner, "Band 1 Key", "1")?.is("display", "'External'")
+        assert duck_ratio(c.listen()?) < 0.3
+    }
+}
+
+test "a peak controller ducks the volume of the pad with the kick" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let PadAndKick { pad, kick } = c.pad_and_kick()?
+        let controller = c.make("create_peak_controller", "{'source':$kick,'name':'Duck'}", "controller")?
+        let link = "{'controller':$controller,'target':{'target':'mixer_volume','track':$pad}}"
+        let linked = c.call("link_peak_controller", link)?
+        assert linked.is("state.controller.targets.0.target", "{'target':'mixer_volume','track':$pad}")
+        for (setting, value) in [
+            ("base", "0.5"), ("volume", "-0.5"), ("tension", "-0.8"), ("attack_ms", "0"), ("release_ms", "30"),
+        ] {
+            let change = "{'setting':'$setting','value':$value}"
+            c.call("set_peak_controller", "{'controller':$controller,'setting':$change}")?
+        }
+        assert c.call("project_snapshot")?.is("controllers.0.volume", "-0.5")
+        assert duck_ratio(c.listen()?) < 0.6
+        c.call("unlink_peak_controller", link)?
+        assert duck_ratio(c.listen()?) > 0.9
+        c.call("delete_peak_controller", "{'controller':$controller}")?
+        assert !c.call("project_snapshot")?.has("controllers")
+    }
+}
+
+/// The level of the pad between two beats, where nothing ducks it.
+priv fn open_level(left: [f64]) -> f64 { rms(left, BEAT_FRAMES + 18_000, BEAT_FRAMES + 23_000) }
+
+priv fn controller(mut c: Client, kind: str) -> u64 needs { studio_mcp.World } fails { Refused } {
+    c.make("create_internal_controller", "{'kind':$kind}", "controller")?
+}
+
+priv fn change(controller: u64, setting: str, value: str) -> str {
+    "{'controller':$controller,'setting':{'setting':'$setting','value':$value}}"
+}
+
+test "internal controllers move parameters in a render" {
+    provide { Computer } {
+        let c = Client.start()?
+        defer c.close()
+        let PadAndKick { pad, .. } = c.pad_and_kick()?
+        let kick_channel = c.call("project_snapshot")?.row("channels", "name", "'Kick 01'").id("id")
+        let target = "{'target':'mixer_volume','track':$pad}"
+        let open = open_level(c.listen()?)
+
+        // An envelope that each kick starts again dips the pad and lets it rise.
+        let created = c.call("create_internal_controller", "{'kind':{'kind':'envelope','channel':$kick_channel},
+            'targets':[{'target':$target}]}")?
+        let envelope = created.id("controller")
+        assert created.is("state.controller.kind", "'envelope'")
+        let points = "[{'time':0,'value':0.0},{'time':48,'value':1.0}]"
+        let set = c.call("set_internal_controller", change(envelope, "points", points))?
+        assert set.id("state.controller.points.1.time") == 48
+        assert duck_ratio(c.listen()?) < 0.6
+        c.call("delete_internal_controller", "{'controller':$envelope}")?
+
+        // The second output of an X-Y pad holds the pad at a fifth of its range.
+        let xy = controller(mut c, "{'kind':'xy'}")?
+        let linked = c.call("link_internal_controller", "{'controller':$xy,'target':$target,'output':1,'min':0,'max':1}")?
+        assert linked.id("state.controller.targets.0.output") == 1
+        c.call("set_internal_controller", change(xy, "y", "0.2"))?
+        assert open_level(c.listen()?) < open * 0.5
+        let link = "{'controller':$xy,'target':{'target':'tempo'},'output':2}"
+        assert c.refuses("link_internal_controller", link, "output 2")
+        c.call("unlink_internal_controller", "{'controller':$xy,'target':$target}")?
+        c.call("delete_internal_controller", "{'controller':$xy}")?
+
+        // Formulas and keyboards keep their settings, and a bad formula says why.
+        let formula = controller(mut c, "{'kind':'formula','expression':'a * b'}")?
+        assert c.refuses("set_internal_controller", change(formula, "expression", "'sin(beat'"), "formula")
+        let keyboard = controller(mut c, "{'kind':'keyboard','channel':$kick_channel}")?
+        c.call("set_internal_controller", change(keyboard, "key_low", "36"))?
+        let peak = controller(mut c, "{'kind':'peak','source':$pad}")?
+        let lfo = "{'shape':'triangle','sync_beats':1.0,'amount':0.5}"
+        assert c.call("set_internal_controller", change(peak, "lfo", lfo))?.is("state.controller.lfo.sync_beats", "1")
+        let snapshot = c.call("project_snapshot")?
+        assert snapshot.is("controllers.0.expression", "'a * b'") && snapshot.id("controllers.1.key_low") == 36
+        assert snapshot.is("controllers.2.kind", "'peak'")
+    }
+}

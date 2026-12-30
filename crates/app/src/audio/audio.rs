@@ -105,8 +105,7 @@ pub(crate) fn init_with(
 }
 
 /// Keeps the default settings for stores that run already, on a system
-/// without any device. Only the tests of the control server, which needs Unix,
-/// use it.
+/// without any device.
 #[cfg(all(test, unix))]
 pub(crate) fn init_without_devices(cx: &mut App) {
     cx.set_global(Audio {

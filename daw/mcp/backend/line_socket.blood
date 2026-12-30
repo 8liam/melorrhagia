@@ -1,0 +1,98 @@
+/// Lines over the control socket, with a limit on how long each one may take.
+namespace studio_mcp
+
+/// How much one read asks for.
+priv const READ_BYTES: u64 = 65_536
+priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// A connection that carries one JSON object per line.
+linear struct LineSocket {
+    fd: std.os.Fd
+    /// What came in and was not handed out yet.
+    inbox: std.bytes.Bytes
+}
+
+/// Takes over a connected socket.
+fn LineSocket.new(move fd: std.os.Fd) -> LineSocket needs { std.sys.Net } fails { std.sys.IoError } {
+    let ready: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    if ready is .Err(error) {
+        close_quietly(move fd)
+        fail error
+    }
+    LineSocket { fd, inbox: std.bytes.Bytes.new() }
+}
+
+fn LineSocket.close(move socket: LineSocket) needs { std.sys.Net } {
+    let LineSocket { fd, .. } = move socket
+    close_quietly(move fd)
+}
+
+/// Nothing is left to do about a socket that does not close.
+fn close_quietly(move fd: std.os.Fd) needs { std.sys.Net } { let _ = try std.sys.Net.close(move fd) }
+
+/// Waits until the socket can be read, or written. The time runs out with `WouldBlock`, as a socket with a
+/// timeout does in Rust.
+priv fn LineSocket.wait(socket: LineSocket, flag: std.sys.InterestFlag, until_ns: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waited: Result<(), std.sys.IoError> = try wait_on(mut poller, socket.fd, flag, until_ns)
+    let _ = try std.sys.Poll.close(mut poller)
+    if waited is .Err(error) { fail error }
+}
+
+priv fn wait_on(mut poller: std.sys.Poller, fd: std.os.Fd, flag: std.sys.InterestFlag, until_ns: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET_TOKEN, std.sys.Interest.of(flag))?
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until_ns { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(until_ns - now))? > 0 { return }
+    }
+}
+
+/// Sends all of `text` within `limit_ns`.
+fn LineSocket.send(socket: LineSocket, text: str, limit_ns: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let until_ns = std.sys.Clock.now() + limit_ns
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let step: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(socket.fd, bytes, sent)
+        match step {
+            .Ok(count) => sent += count,
+            .Err(error) => if error.kind is .WouldBlock { socket.wait(.Writable, until_ns)? } else { fail error },
+        }
+    }
+}
+
+/// The next line without its end, within `limit_ns` for each part that comes in. A line longer than
+/// `most` bytes comes back cut, for the reader to refuse.
+fn LineSocket.receive(mut socket: LineSocket, most: u64, limit_ns: u64) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let looked: u64 = 0
+    loop {
+        let have = socket.inbox.len()
+        for at in looked..have {
+            if socket.inbox.byte(at) == '\n' { return socket.take_line(at, at + 1) }
+        }
+        if have > most { return socket.take_line(have, have) }
+        looked = have
+        let step: Result<u64, std.sys.IoError> =
+            try std.sys.Net.recv_upto(socket.fd, mut socket.inbox, READ_BYTES)
+        match step {
+            .Ok(count) => if count == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } },
+            .Err(error) => if error.kind is .WouldBlock {
+                socket.wait(.Readable, std.sys.Clock.now() + limit_ns)?
+            } else { fail error },
+        }
+    }
+}
+
+/// Hands out the bytes before `end` and drops those before `next`.
+priv fn LineSocket.take_line(mut socket: LineSocket, end: u64, next: u64) -> str {
+    let all = std.mem.replace(mut socket.inbox, std.bytes.Bytes.new())
+    let line = std.text.from_utf8_lossy(all.view_of()[0..end])
+    socket.inbox.push_bytes(all.view_of()[next..all.len()])
+    line
+}

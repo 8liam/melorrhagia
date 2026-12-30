@@ -1,0 +1,145 @@
+/// The server's end of the worker: it starts one when a tool is called, hands it the calls one by one, and
+/// starts another after one died.
+namespace studio_mcp
+
+/// What a client reads when its call ended the worker, in the words of the Rust server.
+const TRAPPED: str = "the tool call panicked; the server keeps running"
+const NO_WORKER: str = "worker thread stopped"
+
+/// How long to wait at a time for a call to end. Then it waits again: a render takes as long as it takes.
+priv const PATIENCE_NS: u64 = 3_600_000_000_000
+/// How long a worker may take to end once its input or its output closed.
+priv const GONE_NS: u64 = 3_000_000_000
+
+/// What a new worker goes on with.
+priv enum Memory {
+    /// Nothing happened yet.
+    Blank,
+    /// The last `Studio.keep`.
+    Kept(str),
+    /// A worker died of what was kept, so the project is lost.
+    Lost,
+}
+
+/// Runs calls in a process of its own.
+pub linear struct Crew {
+    priv program: str
+    /// The worker, when there is one.
+    priv child: Vec<std.sys.IoChild>
+    priv inbox: std.bytes.Bytes
+    /// Up to here `inbox` holds no line end.
+    priv searched: u64
+    priv memory: Memory
+}
+
+/// The worker is `program` with `WORKER_FLAG`. It starts with the first call, so a client that only asks what tools
+/// there are does not wait for it.
+pub fn Crew.new(program: str) -> Crew {
+    Crew {
+        program: program.clone(), child: Vec.new_linear(), inbox: std.bytes.Bytes.new(), searched: 0,
+        memory: .Blank,
+    }
+}
+
+/// Serves a client over the standard streams and has `crew` run the tools. Returns the status of the program.
+pub fn Crew.serve(move crew: Crew) -> u8 needs { std.Log, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let trouble = serve({ call => crew.run(call) })
+    crew.close()
+    let .Some(why) = trouble else { return 0 }
+    std.sys.Stdio.eprintln("$SERVER_NAME: $why")
+    FAILED
+}
+
+/// Lets the worker go. One that does not leave is stopped.
+fn Crew.close(move crew: Crew) needs { std.sys.Process } {
+    let Crew { child, .. } = move crew
+    Vec.drain_with(move child, { move worker => let _ = end_of(move worker) })
+}
+
+/// How the worker ended, after its input is closed. `.None` when it had to be stopped.
+priv fn end_of(move worker: std.sys.IoChild) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    worker.close_stdin()
+    let ended: Option<Option<std.sys.Exit>> = try worker.wait_within(GONE_NS)
+    let known = ended ?? .None
+    // Also stops what the worker started and left behind.
+    worker.abort()
+    known
+}
+
+/// Runs one call and returns its blocks, and whether it failed. A worker that dies of it leaves an error for
+/// the client. The next call gets a new worker, which goes on with the project as it was before.
+fn Crew.run(mut crew: Crew, call: ToolCall) -> (str, bool) needs { std.Log, std.sys.Process } {
+    if crew.child.is_empty() && !crew.hire() { return refusal_blocks(NO_WORKER) }
+    if crew.send(order_line(call)) {
+        while crew.next_line() is .Some(line) {
+            if line.starts_with(KEEP_MARK) { crew.memory = .Kept(line[KEEP_MARK.len..].clone()) }
+            if line.starts_with(DONE_MARK) { return (line[DONE_MARK.len..].clone(), false) }
+            if line.starts_with(FAILED_MARK) { return (line[FAILED_MARK.len..].clone(), true) }
+        }
+    }
+    crew.bury(call.name)
+    refusal_blocks(TRAPPED)
+}
+
+priv fn refusal_blocks(why: str) -> (str, bool) { (text_block("${ToolError.Unexpected(why.clone())}"), true) }
+
+/// Starts a worker and gives it what the last one left. False when there is none in the end.
+priv fn Crew.hire(mut crew: Crew) -> bool needs { std.Log, std.sys.Process } {
+    let command = std.sys.command(crew.program)
+    command.args = [WORKER_FLAG.clone()]
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })
+    match move started {
+        .Ok(worker) => crew.child.push_linear(move worker),
+        .Err(error) => {
+            std.Log.error("the worker did not start", [.Str("error", utils.os_error_text(error.kind))])
+            return false
+        },
+    }
+    let kept = match crew.memory {
+        .Blank => return true,
+        .Kept(text) => text.clone(),
+        .Lost => LOST_PROJECT.clone(),
+    }
+    if crew.send("$RESUME_MARK$kept\n") && crew.next_line() == .Some(READY_MARK.clone()) { return true }
+    crew.memory = .Lost
+    crew.bury("")
+    false
+}
+
+/// Sends a line. False when the worker is gone.
+priv fn Crew.send(mut crew: Crew, line: str) -> bool {
+    let sent: Option<()> = try crew.child[0].write_all(std.bytes.of_str(line).view_of())
+    sent.is_some()
+}
+
+/// The next line of the worker, or nothing when it died.
+priv fn Crew.next_line(mut crew: Crew) -> Option<str> {
+    loop {
+        let bytes = crew.inbox.view_of()
+        for i in crew.searched..bytes.len {
+            if bytes[i] != NEWLINE { continue }
+            let line = std.text.from_utf8_lossy(bytes[0..i])
+            crew.inbox = std.bytes.Bytes.from_vec(bytes[i + 1..].to_vec())
+            crew.searched = 0
+            return .Some(line)
+        }
+        crew.searched = bytes.len
+        match try crew.child[0].read_stdout_within(mut crew.inbox, PATIENCE_NS) {
+            .Ok(count) => if count == 0 { return .None },
+            .Err(error) => if error.kind != .TimedOut { return .None },
+        }
+    }
+}
+
+/// Takes leave of a worker that died, and of half a line it may have left.
+priv fn Crew.bury(mut crew: Crew, tool: str) needs { std.Log, std.sys.Process } {
+    crew.inbox.clear()
+    crew.searched = 0
+    let gone = std.mem.replace(mut crew.child, Vec.new_linear())
+    Vec.drain_with(move gone, { move worker =>
+        let how = if end_of(move worker) is .Some(exit) { "$exit" } else { "stopped" }
+        std.Log.error("a tool call panicked; the next one gets a new worker", [.Str("tool", tool), .Str("exit", how)])
+    })
+}
