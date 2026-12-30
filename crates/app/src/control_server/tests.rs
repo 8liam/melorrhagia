@@ -35,7 +35,7 @@ const IDLE: Duration = Duration::from_millis(1);
 const CHANNEL_NAME: &str = "Remote synth";
 const PATTERN_NAME: &str = "Remote pattern";
 
-fn init(cx: &mut TestAppContext) {
+pub(super) fn init(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui::init(cx);
         studio_ui::init(cx);
@@ -87,6 +87,15 @@ fn exchange(
     let stream = UnixStream::connect(&server.path).unwrap();
     let (done, replies) = mpsc::channel();
     thread::spawn(move || done.send(client(stream, requests)));
+    serve_until(&replies, queue, cx)
+}
+
+/// Plays the main thread until the client has its result.
+pub(super) fn serve_until<T>(
+    replies: &mpsc::Receiver<T>,
+    queue: &async_channel::Receiver<Job>,
+    cx: &mut TestAppContext,
+) -> T {
     let started = Instant::now();
     loop {
         if let Ok(replies) = replies.try_recv() {
@@ -140,7 +149,7 @@ fn undo_steps(cx: &mut TestAppContext) -> usize {
     cx.update(|cx| AppState::global(cx).project.read(cx).history_len())
 }
 
-fn start() -> (
+pub(super) fn start() -> (
     tempfile::TempDir,
     ControlServer,
     async_channel::Receiver<Job>,

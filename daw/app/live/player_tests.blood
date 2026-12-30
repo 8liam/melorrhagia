@@ -1,0 +1,156 @@
+/// What played keys do. Port of `tests/mpe.rs` and of the tests of the keyboards in `tests.rs`.
+namespace app.live
+
+/// A studio that says it has an engine, so that commands are kept.
+fn studio_with_engine() -> state.Studio {
+    let s = state.Studio.new()
+    s.attached(.None, .None)
+    let _ = s.take_orders()
+    s
+}
+
+fn midi_event(bytes: [u8], port: u64 = 1) -> midi_io.MidiEvent {
+    let packed: u64 = 0
+    for i in 0..bytes.len() { packed |= bytes[i].to_u64() << (i * 8) }
+    midi_io.MidiEvent { bytes: packed, length: bytes.len(), kind: .Short, source: port, time_ns: 0 }
+}
+
+/// The commands about notes since the last call, as text.
+fn heard(mut s: state.Studio) -> str {
+    let lines: Vec<str> = []
+    for order in s.take_orders() {
+        if !(order is .Engine(_) || order is .Launch { .. }) { continue }
+        match order {
+            .Engine(.NoteOn { key, .. }) => lines.push("on $key")
+            .Engine(.NoteOff { key, .. }) => lines.push("off $key")
+            .Engine(.NoteExpression { key, kind: .Bend, value, .. }) => lines.push("bend $key $value")
+            .Engine(.NoteExpression { key, kind: .Pressure, value, .. }) => lines.push("pressure $key $value")
+            .Engine(.NoteExpression { key, kind: .Timbre, value, .. }) => lines.push("timbre $key $value")
+            .Engine(.PitchBend { channel, value }) => lines.push("wheel $channel $value")
+            .Engine(.ReleaseLaunch(_)) => lines.push("release")
+            .Launch { .. } => lines.push("launch")
+            _ => {}
+        }
+    }
+    std.text.join(lines, ", ")
+}
+
+fn Player.send(mut p: Player, mut s: state.Studio, bytes: [u8]) { p.hear(mut s, midi_event(bytes), 1) }
+
+test "each MPE note gets its own expression" {
+    let s = studio_with_engine()
+    s.apply(.SetMpe { mpe: core.MpeSettings { mode: .Lower, members: 4, bend_range: 48 } })?
+    let p = Player {}
+    // The bend sent ahead of a note belongs to it.
+    p.send(mut s, [0xe2, 0x00, 0x00])
+    p.send(mut s, [0x91, 60, 100])
+    p.send(mut s, [0x92, 64, 100])
+    p.send(mut s, [0xe1, 0x7f, 0x7f])
+    p.send(mut s, [0xd2, 127])
+    p.send(mut s, [0xb1, 74, 0])
+    assert heard(mut s) == "on 60, on 64, bend 64 -48.0, bend 60 48.0, pressure 64 1.0, timbre 60 0.0"
+    // The wheel and the pedal of the master channel are for the whole zone.
+    p.send(mut s, [0xe0, 0x7f, 0x7f])
+    p.send(mut s, [0xb0, 64, 127])
+    p.send(mut s, [0x81, 60, 0])
+    p.send(mut s, [0xb0, 64, 0])
+    assert heard(mut s) == "wheel 0 1.0, off 60"
+}
+
+test "without a zone every channel stays ordinary MIDI" {
+    let s = studio_with_engine()
+    let p = Player {}
+    p.send(mut s, [0x91, 60, 100])
+    p.send(mut s, [0xe1, 0x7f, 0x7f])
+    p.send(mut s, [0xd1, 127])
+    assert heard(mut s) == "on 60, wheel 0 1.0"
+}
+
+test "a MIDI key launches its slot and plays nothing" {
+    let s = studio_with_engine()
+    let track = s.project().playlist.tracks[0].id
+    let slot = core.LaunchSlot { track, scene: 0, content: .Stop, mode: .Gate, key: .Some(36) }
+    s.apply(.SetLaunchSlot { track, scene: 0, slot: .Some(slot) })?
+    s.apply(.SetPerformance { enabled: true, quantize: .Bar })?
+    let _ = heard(mut s)
+    let p = Player {}
+    p.send(mut s, [0xb0, 64, 127])
+    p.send(mut s, [0x90, 36, 100])
+    p.send(mut s, [0x80, 36, 0])
+    p.send(mut s, [0x90, 37, 100])
+    // The pedal does not hold a launch.
+    assert heard(mut s) == "launch, release, on 37"
+}
+
+test "two sources of one key end the note once" {
+    let s = studio_with_engine()
+    let p = Player {}
+    p.down(mut s, typed(60), 0.8)
+    p.send(mut s, [0x90, 60, 100])
+    p.up(mut s, typed(60))
+    assert heard(mut s) == "on 60"
+    p.send(mut s, [0x80, 60, 0])
+    assert heard(mut s) == "off 60" && p.is_idle()
+}
+
+test "the pedal holds notes, and a key struck again starts anew" {
+    let s = studio_with_engine()
+    let p = Player {}
+    p.send(mut s, [0xb0, 64, 127])
+    p.send(mut s, [0x90, 60, 100])
+    p.send(mut s, [0x80, 60, 0])
+    assert heard(mut s) == "on 60"
+    p.send(mut s, [0x90, 60, 90])
+    assert heard(mut s) == "off 60, on 60"
+    p.send(mut s, [0xb0, 64, 0])
+    // Its key is still down.
+    assert heard(mut s) == ""
+    p.send(mut s, [0xb0, 123, 0])
+    assert heard(mut s) == "off 60" && p.is_idle()
+}
+
+test "a note ends on the channel it began on, by the index the engine knows" {
+    let s = studio_with_engine()
+    let p = Player {}
+    p.down(mut s, typed(60), 0.8)
+    let _ = heard(mut s)
+    let id = s.allocate({ mut model => model.allocate_channel_id() })
+    s.apply(.AddChannel { channel: core.Channel.sampler(id, "First"), index: 0 })?
+    s.play()
+    p.release_moved(mut s)
+    let orders = s.take_orders()
+    let first = false
+    if orders[0] is .Engine(.NoteOff { channel, key }) { first = channel == 0 && key == 60 }
+    assert first && p.is_idle()
+}
+
+test "the wheel of another selection goes back to its center" {
+    let s = studio_with_engine()
+    let p = Player {}
+    p.send(mut s, [0xe0, 0x7f, 0x7f])
+    s.select_channels([s.project().channels[1].id])
+    p.send(mut s, [0xe0, 0x00, 0x00])
+    assert heard(mut s) == "wheel 0 1.0, wheel 0 0.0, wheel 1 -1.0"
+    p.forget_ports(mut s, [1])
+    assert heard(mut s) == "wheel 1 0.0" && p.is_idle()
+}
+
+test "a linked key moves its value and plays nothing" {
+    let s = studio_with_engine()
+    let link = core.ControllerLink { cc: 60, source: .Note, target: .Action(.Transport(.Play)) }
+    s.apply(.SetControllerLinks { links: [link] })?
+    let _ = heard(mut s)
+    let p = Player {}
+    p.send(mut s, [0x90, 60, 100])
+    p.send(mut s, [0x80, 60, 0])
+    assert heard(mut s) == "" && p.pressed == [.Play]
+    assert p.port_of(link) == .Some(1)
+}
+
+test "played notes reach the score log" {
+    let s = studio_with_engine()
+    let p = Player {}
+    p.send(mut s, [0x90, 60, 100])
+    p.send(mut s, [0x80, 60, 0])
+    assert !s.workspace.score_log.is_empty()
+}

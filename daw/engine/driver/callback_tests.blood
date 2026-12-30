@@ -1,0 +1,118 @@
+/// What the callbacks of the devices may not do while a recording runs: take memory, or wait for a thread.
+namespace engine.driver
+
+extern service WatchedInputs {
+    @c_symbol("engine_driver_test_capture")
+    fn capture() -> std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>
+    @c_symbol("engine_driver_test_monitor")
+    fn monitor() -> std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>
+}
+
+/// The devices of `host`, with an input callback that fails when it takes anything from the heap. That ends
+/// the stream. `watched` is that callback.
+layer Watched(host: audio_io.FakeHost, watched: std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>): audio_io.AudioHost {
+    fn devices() -> Vec<audio_io.Device> fails { audio_io.AudioError } {
+        provide { audio_io.FakeAudio(host) } { audio_io.AudioHost.devices()? }
+    }
+    fn open_output(
+        config: audio_io.StreamConfig, callback: std.ffi.CFn<fn(u64, mut [f32], audio_io.BlockInfo) -> u32>, state: u64,
+    ) -> audio_io.Stream fails { audio_io.AudioError } {
+        provide { audio_io.FakeAudio(host) } { audio_io.AudioHost.open_output(config, callback, state)? }
+    }
+    fn open_input(
+        config: audio_io.StreamConfig, _callback: std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>, state: u64,
+    ) -> audio_io.Stream fails { audio_io.AudioError } {
+        provide { audio_io.FakeAudio(host) } { audio_io.AudioHost.open_input(config, watched, state)? }
+    }
+    fn close(move stream: audio_io.Stream) {
+        provide { audio_io.FakeAudio(host) } { audio_io.AudioHost.close(move stream) }
+    }
+    fn watch() -> audio_io.DeviceWatch fails { audio_io.AudioError } {
+        provide { audio_io.FakeAudio(host) } { audio_io.AudioHost.watch()? }
+    }
+    fn changed(watch: audio_io.DeviceWatch) -> bool {
+        provide { audio_io.FakeAudio(host) } { audio_io.AudioHost.changed(watch) }
+    }
+    fn unwatch(move watch: audio_io.DeviceWatch) {
+        provide { audio_io.FakeAudio(host) } { audio_io.AudioHost.unwatch(move watch) }
+    }
+}
+
+@c_fn("engine_driver_test_capture")
+priv fn capture_watched(state: u64, input: [f32], info: audio_io.BlockInfo) -> u32 {
+    let before = std.perf.heap_allocs()
+    let answer = queue_capture(state, input, info)
+    if std.perf.heap_allocs() == before { answer } else { 0 }
+}
+
+@c_fn("engine_driver_test_monitor")
+priv fn monitor_watched(state: u64, input: [f32], info: audio_io.BlockInfo) -> u32 {
+    let before = std.perf.heap_allocs()
+    let answer = queue_monitor(state, input, info)
+    if std.perf.heap_allocs() == before { answer } else { 0 }
+}
+
+test "the callback of a take needs no memory and no lock" {
+    let host = microphone(2)
+    provide { std.Unsafe, WatchedInputs } { provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, audio_io.AppCallback, Callbacks
+        Watched(host, WatchedInputs.capture())
+    } {
+        let (capture, writer) = capture_input(InputConfig {}, 0, 0, "/watched.wav")?
+        capture.mark_start(1)
+        // The callback runs while this thread is at the queue. A lock would stop here for good.
+        capture.links.with { _ => for block in 0..4u64 { host.feed(counting(block * BLOCK, BLOCK), 1) } }
+        for block in 4..80u64 {
+            host.feed(counting(block * BLOCK, BLOCK), 1)
+            assert goes_on(mut writer)
+        }
+        assert !capture.lost()
+        capture.stop()
+        let .Some(take) = writer.run()? else { assert false; return }
+        assert take.frames == 80 * BLOCK && samples_of(take.path)?.samples == counting(0, 80 * BLOCK)
+    } }
+    host.free()
+}
+
+test "the callback of a monitored input needs no memory and no lock, also with a full ring" {
+    let host = microphone(2)
+    provide { std.Unsafe, WatchedInputs } { provide {
+        audio_io.AppCallback, Callbacks, Watched(host, WatchedInputs.monitor())
+    } {
+        let (monitor, input) = open_monitor(InputConfig {})?
+        input.ring.with { _ => for block in 0..80u64 { host.feed(counting(block * BLOCK, BLOCK), 1) } }
+        let (failed, waits) = (monitor.lost(), input.ring.with { ring => ring.ready() })
+        input.close()
+        monitor.close()
+        assert !failed && waits > 0
+    } }
+    host.free()
+}
+
+test "the engine takes no memory while it records notes, prints a track and plays the input" {
+    let host = microphone(2)
+    provide { std.Unsafe } { provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, audio_io.FakeAudio(host), audio_io.AppCallback, Callbacks, TestCallbacks, Acting
+    } {
+        let (running, handle) = start(EngineConfig {}, TestCallbacks.render())?
+        play_song(mut handle, PLAIN_GUEST)
+        let (sink, stop, writer) = capture_track(1, RATE, "/printed.wav")
+        assert handle.set_print_capture(.Some(move sink))
+        assert handle.send(.StartRecording { count_in_bars: 1, loop_song: false })
+        assert (try monitor_microphone(mut handle, host)) is .Ok(_)
+        for _ in 0..600u64 {
+            let _ = host.pump(BLOCK)
+            assert goes_on(mut writer)
+        }
+        // A callback that took memory ends its stream.
+        assert !running.stream.events().callback_failed && handle.latest_state().recording is .Some(_)
+        assert handle.send(.EndRecording)
+        assert handle.set_print_capture(.None)
+        stop.stop()
+        let _ = host.pump(BLOCK)
+        running.close()
+        handle.close()
+        assert writer.run()? is .Some(_)
+    } }
+    host.free()
+}
