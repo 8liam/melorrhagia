@@ -43,35 +43,31 @@ The resampler works on blocks in the frequency domain, as `rubato` does. The pac
 
 ## Speed
 
-30 seconds of stereo audio on an Apple Silicon Mac, both languages three times in turn, the fastest run of each. Other work ran on the machine.
+30 seconds of stereo audio on an Apple Silicon Mac, both languages in turn, the fastest run of each. Other work ran on the machine, so a difference of a few percent means nothing.
 
 Rust stands for the code that Melorrhagia took over from FeatherDAW. The last commit with it is `43238920`.
 
 | Part | Rust | Blood | Change |
 |---|---|---|---|
-| Decode WAV | 2.93 ms | 3.66 ms | +25 % |
-| Decode FLAC | 13.27 ms | 22.49 ms | +69 % |
-| Decode MP3 | 20.42 ms | 17.55 ms | -14 % |
-| Decode Vorbis | 15.25 ms | 23.62 ms | +55 % |
-| Decode Apple Lossless | 52.50 ms | 28.55 ms | -46 % |
-| Decode AAC | 10.64 ms | 20.14 ms | +89 % |
-| Decode WAV and resample to 48 kHz | 23.63 ms | 14.72 ms | -38 % |
-| Peaks | 1.34 ms | 0.42 ms | -69 % |
-| Loudness | 9.03 ms | 8.41 ms | -7 % |
-| Stretch by 0.8 | 20.44 ms | 8.18 ms | -60 % |
-| Stretch by 1.25 | 33.31 ms | 12.79 ms | -62 % |
-| Pitch detection, mono | 68.37 ms | 51.49 ms | -25 % |
-| Pitch rendering, mono | 90.92 ms | 98.14 ms | +8 % |
-| Noise reduction | 18.98 ms | 24.48 ms | +29 % |
-| Tones without hits | 1009.56 ms | 159.97 ms | -84 % |
-| Normalize | 0.53 ms | 1.10 ms | +108 % |
-| 120 searches in 10,000 files | 26.04 ms | 9.40 ms | -64 % |
+| Decode WAV | 2.40 ms | 1.80 ms | -25 % |
+| Decode FLAC | 13.02 ms | 9.30 ms | -29 % |
+| Decode MP3 | 17.18 ms | 17.42 ms | +1 % |
+| Decode Vorbis | 14.58 ms | 11.82 ms | -19 % |
+| Decode Apple Lossless | 47.43 ms | 24.24 ms | -49 % |
+| Decode AAC | 9.63 ms | 9.46 ms | -2 % |
+| Decode WAV and resample to 48 kHz | 21.01 ms | 10.26 ms | -51 % |
+| Peaks | 1.28 ms | 0.37 ms | -71 % |
+| Loudness | 8.45 ms | 7.93 ms | -6 % |
+| Stretch by 0.8 | 18.35 ms | 7.06 ms | -62 % |
+| Stretch by 1.25 | 28.39 ms | 11.00 ms | -61 % |
+| Pitch detection, mono | 65.34 ms | 37.45 ms | -43 % |
+| Pitch rendering, mono | 79.70 ms | 65.37 ms | -18 % |
+| Noise reduction | 16.26 ms | 14.71 ms | -10 % |
+| Tones without hits | 920.42 ms | 140.66 ms | -85 % |
+| Normalize | 0.43 ms | 0.42 ms | -2 % |
+| 120 searches in 10,000 files | 23.31 ms | 9.88 ms | -58 % |
 
-What is slower, and why:
-
-- FLAC, Vorbis and AAC spend their time in `daw/codec-flac`, `daw/codec-vorbis` and `daw/codec-aac`. Reading the file and taking the channels apart is the same as for WAV, which takes less than 4 ms in all. Making the codecs faster is work of its own.
-- Noise reduction runs on one thread. `media.edit` has no access to threads.
-- WAV and normalizing differ by less than a millisecond. The likely reason is memory: `codec-pcm` fills its buffer with zeros first, and the measurement of normalizing includes a copy of the audio.
+Noise reduction runs on one thread, where the Rust version took one for each channel. `media.edit` has no access to threads.
 
 ## Files of older versions
 

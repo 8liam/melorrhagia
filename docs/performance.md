@@ -44,6 +44,8 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
 | Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
 | Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+| Take three or four codewords from one look at the bits. Only the first one waits for the data, the others for a shift | FLAC file | 13.7 | 9.3 |
+| The same for residue vectors, and draw a line with one fixed point sum instead of an error that is compared in every step | Vorbis file | 15.7 | 11.8 |
 | Keep what the lines become in the codebook, not the numbers they are sent as, and make one loop of the window and the overlap | AAC file | 12.1 | 10.5 |
 
 **Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
@@ -98,6 +100,12 @@ A sum that needs the result of the last frame should not share a vector with one
 **Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
 
 **Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread.
+
+**Lengths as constants.** `media.signal.Spectra` reads and writes sixteen rows at once, and the range checks took more instructions than the sums. Its loops are inlined twice: once with the usual length of 2048 as a constant, where the compiler proves every range, and once for any other. One round of four bins went from 209 to 88 instructions. Together with a window that is applied while rows become lanes, and the last two steps of the transform in one loop, noise reduction went from 17.5 to 14.7 ms.
+
+**Sums that keep their order.** The pitch renderer adds 28 samples for each frame, one after the other, because another order would round differently. Four frames next to each other in the lanes of one vector wait together: `Sinc.read_four` in [sinc.blood](../daw/media/pitch/sinc.blood).
+
+**A slow function that must keep its bits.** The fades of the same renderer need the cosine of `std`, rounded to an `f32`. A short series runs in vectors and is off by less than a known error. Where both ends of that interval round to the same `f32`, the result is certain, and only the few others call `std`. See `Grain.fade` in [psola.blood](../daw/media/pitch/psola.blood). Both changes and four lags at a time in the search for the periods took the pitch render from 87.6 to 65.4 ms.
 
 **Transforms.** Take `dsp.RealFft` for `f32` audio: 1.6 µs there and back for 1,024 samples. `dsp.Fft` counts in `f64`. It stays for sums whose parts nearly cancel, such as Tideline in linear phase, which would lose 3 dB of its null test with the other one.
 
@@ -197,4 +205,4 @@ An edit takes 48 µs on its way to the engine in a project with 5,000 notes: a n
 | Compile eight envelopes of 1,000 points with 100 clips each | 18 µs |
 | Read the 543 factory presets | 9.4 ms |
 | Import an FL Studio project with 400,000 notes | 29 ms |
-| Decode 33 s of stereo from FLAC, Vorbis, AAC | 13.1, 15.2, 10.5 ms |
+| Decode 33 s of stereo from FLAC, Vorbis, AAC | 9.3, 11.8, 10.5 ms |
