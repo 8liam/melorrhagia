@@ -21,24 +21,24 @@ export const intro = {
 export const setup = {
   title: "Set it up",
   intro:
-    "The server is built from source, so you need Git and a Rust toolchain.",
+    "The server is built from source, so you need Git and Blood 0.0.26. An app package has it built already.",
   steps: [
     {
       title: "Get the code and build the server",
-      text: "The finished program is target/release/melorrhagia-mcp.",
+      text: "The finished program is target/mcp/melorrhagia-mcp.",
       link: {
         label: "Build requirements",
         href: repo + "/blob/main/docs/development.md",
       },
       name: "build",
-      command: `git clone ${repo}.git\ncd melorrhagia\ncargo build --release -p studio-mcp`,
+      command: `git clone ${repo}.git\ncd melorrhagia\nmkdir -p target/mcp\nblood build studio_mcp.server.main --release -o target/mcp/melorrhagia-mcp`,
     },
     {
       title: "Connect Claude Code",
       text: "Use the full path to your checkout.",
       name: "Claude Code",
       command:
-        "claude mcp add melorrhagia -- /path/to/melorrhagia/target/release/melorrhagia-mcp",
+        "claude mcp add melorrhagia -- /path/to/melorrhagia/target/mcp/melorrhagia-mcp",
     },
     {
       title: "Or connect Claude Desktop",
@@ -47,7 +47,7 @@ export const setup = {
       command: `{
   "mcpServers": {
     "melorrhagia": {
-      "command": "/path/to/melorrhagia/target/release/melorrhagia-mcp"
+      "command": "/path/to/melorrhagia/target/mcp/melorrhagia-mcp"
     }
   }
 }`,
@@ -141,7 +141,7 @@ export const questions: FaqProps = {
     {
       question: "Can it use my plugins?",
       answer:
-        "Yes, once Melorrhagia has scanned them. Plugin hosting is new and only tested on macOS, and a plugin that crashes can take the server or the app down with it.",
+        "Yes, once Melorrhagia has scanned them. Plugin hosting is new and only tested on macOS. A plugin that crashes in the server costs one call. In the app it can take the app down with it, unless you turn on \"Run sandboxed\".",
     },
   ],
 };

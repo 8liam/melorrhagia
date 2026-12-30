@@ -13,13 +13,13 @@ export const setup = {
     {
       title: "Build the server from a checkout of the repository.",
       name: "build",
-      command: "cargo build --release -p studio-mcp",
+      command: "blood build studio_mcp.server.main --release -o target/mcp/melorrhagia-mcp",
     },
     {
       title: "Register it with Claude Code.",
       name: "register",
       command:
-        "claude mcp add melorrhagia -- /path/to/melorrhagia/target/release/melorrhagia-mcp",
+        "claude mcp add melorrhagia -- /path/to/melorrhagia/target/mcp/melorrhagia-mcp",
     },
   ] satisfies SetupStep[],
   note: "Add a sample folder in the Melorrhagia browser before the first session. Paths outside your library folders are refused.",

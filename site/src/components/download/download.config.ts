@@ -47,13 +47,13 @@ export const platforms: Platform[] = [
   },
   {
     name: "Windows",
-    target: "x64",
+    target: "x64 with AVX2",
     firstLaunch:
       'If SmartScreen warns you, click "More info", then "Run anyway".',
   },
   {
     name: "Linux",
-    target: "x64, Ubuntu 24.04 or compatible",
+    target: "x64 with AVX2, Ubuntu 24.04 or compatible",
     firstLaunch:
       "You need a Wayland or X11 session, a working GPU driver and a few runtime libraries. Put ~/.local/bin on your PATH.",
   },

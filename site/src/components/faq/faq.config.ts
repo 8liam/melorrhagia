@@ -9,6 +9,11 @@ export const faq: FaqProps = {
         "A digital audio workstation (DAW): a desktop app for making beats and songs from patterns. It runs on macOS, Windows and Linux.",
     },
     {
+      question: "What is it written in?",
+      answer:
+        "Blood, a programming language: the interface, the audio engine, the built-in plugins and the MCP server. Below that, Blood's own interface library opens the window with some C and Objective-C. Everything you see is painted in blood as well.",
+    },
+    {
       question: "Is it free?",
       answer:
         "Yes. Melorrhagia is open source under the MIT license, and the included sample packs are CC0 1.0.",
@@ -21,12 +26,12 @@ export const faq: FaqProps = {
     {
       question: "Which platform is the most tested?",
       answer:
-        "macOS. Melorrhagia was built there, and testing so far is mostly automated. Treat the Windows and Linux builds as the least proven.",
+        "macOS. Melorrhagia was built there, and testing so far is mostly automated. The Windows and Linux builds pass the same tests, but nobody has used their window yet.",
     },
     {
       question: "What can I export?",
       answer:
-        "The app exports the finished song to a 16-bit or 24-bit stereo WAV, in the background with a progress bar.",
+        "The finished song, a range or the pattern as stereo WAV (16, 24 or 32-bit float), FLAC (16 or 24-bit), MP3 or Ogg. It runs in the background with a progress bar.",
     },
     {
       question: "What happens if it crashes?",

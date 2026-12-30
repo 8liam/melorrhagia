@@ -73,8 +73,8 @@ export const sounds = {
   limits: {
     title: "Plugin hosting is new",
     text: [
-      "So far it is only tested on macOS, where plugin windows open. On Windows and Linux, only CLAP plugins with their own floating window open one. The rest get a generic knob editor.",
-      "Plugins get stereo audio with no sidechain. One that crashes while playing takes Melorrhagia down with it, unless you turn on \"Run sandboxed\" for it on macOS or Linux.",
+      "So far it is only tested on macOS. VST3 windows and embedded CLAP windows are written for Windows and Linux too, but nobody has tried them with a real plugin. Every plugin also has a generic knob editor.",
+      "CLAP and VST3 plugins get stereo audio and a sidechain, Audio Units stereo audio alone. One that crashes while playing takes Melorrhagia down with it, unless you turn on \"Run sandboxed\" for it on macOS or Linux.",
     ],
   },
 };
