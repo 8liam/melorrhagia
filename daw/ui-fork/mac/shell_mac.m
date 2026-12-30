@@ -2607,6 +2607,25 @@ static bool is_ascii_lower(unichar c) {
     return c >= 'a' && c <= 'z';
 }
 
+// The letter of a key in shortcuts and on key-up: the unshifted character, lowercase. On a layout
+// without Latin letters it is the character of the Command layer, which macOS itself uses there.
+static uint32_t shortcut_scalar(NSEvent *e) {
+    NSString *base = [e charactersByApplyingModifiers:0];
+    uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
+    bool latin = true;
+    TISInputSourceRef layout = TISCopyCurrentKeyboardLayoutInputSource();
+    if (layout) {
+        CFBooleanRef ascii = (CFBooleanRef)TISGetInputSourceProperty(layout, kTISPropertyInputSourceIsASCIICapable);
+        latin = !ascii || CFBooleanGetValue(ascii);
+        CFRelease(layout);
+    }
+    if (ch > 126u || !latin) {
+        uint32_t command = first_scalar([e charactersByApplyingModifiers:NSEventModifierFlagCommand]);
+        if (command > 32u && command < 127u) ch = command;
+    }
+    return ch >= 'A' && ch <= 'Z' ? ch + 32u : ch;
+}
+
 static bool event_matches_edit_char(NSEvent *e, unichar lower, bool has_cmd) {
     if (!e || e.type != NSEventTypeKeyDown) return false;
     // Use the Command layer for Cmd chords (handles non-Latin layouts such as Russian and
@@ -3745,16 +3764,14 @@ static uint64_t blood_ui_poll_impl(
                         } else if ((mods & (1u | 4u | 8u)) != 0) {
                             // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase, so
                             // Cmd+Shift+] is ']' and Option+E is 'e' (active IME Option input ran above).
-                            NSString *base = [e charactersByApplyingModifiers:0];
-                            uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
-                            if (ch >= 'A' && ch <= 'Z') ch += 32u;
+                            uint32_t ch = shortcut_scalar(e);
                             if (ch >= 32u && ch < 0xF700u) inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
                         } else {
                             // Typed text: the character with Shift and Option applied; AppKit's private-use
                             // function keys (F1, Home, ...) are not text.
                             uint32_t ch = first_scalar(e.characters);
                             if (is_printable_key_scalar(ch)) {
-                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .b = (int32_t)ch, .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .a = (int32_t)shortcut_scalar(e), .b = (int32_t)ch, .t_ns = ts });
                             }
                         }
                     } else if (t == NSEventTypeKeyUp) {
@@ -3770,9 +3787,7 @@ static uint64_t blood_ui_poll_impl(
                             int32_t hw_kc = (int32_t)e.keyCode;
                             int32_t a = named;
                             if (a == 0) {
-                                NSString *base = [e charactersByApplyingModifiers:0];
-                                uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
-                                if (ch >= 'A' && ch <= 'Z') ch += 32u;
+                                uint32_t ch = shortcut_scalar(e);
                                 if (is_printable_key_scalar(ch)) a = (int32_t)ch;
                             }
                             inbox_push(dst, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods, .a = a, .b = hw_kc, .t_ns = ts });

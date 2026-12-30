@@ -35,6 +35,15 @@ static inline void x11_repeat_record_release(
     }
 }
 
+// Marks a key as down or up; true when it was down before.
+static inline bool x11_key_mark(uint8_t *down, uint8_t detail, bool is_down) {
+    uint8_t bit = (uint8_t)(1u << (detail & 7u));
+    bool was = (down[detail >> 3] & bit) != 0u;
+    if (is_down) down[detail >> 3] |= bit;
+    else down[detail >> 3] &= (uint8_t)~bit;
+    return was;
+}
+
 UI_LINUX_INTERNAL void configure_x11_window_size(LinuxShell *s) {
     if (!s || s->kind != UI_SURFACE_XCB || !s->xcb || !s->xwin) return;
     float es = effective_scale(s);
@@ -731,6 +740,26 @@ static void x11_init_xkb_ext(LinuxShell *s) {
     if (!ok) return;
     s->x11_has_xkb = true;
     if (s->no_key) return;
+    // XkbPerClientFlags with DetectableAutoRepeat: a held key repeats as presses without releases,
+    // so a release says that the key came up.
+    struct {
+        uint8_t major, minor;
+        uint16_t len, dev, pad;
+        uint32_t change, value, ctrls, auto_ctrls, auto_values;
+    } pc_req = { qr->major_opcode, 21u, 7u, 0x0100u, 0u, 1u, 1u, 0u, 0u, 0u };
+    _Static_assert(sizeof(pc_req) == 28u, "XkbPerClientFlags size");
+    const xcb_protocol_request_t pmeta = { .count = 1u, .ext = &xkb_ext, .opcode = 21u, .isvoid = 0u };
+    struct iovec pp[3] = { { 0 }, { 0 }, { &pc_req, sizeof(pc_req) } };
+    xcb_generic_error_t *perr = NULL;
+    uint8_t *prep = (uint8_t *)xcb_wait_for_reply(s->xcb, xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &pp[2], &pmeta), &perr);
+    // The reply has the supported flags at 8 and the new ones at 12.
+    if (!perr && prep && prep[0] == 1u) {
+        uint32_t now = 0u;
+        memcpy(&now, prep + 12, sizeof(now));
+        s->x11_real_up = (now & 1u) != 0u;
+    }
+    free(prep);
+    free(perr);
     // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1) | StateNotify(1<<2);
     // selectAll: NewKeyboard; affectMap/map: KeySyms | ModifierMap; affectState/stateDetails: ModifierState.
     // Subscribe before XkbGetState so transitions around startup buffer in order instead of being missed.
@@ -1509,6 +1538,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             bool is_rep = x11_repeat_consume_press(
                 &s->x11_has_rel, s->x11_last_rel_detail, s->x11_last_rel_time,
                 synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
+            if (!synthetic && x11_key_mark(s->x11_down, (uint8_t)kp->detail, true) && s->x11_real_up) is_rep = true;
             if (!s->no_key && s->xkb_st) {
                 uint32_t eff_group = x11_effective_group(kp->state, s->x11_has_xkb, s->x11_mod_mode_switch);
                 xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kp->state), 0, 0, 0, 0, eff_group);
@@ -1528,8 +1558,15 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             x11_repeat_record_release(
                 &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
+            if (!synthetic && x11_key_mark(s->x11_down, (uint8_t)kr->detail, false) && s->x11_real_up
+                && !s->no_key && s->xkb_st) {
+                uint32_t group = x11_effective_group(kr->state, s->x11_has_xkb, s->x11_mod_mode_switch);
+                xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kr->state), 0, 0, 0, 0, group);
+                key_up(s, kr->detail);
+            }
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
+            if (type == XCB_FOCUS_OUT) memset(s->x11_down, 0, sizeof(s->x11_down));
             compose_reset(s);
             // A transient grab/ungrab (menu, WM key grab) or pointer-only focus moves no window
             // focus; WHILE_GRABBED carries a real focus change issued during a WM key grab.
