@@ -35,15 +35,15 @@ sudo apt-get install clang-23 lld-23 libasound2-dev libwayland-dev wayland-proto
 
 ## Build and run
 
-From `daw/`:
+From the root of the repository:
 
 ```sh
-mkdir -p ../target/blood
-blood build app --release --emit cdylib -o ../target/blood/libmelorrhagia.dylib
-blood build app.launcher.main --release -o ../target/blood/melorrhagia
+mkdir -p target/blood
+blood build app --release --emit cdylib -o target/blood/libmelorrhagia.dylib
+blood build app.launcher.main --release -o target/blood/melorrhagia
 
 export MELORRHAGIA_CONFIG_DIR=$(mktemp -d) MELORRHAGIA_CACHE_DIR=$(mktemp -d)
-../target/blood/melorrhagia ../assets/demo/night-drive.osp --audible
+target/blood/melorrhagia assets/demo/night-drive.osp --audible
 ```
 
 The library is `libmelorrhagia.so` on Linux and `melorrhagia.dll` on Windows. The two variables keep your own settings out of it.
@@ -62,8 +62,8 @@ A build in the source tree is silent unless you pass `--audible`. Meters and pla
 ### The other programs
 
 ```sh
-blood build hosting.helper.main --release -o ../target/blood/melorrhagia-plugin-host
-blood build studio_mcp.server.main --release -o ../target/blood/melorrhagia-mcp
+blood build hosting.helper.main --release -o target/blood/melorrhagia-plugin-host
+blood build studio_mcp.server.main --release -o target/blood/melorrhagia-mcp
 ```
 
 The app looks for `melorrhagia-plugin-host` beside itself. Without it, there is no plugin scan and no sandbox. [mcp.md](mcp.md#10-using-melorrhagia-mcp) says how to connect the MCP server.
