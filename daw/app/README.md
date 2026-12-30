@@ -90,6 +90,7 @@ A script has one step in each line. `301.1` is the middle of the canvas with tha
 | `play` | shows the levels and the place of a song that plays |
 | `shot FILE` | saves a picture |
 | `window FILE` | saves a picture of the plugin editor that was opened last |
+| `editor STEP` | does a step with the pointer, a key or `places` in the window of that editor |
 | `crowd` | opens the four large panels and the lane with the most notes |
 | `bench FRAMES` | measures frames in which every level and the playhead move, then frames drawn after Stop |
 | `wheels FRAMES` | measures frames in which the wheel scrolls the playlist as well, then zooms it |
