@@ -53,11 +53,49 @@ if [[ ! -e package.lock ]]; then
     cp daw/audio-io/examples/player/package.lock package.lock
 fi
 
+# Lays out the files that the requests to the app work on. Both programs start from the same ones.
+lay_out_live() {
+    rm -rf "$1/work" "$1/config" "$1/cache"
+    mkdir -p "$1/work" "$1/config" "$1/cache"
+    cp daw/parity/live/script.jsonl "$1/"
+    cp "assets/packs/Loops/Break - 140 BPM.wav" "$1/work/loop.wav"
+    cp "assets/packs/Instruments/Synth/Lead - Soft [A3].wav" "$1/work/vox.wav"
+    # An FL Studio project with one channel.
+    printf 'FLhd\x06\0\0\0\0\0\0\0\x60\0FLdt\x1d\0\0\0\xc7\x069.0.0\0\x9c\xe0\x22\x02\0\x40\0\0\x15\0\xc0\x08FL kick\0' \
+        > "$1/work/beat.flp"
+}
+
+# The answers of the control server, against those of Rust. Sockets need real folders, so this part does not
+# run in memory. `%%` stands for the checkout. Measured numbers may differ in their last digits, as in the comparison with Rust.
+# shellcheck disable=SC2329 # xargs starts it.
+live_part() {
+    local live answers=daw/parity/frozen/data/live.jsonl
+    # The answer to a broken request counts the letters of the path in it, so the folder has a path of the same
+    # length as the one that Rust worked in.
+    live=$(cd "$1" && pwd -P)/live
+    while ((${#live} < LIVE_PATH_LETTERS)); do live+=-; done
+    mkdir -p "$live"
+    lay_out_live "$live"
+    export MELORRHAGIA_CACHE_DIR=$live/cache MELORRHAGIA_CONFIG_DIR=$live/config
+    case $2 in
+        check)
+            sed "s|%%|$PWD|g" "$answers" > "$live/rust.jsonl"
+            target/frozen/parity.live.main "$live"
+            ;;
+        record)
+            target/frozen/parity.live.main "$live" print > "$1/live.new" || return 1
+            sed "s|$PWD|%%|g" "$1/live.new" > "$answers"
+            ;;
+        *) echo "the first answers of live are the rust.jsonl of daw/parity.sh live"; return 1 ;;
+    esac
+}
+
 # The program that repeats a part.
 program_of() {
     case $1 in
         control) echo parity.control.main ;;
         session) echo parity.session.main ;;
+        live) echo parity.live.main ;;
         *) echo parity.main ;;
     esac
 }
@@ -75,26 +113,43 @@ if [[ ${1:-} =~ ^(frozen|record|pack)$ ]]; then
         if [[ $order != check ]]; then echo "name the parts to $order" >&2; exit 1; fi
         set -- session analysis preset-sound compile media export audio engine kit project edits files \
             compose flp presets control
+        # The control server listens on a Unix socket.
+        if [[ $(uname -s) != MINGW* && $(uname -s) != MSYS* ]]; then set -- live "$@"; fi
     fi
     work=$(mktemp -d "${TMPDIR:-/tmp}/parity-XXXXXX")
     trap 'rm -rf "$work"; if [[ -n ${made_lock:-} ]]; then rm -f package.lock; fi' EXIT
     for part in "$@"; do program_of "$part"; done | sort -u > "$work/programs"
+    mkdir -p target/frozen
     while read -r program; do
-        blood build "$program" --release -o "$work/$program"
+        # Inside the checkout, because the control server finds the packs from its program.
+        blood build "$program" --release -o "target/frozen/$program"
     done < "$work/programs"
+    export -f lay_out_live live_part
+    export LIVE_PATH_LETTERS=97
     # The longest parts come first, so that they run next to the short ones.
     for part in "$@"; do echo "$part $(program_of "$part")"; done |
         xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -n 2 bash -c '
             work=$1 order=$2 checkout=$3 part=$4 program=$5
             start=$SECONDS
-            "$work/$program" frozen "$order" "$part" ${checkout:+"$checkout"} > "$work/$part.log" 2>&1 ||
-                echo "$part" >> "$work/failed"
+            if [[ $part == live ]]; then
+                live_part "$work" "$order"
+            else
+                "target/frozen/$program" frozen "$order" "$part" ${checkout:+"$checkout"}
+            fi > "$work/$part.log" 2>&1 || echo "$part" >> "$work/failed"
             echo "  $((SECONDS - start)) s" >> "$work/$part.log"
         ' parity "$work" "$order" "${checkout[0]:-}"
     for part in "$@"; do
         # All that a part printed when it failed, otherwise its result.
         if grep -qx "$part" "$work/failed" 2> /dev/null; then cat "$work/$part.log"; else tail -2 "$work/$part.log"; fi
     done
+    if [[ $order == pack ]] && command -v zstd > /dev/null; then
+        # The program compresses too, but `zstd` saves another fifth.
+        for part in "$@"; do
+            archive=daw/parity/frozen/data/$part.tar.zst
+            zstd -q -dc "$archive" | zstd -q -19 --long=23 -f -o "$work/$part.zst"
+            cp "$work/$part.zst" "$archive"
+        done
+    fi
     if [[ -e $work/failed ]]; then echo "failed: $(paste -s -d ' ' "$work/failed")" >&2; exit 1; fi
     exit
 fi
@@ -188,18 +243,6 @@ fi
 examples=()
 for part in "$@"; do if [[ $part != live ]]; then examples+=("$part"); fi; done
 if ((${#examples[@]})); then "$rust" "$goldens" "${examples[@]}"; fi
-
-# Lays out the files that the requests to the app work on. Both programs start from the same ones.
-lay_out_live() {
-    rm -rf "$1/work" "$1/config" "$1/cache"
-    mkdir -p "$1/work" "$1/config" "$1/cache"
-    cp daw/parity/live/script.jsonl "$1/"
-    cp "assets/packs/Loops/Break - 140 BPM.wav" "$1/work/loop.wav"
-    cp "assets/packs/Instruments/Synth/Lead - Soft [A3].wav" "$1/work/vox.wav"
-    # An FL Studio project with one channel.
-    printf 'FLhd\x06\0\0\0\0\0\0\0\x60\0FLdt\x1d\0\0\0\xc7\x069.0.0\0\x9c\xe0\x22\x02\0\x40\0\0\x15\0\xc0\x08FL kick\0' \
-        > "$1/work/beat.flp"
-}
 
 failed=0
 for part in "$@"; do
