@@ -188,6 +188,7 @@ Package {
 | `#[should_panic]` | leave the test out and list it, or test the check behind it |
 | `fs::write` to a temporary file, then `rename` | `std.sys.Fs.write_durable(path, bytes, .Stable)` |
 | `path.canonicalize()` | `std.sys.Fs.resolve(path)`. `std.path` works on text only |
+| `path.parent()`, `file_name()`, `extension()` | `std.path.parent_in(std.path.host_flavor(), path)` and its like. The short `std.path.parent(path)` splits at `/` alone, also on Windows. `daw/check.sh` refuses it |
 | `criterion`, ignored timing tests | `pub fn bench_x(mut b: std.perf.Bencher) -> u64` and `blood bench`, or `daw/parity.sh speed`, `media-speed` and `analysis-speed` |
 | `debug_assert!`, `unreachable!` | `requires` on the function, or `assert`, which traps in release builds too |
 
