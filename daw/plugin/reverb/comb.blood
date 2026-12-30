@@ -20,7 +20,11 @@ const COMBS: u64 = COMB_LENGTHS.len()
 /// The parallel combs of one channel. The lanes do not mix until the sum, so the filters of all
 /// eight run at once.
 struct Combs {
-    buffers: Vec<Vec<f32>>
+    /// The buffers of all combs, one after the other.
+    samples: Vec<f32> = []
+    /// Where each buffer starts, and how long it is.
+    starts: [u64; 8]
+    rooms: [u64; 8]
     positions: [u64; 8]
     lengths: [u64; 8]
     /// Frames at size 0.5 and at the rate.
@@ -29,17 +33,25 @@ struct Combs {
     low: [f32; 8]
     feedback: [f32; 8]
     gain: [f32; 8]
-    /// Where each swing sits on the shared LFO cycle.
-    phases: [dsp.PhaseOffset; 8]
+    /// `lengths` as numbers to count with.
+    loops: [f32; 8]
+    /// Sine and cosine of where each swing sits on the shared LFO cycle.
+    sines: [f32; 8]
+    cosines: [f32; 8]
 }
 
 /// The combs of channel `side`, 0 or 1. Their swings sit at offsets spread evenly over one cycle
 /// with those of the other channel.
 fn Combs.new(side: u64) -> Combs {
-    let phases = [dsp.phase_offset(0.0); 8]
-    for i in 0..COMBS { phases[i] = dsp.phase_offset((i * 2 + side).to_f32() / (COMBS.to_f32() * 2.0)) }
+    let (sines, cosines): ([f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8])
+    for i in 0..COMBS {
+        let phase = dsp.phase_offset((i * 2 + side).to_f32() / (COMBS.to_f32() * 2.0))
+        sines[i] = phase.sine((0.0, 1.0))
+        cosines[i] = phase.sine((1.0, 0.0))
+    }
     Combs {
-        buffers: [Vec.new() for _ in 0..COMBS],
+        starts: [0; 8],
+        rooms: [0; 8],
         positions: [0; 8],
         lengths: [0; 8],
         bases: [0; 8],
@@ -47,20 +59,27 @@ fn Combs.new(side: u64) -> Combs {
         low: [0.0; 8],
         feedback: [0.0; 8],
         gain: [0.0; 8],
-        phases,
+        loops: [0.0; 8],
+        sines,
+        cosines,
     }
 }
 
-/// Room for the largest size of comb `at`. Allocates.
-fn Combs.allocate(mut combs: Combs, at: u64, base: u64) {
-    let capacity = (base.to_f64() * SIZE_SCALE_MAX).ceil().to_u64()
-    combs.buffers[at] = Vec.filled(std.num.max(capacity, 2), 0.0)
-    combs.bases[at] = base
-    combs.positions[at] = 0
+/// Room for the largest size of combs that are `bases` long at size 0.5. Allocates.
+fn Combs.allocate(mut combs: Combs, bases: [u64; 8]) {
+    let whole = 0u64
+    for i in 0..COMBS {
+        combs.starts[i] = whole
+        combs.rooms[i] = std.num.max((bases[i].to_f64() * SIZE_SCALE_MAX).ceil().to_u64(), 2)
+        whole += combs.rooms[i]
+    }
+    combs.samples = Vec.filled(whole, 0.0)
+    combs.bases = bases
+    combs.positions = [0; 8]
 }
 
 fn Combs.clear(mut combs: Combs) {
-    for i in 0..COMBS { dsp.zero(mut combs.buffers[i]) }
+    dsp.zero(mut combs.samples)
     combs.filtered = [0.0; 8]
     combs.low = [0.0; 8]
 }
@@ -68,11 +87,12 @@ fn Combs.clear(mut combs: Combs) {
 fn Combs.set(mut combs: Combs, size_scale: f64, decay_seconds: f64, rate: f64, freeze: bool) {
     for i in 0..COMBS {
         let wanted = (combs.bases[i].to_f64() * size_scale).round().to_u64()
-        let length = std.num.clamp(wanted, 1, std.num.max(combs.buffers[i].len(), 1))
+        let length = std.num.clamp(wanted, 1, std.num.max(combs.rooms[i], 1))
         let (feedback, gain) = if freeze { (1.0f32, 0.0f32) } else {
             loop_gains(length.to_f64() / rate, decay_seconds)
         }
         combs.lengths[i] = length
+        combs.loops[i] = length.to_f32()
         if combs.positions[i] >= length { combs.positions[i] = 0 }
         combs.feedback[i] = feedback
         combs.gain[i] = gain
@@ -88,20 +108,45 @@ fn loop_gains(loop_seconds: f64, decay_seconds: f64) -> (f32, f32) {
 
 /// The oldest sample of comb `at`, a whole loop ago.
 @inline(always)
-priv fn Combs.oldest(combs: Combs, at: u64) -> f32 { combs.buffers[at][combs.positions[at]] }
+priv fn Combs.oldest(combs: Combs, at: u64) -> f32 { combs.samples[combs.starts[at] + combs.positions[at]] }
 
-/// The sample of comb `at` written `delay` frames ago, `delay` from 1 to the length, with linear
-/// interpolation.
-@inline
+/// The samples of comb `at` around `delay` frames ago, held to 1 to the length, and the whole part of that
+/// delay.
+@inline(always)
 @overflow(wrap)
-priv fn Combs.read(combs: Combs, at: u64, delay: f32) -> f32 {
-    let length = combs.lengths[at]
-    let position = combs.positions[at]
-    let whole = std.num.clamp(delay.to_u64(), 1, length)
+priv fn Combs.around(combs: Combs, at: u64, delay: f32) -> (f32, f32, f32) {
+    let (length, position) = (combs.lengths[at], combs.positions[at])
+    let asked = delay.to_u64()
+    let whole = if asked < 1 { 1 } else if asked > length { length } else { asked }
+    let start = combs.starts[at]
     // `position < length` and both offsets are from 1 to the length, so one addition wraps them.
-    let near = combs.buffers[at][wrapped(position, whole, length)]
-    let far = combs.buffers[at][wrapped(position, std.num.min(whole + 1, length), length)]
-    near + (far - near) * (delay - whole.to_f32())
+    let near = combs.samples[start + wrapped(position, whole, length)]
+    let far = combs.samples[start + wrapped(position, if whole < length { whole + 1 } else { length }, length)]
+    (near, far, whole.to_f32())
+}
+
+/// What each comb wrote up to `swing` frames less than a whole loop ago, with linear interpolation. Only
+/// the reads go one by one.
+@inline(always)
+priv fn Combs.swung(combs: Combs, swing: f32, lfo: (f32, f32)) -> simd<f32, 8> {
+    let turned = std.simd.f32x8.from_array(combs.cosines) * std.simd.f32x8.splat(lfo.0)
+        + std.simd.f32x8.from_array(combs.sines) * std.simd.f32x8.splat(lfo.1)
+    let moved = std.simd.f32x8.splat(swing * 0.5) * (std.simd.f32x8.splat(1.0) + turned)
+    let delays = std.simd.f32x8.from_array(combs.loops) - moved
+    let (n0, f0, w0) = combs.around(0, delays.lane(0))
+    let (n1, f1, w1) = combs.around(1, delays.lane(1))
+    let (n2, f2, w2) = combs.around(2, delays.lane(2))
+    let (n3, f3, w3) = combs.around(3, delays.lane(3))
+    let (n4, f4, w4) = combs.around(4, delays.lane(4))
+    let (n5, f5, w5) = combs.around(5, delays.lane(5))
+    let (n6, f6, w6) = combs.around(6, delays.lane(6))
+    let (n7, f7, w7) = combs.around(7, delays.lane(7))
+    // Written out so the samples go into the vectors without a trip through memory.
+    let near = std.simd.f32x8.from_array([n0, n1, n2, n3, n4, n5, n6, n7])
+    let far = std.simd.f32x8.from_array([f0, f1, f2, f3, f4, f5, f6, f7])
+    let whole = std.simd.f32x8.from_array([w0, w1, w2, w3, w4, w5, w6, w7])
+    // At the very top of the swing `near` is the oldest sample, and exact.
+    std.simd.f32x8.select(moved > std.simd.f32x8.splat(0.0), near + (far - near) * (delays - whole), near)
 }
 
 /// `position - offset` in a ring of `length`.
@@ -126,17 +171,10 @@ priv fn flushed(values: simd<f32, 8>) -> simd<f32, 8> {
 @overflow(wrap)
 fn Combs.process(mut combs: Combs, input: f32, shared: Loop, swing: f32, lfo: (f32, f32)) -> f32 {
     let heard = if swing > 0.0 {
-        let samples: [f32; 8] = [0.0; 8]
-        for i in 0..COMBS {
-            let moved = swing * 0.5 * (1.0 + combs.phases[i].sine(lfo))
-            let length = combs.lengths[i]
-            // At the very top of the swing the plain read is exact.
-            samples[i] = if moved > 0.0 { combs.read(i, length.to_f32() - moved) } else { combs.oldest(i) }
-        }
-        samples
+        combs.swung(swing, lfo)
     } else {
         // Written out so the samples go into the vector without a trip through memory.
-        [
+        std.simd.f32x8.from_array([
             combs.oldest(0),
             combs.oldest(1),
             combs.oldest(2),
@@ -145,12 +183,13 @@ fn Combs.process(mut combs: Combs, input: f32, shared: Loop, swing: f32, lfo: (f
             combs.oldest(5),
             combs.oldest(6),
             combs.oldest(7),
-        ]
+        ])
     }
-    let sum = heard[0] + heard[1] + heard[2] + heard[3] + heard[4] + heard[5] + heard[6] + heard[7]
+    let sum = heard.lane(0) + heard.lane(1) + heard.lane(2) + heard.lane(3)
+        + heard.lane(4) + heard.lane(5) + heard.lane(6) + heard.lane(7)
     let damping = std.simd.f32x8.splat(shared.damping)
     let through = std.simd.f32x8.splat(1.0 - shared.damping)
-    let kept = flushed(std.simd.f32x8.from_array(heard) * through + std.simd.f32x8.from_array(combs.filtered) * damping)
+    let kept = flushed(heard * through + std.simd.f32x8.from_array(combs.filtered) * damping)
     combs.filtered = std.simd.f32x8.to_array(kept)
     if shared.low_damping > 0.0 {
         let held = std.simd.f32x8.from_array(combs.low) * std.simd.f32x8.splat(shared.low_coef)
@@ -160,10 +199,10 @@ fn Combs.process(mut combs: Combs, input: f32, shared: Loop, swing: f32, lfo: (f
     }
     let entering = std.simd.f32x8.splat(input) * std.simd.f32x8.from_array(combs.gain)
     let stored = std.simd.f32x8.to_array(entering + kept * std.simd.f32x8.from_array(combs.feedback))
-    let buffers = combs.buffers.view_of_mut()
+    let samples = combs.samples.view_of_mut()
     for i in 0..COMBS {
         let at = combs.positions[i]
-        buffers[i][at] = stored[i]
+        samples[combs.starts[i] + at] = stored[i]
         let next = at + 1
         combs.positions[i] = if next >= combs.lengths[i] { 0 } else { next }
     }

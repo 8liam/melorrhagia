@@ -12,31 +12,41 @@ struct Line {
     base: u64 = 0
     length: u64 = 0
     allpass_length: u64 = 0
-    phase: dsp.PhaseOffset
-    filtered: f32 = 0.0
-    low: f32 = 0.0
-    gain: f32 = 0.0
-    input_gain: f32 = 0.0
-    /// Input polarity, so the lines start out of step.
-    sign: f32
 }
 
 struct Cloud {
     lines: Vec<Line>
+    // What the filters of all lines work with lies side by side, for eight lines at once.
+    /// `Line.length` as numbers to count with.
+    loops: [f32; 16]
+    /// Sine and cosine of where the swing of each line sits on the shared LFO cycle.
+    sines: [f32; 16]
+    cosines: [f32; 16]
+    filtered: [f32; 16]
+    low: [f32; 16]
+    gain: [f32; 16]
+    /// With the polarity of the line, so the lines start out of step.
+    input_gain: [f32; 16]
     /// Line swing in frames.
     swing: f32 = 0.0
 }
 
 fn Cloud.new() -> Cloud {
+    let (sines, cosines): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+    for i in 0..LINES {
+        let phase = dsp.phase_offset(i.to_f32() / LINES.to_f32())
+        sines[i] = phase.sine((0.0, 1.0))
+        cosines[i] = phase.sine((1.0, 0.0))
+    }
     Cloud {
-        lines: [
-            Line {
-                line: .new(),
-                allpass: .new(),
-                phase: dsp.phase_offset(i.to_f32() / LINES.to_f32()),
-                sign: if i % 4 < 2 { 1.0 } else { -1.0 },
-            } for i in 0..LINES
-        ],
+        lines: [Line { line: .new(), allpass: .new() } for _ in 0..LINES],
+        loops: [0.0; 16],
+        sines,
+        cosines,
+        filtered: [0.0; 16],
+        low: [0.0; 16],
+        gain: [0.0; 16],
+        input_gain: [0.0; 16],
     }
 }
 
@@ -58,9 +68,9 @@ fn Cloud.clear(mut cloud: Cloud) {
     for i in 0..LINES {
         cloud.lines[i].line.clear()
         cloud.lines[i].allpass.clear()
-        cloud.lines[i].filtered = 0.0
-        cloud.lines[i].low = 0.0
     }
+    cloud.filtered = [0.0; 16]
+    cloud.low = [0.0; 16]
 }
 
 /// Sets the line lengths for `size_scale`, the per-line loss for `decay_seconds`, and the swing in
@@ -75,8 +85,9 @@ fn Cloud.set(mut cloud: Cloud, size_scale: f64, decay_seconds: f64, rate: f64, f
             loop_gains((length + cloud.lines[i].allpass_length).to_f64() / rate, decay_seconds)
         }
         cloud.lines[i].length = length
-        cloud.lines[i].gain = gain
-        cloud.lines[i].input_gain = input_gain
+        cloud.loops[i] = length.to_f32()
+        cloud.gain[i] = gain
+        cloud.input_gain[i] = if i % 4 < 2 { input_gain } else { -input_gain }
     }
 }
 
@@ -84,50 +95,106 @@ fn Cloud.set(mut cloud: Cloud, size_scale: f64, decay_seconds: f64, rate: f64, f
 /// cosine of the frame.
 @inline
 fn Cloud.process(mut cloud: Cloud, input: (f32, f32), shared: Loop, diffusion: f32, lfo: (f32, f32)) -> (f32, f32) {
-    let (left, right) = (0.0f32, 0.0f32)
-    let fed: [f32; 16] = [0.0; 16]
-    let half_swing = cloud.swing * 0.5
-    let lines = cloud.lines.view_of_mut()
-    for i in 0..LINES {
-        let swing = half_swing * (1.0 + lines[i].phase.sine(lfo))
-        let delayed = lines[i].line.read_frac(lines[i].length.to_f32() - swing)
-        if i % 2 == 0 { left += delayed } else { right += delayed }
-        let held = lines[i].allpass.read(lines[i].allpass_length)
-        let stored = dsp.flush_denormal(delayed + held * diffusion)
-        lines[i].allpass.push(stored)
-        let diffused = held - stored * diffusion
-        let kept = dsp.flush_denormal(diffused * (1.0 - shared.damping) + lines[i].filtered * shared.damping)
-        lines[i].filtered = kept
-        if shared.low_damping > 0.0 {
-            let low = dsp.flush_denormal(lines[i].low * shared.low_coef + kept * (1.0 - shared.low_coef))
-            lines[i].low = low
-            kept -= low * shared.low_damping
-        }
-        fed[i] = kept * lines[i].gain
-    }
-    hadamard(mut fed)
-    for i in 0..LINES {
-        let entering = (if i % 2 == 0 { input.0 } else { input.1 }) * lines[i].input_gain * lines[i].sign
-        lines[i].line.push(fed[i] * CLOUD_MIX_SCALE + entering)
-    }
+    let (low, high) = (cloud.pass(0, shared, diffusion, lfo), cloud.pass(EIGHT, shared, diffusion, lfo))
+    let (first, second) = hadamard(low.fed, high.fed)
+    let sides = std.simd.f32x8.from_array([input.0, input.1, input.0, input.1, input.0, input.1, input.0, input.1])
+    cloud.enter(0, first, sides)
+    cloud.enter(EIGHT, second, sides)
+    let (a, b) = (low.heard, high.heard)
+    let left = a.lane(0) + a.lane(2) + a.lane(4) + a.lane(6) + b.lane(0) + b.lane(2) + b.lane(4) + b.lane(6)
+    let right = a.lane(1) + a.lane(3) + a.lane(5) + a.lane(7) + b.lane(1) + b.lane(3) + b.lane(5) + b.lane(7)
     let norm = 1.0 / (LINES / 2).to_f32().sqrt()
     (left * norm, right * norm)
 }
 
-/// In-place fast Walsh-Hadamard transform, unscaled.
-@inline
-priv fn hadamard(mut values: [f32; 16]) {
-    let span = 1
-    while span < LINES {
-        let start = 0
-        while start < LINES {
-            for i in start..start + span {
-                let (a, b) = (values[i], values[i + span])
-                values[i] = a + b
-                values[i + span] = a - b
-            }
-            start += 2 * span
-        }
-        span *= 2
+/// Lines that share a vector.
+priv const EIGHT: u64 = 8
+
+/// Eight lines of one frame.
+@derive(Copy)
+priv struct Passed {
+    /// What they play.
+    heard: simd<f32, 8>
+    /// What they send round again.
+    fed: simd<f32, 8>
+}
+
+/// Reads eight lines from `from` on and runs their all-passes and damping filters.
+@inline(always)
+priv fn Cloud.pass(mut cloud: Cloud, from: u64, shared: Loop, diffusion: f32, lfo: (f32, f32)) -> Passed {
+    let turned = std.simd.f32x8.load_slice(cloud.cosines[..], from) * std.simd.f32x8.splat(lfo.0)
+        + std.simd.f32x8.load_slice(cloud.sines[..], from) * std.simd.f32x8.splat(lfo.1)
+    let swing = std.simd.f32x8.splat(cloud.swing * 0.5) * (std.simd.f32x8.splat(1.0) + turned)
+    let delays = std.simd.f32x8.load_slice(cloud.loops[..], from) - swing
+    // Written out so the samples go into the vectors without a trip through memory.
+    let (d0, h0) = cloud.lines[from].read(delays.lane(0))
+    let (d1, h1) = cloud.lines[from + 1].read(delays.lane(1))
+    let (d2, h2) = cloud.lines[from + 2].read(delays.lane(2))
+    let (d3, h3) = cloud.lines[from + 3].read(delays.lane(3))
+    let (d4, h4) = cloud.lines[from + 4].read(delays.lane(4))
+    let (d5, h5) = cloud.lines[from + 5].read(delays.lane(5))
+    let (d6, h6) = cloud.lines[from + 6].read(delays.lane(6))
+    let (d7, h7) = cloud.lines[from + 7].read(delays.lane(7))
+    let heard = std.simd.f32x8.from_array([d0, d1, d2, d3, d4, d5, d6, d7])
+    let held = std.simd.f32x8.from_array([h0, h1, h2, h3, h4, h5, h6, h7])
+    let spread = std.simd.f32x8.splat(diffusion)
+    let stored = flushed(heard + held * spread)
+    let samples = std.simd.f32x8.to_array(stored)
+    let lines = cloud.lines.view_of_mut()
+    for i in 0..EIGHT { lines[from + i].allpass.push(samples[i]) }
+    let diffused = held - stored * spread
+    let kept = flushed(
+        diffused * std.simd.f32x8.splat(1.0 - shared.damping)
+            + std.simd.f32x8.load_slice(cloud.filtered[..], from) * std.simd.f32x8.splat(shared.damping),
+    )
+    std.simd.f32x8.store_slice(kept, mut cloud.filtered[..], from)
+    if shared.low_damping > 0.0 {
+        let low = flushed(
+            std.simd.f32x8.load_slice(cloud.low[..], from) * std.simd.f32x8.splat(shared.low_coef)
+                + kept * std.simd.f32x8.splat(1.0 - shared.low_coef),
+        )
+        std.simd.f32x8.store_slice(low, mut cloud.low[..], from)
+        kept = kept - low * std.simd.f32x8.splat(shared.low_damping)
     }
+    Passed { heard, fed: kept * std.simd.f32x8.load_slice(cloud.gain[..], from) }
+}
+
+/// The sample `delay` frames back and the oldest one of the all-pass.
+@inline(always)
+priv fn Line.read(line: Line, delay: f32) -> (f32, f32) {
+    (line.line.read_frac(delay), line.allpass.read(line.allpass_length))
+}
+
+/// Sends `fed` and the input of the frame into eight lines from `from` on.
+@inline(always)
+priv fn Cloud.enter(mut cloud: Cloud, from: u64, fed: simd<f32, 8>, sides: simd<f32, 8>) {
+    let entering = sides * std.simd.f32x8.load_slice(cloud.input_gain[..], from)
+    let samples = std.simd.f32x8.to_array(fed * std.simd.f32x8.splat(CLOUD_MIX_SCALE) + entering)
+    let lines = cloud.lines.view_of_mut()
+    for i in 0..EIGHT { lines[from + i].line.push(samples[i]) }
+}
+
+/// The fast Walsh-Hadamard transform of sixteen values, unscaled. Neighbours are added first, then
+/// pairs, fours and eights: another order would round to other sums.
+@inline(always)
+priv fn hadamard(low: simd<f32, 8>, high: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (one, two) = (across(low), across(high))
+    (one + two, one - two)
+}
+
+/// The transform of eight values.
+@inline(always)
+priv fn across(v: simd<f32, 8>) -> simd<f32, 8> {
+    // Even places in one vector and odd ones in the other, so that neighbours meet.
+    let a = std.simd.f32x4.from_array([v.lane(0), v.lane(4), v.lane(2), v.lane(6)])
+    let b = std.simd.f32x4.from_array([v.lane(1), v.lane(5), v.lane(3), v.lane(7)])
+    let (sum, gap) = (a + b, a - b)
+    let near = std.simd.f32x4.from_array([sum.lane(0), sum.lane(1), gap.lane(0), gap.lane(1)])
+    let far = std.simd.f32x4.from_array([sum.lane(2), sum.lane(3), gap.lane(2), gap.lane(3)])
+    let (pairs, apart) = (near + far, near - far)
+    // `pairs` holds 0, 4, 1, 5 and `apart` 2, 6, 3, 7. The fours are left.
+    let lower = std.simd.f32x4.from_array([pairs.lane(0), pairs.lane(2), apart.lane(0), apart.lane(2)])
+    let upper = std.simd.f32x4.from_array([pairs.lane(1), pairs.lane(3), apart.lane(1), apart.lane(3)])
+    let (x, y) = (lower + upper, lower - upper)
+    std.simd.f32x8.from_array([x.lane(0), x.lane(1), x.lane(2), x.lane(3), y.lane(0), y.lane(1), y.lane(2), y.lane(3)])
 }
