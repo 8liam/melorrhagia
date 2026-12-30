@@ -69,22 +69,23 @@ lay_out_live() {
 # run in memory. `%%` stands for the checkout. Measured numbers may differ in their last digits, as in the comparison with Rust.
 # shellcheck disable=SC2329 # xargs starts it.
 live_part() {
-    local live answers=daw/parity/frozen/data/live.jsonl
+    local live here answers=daw/parity/frozen/data/live.jsonl
     # The answer to a broken request counts the letters of the path in it, so the folder has a path of the same
     # length as the one that Rust worked in.
     live=$(cd "$1" && pwd -P)/live
+    here=$(pwd -P)
     while ((${#live} < LIVE_PATH_LETTERS)); do live+=-; done
     mkdir -p "$live"
     lay_out_live "$live"
     export MELORRHAGIA_CACHE_DIR=$live/cache MELORRHAGIA_CONFIG_DIR=$live/config
     case $2 in
         check)
-            sed "s|%%|$PWD|g" "$answers" > "$live/rust.jsonl"
+            sed "s|%%|$here|g" "$answers" > "$live/rust.jsonl"
             target/frozen/parity.live.main "$live"
             ;;
         record)
             target/frozen/parity.live.main "$live" print > "$1/live.new" || return 1
-            sed "s|$PWD|%%|g" "$1/live.new" > "$answers"
+            sed "s|$here|%%|g" "$1/live.new" > "$answers"
             ;;
         *) echo "the first answers of live are the rust.jsonl of daw/parity.sh live"; return 1 ;;
     esac

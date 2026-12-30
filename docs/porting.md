@@ -572,7 +572,9 @@ test "output never passes the threshold" {
 
 ## Parity with the Rust code
 
-`daw/parity.sh` builds a Rust example (`crates/project/examples/goldens`), lets it write golden data to `target/goldens`, and has `daw/parity` reproduce the data. Goldens are never committed. The script fails when anything ported differs too much.
+`daw/parity.sh` builds a Rust example (`crates/project/examples/goldens`), lets it write golden data to `target/goldens`, and has `daw/parity` reproduce the data. These goldens are never committed. The script fails when anything ported differs too much.
+
+`daw/parity.sh frozen` needs no Rust. It holds the port against a small set of the same answers, which is committed, and wants everything bit equal. A change of sound or behaviour that is meant also needs `daw/parity.sh record PART`. See [without-rust.md](without-rust.md#frozen-answers).
 
 | Part | What it compares | Accepted |
 |---|---|---|

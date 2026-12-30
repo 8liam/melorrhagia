@@ -68,7 +68,7 @@ def change_ci():
     path = ROOT / ".github/workflows/ci.yml"
     jobs = ("fmt:", "dependencies:", "test:", "prune-caches:")
     text = without_blocks(path.read_text(), 2, lambda line: line.strip() in jobs)
-    text = re.sub(r"\nenv:\n(?:  .*\n)+", "\n", text, count=1)
+    text = re.sub(r"\nenv:\n(?:  .*\n)+", "", text, count=1)
     path.write_text(text)
     rewrite(
         ".github/workflows/ci.yml",
@@ -125,7 +125,7 @@ def change_release():
     text = text.replace("        if: env.PACKAGE_FROM == 'blood'\n", "")
     text, count = re.subn(r'          if \[\[ "\$PACKAGE_FROM" == blood \]\]; then\n  (.*\n)  (.*\n)          else\n.*?          fi\n',
                           r"\1\2", text, count=1, flags=re.S)
-    text, more = re.subn(r"\nenv:\n(?:  .*\n)+", "\n", text, count=1)
+    text, more = re.subn(r"\nenv:\n(?:  .*\n)+", "", text, count=1)
     text = re.sub(r"            target: .*\n", "", text)
     text = text.replace("version from Cargo.toml or the Blood launcher", "version from the launcher")
     if count != 1 or more != 1 or "PACKAGE_FROM" in text or re.search("cargo|rust", text, re.I):
