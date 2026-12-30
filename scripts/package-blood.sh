@@ -35,15 +35,19 @@ esac
 name=melorrhagia-$version-$platform
 helper=melorrhagia-plugin-host
 
-# The licences lie beside the compiler, also when `blood` is the small program that picks a version.
-toolchain=$(cd -- "$(dirname -- "$(command -v blood)")" && pwd)
-if [[ ! -e $toolchain/THIRD-PARTY-NOTICES.md ]]; then
-    toolchain=$HOME/.blood/toolchains/v$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
-fi
-[[ -e $toolchain/THIRD-PARTY-NOTICES.md ]] || fail "the licences of Blood are not beside the compiler"
+# The licences lie beside the compiler, or beside its `bin` on Windows. `blood` can also be the small
+# program that picks a version.
+compiler=$(cd -- "$(dirname -- "$(command -v blood)")" && pwd)
+pinned=$HOME/.blood/toolchains/v$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
+toolchain=
+for folder in "$compiler" "$(dirname -- "$compiler")" "$pinned"; do
+    if [[ -z $toolchain && -e $folder/THIRD-PARTY-NOTICES.md ]]; then toolchain=$folder; fi
+done
+[[ -n $toolchain ]] || fail "the licences of Blood are not beside the compiler in $compiler"
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/melorrhagia-blood.XXXXXXXX")
-trap 'chmod -R u+w "$stage"; rm -rf -- "$stage"' EXIT
+# A build may still run when the other one fails.
+trap 'wait; chmod -R u+w "$stage"; rm -rf -- "$stage"' EXIT
 built=$stage/built
 mkdir -p -- "$built"
 
@@ -51,7 +55,9 @@ if [[ $platform == linux-x64 ]]; then
     # The window is drawn by wgpu-native. Only its static library is on the search path, so the package
     # needs no other file for it.
     wgpu=$("$project/scripts/install-wgpu-native.sh" "$project/target/wgpu-native")
+    # Clang from its own folder, so that it links with the lld of its version.
     clang=${BLOOD_CC:-$(command -v clang-23 || command -v clang)}
+    clang=$(readlink -f "$clang")
     mkdir -p -- "$stage/cc"
     printf '#!/bin/sh\nexec "%s" -DUI_LINUX_HAS_WGPU=1 -I"%s/include" -L"%s/lib" "$@"\n' "$clang" "$wgpu" "$wgpu" \
         > "$stage/cc/clang"
