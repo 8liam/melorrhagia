@@ -1,6 +1,6 @@
 # Contributing to Melorrhagia
 
-Bug reports, plugin test results, docs fixes and code are all welcome. You do not need to know Rust to help: Melorrhagia has had little testing on Windows and Linux, so a clear bug report from either is worth a lot.
+Bug reports, plugin test results, docs fixes and code are all welcome. You do not need to know Blood to help: Melorrhagia has had little testing on Windows and Linux, so a clear bug report from either is worth a lot.
 
 By taking part you agree to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
@@ -8,7 +8,7 @@ By taking part you agree to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
 | You want to | Go to |
 | --- | --- |
-| Ask a question | [Discussions](https://github.com/8liam/melorrhagia/discussions) |
+| Ask a question | [A new issue](https://github.com/8liam/melorrhagia/issues/new?template=feature_request.yml) |
 | Report a bug | [Bug report form](https://github.com/8liam/melorrhagia/issues/new?template=bug_report.yml) |
 | Report a CLAP, VST3 or AU problem | [Plugin problem form](https://github.com/8liam/melorrhagia/issues/new?template=plugin_problem.yml) |
 | Suggest a feature | [Feature request form](https://github.com/8liam/melorrhagia/issues/new?template=feature_request.yml) |
@@ -34,11 +34,17 @@ Every issue ends in one of two ways: a merged pull request that says `Fixes #123
 
 ## Set up
 
-You need [rustup](https://rustup.rs). It installs the toolchain pinned in `rust-toolchain.toml` on its own. Then, for your platform:
+Melorrhagia is written in [Blood](https://github.com/anomalyco/blood). Install the compiler:
 
-- macOS: Xcode, with Metal support.
-- Windows: the MSVC C++ build tools and a Windows SDK with `rc.exe` and `fxc.exe`.
-- Ubuntu 24.04: `sudo bash scripts/install-linux-build-deps.sh`.
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+```
+
+Then, for your platform:
+
+- macOS 15 or newer on Apple Silicon: the Xcode command line tools.
+- Windows 10 or newer on x64: Git, for its bash.
+- Linux on x64 with glibc 2.38 or newer: clang and lld 23 and a few libraries. [docs/development.md](docs/development.md#linux) has the command.
 
 Fork the repository, then:
 
@@ -46,40 +52,43 @@ Fork the repository, then:
 git clone https://github.com/<you>/melorrhagia.git
 cd melorrhagia
 git switch -c fix/short-description
-cargo run -p melorrhagia --release
+blood test plugin.delay
 ```
 
-The first build takes a while and the `target` folder grows to several GB. While you work, build and test only the crate you are changing, for example `cargo test -p studio-engine`.
+[docs/development.md](docs/development.md#build-and-run) shows how to build and start the app. Its build cache lies in your home folder and grows to many GB. `BLOOD_CACHE_DIR` moves it and `BLOOD_CACHE_MAX_GB` limits it. While you work, check and test only the packages you change.
 
-To keep your own settings and recent files out of it, set `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` to scratch folders. [docs/development.md](docs/development.md) covers launch flags, benchmarks and the standalone demos of single panels.
+To keep your own settings and recent files out of it, set `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` to scratch folders.
+
+New to Blood? `blood guide language` prints the guide to the language. [docs/writing-blood.md](docs/writing-blood.md) has our conventions and the traps we met.
 
 ## Find your way around
 
-The app is a Cargo workspace. These are the crates most changes touch:
+The app is a set of packages in `daw/`. These are the folders most changes touch:
 
-| Crate | What it holds |
+| Folder | What it holds |
 | --- | --- |
-| `crates/core` | Project model and every edit. No IO, no UI |
-| `crates/engine` | Audio thread: renderer, sampler voices, mixer, export |
-| `crates/plugin` | Built-in instruments and effects |
-| `crates/hosting`, `crates/host-*` | CLAP, VST3 and AU hosting |
-| `crates/project` | Undo, `.osp` files, settings, `.flp` import |
-| `crates/ui`, `crates/panels`, `crates/editors` | Widgets, then the browser, rack and mixer, then the piano roll and playlist |
-| `crates/app` | The `melorrhagia` binary: menus, shortcuts, wiring |
-| `crates/control`, `crates/mcp` | Control protocol and the MCP server |
+| `daw/core` | Project model and every edit. No files, no window |
+| `daw/engine`, `daw/audio-io` | Audio thread: renderer, sampler voices, mixer, export, then audio devices |
+| `daw/plugin` | Built-in instruments and effects |
+| `daw/hosting`, `daw/host-*` | CLAP, VST3 and AU hosting |
+| `daw/project` | Undo, `.osp` files, settings, `.flp` import |
+| `daw/state` | What the interface reads and every way to change it |
+| `daw/blood-kit`, `daw/panels`, `daw/editors` | Widgets, then the browser, rack, mixer and dialogs, then the piano roll and playlist |
+| `daw/app` | The app: window, menus, shortcuts, recording, control socket |
+| `daw/control`, `daw/mcp` | Control protocol and the MCP server |
 | `site` | The website, built with Astro |
 
-[docs/architecture.md](docs/architecture.md#6-architecture) has the dependency graph and the design, and [docs/plugins.md](docs/plugins.md#adding-a-processor) shows how to add an instrument or effect.
+[docs/architecture.md](docs/architecture.md) shows how they depend on each other, [docs/interface.md](docs/interface.md) how to write a panel, and [docs/writing-blood.md](docs/writing-blood.md#add-a-processor) how to add an instrument or effect.
 
 ## Rules for code
 
-The full list is in [docs/architecture.md](docs/architecture.md#8-code-conventions). Reviews come back to these most:
+The full list is in [docs/writing-blood.md](docs/writing-blood.md). Reviews come back to these most:
 
 - Nothing on the audio thread may allocate, lock or block. Read the [real-time rules](docs/plugins.md#real-time-rules) before you change `process`, `reset` or `set_param`.
-- Old projects must open and sound the same. Never reuse or renumber a parameter id, change an existing parameter's range, or rename an `openstudio.*` id. Add a parameter with the next free id and a default that keeps the old sound.
+- Old projects must open and sound the same. Never reuse or renumber a parameter id, change an existing parameter's range, or rename an `openstudio.*` id. Add a parameter with the next free id and a default that keeps the old sound. `daw/parity.sh` compares sounds and files with [frozen answers](docs/parity.md). Record new ones only for a change you meant.
 - A change to what a user can do in a project needs matching MCP support in the same pull request. [AGENTS.md](AGENTS.md) lists the steps.
-- No `unwrap`, `expect` or `panic!` outside tests. `unsafe` is denied except in the plugin hosting crates.
-- Strings, sizes and limits go in a `config.rs`, and types in a `types.rs`.
+- A function that can fail returns an error. No `trap` in place of missing code. Keep the `caps` of a package as small as they are.
+- Strings, sizes and limits go in a `config.blood`, and types in a `types.blood`.
 - Fix one thing per pull request. Leave unrelated refactors and formatting out.
 
 Add a test for a bug you fix or a behaviour you add. If you cannot test it, say why in the pull request.
@@ -91,17 +100,18 @@ A performance change needs numbers: measure before and after in the same way, an
 - Only add sounds, presets, icons and images you made or that are free to redistribute under MIT or CC0. Name the source in the pull request.
 - Do not add samples, artwork, presets or code from FL Studio or any other commercial product. Melorrhagia follows FL Studio's workflow with its own art and sound.
 - Do not commit audio files over 100 KB. Tests generate their audio.
-- Pin new crates to an exact version in the root `Cargo.toml`. `deny.toml` lists the licences CI accepts. GPL, LGPL and AGPL crates are refused.
+- The app takes nothing from outside this repository but packages of Blood itself and libraries of the system. `scripts/check-blood-deps.sh` holds the list. Agree on a new dependency in an issue first. Code under GPL, LGPL or AGPL is refused.
 
 ## Before you open a pull request
 
 ```sh
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+blood check --all-errors
+blood lint
+blood test <packages you changed>
+daw/parity.sh <parts your change can reach>
 ```
 
-If the whole workspace is too heavy for your machine, run clippy and tests with `-p <crate>` for what you changed and let CI do the rest. For a change in `site`, run `pnpm install`, `pnpm check` and `pnpm build` in that folder.
+CI runs all tests on three systems, so you do not have to. `daw/check.sh` does the same on your machine. For a change in `site`, run `pnpm install`, `pnpm check` and `pnpm build` in that folder.
 
 ## Pull requests
 
@@ -109,7 +119,7 @@ If the whole workspace is too heavy for your machine, run clippy and tests with 
 - Fill in the template. Write `Fixes #123` for every issue the pull request finishes, so they close when it merges. For part of an issue, write `Part of #123`. Add a screenshot or a short recording for anything visible, and a rendered WAV or a description for anything audible.
 - Open a draft if you want early feedback.
 - Tick "Allow edits by maintainers" so small fixes do not need another round.
-- CI runs clippy and the tests on Linux, macOS and Windows and takes about 8 minutes. On your first pull request a maintainer has to approve the run.
+- CI checks, lints and tests every package on Linux, macOS and Windows. On your first pull request a maintainer has to approve the run.
 - `main` only takes pull requests with a passing "CI passed" check and no open review threads. Nobody can push to it directly or force-push it.
 
 Reviews are done by volunteers, so allow some time. If a pull request has gone quiet, leave a comment on it.

@@ -6,11 +6,11 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Its rules for code, assets, depen
 
 Several agents often build this workspace on one computer at once. Keep each one's share small.
 
-- Run cargo through the queue: `scripts/cargo-slot.sh clippy -p studio-engine`. It lets two commands run at a time on the whole machine and gives each an equal share of the cores. Do not set your own job count or write your own load check. It does not run on Windows, where you call cargo directly.
-- While you work, check and test only the crates you changed: `test -p <crate> <filter>`. Do not run `check` before `clippy`, which does the same work and more.
-- Leave `--workspace` tests to CI, which runs them on three platforms for each push to a pull request. Run them here only for a change that CI cannot cover, and once. Report local results as partial.
+- Before the first `blood` command, set `BLOOD_CACHE_DIR` to a folder on a disk with room, and `BLOOD_CACHE_MAX_GB` to limit it. The cache grows by gigabytes.
+- Run one heavy `blood` command at a time. Do not raise `BLOOD_JOBS`.
+- While you work, check and test only the packages you changed: `blood test <package>`.
+- Leave `daw/check.sh` and tests of the whole workspace to CI, which runs them on three platforms for each push to a pull request. Run them here only for a change that CI cannot cover, and once. Report local results as partial.
 - Never start a virtual machine or a container runtime (Colima, Docker, Lima). One took 24 GB, the Mac ran out of memory and restarted. Test Linux and Windows in CI.
-- Blood's build cache grows by gigabytes. Before the first `blood` command, set `BLOOD_CACHE_DIR` to a folder on a disk with room, and `BLOOD_CACHE_MAX_GB` to limit it.
 - Do not poll with `sleep`. Start a long command in the background and wait for its completion notice.
 
 ## Keep issues in step with the code
@@ -20,25 +20,31 @@ Several agents often build this workspace on one computer at once. Keep each one
 - If you find that an open issue is already solved, say so in your report with the file that solves it, so it can be closed.
 - When you lift a limitation, remove it from "Known limitations" in `README.md` and from the limits sections in `docs/` in the same change.
 
-## Start in a new worktree
+## Run the app without side effects
 
-Before the first cargo command in a new worktree, run `scripts/seed-target.sh`. It takes the compiled dependencies from the worktree built last, so you do not compile about 500 crates again. If it finds nothing to copy, carry on without it.
+- Set `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` to scratch folders for each run. The real settings and projects belong to the user.
+- Look at the window with `--scenes`, `--capture` or `--script`. They open no window and make no sound. [docs/development.md](docs/development.md#pictures-of-the-window) has the commands.
+- Do not pass `--audible`.
+
+## Keep sounds and files as they are
+
+`daw/parity.sh` compares sounds, project files, edits and server answers with frozen ones. Read [docs/parity.md](docs/parity.md) before you run `daw/parity.sh record`, and record only what the change was meant to alter.
 
 ## Everything visible is blood
 
-Read [docs/blood.md](docs/blood.md) before you change anything a user can see. Colors come from the theme or `studio_ui::blood`, marks are drawn with the kit in `studio_ui::blood`, and text stays in the interface font: there is no custom typeface. Run `scripts/blood/check-hue.py` on a window capture of what you changed.
+Read [docs/blood.md](docs/blood.md) before you change anything a user can see. Colors come from the theme, marks are drawn with the kit in `daw/blood-kit`, and text stays in the interface font: there is no custom typeface. Run `scripts/blood/check-hue.py` on a picture of what you changed.
 
 ## Keep the MCP server in step with the app
 
-The MCP server (`crates/mcp`, binary `melorrhagia-mcp`) is a first-class way to use Melorrhagia. Maintain it alongside every new feature.
+The MCP server (`daw/mcp`, program `melorrhagia-mcp`) is a first-class way to use Melorrhagia. Maintain it alongside every new feature.
 
-- A feature that adds or changes something a user can do in a project (channels, patterns, notes, playlist, mixer, effects, automation, plugins, settings, export) also gets matching MCP support in the same change: a `Command` in `crates/control`, live handling in `crates/app/src/control_server`, and a tool in `crates/mcp`.
+- A feature that adds or changes something a user can do in a project (channels, patterns, notes, playlist, mixer, effects, automation, plugins, settings, export) also gets matching MCP support in the same change: a `Command` in `daw/control`, live handling in `daw/app/control_server`, and a tool in `daw/mcp`.
 - A change to an existing behaviour updates the MCP tools that use it, so they never act on stale assumptions.
-- A change to the control wire format bumps `PROTOCOL_VERSION` in `crates/control`.
+- A change to the control wire format bumps `PROTOCOL_VERSION` in `daw/control`.
 - Update `docs/mcp.md` (tool tables and design notes) whenever tools are added, removed or changed.
 - Add or update MCP tests for every new or changed tool, in headless mode and against the fake live server.
 - If a feature cannot be exposed over MCP, say why in the PR description.
 
-## Time code with the quick profile
+## Measure with release builds
 
-Use `cargo test --profile quick` instead of `--release` while you iterate on speed or run tests that need an optimised build. Use `--release` once, for the final numbers.
+A number that goes into a pull request comes from a `--release` build, taken before and after the change in the same way. [docs/performance.md](docs/performance.md) says how.

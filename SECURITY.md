@@ -6,7 +6,7 @@ Melorrhagia is alpha software. Fixes go into `main` and the next release. Only t
 
 ## Report a vulnerability
 
-Do not open a public issue, discussion or pull request. Use GitHub's private form:
+Do not open a public issue or pull request. Use GitHub's private form:
 
 [Report a vulnerability](https://github.com/8liam/melorrhagia/security/advisories/new)
 
