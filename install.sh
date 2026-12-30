@@ -88,8 +88,17 @@ case "$platform" in
         mkdir -p -- "$prefix/bin" "$prefix/share"
         rm -rf -- "$prefix/share/melorrhagia"
         cp -R -- "$root/share/." "$prefix/share/"
-        cp -- "$root/bin/melorrhagia" "$prefix/bin/melorrhagia"
-        chmod 755 "$prefix/bin/melorrhagia"
+        # Replace the files instead of writing into them: a running Melorrhagia still uses the old ones.
+        for program in "$root"/bin/*; do
+            rm -f -- "$prefix/bin/${program##*/}"
+            cp -- "$program" "$prefix/bin/"
+            chmod 755 "$prefix/bin/${program##*/}"
+        done
+        rm -rf -- "$prefix/lib/melorrhagia"
+        if [ -d "$root/lib/melorrhagia" ]; then
+            mkdir -p -- "$prefix/lib"
+            cp -R -- "$root/lib/melorrhagia" "$prefix/lib/melorrhagia"
+        fi
         # Launchers do not always see ~/.local/bin on PATH, so point at the binary.
         desktop="$prefix/share/applications/melorrhagia.desktop"
         if [ -f "$desktop" ]; then
@@ -98,6 +107,9 @@ case "$platform" in
         fi
         if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
+        fi
+        if [ -d "$root/share/mime" ] && command -v update-mime-database >/dev/null 2>&1; then
+            update-mime-database "$prefix/share/mime" >/dev/null 2>&1 || true
         fi
         say "Installed $prefix/bin/melorrhagia"
         case ":$PATH:" in

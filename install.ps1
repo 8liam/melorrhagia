@@ -85,6 +85,19 @@ try {
     $shortcut.WorkingDirectory = $dest
     $shortcut.Save()
 
+    # The build from the Blood sources opens a project named on its command line.
+    if (Test-Path (Join-Path $dest 'melorrhagia.dll')) {
+        $classes = 'HKCU:\Software\Classes'
+        $type = 'Melorrhagia.Project'
+        New-Item -Force -Path "$classes\$type\DefaultIcon", "$classes\$type\shell\open\command", `
+            "$classes\.osp\OpenWithProgids" | Out-Null
+        Set-Item -Path "$classes\$type" -Value 'Melorrhagia project'
+        Set-Item -Path "$classes\$type\DefaultIcon" -Value "`"$exe`",0"
+        Set-Item -Path "$classes\$type\shell\open\command" -Value "`"$exe`" `"%1`""
+        Set-Item -Path "$classes\.osp" -Value $type
+        Set-ItemProperty -Path "$classes\.osp\OpenWithProgids" -Name $type -Value ''
+    }
+
     Write-Host "Installed $exe"
     Write-Host 'Start it from the Start menu: Melorrhagia'
 } finally {
