@@ -76,12 +76,6 @@ priv fn curve_at(kind: u32, points: [f64; 9], x: f64) -> f64 {
     (if kind == DRAWN { drawn(points, x) } else { preset(kind, x) }).clamp(-1.0, 1.0)
 }
 
-struct Channel {
-    up: dsp.SteepLowPass = dsp.SteepLowPass.new()
-    down: dsp.SteepLowPass = dsp.SteepLowPass.new()
-    dc: dsp.DcBlocker
-}
-
 pub struct Waveshaper {
     priv rate: f64 = kit.DEFAULT_RATE
     priv curve: u32
@@ -94,8 +88,10 @@ pub struct Waveshaper {
     priv drive: dsp.SmoothedParam
     priv output: dsp.SmoothedParam
     priv mix: dsp.SmoothedParam
-    priv left: Channel
-    priv right: Channel
+    priv up: dsp.StereoSteepLowPass
+    priv down: dsp.StereoSteepLowPass
+    priv dc_left: dsp.DcBlocker
+    priv dc_right: dsp.DcBlocker
 }
 
 priv fn Waveshaper.new() -> Waveshaper {
@@ -108,8 +104,10 @@ priv fn Waveshaper.new() -> Waveshaper {
         drive: .new(dsp.db_to_lin(DRIVE_DEFAULT.to_f32())),
         output: .new(1.0),
         mix: .new(MIX_DEFAULT.to_f32()),
-        left: Channel { dc: dsp.DcBlocker.default() },
-        right: Channel { dc: dsp.DcBlocker.default() },
+        up: .new(),
+        down: .new(),
+        dc_left: dsp.DcBlocker.default(),
+        dc_right: dsp.DcBlocker.default(),
     }
     e.bake()
     e
@@ -123,27 +121,17 @@ priv fn Waveshaper.bake(mut e: Waveshaper) {
     }
 }
 
-priv fn Channel.set(mut c: Channel, rate: f64, factor: u64) {
-    let cutoff = rate * OVERSAMPLE_CUTOFF_RATIO
-    c.up.set(cutoff, rate * factor.to_f64())
-    c.down.set(cutoff, rate * factor.to_f64())
-    c.dc.set_rate(rate)
-}
-
-priv fn Channel.reset(mut c: Channel) {
-    c.up.reset()
-    c.down.reset()
-    c.dc.reset()
-}
-
 priv fn Waveshaper.update_filters(mut e: Waveshaper) {
-    e.left.set(e.rate, e.factor)
-    e.right.set(e.rate, e.factor)
+    let cutoff = e.rate * OVERSAMPLE_CUTOFF_RATIO
+    e.up.set(cutoff, e.rate * e.factor.to_f64())
+    e.down.set(cutoff, e.rate * e.factor.to_f64())
+    e.dc_left.set_rate(e.rate)
+    e.dc_right.set_rate(e.rate)
 }
 
 /// The table's curve at `x`, in a straight line between two entries.
 @inline(always)
-priv fn look_up(table: [f32], x: f32) -> f32 {
+priv fn look_up(table: [f32; 1025], x: f32) -> f32 {
     let last = (TABLE_SIZE - 1).to_f32()
     let position = ((x.clamp(-1.0, 1.0) + 1.0) * 0.5 * last).clamp(0.0, last)
     let whole = position.to_u64()
@@ -152,31 +140,45 @@ priv fn look_up(table: [f32], x: f32) -> f32 {
     near + (table[index + 1] - near) * (position - index.to_f32())
 }
 
-/// What both channels read during a block.
-struct Settings {
-    drive: dsp.SmoothedParam
-    output: dsp.SmoothedParam
-    mix: dsp.SmoothedParam
-    factor: u64
-    dc_filter: bool
+/// Bends both channels at `factor` times the sample rate. They share each filter, one in each lane.
+priv fn Waveshaper.shape(mut e: Waveshaper, factor: u64, mut left: [f32], mut right: [f32])
+    requires left.len() == right.len()
+{
+    if factor == 1 {
+        for n in 0..left.len() {
+            left[n] = look_up(e.table, left[n])
+            right[n] = look_up(e.table, right[n])
+        }
+        return
+    }
+    let (up, down) = (e.up, e.down)
+    let gain = factor.to_f32()
+    for n in 0..left.len() {
+        let input = std.simd.f32x2.from_array([left[n] * gain, right[n] * gain])
+        let wet = std.simd.f32x2.splat(0.0)
+        for _ in 0..factor {
+            let raised = up.process(input)
+            wet = down.process(.from_array([look_up(e.table, raised.lane(0)), look_up(e.table, raised.lane(1))]))
+            input = std.simd.f32x2.splat(0.0)
+        }
+        left[n] = wet.lane(0)
+        right[n] = wet.lane(1)
+    }
+    e.up = up
+    e.down = down
 }
 
-priv fn Channel.run(mut c: Channel, s: Settings, table: [f32], input: [f32], mut out: [f32]) {
-    let gain = s.factor.to_f32()
-    for frame in 0..input.len() {
-        let dry = input[frame]
-        let driven = dry * s.drive.peek(frame)
-        let wet = 0.0f32
-        if s.factor == 1 {
-            wet = look_up(table, driven)
-        } else {
-            wet = c.down.process(look_up(table, c.up.process(driven * gain)))
-            for _ in 1..s.factor { wet = c.down.process(look_up(table, c.up.process(0.0))) }
-        }
-        if s.dc_filter { wet = c.dc.process(wet) }
-        let mix = s.mix.peek(frame)
-        out[frame] = dry * (1.0 - mix) + wet * s.output.peek(frame) * mix
+/// Takes the DC out of both channels. One loop, because each frame waits for the one before it.
+priv fn Waveshaper.block_dc(mut e: Waveshaper, mut left: [f32], mut right: [f32])
+    requires left.len() == right.len()
+{
+    let (dc_left, dc_right) = (e.dc_left, e.dc_right)
+    for n in 0..left.len() {
+        left[n] = dc_left.process(left[n])
+        right[n] = dc_right.process(right[n])
     }
+    e.dc_left = dc_left
+    e.dc_right = dc_right
 }
 
 impl kit.Effect for Waveshaper {
@@ -193,8 +195,10 @@ impl kit.Effect for Waveshaper {
     }
 
     fn reset(mut e: Self) {
-        e.left.reset()
-        e.right.reset()
+        e.up.reset()
+        e.down.reset()
+        e.dc_left.reset()
+        e.dc_right.reset()
     }
 
     fn set_param(mut e: Self, id: u32, value: f64) {
@@ -229,15 +233,20 @@ impl kit.Effect for Waveshaper {
     }
 
     fn render(mut e: Self, block: plugin.Block, mut left: [f32], mut right: [f32]) {
-        let settings = Settings {
-            drive: e.drive,
-            output: e.output,
-            mix: e.mix,
-            factor: e.factor,
-            dc_filter: e.dc_filter,
+        let (in_left, in_right) = (block.input.left[0..block.frames], block.input.right[0..block.frames])
+        std.slice.copy_from(mut left, in_left)
+        std.slice.copy_from(mut right, in_right)
+        e.drive.scale(mut left, mut right)
+        // Factors of their own, so that the compiler unrolls the loop over them.
+        match e.factor {
+            1 => e.shape(1, mut left, mut right),
+            2 => e.shape(2, mut left, mut right),
+            _ => e.shape(4, mut left, mut right),
         }
-        e.left.run(settings, e.table, block.input.left[0..block.frames], mut left)
-        e.right.run(settings, e.table, block.input.right[0..block.frames], mut right)
+        if e.dc_filter { e.block_dc(mut left, mut right) }
+        e.output.scale(mut left, mut right)
+        e.mix.blend(0, in_left, mut left)
+        e.mix.blend(0, in_right, mut right)
         e.drive.advance(block.frames)
         e.output.advance(block.frames)
         e.mix.advance(block.frames)
