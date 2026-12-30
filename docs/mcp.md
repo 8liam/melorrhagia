@@ -694,6 +694,14 @@ cargo build --release -p studio-mcp
 # binary: target/release/melorrhagia-mcp
 ```
 
+The server exists in Blood too, with the same tools, answers and command line:
+
+```sh
+blood build studio_mcp.server.main --release -o target/mcp/melorrhagia-mcp
+```
+
+"[The server in Blood](#the-server-in-blood)" says how the two are kept the same.
+
 Claude Code:
 
 ```sh
@@ -712,9 +720,27 @@ Claude Desktop, in `claude_desktop_config.json`:
 }
 ```
 
-The server speaks MCP over stdio through the official Rust SDK (`rmcp`). Logs go to stderr only; set `MELORRHAGIA_MCP_LOG=debug` for more. `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` move the config dir (library folders, control socket) and the cache dir (analysis results), as they do for the app.
+The Rust server speaks MCP over stdio through the official Rust SDK (`rmcp`), the one in Blood with code of its own. Logs go to stderr only; set `MELORRHAGIA_MCP_LOG=debug` for more. `MELORRHAGIA_CONFIG_DIR` and `MELORRHAGIA_CACHE_DIR` move the config dir (library folders, control socket) and the cache dir (analysis results), as they do for the app.
 
 Before the first session, add at least one sample folder in the Melorrhagia browser. Sample paths outside the library folders are refused.
+
+### The server in Blood
+
+`daw/mcp` is the package `studio_mcp`, and `daw/mcp/server` makes the program from it.
+
+- `transport/` speaks JSON-RPC over the standard streams. Blood has a package for that, `pkg/mcp`, but its answers are not the bytes of `rmcp`: the order of the fields, the errors for bad requests and the handling of cancelled calls differ. So the transport is our own, and an agent cannot tell the servers apart.
+- `backend/` picks the mode and carries requests, `tools/` has one file for each group of tools.
+- The mix assistant is `daw/mixassist` and the analysis of reference songs is `daw/reference`.
+
+One thing behaves differently. When a tool hits a bug, Rust catches the panic, answers with `internal` and goes on. A trap ends a Blood program, so the client sees the server exit with status 101. A project that was not saved is lost with it, unless the app holds it.
+
+The server that `MELORRHAGIA_MCP_LOG=debug` describes on stderr words some lines differently. stdout is the same.
+
+Three things check it:
+
+- `daw/parity.sh mcp` starts both servers, sends them the calls of `daw/parity/mcp/calls.txt` and compares the answers. Every tool has a call that works, or is one that only the app answers, and a call that is refused, unless it takes no arguments. Text and structure have to be equal, numbers from audio within 0.00001. `daw/parity.sh mcp-speed` times both.
+- `daw/mcp/bench` has the tests of the tools. They call them on a computer in memory. `on_app` in it runs a test with a fake app in a task: a real session behind a real socket. A new tool gets a test there, and a line in `calls.txt` for as long as the Rust server exists.
+- `daw/mcp/client` starts the whole program and talks to it over its standard streams.
 
 ### One tool from a shell
 
