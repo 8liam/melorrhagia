@@ -43,8 +43,8 @@ The check is stricter than the comparison with Rust. That one allows -120 dBFS a
 | `control` | 1,095 | 46,992 | |
 | `session` | 1,510 | 2,484 | The contents of one zip package. `files` reads packages |
 | `live` | 147 | 563 | |
-| `mcp` | 509 | 542 | The comparison inside two running apps, `daw/parity.sh mcp-live` |
-| Total | 16,588 | | `maths` only prints a report |
+| `mcp` | 504 | 542 | The plugins of the system. The comparison inside two running apps, `daw/parity.sh mcp-live` |
+| Total | 16,582 | | `maths` only prints a report |
 
 All parts together take SECONDS_HERE on an Apple Silicon Mac, builds included. The Blood workflow runs them on Linux, macOS and Windows.
 
@@ -58,7 +58,8 @@ Three changes were tried, each undone afterwards: 1.0 became 1.0001 in the low-p
 - Whether a changed sound is better or worse. The text shows only peak and RMS, so listen, and compare a render from before with `cmp` or a null test.
 - The window, plugin hosting, audio devices and speed. These never were in it.
 - A picture of the analysis with bars and sections, which only whole songs have.
-- Two details on Windows, where the port goes its own way: the zip entries name Windows as their system, and `folder/..` is shortened. `daw/parity` translates both, because the answers come from macOS.
+- Three details on Windows, where the port goes its own way: the zip entries name Windows as their system, the relative path of `folder/..` is shortened, and an absolute path keeps a last `/.`. `daw/parity` translates them, because the answers come from macOS.
+- Installed plugins in the answers of `mcp`. They depend on the machine, so its list of processors holds only those of the app.
 - Paths with a backslash in a file name on macOS and Linux. The file system in memory takes it for a separator.
 
 ### A change that is meant
