@@ -37,6 +37,9 @@ The numbers are nanoseconds per frame on an Apple M6, before and after that chan
 | Run the left and the right channel in one vector, `dsp.StereoBiquad` and `kit.StereoFilterState` | distortion | 24.5 | 15.3 |
 | Let loops that wait for their last frame share one loop: levels and gains, three phases, the ladders of two voices | Stack | 126.8 | 96.3 |
 | Look for a shorter algorithm before you tune the loop. Here `dsp.Cosine`, for signals that are even, with slices and `fma` | formant warp | 352.5 | 156.5 |
+| Leave out the work whose input is zero or whose result nobody reads, and give the compiler ranges it can prove | formant warp | 141.8 | 93.9 |
+| Put the left and the right channel into the lanes of one vector when they run the same filters | band engine | 59.2 | 46.9 |
+| Remember which segment of a curve was read last, and search only when the phase has left it | Shift, everything high | 27.8 | 18.9 |
 
 The codecs follow the same rules, and their output kept every bit. These numbers are milliseconds for a file of 33 seconds in stereo, so 1 ms is 0.7 ns per frame:
 
@@ -102,7 +105,7 @@ A sum that needs the result of the last frame should not share a vector with one
 
 **Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
 
-**Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread.
+**Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread. `load_slice(x, at)` and `store_slice(v, x, at)` check their place in a way that the compiler cannot prove away, also when the length is known. `x[at..at + 2]` with a place of 0 can be proven. `load` and `store` in `dsp/fft.blood` do that, and it halved the instructions of a radix 4 step.
 
 **Transforms.** Take `dsp.RealFft` for `f32` audio: 1.6 µs there and back for 1,024 samples. `dsp.Fft` counts in `f64`. It stays for sums whose parts nearly cancel, such as Tideline in linear phase, which would lose 3 dB of its null test with the other one.
 
@@ -146,12 +149,12 @@ One processor with its defaults, in nanoseconds for each stereo frame. A frame a
 | Bass Drum, struck | 6.0 | Plate | 26.1 |
 | Bellwood, four struck | 25.4 | Prism, four notes | 62.9 |
 | Chorus | 11.3 | Reelcut | 10.4 |
-| Compressor | 5.2 | Reverb | 20.6 |
-| Convolver | 50.8 | Rotary | 19.6 |
+| Compressor | 5.2 | Reverb | 17.5 |
+| Convolver | 44.7 | Rotary | 19.6 |
 | Crusher | 1.5 | Sampler, four struck | 13.2 |
-| De-esser | 10.9 | Shift | 10.0 |
+| De-esser | 10.9 | Shift | 8.3 |
 | Delay | 2.8 | Shimmer | 66.4 |
-| Descant | 223.3 | Slackline | 4.7 |
+| Descant | 166.9 | Slackline | 4.7 |
 | Distortion | 15.3 | Soft Clipper | 16.2 |
 | Doubler | 10.5 | Spectrum, Visualizer | 2.0 |
 | Drawbar, four notes | 41.8 | Spring | 155.4 |
@@ -160,23 +163,23 @@ One processor with its defaults, in nanoseconds for each stereo frame. A frame a
 | Ducker | 2.9 | Stereo | 0.9 |
 | Dust Deck | 39.2 | Strand, four struck | 23.1 |
 | Equalizer | 10.0 | Synth, four notes | 11.9 |
-| Filament | 85.2 | Tape | 23.9 |
+| Filament | 76.1 | Tape | 23.9 |
 | Filter | 5.6 | Thump, struck | 9.6 |
 | Flanger | 6.0 | Tideline | 2.1 |
 | Floorline | 35.2 | Tines, four struck | 75.9 |
 | FM, four notes | 19.9 | Transient | 9.1 |
-| Formant Shifter | 23.9 | Tremolo | 5.2 |
+| Formant Shifter | 19.2 | Tremolo | 5.2 |
 | Gate | 2.9 | Tri Osc, four notes | 48.1 |
 | Grain Cloud, four notes | 45.2 | Trisquash | 32.6 |
-| Grain Haze, four notes | 12.8 | Tuner | 22.0 |
-| Grit | 20.2 | Undertow | 33.8 |
+| Grain Haze, four notes | 12.8 | Tuner | 17.9 |
+| Grit | 20.2 | Undertow | 28.8 |
 | Hex FM, four notes | 58.4 | Vocal Rider | 4.7 |
 | Limiter | 5.7 | Vocoder | 52.4 |
 | Loop Slicer, four slices | 11.4 | Waveshaper | 23.8 |
-| Maximizer | 42.7 | Wavetable, four notes | 35.5 |
-| Multiband | 41.8 | Weave | 1.3 |
+| Maximizer | 37.5 | Wavetable, four notes | 35.5 |
+| Multiband | 34.6 | Weave | 1.3 |
 | Phaser | 13.1 | Weave Synth, four notes | 13.8 |
-| Pitch Corrector | 190.7 | Xenology, four notes | 39.4 |
+| Pitch Corrector | 132.8 | Xenology, four notes | 39.4 |
 
 Whole songs, rendered in callbacks of 64 frames, which last 1,333 µs. The callback columns are µs.
 
