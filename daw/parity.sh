@@ -89,7 +89,7 @@ if [[ $* == mcp-live ]]; then
     leave() {
         exec 9>&- || true
         for app in ${apps[@]+"${apps[@]}"}; do kill "$app" 2> /dev/null || true; done
-        wait
+        wait 2> /dev/null
         rm -rf "$folder"
         if [[ -n ${made_lock:-} ]]; then rm -f package.lock; fi
     }
@@ -102,19 +102,33 @@ if [[ $* == mcp-live ]]; then
     TMPDIR=$folder/one/tmp MELORRHAGIA_LIVE_PARITY=$folder/play MELORRHAGIA_CONFIG_DIR=$folder/one/config \
         MELORRHAGIA_CACHE_DIR=$folder/one/cache "$rust_app" --quiet control_server::parity &
     apps+=("$!")
+    # The test picks folders of its own for the settings and the socket.
+    for ((tries = 0; tries < 600; tries++)); do
+        socket=$(find "$folder/one/tmp" -name control.sock)
+        if [[ -n $socket ]]; then break; fi
+        sleep 0.1
+    done
+    [[ -n $socket ]] || { echo "the Rust app did not start" >&2; exit 1; }
+    # Both sides use that name, so that the answers name the same paths.
+    settings=$(cd "$folder/one" && echo tmp/melorrhagia-test-config-*)
+    [[ -d $folder/one/$settings ]] || { echo "no settings folder of the Rust app" >&2; exit 1; }
+    ln -s "$socket" "$folder/one/$settings/control.sock"
+    mkdir -p "$folder/two/$settings"
+    for side in one two; do
+        mv "$folder/$side/config/library.json" "$folder/$side/$settings/"
+        rmdir "$folder/$side/config"
+        ln -s "$settings" "$folder/$side/config"
+    done
     # Its input stays open for as long as the descriptor 9.
     mkfifo "$folder/end"
-    MELORRHAGIA_CONFIG_DIR=$folder/two/config MELORRHAGIA_CACHE_DIR=$folder/two/cache \
+    MELORRHAGIA_CONFIG_DIR=$folder/two/$settings MELORRHAGIA_CACHE_DIR=$folder/two/cache \
         "$blood-live" host < "$folder/end" > "$folder/said" &
     apps+=("$!")
     exec 9> "$folder/end"
-    # The test picks folders of its own for the socket and the settings.
     for ((tries = 0; tries < 600; tries++)); do
-        socket=$(find "$folder/one/tmp" -name control.sock)
-        if [[ -n $socket && -s $folder/said ]]; then break; fi
+        if [[ -s $folder/said ]]; then break; fi
         sleep 0.1
     done
-    ln -s "$socket" "$folder/one/config/control.sock"
     "$blood-mcp" --live target/release/melorrhagia-mcp target/mcp/melorrhagia-mcp daw/parity/mcp/live.txt "$folder"
     exit
 fi
