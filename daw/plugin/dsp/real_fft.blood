@@ -1,0 +1,542 @@
+// Kernel: RealFft transforms real samples with radix-4 steps over four lanes.
+// Reference: daw/plugin/dsp/real_fft_tests.blood#plain_transform
+// Test: daw/plugin/dsp/real_fft_tests.blood#the transform matches the definition at every size
+/// Fourier transforms of real `f32` samples with the bits of the Rust version, behind every spectrum
+/// of the analysis and the convolutions. `Fft` is the one that counts in `f64`.
+///
+/// It does the same additions, multiplications and fused multiply-adds in the same tree as the
+/// `rustfft` and `realfft` crates do on ARM. The samples of even index are the real part of a transform of half the size, the others
+/// its imaginary part, and a last step takes the two apart. A first pass does transforms of 16 or 32
+/// values, then each pass joins four at a time. Results stay in order (Stockham), so nothing is
+/// sorted at the end.
+namespace dsp
+
+/// Smallest transform the passes are made for: 16 pairs of samples.
+priv const SMALLEST_BASE: u64 = 16
+/// Numbers in one vector.
+priv const REAL_LANES: u64 = 4
+
+/// Transforms of `size` real samples.
+pub struct RealFft {
+    /// Samples of one transform, a power of two.
+    pub size: u64
+    /// Values of a transform of the first pass: 16, 32, or 0 for a size that has no passes.
+    base: u64
+    /// Turns of the first pass, by index up to 21.
+    base_re: [f32; 24]
+    base_im: [f32; 24]
+    joins: Vec<FftJoin>
+    /// Half turns that take the two real halves apart.
+    split_re: Vec<f32>
+    split_im: Vec<f32>
+    /// The transform of half the size, before or after a pass.
+    re: Vec<f32>
+    im: Vec<f32>
+    next_re: Vec<f32>
+    next_im: Vec<f32>
+}
+
+/// A pass that joins four transforms of `length` values into one.
+struct FftJoin {
+    length: u64
+    /// Turns of the second, third and fourth transform, `length` of each.
+    re: Vec<f32>
+    im: Vec<f32>
+}
+
+/// One vector of complex numbers.
+@derive(Copy)
+struct Turning {
+    re: simd<f32, 4>
+    im: simd<f32, 4>
+}
+
+/// The square root of one half, which an eighth of a turn multiplies by.
+priv const ROOT_HALF: f32 = 0.70710677
+
+/// Plans transforms of `size` samples. Allocates.
+pub fn RealFft.new(size: u64) -> RealFft requires size > 1 && size & (size - 1) == 0 {
+    let half = size / 2
+    let base = if half < SMALLEST_BASE { 0u64 } else if half.trailing_zeros() % 2 == 0 { 16 } else { 32 }
+    let (base_re, base_im) = ([0.0f32; 24], [0.0f32; 24])
+    let joins: Vec<FftJoin> = []
+    if base > 0 {
+        for i in 0..24u64 {
+            let (re, im) = twiddle(i, base)
+            base_re[i] = re
+            base_im[i] = im
+        }
+        let length = base
+        while length < half {
+            let join = FftJoin { length, re: Vec.with_capacity(3 * length), im: Vec.with_capacity(3 * length) }
+            for row in 1..4u64 {
+                for k in 0..length {
+                    let (re, im) = twiddle(k * row, 4 * length)
+                    join.re.push(re)
+                    join.im.push(im)
+                }
+            }
+            joins.push(join)
+            length *= 4
+        }
+    }
+    let quarter = size / 4
+    let split_re: Vec<f32> = Vec.with_capacity(quarter)
+    let split_im: Vec<f32> = Vec.with_capacity(quarter)
+    for i in 0..quarter {
+        let (re, im) = twiddle(i, size)
+        split_re.push(re * 0.5)
+        split_im.push(im * 0.5)
+    }
+    RealFft {
+        size,
+        base,
+        base_re,
+        base_im,
+        joins,
+        split_re,
+        split_im,
+        re: Vec.filled(half + 1, 0.0),
+        im: Vec.filled(half + 1, 0.0),
+        next_re: Vec.filled(half + 1, 0.0),
+        next_im: Vec.filled(half + 1, 0.0),
+    }
+}
+
+/// The turn by `index` steps backwards on a circle of `length`.
+priv fn twiddle(index: u64, length: u64) -> (f32, f32) {
+    let angle = -2.0 * std.f64.PI / length.to_f64() * index.to_f64()
+    (angle.cos().to_f32(), angle.sin().to_f32())
+}
+
+/// Transforms `samples`. The result, `size / 2 + 1` bins, is in `real` and `imaginary` until the
+/// next call.
+pub fn RealFft.run(mut fft: RealFft, samples: [f32]) requires samples.len() == fft.size {
+    let half = fft.size / 2
+    pairs_apart(samples, mut fft.re.slice_mut(0, half), mut fft.im.slice_mut(0, half))
+    fft.transform_halves(half)
+    split_halves(mut fft.re[..half + 1], mut fft.im[..half + 1], fft.split_re, fft.split_im)
+}
+
+/// The way back: the samples of a spectrum of `size / 2 + 1` bins, `size` times too loud. The
+/// imaginary parts at zero and at half the sample rate do not count: a real signal has none.
+pub fn RealFft.back(mut fft: RealFft, real: [f32], imaginary: [f32], mut samples: [f32])
+    requires samples.len() == fft.size && real.len() == fft.size / 2 + 1 && imaginary.len() == real.len() {
+    let half = fft.size / 2
+    // Real and imaginary parts swap places, before and after, which runs the passes backwards.
+    join_halves(real, imaginary, fft.split_re, fft.split_im, mut fft.im[..half], mut fft.re[..half])
+    fft.transform_halves(half)
+    pairs_together(fft.im[..half], fft.re[..half], mut samples)
+}
+
+/// The complex transform of the first `half` values, in place.
+priv fn RealFft.transform_halves(mut fft: RealFft, half: u64) {
+    let (turn_re, turn_im) = (fft.base_re, fft.base_im)
+    let (re, im) = (fft.re.view_of()[..half], fft.im.view_of()[..half])
+    match fft.base {
+        16 => first_16(re, im, half / 16, turn_re, turn_im, mut fft.next_re[..half], mut fft.next_im[..half]),
+        32 => first_32(re, im, half / 32, turn_re, turn_im, mut fft.next_re[..half], mut fft.next_im[..half]),
+        _ => define(re, im, mut fft.next_re[..half], mut fft.next_im[..half]),
+    }
+    fft.swap()
+    for i in 0..fft.joins.len() {
+        let length = fft.joins[i].length
+        let width = half / length / 4
+        if width == 1 {
+            fft.joins[i].last(fft.re[..half], fft.im[..half], mut fft.next_re[..half], mut fft.next_im[..half])
+        } else {
+            fft.joins[i].run(width, fft.re[..half], fft.im[..half], mut fft.next_re[..half], mut fft.next_im[..half])
+        }
+        fft.swap()
+    }
+}
+
+/// Real parts of the bins.
+pub fn RealFft.real(fft: RealFft) -> [f32] { fft.re }
+
+/// Imaginary parts of the bins.
+pub fn RealFft.imaginary(fft: RealFft) -> [f32] { fft.im }
+
+priv fn RealFft.swap(mut fft: RealFft) {
+    std.mem.swap(mut fft.re, mut fft.next_re)
+    std.mem.swap(mut fft.im, mut fft.next_im)
+}
+
+/// The samples of even index and those of odd index.
+priv fn pairs_apart(samples: [f32], mut even: [f32], mut odd: [f32])
+    requires samples.len() == 2 * even.len() && odd.len() == even.len() {
+    for i in 0..even.len() {
+        even[i] = samples[2 * i]
+        odd[i] = samples[2 * i + 1]
+    }
+}
+
+/// `pairs_apart` backwards.
+priv fn pairs_together(even: [f32], odd: [f32], mut samples: [f32])
+    requires samples.len() == 2 * even.len() && odd.len() == even.len() {
+    for i in 0..even.len() {
+        samples[2 * i] = even[i]
+        samples[2 * i + 1] = odd[i]
+    }
+}
+
+/// The transform by its definition, for the few sizes that have no passes.
+priv fn define(from_re: [f32], from_im: [f32], mut to_re: [f32], mut to_im: [f32]) {
+    let half = from_re.len()
+    for bin in 0..half {
+        let (re, im) = (0.0f64, 0.0f64)
+        for i in 0..half {
+            let (s, c) = (-std.f64.TAU * ((bin * i) % half).to_f64() / half.to_f64()).sin_cos()
+            let (a, b) = (from_re[i].to_f64(), from_im[i].to_f64())
+            re += a * c - b * s
+            im += a * s + b * c
+        }
+        to_re[bin] = re.to_f32()
+        to_im[bin] = im.to_f32()
+    }
+}
+
+/// Transforms of 16 values, `width` of them side by side.
+priv fn first_16(
+    re: [f32],
+    im: [f32],
+    width: u64,
+    turn_re: [f32; 24],
+    turn_im: [f32; 24],
+    mut to_re: [f32],
+    mut to_im: [f32],
+)
+    requires re.len() == 16 * width && im.len() == re.len() && to_re.len() == re.len() && to_im.len() == re.len() {
+    let wide = width >= REAL_LANES
+    let x = 0u64
+    while x < width {
+        let columns = [Turning.zero(); 16]
+        for c in 0..4u64 {
+            let (a, b, d, e) = join_four(
+                take(re, im, wide, x + c * width),
+                take(re, im, wide, x + (c + 4) * width),
+                take(re, im, wide, x + (c + 8) * width),
+                take(re, im, wide, x + (c + 12) * width),
+            )
+            columns[c] = a
+            columns[c + 4] = turned_by(b, c, 16, turn_re, turn_im)
+            columns[c + 8] = turned_by(d, 2 * c, 16, turn_re, turn_im)
+            columns[c + 12] = turned_by(e, 3 * c, 16, turn_re, turn_im)
+        }
+        for k in 0..4u64 {
+            let (a, b, c, d) =
+                join_four(columns[4 * k], columns[4 * k + 1], columns[4 * k + 2], columns[4 * k + 3])
+            put(mut to_re, mut to_im, wide, k * width + x, a)
+            put(mut to_re, mut to_im, wide, (k + 4) * width + x, b)
+            put(mut to_re, mut to_im, wide, (k + 8) * width + x, c)
+            put(mut to_re, mut to_im, wide, (k + 12) * width + x, d)
+        }
+        x += REAL_LANES
+    }
+}
+
+/// Transforms of 32 values, `width` of them side by side.
+priv fn first_32(
+    re: [f32],
+    im: [f32],
+    width: u64,
+    turn_re: [f32; 24],
+    turn_im: [f32; 24],
+    mut to_re: [f32],
+    mut to_im: [f32],
+)
+    requires re.len() == 32 * width && im.len() == re.len() && to_re.len() == re.len() && to_im.len() == re.len() {
+    let wide = width >= REAL_LANES
+    let x = 0u64
+    while x < width {
+        let columns = [Turning.zero(); 32]
+        for c in 0..8u64 {
+            let (a, b, d, e) = join_four(
+                take(re, im, wide, x + c * width),
+                take(re, im, wide, x + (c + 8) * width),
+                take(re, im, wide, x + (c + 16) * width),
+                take(re, im, wide, x + (c + 24) * width),
+            )
+            columns[c] = a
+            columns[c + 8] = turned_by(b, c, 32, turn_re, turn_im)
+            columns[c + 16] = turned_by(d, 2 * c, 32, turn_re, turn_im)
+            columns[c + 24] = turned_by(e, 3 * c, 32, turn_re, turn_im)
+        }
+        for k in 0..4u64 {
+            let at = 8 * k
+            let (e0, e1, e2, e3) = join_four(columns[at], columns[at + 2], columns[at + 4], columns[at + 6])
+            let (o0, o1, o2, o3) = join_four(columns[at + 1], columns[at + 3], columns[at + 5], columns[at + 7])
+            let (p1, p2, p3) = (o1.eighth(), o2.quarter(), o3.three_eighths())
+            put(mut to_re, mut to_im, wide, k * width + x, e0.plus(o0))
+            put(mut to_re, mut to_im, wide, (k + 4) * width + x, e1.plus(p1))
+            put(mut to_re, mut to_im, wide, (k + 8) * width + x, e2.plus(p2))
+            put(mut to_re, mut to_im, wide, (k + 12) * width + x, e3.plus(p3))
+            put(mut to_re, mut to_im, wide, (k + 16) * width + x, e0.minus(o0))
+            put(mut to_re, mut to_im, wide, (k + 20) * width + x, e1.minus(p1))
+            put(mut to_re, mut to_im, wide, (k + 24) * width + x, e2.minus(p2))
+            put(mut to_re, mut to_im, wide, (k + 28) * width + x, e3.minus(p3))
+        }
+        x += REAL_LANES
+    }
+}
+
+/// Four neighbours from `at`, or the value at `at` alone when the pass is one transform wide.
+@inline(always)
+priv fn take(re: [f32], im: [f32], wide: bool, at: u64) -> Turning {
+    if wide { return Turning.load(re, im, at) }
+    Turning { re: std.simd.f32x4.splat(re[at]), im: std.simd.f32x4.splat(im[at]) }
+}
+
+@inline(always)
+priv fn put(mut to_re: [f32], mut to_im: [f32], wide: bool, at: u64, value: Turning) {
+    if wide {
+        value.store(mut to_re, mut to_im, at)
+        return
+    }
+    to_re[at] = std.simd.f32x4.lane(value.re, 0)
+    to_im[at] = std.simd.f32x4.lane(value.im, 0)
+}
+
+/// `value` turned back by `step` of `length` steps. Eighths of a turn need no table.
+@inline
+priv fn turned_by(value: Turning, step: u64, length: u64, turn_re: [f32; 24], turn_im: [f32; 24]) -> Turning {
+    if step == 0 { return value }
+    if 8 * step == length { return value.eighth() }
+    if 4 * step == length { return value.quarter() }
+    if 8 * step == 3 * length { return value.three_eighths() }
+    value.times(std.simd.f32x4.splat(turn_re[step]), std.simd.f32x4.splat(turn_im[step]))
+}
+
+/// Joins transforms of `join.length` values, `4 * width` of them side by side.
+priv fn FftJoin.run(
+    join: FftJoin,
+    width: u64,
+    re: [f32],
+    im: [f32],
+    mut to_re: [f32],
+    mut to_im: [f32],
+) {
+    let length = join.length
+    let quarter = length * width
+    for k in 0..length {
+        let (r1, i1) = (std.simd.f32x4.splat(join.re[k]), std.simd.f32x4.splat(join.im[k]))
+        let (r2, i2) = (std.simd.f32x4.splat(join.re[length + k]), std.simd.f32x4.splat(join.im[length + k]))
+        let (r3, i3) = (std.simd.f32x4.splat(join.re[2 * length + k]), std.simd.f32x4.splat(join.im[2 * length + k]))
+        let from = 4 * k * width
+        let to = k * width
+        let x = 0u64
+        while x < width {
+            let (a, b, c, d) = join_four(
+                Turning.load(re, im, from + x),
+                Turning.load(re, im, from + width + x).times(r1, i1),
+                Turning.load(re, im, from + 2 * width + x).times(r2, i2),
+                Turning.load(re, im, from + 3 * width + x).times(r3, i3),
+            )
+            a.store(mut to_re, mut to_im, to + x)
+            b.store(mut to_re, mut to_im, to + quarter + x)
+            c.store(mut to_re, mut to_im, to + 2 * quarter + x)
+            d.store(mut to_re, mut to_im, to + 3 * quarter + x)
+            x += REAL_LANES
+        }
+    }
+}
+
+/// The last pass: four transforms are left, whose values alternate. Four bins at a time.
+priv fn FftJoin.last(join: FftJoin, re: [f32], im: [f32], mut to_re: [f32], mut to_im: [f32]) {
+    let length = join.length
+    let k = 0u64
+    while k < length {
+        let (r, i) = (re[4 * k..4 * k + 16], im[4 * k..4 * k + 16])
+        let (a, b, c, d) = join_four(
+            Turning.pick(r, i, 0),
+            Turning.pick(r, i, 1).times(
+                std.simd.f32x4.load_slice(join.re, k),
+                std.simd.f32x4.load_slice(join.im, k),
+            ),
+            Turning.pick(r, i, 2).times(
+                std.simd.f32x4.load_slice(join.re, length + k),
+                std.simd.f32x4.load_slice(join.im, length + k),
+            ),
+            Turning.pick(r, i, 3).times(
+                std.simd.f32x4.load_slice(join.re, 2 * length + k),
+                std.simd.f32x4.load_slice(join.im, 2 * length + k),
+            ),
+        )
+        a.store(mut to_re, mut to_im, k)
+        b.store(mut to_re, mut to_im, length + k)
+        c.store(mut to_re, mut to_im, 2 * length + k)
+        d.store(mut to_re, mut to_im, 3 * length + k)
+        k += REAL_LANES
+    }
+}
+
+/// Turns the transform of the paired samples into the one of the samples themselves. A bin and its
+/// mirror share the work, four of each at a time.
+priv fn split_halves(mut re: [f32], mut im: [f32], turns_re: [f32], turns_im: [f32])
+    requires im.len() == re.len() && turns_im.len() == turns_re.len() && 2 * turns_re.len() < re.len() {
+    let half = re.len() - 1
+    let (first_re, first_im) = (re[0], im[0])
+    re[0] = first_re + first_im
+    im[0] = 0.0
+    let point_five = std.simd.f32x4.splat(0.5)
+    let i = 1u64
+    while i + REAL_LANES <= turns_re.len() {
+        let far = half + 1 - i - REAL_LANES
+        let (turn_re, turn_im) = (std.simd.f32x4.load_slice(turns_re, i), std.simd.f32x4.load_slice(turns_im, i))
+        let (ar, ai) = (std.simd.f32x4.load_slice(re, i), std.simd.f32x4.load_slice(im, i))
+        let br = backwards(std.simd.f32x4.load_slice(re, far))
+        let bi = backwards(std.simd.f32x4.load_slice(im, far))
+        let (sum_re, sum_im) = (ar + br, ai + bi)
+        let (dif_re, dif_im) = (ar - br, ai - bi)
+        let real = sum_im * turn_re + dif_re * turn_im
+        let imaginary = sum_im * turn_im - dif_re * turn_re
+        let (half_re, half_im) = (point_five * sum_re, point_five * dif_im)
+        std.simd.f32x4.store_slice(half_re + real, mut re, i)
+        std.simd.f32x4.store_slice(half_im + imaginary, mut im, i)
+        std.simd.f32x4.store_slice(backwards(half_re - real), mut re, far)
+        std.simd.f32x4.store_slice(backwards(imaginary - half_im), mut im, far)
+        i += REAL_LANES
+    }
+    while i < turns_re.len() {
+        let (turn_re, turn_im) = (turns_re[i], turns_im[i])
+        let (ar, ai) = (re[i], im[i])
+        let (br, bi) = (re[half - i], im[half - i])
+        let (sum_re, sum_im) = (ar + br, ai + bi)
+        let (dif_re, dif_im) = (ar - br, ai - bi)
+        let real = sum_im * turn_re + dif_re * turn_im
+        let imaginary = sum_im * turn_im - dif_re * turn_re
+        let (half_re, half_im) = (0.5 * sum_re, 0.5 * dif_im)
+        re[i] = half_re + real
+        im[i] = half_im + imaginary
+        re[half - i] = half_re - real
+        im[half - i] = imaginary - half_im
+        i += 1
+    }
+    if half > 1 { im[half / 2] = -im[half / 2] }
+    re[half] = first_re - first_im
+    im[half] = 0.0
+}
+
+/// `split_halves` backwards, twice too loud.
+priv fn join_halves(
+    from_re: [f32],
+    from_im: [f32],
+    turns_re: [f32],
+    turns_im: [f32],
+    mut re: [f32],
+    mut im: [f32],
+)
+    requires from_im.len() == from_re.len() && re.len() + 1 == from_re.len() && im.len() == re.len()
+        && turns_im.len() == turns_re.len() && 2 * turns_re.len() <= re.len() {
+    let half = re.len()
+    re[0] = from_re[0] + from_re[half]
+    im[0] = from_re[0] - from_re[half]
+    // The table holds half turns the other way round.
+    let (two, back) = (std.simd.f32x4.splat(2.0), std.simd.f32x4.splat(-2.0))
+    let i = 1u64
+    while i + REAL_LANES <= turns_re.len() {
+        let far = half + 1 - i - REAL_LANES
+        let turn_re = std.simd.f32x4.load_slice(turns_re, i) * two
+        let turn_im = std.simd.f32x4.load_slice(turns_im, i) * back
+        let (ar, ai) = (std.simd.f32x4.load_slice(from_re, i), std.simd.f32x4.load_slice(from_im, i))
+        let br = backwards(std.simd.f32x4.load_slice(from_re, far))
+        let bi = backwards(std.simd.f32x4.load_slice(from_im, far))
+        let (sum_re, sum_im) = (ar + br, ai + bi)
+        let (dif_re, dif_im) = (ar - br, ai - bi)
+        let real = sum_im * turn_re + dif_re * turn_im
+        let imaginary = sum_im * turn_im - dif_re * turn_re
+        std.simd.f32x4.store_slice(sum_re - real, mut re, i)
+        std.simd.f32x4.store_slice(dif_im - imaginary, mut im, i)
+        std.simd.f32x4.store_slice(backwards(sum_re + real), mut re, far)
+        std.simd.f32x4.store_slice(backwards(-imaginary - dif_im), mut im, far)
+        i += REAL_LANES
+    }
+    while i < turns_re.len() {
+        let (turn_re, turn_im) = (2.0 * turns_re[i], -2.0 * turns_im[i])
+        let (ar, ai) = (from_re[i], from_im[i])
+        let (br, bi) = (from_re[half - i], from_im[half - i])
+        let (sum_re, sum_im) = (ar + br, ai + bi)
+        let (dif_re, dif_im) = (ar - br, ai - bi)
+        let real = sum_im * turn_re + dif_re * turn_im
+        let imaginary = sum_im * turn_im - dif_re * turn_re
+        re[i] = sum_re - real
+        im[i] = dif_im - imaginary
+        re[half - i] = sum_re + real
+        im[half - i] = -imaginary - dif_im
+        i += 1
+    }
+    if half > 1 {
+        re[half / 2] = 2.0 * from_re[half / 2]
+        im[half / 2] = -2.0 * from_im[half / 2]
+    }
+}
+
+/// The lanes in the opposite order.
+@inline(always)
+priv fn backwards(a: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(3), a.lane(2), a.lane(1), a.lane(0)])
+}
+
+/// A transform of four values, each a vector of its own.
+@inline(always)
+priv fn join_four(a: Turning, b: Turning, c: Turning, d: Turning) -> (Turning, Turning, Turning, Turning) {
+    let (sum, difference) = (a.plus(c), a.minus(c))
+    let (other, turned) = (b.plus(d), b.minus(d).quarter())
+    (sum.plus(other), difference.plus(turned), sum.minus(other), difference.minus(turned))
+}
+
+@inline(always)
+priv fn Turning.zero() -> Turning { Turning { re: std.simd.f32x4.splat(0.0), im: std.simd.f32x4.splat(0.0) } }
+
+@inline(always)
+priv fn Turning.load(re: [f32], im: [f32], at: u64) -> Turning {
+    Turning { re: std.simd.f32x4.load_slice(re, at), im: std.simd.f32x4.load_slice(im, at) }
+}
+
+@inline(always)
+priv fn Turning.store(v: Turning, mut re: [f32], mut im: [f32], at: u64) {
+    std.simd.f32x4.store_slice(v.re, mut re, at)
+    std.simd.f32x4.store_slice(v.im, mut im, at)
+}
+
+/// Every fourth value from `at`.
+@inline(always)
+priv fn Turning.pick(re: [f32], im: [f32], at: u64) -> Turning {
+    Turning {
+        re: std.simd.f32x4.from_array([re[at], re[at + 4], re[at + 8], re[at + 12]]),
+        im: std.simd.f32x4.from_array([im[at], im[at + 4], im[at + 8], im[at + 12]]),
+    }
+}
+
+@inline(always)
+priv fn Turning.plus(a: Turning, b: Turning) -> Turning { Turning { re: a.re + b.re, im: a.im + b.im } }
+
+@inline(always)
+priv fn Turning.minus(a: Turning, b: Turning) -> Turning { Turning { re: a.re - b.re, im: a.im - b.im } }
+
+/// Times the complex number `re`, `im`.
+@inline(always)
+priv fn Turning.times(v: Turning, re: simd<f32, 4>, im: simd<f32, 4>) -> Turning {
+    Turning {
+        re: std.simd.f32x4.fma(re, v.re, std.simd.f32x4.neg(im * v.im)),
+        im: std.simd.f32x4.fma(re, v.im, im * v.re),
+    }
+}
+
+/// An eighth of a turn back.
+@inline(always)
+priv fn Turning.eighth(v: Turning) -> Turning {
+    let root = std.simd.f32x4.splat(ROOT_HALF)
+    Turning { re: (v.im + v.re) * root, im: (v.im - v.re) * root }
+}
+
+/// A quarter turn back.
+@inline(always)
+priv fn Turning.quarter(v: Turning) -> Turning { Turning { re: v.im, im: std.simd.f32x4.neg(v.re) } }
+
+/// Three eighths of a turn back.
+@inline(always)
+priv fn Turning.three_eighths(v: Turning) -> Turning {
+    let root = std.simd.f32x4.splat(ROOT_HALF)
+    Turning { re: (v.im - v.re) * root, im: std.simd.f32x4.neg(v.im + v.re) * root }
+}

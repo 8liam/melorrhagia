@@ -371,7 +371,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 | Bellwood, four struck | 37.2 | 25.4 | 0.68 | 0.90, low |
 | Chorus | 12.4 | 11.3 | 0.91 | 1.00, low |
 | Compressor | 5.4 | 6.0 | 1.11 | 1.12, low |
-| Convolver | 48.9 | 52.3 | 1.07 | 1.26, low |
+| Convolver | 53.0 | 50.8 | 0.96 | 0.99, low |
 | Crusher | 3.6 | 1.8 | 0.50 | 1.10, low |
 | De-esser | 11.1 | 10.9 | 0.99 | 0.98, low |
 | Delay | 5.2 | 2.8 | 0.54 | 1.04, low |
@@ -439,7 +439,7 @@ The last column is the slowest of the cases `low`, `high` and `mixed`, against R
 
 The cases `choices-0` to `choices-9` of Atlas, Stack and Xenology, which turn every choice, are between 0.64 and 1.02. Wavetable at its defaults came out between 1.06 and 1.12 in repeated runs.
 
-Only the convolver is more than 15 % behind in one of these cases, with its shortest space. With an empty kernel, where little runs but the transforms, it was 3.2 ns behind, which is most of the 5.5 ns. The likely reason is that `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. That is not proven.
+The convolver was up to 26 % behind with its shortest space, because `dsp.Fft` counts in `f64` and Rust's `realfft` in `f32`. `dsp.RealFft` does the operations of `realfft` in the same order, forward and back, so it is as fast and the output has the same bits. With one call per pass on slices, in place of a method for each vector, it takes 1.6 µs there and back for 1,024 samples instead of 2.1. Take it for `f32` audio. `Fft` stays for sums whose parts nearly cancel, such as Tideline in linear phase, which would lose 3 dB of its null test.
 
 What the compressor is behind has no single cause. Taking out one part at a time saved 1.9 ns for the logarithm, 1.6 ns for the power of ten, 1.5 ns for the curve and 0.9 ns for the envelope.
 
@@ -594,7 +594,7 @@ Results so far:
 | Chorus | -98.4 dBFS, from `sinf` in the low-frequency oscillator |
 | Bellwood | -216.7 dBFS, from `sin`, `cos` and `pow` in 64 bits |
 | Compressor | -144.5 dBFS, from `pow(10, x)` |
-| Convolver | -128.9 dBFS, from the `f32` transform of `realfft`; `dsp.Fft` counts in `f64` |
+| Convolver | bit equal |
 | Crusher | bit equal |
 | De-esser | -144.5 dBFS, from `pow(10, x)` |
 | Delay | bit equal, except one old project at -93.7 dBFS |
@@ -731,7 +731,7 @@ The analysis report asks for the same tempo, key, notes, slice points and class 
 | Pictures | 0.1 % of the color parts | 138 of 50,054,112, each by 1 of 255 |
 | Cache entries | the same bytes, readable by both | the same bytes |
 
-The Fourier transform is bit equal to `realfft`. The fractions differ because Apple's `cosf` rounds about 1 % of the values of the Hann window the other way. The bends come from `media.pitch`, which correlates in `f32` where Rust uses `f64`. In three drum sounds, which hold no voice, two lags fit equally well and the other one wins. With the correlation summed in `f64` all bends are bit equal, but the report then takes seven times as long.
+The Fourier transform, `dsp.RealFft`, is bit equal to `realfft`. The fractions differ because Apple's `cosf` rounds about 1 % of the values of the Hann window the other way. The bends come from `media.pitch`, which correlates in `f32` where Rust uses `f64`. In three drum sounds, which hold no voice, two lags fit equally well and the other one wins. With the correlation summed in `f64` all bends are bit equal, but the report then takes seven times as long.
 
 Rust picks any of several chord loops that cover a song equally well, so its answer changes from run to run. The goldens mark those songs (4 of 24), and the report does not compare their loop.
 
