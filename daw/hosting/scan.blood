@@ -21,22 +21,40 @@ priv fn ScanMode.force(mode: ScanMode) -> bool {
 
 priv struct PluginFile { format: host.PluginFormat, path: str }
 
-priv fn plugin_files() -> Vec<PluginFile> needs { std.sys.Env, std.sys.Fs } {
+/// Where to look for plugins, and what is remembered of them. It is made on the thread of the interface, because
+/// no other may read the environment or ask macOS for its Audio Units.
+pub struct ScanPlaces {
+    /// The cache of the last scan.
+    cache: Option<str>
+    clap: Vec<str>
+    vst3: Vec<str>
+    /// The Audio Units of the system, which macOS lists without loading any.
+    units: ScanResult
+    /// Where a scanner leaves its answer.
+    answers: str
+}
+
+/// The places of this machine.
+pub fn ScanPlaces.find() -> ScanPlaces needs { Native, std.Log, std.sys.Env, std.sys.Fs, std.Unsafe } {
+    ScanPlaces {
+        cache: cache_path(), clap: host.clap.search_paths(), vst3: host.vst3.search_paths()
+        units: .Ok(host.au.list_plugins()), answers: std.sys.temp_dir()
+    }
+}
+
+priv fn ScanPlaces.files(places: ScanPlaces) -> Vec<PluginFile> needs { std.sys.Fs } {
     let files: Vec<PluginFile> = []
-    for path in move host.clap.find_plugins(host.clap.search_paths()) {
-        files.push(PluginFile { format: .Clap, path })
-    }
-    for path in move host.vst3.find_plugins(host.vst3.search_paths()) {
-        files.push(PluginFile { format: .Vst3, path })
-    }
+    for path in move host.clap.find_plugins(places.clap) { files.push(PluginFile { format: .Clap, path }) }
+    for path in move host.vst3.find_plugins(places.vst3) { files.push(PluginFile { format: .Vst3, path }) }
     files
 }
 
-/// Scans one file in a process of its own: `program` started with `--scan-plugin`, see `run_scan_child`.
-pub fn scan_child(program: str, format: host.PluginFormat, path: str) -> ScanResult
-needs { native.System, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Scans one file in a process of its own: `program` started with `--scan-plugin`, see `run_scan_child`. The
+/// answer goes through a file in the folder `answers`.
+pub fn scan_child(program: str, format: host.PluginFormat, path: str, answers: str) -> ScanResult
+needs { native.System, std.Log, std.sys.Fs, std.sys.Process } {
     let serial = host.modified_secs(path) ^ path.len()
-    let answer = std.path.join(std.sys.temp_dir(), "melorrhagia-scan-${native.process_id()}-$serial.json")
+    let answer = std.path.join(answers, "melorrhagia-scan-${native.process_id()}-$serial.json")
     let command = std.sys.command(program)
     command.args = [SCAN_FLAG, format.key(), path.clone(), answer.clone()]
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
@@ -69,40 +87,69 @@ priv fn read_answer(read: Result<std.bytes.Bytes, std.sys.IoError>) -> ScanResul
     }
 }
 
-priv fn scan_with(mode: ScanMode, files: [PluginFile], cached: PluginCatalog) -> PluginCatalog
-needs { Native, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
-    let entries: Vec<CatalogEntry> = []
-    for file in files {
-        let modified = host.modified_secs(file.path)
-        let hit = cached.entries.find_index({ entry =>
-            entry.format == file.format && entry.path == file.path && entry.modified == modified
-        })
-        if hit is .Some(at) && !mode.force() {
-            entries.push(cached.entries[at].clone())
-            continue
-        }
-        let result = match mode {
-            .CacheOnly => continue
-            .Child { program, .. } => scan_child(program, file.format, file.path)
-            .InProcess { .. } => scan_in_process(file.format, file.path)
-        }
-        if result is .Err(reason) { std.Log.warn("could not scan ${file.path}: $reason") }
-        entries.push(CatalogEntry { format: file.format, path: file.path.clone(), modified, result })
-    }
-    // Listing Audio Units asks the system without loading any.
-    entries.push(CatalogEntry { format: .Au, path: "", modified: 0, result: .Ok(host.au.list_plugins()) })
+/// The entry of the last scan, if the file is still the same.
+priv fn PluginCatalog.known(cached: PluginCatalog, file: PluginFile, modified: u64) -> Option<CatalogEntry> {
+    let at = cached.entries.find_index({ entry =>
+        entry.format == file.format && entry.path == file.path && entry.modified == modified
+    })?
+    .Some(cached.entries[at].clone())
+}
+
+/// What a scan of `file` gives.
+priv fn PluginFile.entry(file: PluginFile, modified: u64, move result: ScanResult) -> CatalogEntry needs { std.Log } {
+    if result is .Err(reason) { std.Log.warn("could not scan ${file.path}: $reason") }
+    CatalogEntry { format: file.format, path: file.path.clone(), modified, result }
+}
+
+/// Every entry in its order, with the Audio Units of the system.
+priv fn catalog_of(move entries: Vec<CatalogEntry>, move units: ScanResult) -> PluginCatalog {
+    entries.push(CatalogEntry { format: .Au, path: "", modified: 0, result: units })
     entries.sort_by({ a, b => if a.format == b.format { a.path.cmp(b.path) } else { a.format.cmp(b.format) } })
     PluginCatalog { entries }
 }
 
+priv fn cached_catalog(path: Option<str>) -> PluginCatalog needs { std.Log, std.sys.Fs } {
+    if path is .Some(at) { load_cache(at) } else { PluginCatalog.default() }
+}
+
+/// The scan of a thread beside the interface: every file in a process of its own, `program` started with
+/// `--scan-plugin`. `force` reads files again that did not change. Writes the cache.
+pub fn ScanPlaces.scan(places: ScanPlaces, program: str, force: bool) -> PluginCatalog
+needs { native.System, std.Log, std.sys.Fs, std.sys.Process } {
+    let cached = cached_catalog(places.cache)
+    let entries: Vec<CatalogEntry> = []
+    for file in places.files() {
+        let modified = host.modified_secs(file.path)
+        let known = if force { Option<CatalogEntry>.None } else { cached.known(file, modified) }
+        entries.push(known ?? file.entry(modified, scan_child(program, file.format, file.path, places.answers)))
+    }
+    let catalog = catalog_of(move entries, places.units.clone())
+    if places.cache is .Some(at) { save_cache(at, catalog) }
+    catalog
+}
+
+/// A scan without other processes: from the cache alone, or with the plugins loaded here.
+priv fn scan_with(mode: ScanMode, files: [PluginFile], cached: PluginCatalog) -> PluginCatalog
+needs { Native, std.Log, std.sys.Fs, std.Unsafe } {
+    let entries: Vec<CatalogEntry> = []
+    for file in files {
+        let modified = host.modified_secs(file.path)
+        let known = if mode.force() { Option<CatalogEntry>.None } else { cached.known(file, modified) }
+        if known is .Some(entry) { entries.push(entry.clone()) } else if mode is .InProcess { .. } {
+            entries.push(file.entry(modified, scan_in_process(file.format, file.path)))
+        }
+    }
+    catalog_of(move entries, .Ok(host.au.list_plugins()))
+}
+
 /// Finds plugins in the standard folders and those of `CLAP_PATH` and `VST3_PATH`, plus every Audio Unit
 /// on macOS. Writes the cache unless `mode` is `CacheOnly`. It takes long except with `CacheOnly`, so
-/// call it off the interface thread.
+/// call it off the interface thread, or `ScanPlaces.scan` there.
 pub fn scan(mode: ScanMode) -> PluginCatalog
 needs { Native, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe } {
-    let path = cache_path()
-    let cached = if path is .Some(at) { load_cache(at) } else { PluginCatalog.default() }
-    let catalog = scan_with(mode, plugin_files(), cached)
-    if path is .Some(at) && !(mode is .CacheOnly) { save_cache(at, catalog) }
+    let places = ScanPlaces.find()
+    if mode is .Child { program, force } { return places.scan(program, force) }
+    let catalog = scan_with(mode, places.files(), cached_catalog(places.cache))
+    if places.cache is .Some(at) && !(mode is .CacheOnly) { save_cache(at, catalog) }
     catalog
 }
