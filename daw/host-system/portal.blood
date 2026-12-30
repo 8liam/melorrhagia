@@ -1,0 +1,141 @@
+/// The desktop portal of Linux, which every desktop has for programs that do not know it: its look, its dialogs
+/// for files, and links. The file manager answers under a name of its own.
+namespace system
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const SETTINGS: str = "org.freedesktop.portal.Settings"
+const FILE_CHOOSER: str = "org.freedesktop.portal.FileChooser"
+const OPEN_URI: str = "org.freedesktop.portal.OpenURI"
+const REQUEST: str = "org.freedesktop.portal.Request"
+const FILE_MANAGER: str = "org.freedesktop.FileManager1"
+const FILE_MANAGER_PATH: str = "/org/freedesktop/FileManager1"
+
+const APPEARANCE: str = "org.freedesktop.appearance"
+const COLOR_SCHEME: str = "color-scheme"
+/// The value of `color-scheme` for a dark desktop. 2 is light, and 0 has no wish, which gpui takes for light.
+const PREFER_DARK: u32 = 1
+
+/// The answer of a dialog: done, or not.
+const CHOSEN: u32 = 0
+const CANCELLED: u32 = 1
+/// How long a dialog waits for the bus before the window gets its turn.
+const PULSE_NS: u64 = 15_000_000
+/// A dialog without a window of its own.
+const NO_PARENT: str = ""
+
+priv fn portal(interface: str) -> dbus.Target {
+    dbus.Target { program: PORTAL, path: PORTAL_PATH, interface: interface.clone() }
+}
+
+/// What to ask for.
+struct Choice {
+    title: str
+    accept: Option<str>
+    folder: Option<str>
+    /// The name a new file gets. `.None` asks for files that are there.
+    save_as: Option<str>
+    folders: bool
+    many: bool
+    endings: Vec<str>
+}
+
+/// Shows a dialog and waits for it. `held` gets its turns meanwhile. `.None` when the user cancels.
+fn choose(mut c: dbus.Connection, choice: Choice, mut held: HeldWindow) -> Option<Vec<str>>
+    needs { ui.WindowHost, std.sys.Net, std.sys.Poll } fails { dbus.BusError } {
+    c.listen("type='signal',interface='$REQUEST',member='Response'")?
+    let member = if choice.save_as is .Some(_) { "SaveFile" } else { "OpenFile" }
+    let options = dbus.options(choice.options())
+    let asked = c.request(portal(FILE_CHOOSER).call(member, [.Str(NO_PARENT), .Str(choice.title.clone()), options]))?
+    let handle = if asked.is_empty() { "" } else { asked[0].text() ?? "" }
+    loop {
+        // The answer may have come before the handle.
+        let m = c.receive(PULSE_NS)? ?? {
+            held.turn()
+            continue
+        }
+        if !m.is_signal(REQUEST, "Response") || m.path != handle || m.body.len() < 2 { continue }
+        if m.body[0] == .U32(CANCELLED) { return .None }
+        if m.body[0] != .U32(CHOSEN) { fail dbus.BusError.Refused { name: REQUEST, text: "the dialog was closed" } }
+        let files: Vec<str> = []
+        if m.body[1].get("uris") is .Some(list) && list is .Array { items, .. } {
+            for item in items { if item.text() is .Some(uri) && path_of(uri) is .Some(path) { files.push(path) } }
+        }
+        return .Some(files)
+    }
+}
+
+fn Choice.options(choice: Choice) -> Vec<(str, dbus.Value)> {
+    let all: Vec<(str, dbus.Value)> = []
+    if choice.accept is .Some(label) { all.push(("accept_label", .Str(label.clone()))) }
+    if choice.folder is .Some(folder) {
+        // Bytes with a zero at the end, because a path need not be UTF-8.
+        let name: [u8] = folder
+        let bytes: Vec<dbus.Value> = [dbus.Value.Byte(byte) for byte in name]
+        bytes.push(.Byte(0))
+        all.push(("current_folder", .Array { of: "y", items: bytes }))
+    }
+    if choice.save_as is .Some(name) { all.push(("current_name", .Str(name.clone()))) } else {
+        all.push(("multiple", .Bool(choice.many)))
+        all.push(("directory", .Bool(choice.folders)))
+    }
+    if !choice.endings.is_empty() && !choice.folders {
+        // The dialog tells small and capital letters apart.
+        let patterns: Vec<dbus.Value> = []
+        for ending in choice.endings {
+            for each in [ending.lower(), ending.upper()] { patterns.push(.Struct([.U32(0), .Str("*.$each")])) }
+        }
+        let label = std.text.join(["*.$ending" for ending in choice.endings], ", ")
+        let filter: dbus.Value = .Struct([.Str(label), .Array { of: "(us)", items: patterns }])
+        all.push(("filters", .Array { of: "(sa(us))", items: [filter] }))
+    }
+    all
+}
+
+/// The file behind a `file:` address.
+fn path_of(uri: str) -> Option<str> {
+    let rest = uri.strip_prefix("file://") ?? return .None
+    // A computer may be named before the path.
+    let at = (try rest.find("/")).ok() ?? return .None
+    let path = ""
+    std.url.decode_segment(rest[at..rest.len()], mut path) catch { std.Malformed { .. } => return .None }
+    .Some(path)
+}
+
+/// The `file:` address of a path.
+fn uri_of(path: str) -> str {
+    let uri = "file://"
+    let first = true
+    for part in path.split("/") {
+        if !first { uri.push("/") }
+        first = false
+        std.url.encode_component(mut uri, part)
+    }
+    uri
+}
+
+/// Shows the file in the file manager.
+fn show_in_files(mut c: dbus.Connection, path: str)
+    needs { std.sys.Net, std.sys.Poll } fails { dbus.BusError } {
+    let manager = dbus.Target { program: FILE_MANAGER, path: FILE_MANAGER_PATH, interface: FILE_MANAGER }
+    let _ = c.request(manager.call("ShowItems", [dbus.Value.strings([uri_of(path)]), .Str("")]))?
+}
+
+fn open_link(mut c: dbus.Connection, url: str) needs { std.sys.Net, std.sys.Poll } fails { dbus.BusError } {
+    let _ = c.request(portal(OPEN_URI).call("OpenURI", [.Str(NO_PARENT), .Str(url.clone()), dbus.options([])]))?
+}
+
+/// Asks for the look and for news about it. Answers the number of the question.
+fn ask_look(mut c: dbus.Connection) -> u32 needs { std.sys.Net, std.sys.Poll } fails { dbus.BusError } {
+    c.listen("type='signal',interface='$SETTINGS',member='SettingChanged',arg0='$APPEARANCE'")?
+    c.send(portal(SETTINGS).call("Read", [.Str(APPEARANCE), .Str(COLOR_SCHEME)]))?
+}
+
+/// Whether the desktop is light, if `m` tells.
+fn look_in(m: dbus.Message, asked: u32) -> Option<bool> {
+    let value: dbus.Value = if m.reply_to == .Some(asked) && m.kind == .Reply && m.body.len() == 1 { m.body[0].inside() }
+        else if m.is_signal(SETTINGS, "SettingChanged") && m.body.len() == 3 && m.body[0] == .Str(APPEARANCE)
+            && m.body[1] == .Str(COLOR_SCHEME) { m.body[2].inside() }
+        else { return .None }
+    if value is .U32(scheme) { .Some(scheme != PREFER_DARK) } else { .None }
+}

@@ -1,0 +1,113 @@
+/// What hosted plugins hold when another project takes the place of theirs.
+namespace state.rig
+
+priv const KNOBBY_ID: str = "test.knobby"
+
+/// The data that each instance holds, and what it was made from.
+struct Knobby {
+    held: Vec<Vec<u8>> = []
+    made_from: Vec<Vec<u8>> = []
+}
+
+/// A plugin whose window changes its data without telling the project. Its handle is its place in `held`, plus one.
+priv layer KnobbyPlugins(all: std.sync.Shared<std.sync.Mutex<Knobby>>): project.processors.Plugins {
+    fn sandboxes(_config: plugin.ProcessorConfig) -> bool { false }
+    fn create(config: plugin.ProcessorConfig, _setup: plugin.ProcessSetup)
+        -> Result<project.processors.Guest, plugin.PluginError> {
+        if config.processor.text != KNOBBY_ID { return .Err(.UnknownProcessor(config.processor.clone())) }
+        let handle = all.with { lock => lock.with { mut knobby =>
+            knobby.held.push(config.state.blob.bytes.clone())
+            knobby.made_from.push(config.state.blob.bytes.clone())
+            knobby.held.len()
+        } }
+        .Ok(project.processors.Guest { processor: handle, controller: handle, params: [], realtime_safe: true })
+    }
+    fn save_blob(controller: u64) -> Option<plugin.StateBlob> {
+        .Some(plugin.StateBlob { bytes: all.with { lock => lock.with { mut knobby => knobby.held[controller - 1].clone() } } })
+    }
+    fn load_blob(_controller: u64, _blob: plugin.StateBlob) -> bool { false }
+    fn idle(_controller: u64) {}
+    fn drain_param_changes(_controller: u64, mut _out: Vec<project.processors.ParamChange>) {}
+    fn host_param_changed(_controller: u64, _id: plugin.ParamId, _value: f64) {}
+    fn format_value(_controller: u64, _id: plugin.ParamId, _value: f64) -> Option<str> { .None }
+    fn has_editor(_controller: u64) -> bool { false }
+    fn editor_open(_controller: u64) -> bool { false }
+    fn open_editor(_controller: u64, _title: str) -> Result<(), plugin.PluginError> { .Err(.NoEditor) }
+    fn close_editor(_controller: u64) {}
+    fn sandbox(_controller: u64) -> project.processors.SandboxStatus { .Off }
+    fn set_offline(_processor: u64) {}
+    fn close(_controller: u64) {}
+}
+
+/// The user turns a knob in the window of the plugin that was made last.
+priv fn turn_knob(all: std.sync.Shared<std.sync.Mutex<Knobby>>, to: u8) {
+    all.with { lock => lock.with { mut knobby =>
+        let last = knobby.held.len() - 1
+        knobby.held[last] = [to]
+    } }
+}
+
+/// The data of the plugin in the file at `path`.
+priv fn data_in(path: str, key: core.ProcessorKey) -> Vec<u8>
+    needs { std.Log, std.sys.Fs } fails { project.ProjectError, std.NotFound } {
+    let model = project.load_project(path, .None)?.project
+    let config = model.processor(key).get()?
+    config.state.blob.bytes.clone()
+}
+
+test "a save has the state of the plugins also when an open overtakes it" {
+    let (host, all) = (audio_io.FakeHost.new(), std.sync.Shared.new(std.sync.Mutex.new(Knobby {})))
+    defer std.sync.Shared.release_mutex(move all)
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, KnobbyPlugins(all)
+    } {
+        let b = Bench.new()
+        defer b.close()
+        std.sys.Fs.make_dir_all("/songs")?
+        project.save_project(core.Project.new_default(), "/songs/other.osp", .None)?
+        let key = b.add_effect(KNOBBY_ID)?
+        let _ = b.s.save(.Some("/songs/test.osp"))
+        b.settle()
+        turn_knob(all, 7)
+        let _ = b.s.open("/songs/other.osp")
+        let _ = b.turn()
+        assert b.lanes.pump() == 1
+        // The other project was read already when the save is asked for.
+        let _ = b.s.save()
+        b.settle()
+        assert b.s.path() == .Some("/songs/other.osp") && data_in("/songs/test.osp", key)? == [7u8]
+    }
+    host.free()
+}
+
+test "a project gets nothing of what the plugins of the one before held" {
+    let (host, all) = (audio_io.FakeHost.new(), std.sync.Shared.new(std.sync.Mutex.new(Knobby {})))
+    defer std.sync.Shared.release_mutex(move all)
+    provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
+        audio_io.FakeAudio(host), engine.driver.Callbacks, engine.NoGuests, KnobbyPlugins(all)
+    } {
+        for engine in [true, false] {
+            let b = if engine { Bench.new() } else { Bench.silent() }
+            defer b.close()
+            std.sys.Fs.make_dir_all("/songs")?
+            let key = b.add_effect(KNOBBY_ID)?
+            b.settle()
+            let copy = b.s.project().to_owned()
+            turn_knob(all, 7)
+            // The copy has the same ids and the same data, and is saved before the engine hears of it.
+            b.s.open_untitled(copy)
+            assert b.rig.live_config(b.s, key).get()?.state.blob.bytes.is_empty()
+            let _ = b.s.save(.Some("/songs/copy.osp"))
+            b.settle()
+            assert data_in("/songs/copy.osp", key)?.is_empty()
+            // The plugin itself starts over too.
+            let _ = b.s.save()
+            b.settle()
+            assert data_in("/songs/copy.osp", key)?.is_empty()
+        }
+    }
+    assert all.with({ lock => lock.with({ mut knobby => [from.len() for from in knobby.made_from] }) }) == [0u64, 0, 0, 0]
+    host.free()
+}

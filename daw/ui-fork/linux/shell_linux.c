@@ -767,6 +767,8 @@ static xkb_keysym_t linux_evdev_us_sym(uint32_t key) {
 // of the keymap's first Latin layout (preserving AZERTY/QWERTZ/Dvorak), or US QWERTY when none
 // is loaded. Plain typing, bare Shift/Alt, level >= 2 (AltGr), and Latin layouts stay untouched;
 // x11_linux.c's core_override (xmodmap) path calls key_down_sym_repeat directly and skips this.
+static xkb_keysym_t linux_latin_sym(struct xkb_state *st, struct xkb_keymap *map, uint32_t key, xkb_keysym_t sym);
+
 static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keysym_t sym) {
     if (!st) return sym;
     uint32_t mods = xkb_mods(st);
@@ -792,7 +794,13 @@ static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keys
             }
         }
     }
+    return linux_latin_sym(st, map, key, sym);
+}
+
+// The keysym of the same key on a Latin layout, when the active one is not Latin.
+static xkb_keysym_t linux_latin_sym(struct xkb_state *st, struct xkb_keymap *map, uint32_t key, xkb_keysym_t sym) {
     if (!linux_xkb_sym_is_chord_source(sym)) return sym;
+    xkb_layout_index_t key_lay = xkb_state_key_get_layout(st, key);
     xkb_layout_index_t n_lay = xkb_keymap_num_layouts(map);
     xkb_layout_index_t active = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
     if (active == XKB_LAYOUT_INVALID || active >= n_lay) active = key_lay;
@@ -819,10 +827,30 @@ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
 
+// The letter of a key in shortcuts and on key-up: named, or unshifted, lowercase and Latin.
+static int32_t linux_base_key(struct xkb_state *st, uint32_t key) {
+    if (!st) return 0;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(st, key);
+    int32_t named = named_key_code(sym);
+    if (named != 0) return named;
+    struct xkb_keymap *map = xkb_state_get_keymap(st);
+    if (map) {
+        const xkb_keysym_t *syms = NULL;
+        xkb_layout_index_t lay = xkb_state_key_get_layout(st, key);
+        if (lay != XKB_LAYOUT_INVALID && xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1 && syms) {
+            sym = syms[0];
+        }
+        sym = linux_latin_sym(st, map, key, sym);
+    }
+    uint32_t ch = xkb_keysym_to_utf32(sym);
+    if (ch >= 'A' && ch <= 'Z') ch += 32u;
+    return linux_is_chord_scalar(ch) ? (int32_t)ch : 0;
+}
+
 // Typed text: a character that is not text on the wire is dropped.
 static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
     if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
-        push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
+        push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .a = s->key_base, .b = (int32_t)ch, .t_ns = ts });
     }
 }
 
@@ -839,7 +867,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     bool primary = (mods & MOD_PRIMARY) != 0;
     if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
         push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
-    } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
+    } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F)) {
         if (!is_repeat) (void)toggle_fullscreen(s);
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
@@ -861,7 +889,16 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = linux_chord_sym(s->xkb_st, key, xkb_state_key_get_one_sym(s->xkb_st, key));
+    s->key_base = linux_base_key(s->xkb_st, key);
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    s->key_base = 0;
+}
+
+// One released key, with the letter that shortcuts know it by.
+UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
+    if (!s->xkb_st) return;
+    int32_t base = linux_base_key(s->xkb_st, key);
+    if (base != 0) push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = xkb_mods(s->xkb_st), .a = base, .t_ns = mono_ns() });
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {

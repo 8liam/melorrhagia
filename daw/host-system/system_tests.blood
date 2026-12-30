@@ -1,0 +1,155 @@
+/// Tests of the portal against a desktop that the test plays, and of the calls into AppKit and Windows.
+namespace system
+
+fn dialog(move save_as: Option<str>, move endings: Vec<str> = []) -> Choice {
+    Choice { title: "Open", accept: .Some("Open"), folder: .Some("/a"), save_as, folders: false, many: true, endings }
+}
+
+test "a path survives its address" {
+    for path in ["/home/me/Lied Nr. 1.osp", "/tmp/50% #x?/ü & ö.wav", "/"] {
+        let uri = uri_of(path)
+        assert uri.starts_with("file:///") && !uri.contains(" ") && !uri.contains("#") && !uri.contains("?")
+        assert path_of(uri) == .Some(path.clone())
+    }
+    assert path_of("file://computer/a%20b") == .Some("/a b")
+    assert path_of("https://a.b/c") is .None && path_of("file:///%zz") is .None
+}
+
+test "a dialog asks for what the app wants" {
+    let open = dbus.options(dialog(.None, ["osp"]).options())
+    assert open.signature() == "a{sv}" && open.get("multiple") == .Some(.Bool(true)) && open.get("current_name") is .None
+    let filter = (open.get("filters") ?? return).signature()
+    assert filter == "a(sa(us))"
+    let folder = open.get("current_folder") ?? return
+    assert folder == .Array { of: "y", items: [.Byte('/'), .Byte('a'), .Byte(0)] }
+    let save = dbus.options(dialog(.Some("song.osp")).options())
+    assert save.get("current_name") == .Some(.Str("song.osp")) && save.get("multiple") is .None
+}
+
+test "the desktop says whether it is light" {
+    let read = dbus.Message { kind: .Reply, reply_to: .Some(3), body: [.Variant([.Variant([.U32(1)])])] }
+    assert look_in(read, 3) == .Some(false) && look_in(read, 4) is .None
+    let news = dbus.Message {
+        kind: .Signal, interface: SETTINGS, member: "SettingChanged"
+        body: [.Str(APPEARANCE), .Str(COLOR_SCHEME), .Variant([.U32(2)])]
+    }
+    assert look_in(news, 3) == .Some(true)
+    news.body[2] = .Variant([.U32(0)])
+    assert look_in(news, 3) == .Some(true)
+    news.body[1] = .Str("accent-color")
+    assert look_in(news, 3) is .None
+}
+
+/// What the desktop of the test does.
+@derive(Copy)
+enum Mood { Picks, Cancels, HasNoPortal }
+
+test "a desktop is asked, followed and used" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "portal")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.join("bus")?
+        let listener = std.sys.Unix.listen(place, 1)?
+        for mood: Mood in [Mood.Picks, .Cancels, .HasNoPortal] {
+            scope {
+                let desktop = fork { try play(listener, mood) }
+                let told = try talk(place, mood)
+                assert desktop.join_ok() is .Ok(_)
+                assert told is .Ok(_)
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+/// The side of the app.
+priv fn talk(place: str, mood: Mood)
+    needs { ui.WindowHost, std.Log, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { dbus.BusError } {
+    let desk = Desk { bus: Vec.new_linear<dbus.Connection>(), light: true }
+    defer desk.close()
+    desk.join(place)
+    assert desk.bus.len() == 1
+    if mood is .HasNoPortal {
+        let refused = try choose(mut desk.bus[0], dialog(.None), mut HeldWindow {})
+        assert refused is .Err(.Refused { name, .. }) && is_unknown(name)
+        // The look stays what it was.
+        desk.hear()
+        assert desk.light
+        return
+    }
+    // The test is done with asking when the dialog closes, so the answers about the look have come.
+    let picked = choose(mut desk.bus[0], dialog(.None), mut HeldWindow {})?
+    if mood is .Cancels { assert picked is .None } else { assert picked == .Some(["/tmp/a b.osp", "/c.osp"]) }
+    show_in_files(mut desk.bus[0], "/tmp/a b.osp")?
+    open_link(mut desk.bus[0], "https://a.b/")?
+}
+
+/// The bus, the portal and the file manager in one.
+priv fn play(listener: std.os.Fd, mood: Mood)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Unix } fails { dbus.BusError } {
+    let c = dbus.play_bus(listener)?
+    defer c.close()
+    loop {
+        let m = c.receive(dbus.REPLY_NS)? ?? return
+        if mood is .HasNoPortal && m.destination == PORTAL {
+            let none = m.reply([.Str("nobody has the name")])
+            none.kind = .Error
+            none.error = UNKNOWN[0].clone()
+            let _ = c.send(none)?
+            if m.member == "OpenFile" { return }
+            continue
+        }
+        match m.member {
+            "AddMatch" => { let _ = c.send(m.reply())? }
+            "Read" => { let _ = c.send(m.reply([.Variant([.Variant([.U32(1)])])]))? }
+            "OpenFile" => {
+                let handle = "$PORTAL_PATH/request/1_7/t"
+                // Another dialog's answer comes first, and ours before its handle.
+                for (path, code) in [("/other", 1u32), (handle.clone(), if mood is .Cancels { 1u32 } else { 0u32 })] {
+                    let uris = dbus.Value.strings(["file:///tmp/a%20b.osp", "file:///c.osp"])
+                    let _ = c.send(dbus.Message {
+                        kind: .Signal, path: path.clone(), interface: REQUEST, member: "Response"
+                        body: [.U32(code), dbus.options([("uris", uris)])]
+                    })?
+                }
+                let _ = c.send(m.reply([.Path(handle)]))?
+            }
+            "ShowItems" => {
+                assert m.destination == FILE_MANAGER && m.body[0] == dbus.Value.strings(["file:///tmp/a%20b.osp"])
+                let _ = c.send(m.reply())?
+            }
+            "OpenURI" => {
+                assert m.body[1] == .Str("https://a.b/")
+                let _ = c.send(m.reply([.Path("/x")]))?
+                return
+            }
+            _ => fail dbus.BusError.Malformed(m.member)
+        }
+    }
+}
+
+@target(os = "macos")
+test "files that macOS opens are kept until the app takes them" {
+    provide { Native, std.mem.Arena } {
+        assert !mac_catch_files(c"NoSuchClass")
+        assert mac_catch_files(c"NSObject")
+        pooled({ =>
+            let own = Cocoa.make(Cocoa.object_class())
+            assert mac_take(own).is_empty()
+            for path in [c"/tmp/a b.osp", c"/tmp/曲.osp"] {
+                let url = Cocoa.file_url(Cocoa.url_class(), Cocoa.string(Cocoa.string_class(), path))
+                Cocoa.open(own, own, Cocoa.list(Cocoa.array_class(), url))
+            }
+            assert mac_take(own) == ["/tmp/a b.osp", "/tmp/曲.osp"]
+            assert mac_take(own).is_empty()
+            Cocoa.release(own)
+        })
+    }
+}
+
+@target(os = "windows")
+test "Windows tells its look" {
+    // Either answer is right. The call has to come back.
+    provide { Native } { assert windows_is_light() == windows_is_light() }
+}

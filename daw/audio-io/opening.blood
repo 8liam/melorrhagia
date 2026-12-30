@@ -1,0 +1,85 @@
+/// Opening an input without waiting for it. The first input of a program on macOS starts only after the
+/// user has answered whether it may use the microphone, and that can take forever. So a thread that
+/// nobody waits for opens the stream and leaves it where the app looks for it.
+namespace audio_io
+
+/// The box with what became of an input, or one of the two values below.
+priv const NO_ANSWER: u64 = 0
+priv const ANSWER_LOST: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// `ENOMEM`, for a full table of `std.hot` boxes.
+priv const NO_BOX: i64 = 12
+
+/// An input that opens on another thread. End it with [[OpeningInput.finish]] once it is ready, or with
+/// [[OpeningInput.forget]] when the program ends.
+pub linear struct OpeningInput { priv answer: std.sync.Shared<Atomic<u64>> }
+
+/// What a thread needs to open an input. It takes this out of a box when it starts.
+linear struct InputJob {
+    config: StreamConfig
+    callback: u64
+    state: u64
+    answer: std.sync.Shared<Atomic<u64>>
+}
+
+/// Puts a job in a box. The handle is 0 when there was no box left, and the answer says so then.
+priv fn park_job(config: StreamConfig, callback: u64, state: u64) -> (OpeningInput, u64) {
+    let answer = std.sync.Shared.new(Atomic.new(NO_ANSWER))
+    let job = InputJob {
+        config: StreamConfig { device: config.device.clone(), rate: config.rate, channels: config.channels, buffer_frames: config.buffer_frames }
+        callback, state, answer: answer.share()
+    }
+    let handle = match std.hot.try_box_new_shared<InputJob>(move job) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            back.refuse("input", NO_BOX)
+            0
+        }
+    }
+    (OpeningInput { answer }, handle)
+}
+
+priv fn take_job(handle: u64) -> Option<InputJob> { std.hot.try_box_into_inner<InputJob>(handle) }
+
+/// Leaves the stream, or why there is none, for the app.
+fn InputJob.reply(move job: InputJob, move opened: Result<Stream, AudioError>) {
+    let InputJob { answer, .. } = move job
+    let handle = match std.hot.try_box_new_shared<Result<Stream, AudioError>>(move opened) {
+        .Ok(handle) => handle
+        // The table has 65,535 places. Without one the stream cannot be handed over, nor closed here.
+        .Err(back) => {
+            if move back is .Ok(stream) { forget_stream(move stream) }
+            ANSWER_LOST
+        }
+    }
+    answer.with { it => it.store(handle, .Release) }
+    answer.release()
+}
+
+fn InputJob.refuse(move job: InputJob, call: str, status: i64) { job.reply(.Err(system_error(call, status))) }
+
+/// The thread of the job in the box `handle` did not start.
+priv fn refuse_parked(handle: u64, call: str, status: i64) {
+    match take_job(handle) { .Some(job) => job.refuse(call, status), .None => {} }
+}
+
+/// Whether the input is open, or could not be opened. Never waits.
+pub fn OpeningInput.ready(o: OpeningInput) -> bool { (o.answer.with { it => it.load(.Acquire) }) != NO_ANSWER }
+
+/// The stream of an input that is ready.
+pub fn OpeningInput.finish(move o: OpeningInput) -> Stream fails { AudioError } {
+    let OpeningInput { answer } = move o
+    let handle = answer.with { it => it.load(.Acquire) }
+    answer.release()
+    let .Some(opened) = std.hot.try_box_into_inner<Result<Stream, AudioError>>(handle) else { fail system_error("input", NO_BOX) }
+    match move opened {
+        .Ok(stream) => stream
+        .Err(why) => fail why
+    }
+}
+
+/// Stops looking at an input that is not open yet. A stream that opens later runs until the program ends,
+/// so this is for the end of the program only.
+pub fn OpeningInput.forget(move o: OpeningInput) {
+    let OpeningInput { answer } = move o
+    answer.release()
+}

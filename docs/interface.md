@@ -247,7 +247,7 @@ A command without code behind it says "Not available yet" in the hint bar. The c
 - **Menus.** `state.MAIN_MENU` is the menu as data, for the native bar, the toolbar menu and the tests. `s.workspace.is_on(toggle)` says which items have a check mark. The menu of a thing in a panel is a `ui.Menu` with messages of the panel. The app keeps one open menu in `touch.menu` and finds its panel by the hundred of its canvas. `App.menu_view` draws it and gives the pick to its panel. `editors.Editor.menu` is an example with submenus.
 - **Dialogs.** They all live in [daw/panels/dialogs](../daw/panels/dialogs/dialogs.blood), one open at a time, drawn over the panels, and nothing below hears input. [rename.blood](../daw/panels/dialogs/rename.blood) is a short one, [settings_view.blood](../daw/panels/dialogs/settings_view.blood) has every control of a form. The kit has the parts: `Dialog`, `FormButton`, `Check`, `Selector`, `LineTab`, `field_spec` and `icon_view`. What a dialog wants of the app it leaves in `asks`, and `App` carries it out after the message. The first control gets the keyboard with `Dialogs.take_first`. A panel asks for a dialog through `Command` or `News.OpenLinkDialog`. For an editor that another panel draws there are `News.OpenProcessor`, `News.OpenController` and `News.Resample`, sent with `s.tell(news)`. The answer is a message like any other.
 - **Files to open and save.** `on` has no access to the system. It leaves a `Wish`, and `App.fulfil` opens the dialog after the turn and goes on with the path. A test answers with `ui.desktop.MemoryDesktopCtrl.push_open_reply`.
-- **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The panel it starts in calls `s.carry(..)` with each move and `s.drop_carried()` at the end. The app draws the name at the pointer, looks for the panel on top under it, and calls `dropped(what, mut s)` of that panel. Files from another program take the same way.
+- **Drags between panels.** `touch` belongs to the window, so a drag that starts in the browser is still heard over the playlist. The panel it starts in calls `s.carry(..)` with each move and `s.drop_carried()` at the end. The app draws the name at the pointer, looks for the panel on top under it, and calls `dropped(what, mut s)` of that panel. Files from another program take the same way. The playlist takes it in `drop(payload, at, mut s)` with the place of the pointer, and it answers `carries()` while a pattern leaves its picker.
 - **Tooltips.** Each panel answers `tip(id, s)` for its canvases. The app draws the one tip.
 - **A second window** is another `Host` with its own app struct, for a plugin editor or the settings. All hosts share one `Studio` in the loop, see [Several windows](#several-windows).
 
@@ -514,7 +514,8 @@ Look at the picture in all four themes. Then run `python3 scripts/blood/check-hu
 | Menu bar of macOS | `Window.set_menu_bar(menu)`, choices arrive as `ui.NativeNote` |
 | Files dropped on the window | `Window.accept_files(true)`, then `ui.NativeNote` and `Window.dropped_files()` |
 | Room for the window of a plugin | `v.surface` in the view, `Window.open_child()`, and `ChildView.place` after each layout |
-| Dialogs to open and save | `ui.desktop.open_files`, `ui.desktop.save_file` |
+| Dialogs to open and save | `ui.desktop.open_files`, `ui.desktop.save_file`. The app provides `system.Desktop`, which goes through the portal on Linux |
+| Light or dark, files to open, the dot in the close button | `system.Desk` in `daw/host-system` |
 | Clipboard | text through `Window`, files and PNG through `ui.desktop.clipboard_*` |
 | A second window | another `Host`. `ui` allows 16 |
 

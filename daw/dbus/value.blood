@@ -1,0 +1,273 @@
+/// Values of the bus, and their form on the wire.
+namespace dbus
+
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8),
+    Bool(bool),
+    U32(u32),
+    Str(str),
+    /// The path of an object.
+    Path(str),
+    Signature(str),
+    /// A number of another type: the letter of the type and the bits.
+    Number { kind: u8, bits: u64 },
+    /// `of` is the signature of one item.
+    Array { of: str, items: Vec<Value> },
+    Struct(Vec<Value>),
+    /// A key and its value, in a dictionary.
+    Entry(Vec<Value>),
+    Variant(Vec<Value>),
+}
+
+@derive(Eq, Show)
+pub enum BusError {
+    /// There is no session bus, or nobody answers on it.
+    NoBus(str),
+    /// The connection broke.
+    Lost(str),
+    /// What came makes no sense.
+    Malformed(str),
+    /// No answer in time.
+    Late,
+    /// The other program answered with an error.
+    Refused { name: str, text: str },
+}
+
+pub fn BusError.text(e: BusError) -> str {
+    match e {
+        .NoBus(why) => "no session bus: $why"
+        .Lost(why) => "the session bus is gone: $why"
+        .Malformed(why) => "bad message on the session bus: $why"
+        .Late => "no answer on the session bus"
+        .Refused { name, text } => if text.is_empty() { name.clone() } else { text.clone() }
+    }
+}
+
+/// A dictionary of names and values, as most calls take their options.
+pub fn options(entries: Vec<(str, Value)>) -> Value {
+    let items: Vec<Value> = []
+    for (name, value) in entries { items.push(.Entry([.Str(name.clone()), .Variant([value.clone()])])) }
+    .Array { of: "{sv}", items }
+}
+
+pub fn Value.strings(texts: [str]) -> Value { .Array { of: "s", items: [Value.Str(text.clone()) for text in texts] } }
+
+/// The text of a string or a path.
+pub fn Value.text(v: Value) -> Option<str> {
+    match v {
+        .Str(text) | .Path(text) => .Some(text.clone())
+        _ => .None
+    }
+}
+
+/// The value inside any number of variants.
+pub fn Value.inside(v: Value) -> Value {
+    if v is .Variant(held) && held.len() == 1 { held[0].inside() } else { v.clone() }
+}
+
+/// What the dictionary has under `name`, without its variant.
+pub fn Value.get(v: Value, name: str) -> Option<Value> {
+    if v is .Array { items, .. } {
+        for item in items {
+            if item is .Entry(pair) && pair.len() == 2 && pair[0].text() == .Some(name.clone()) {
+                return .Some(pair[1].inside())
+            }
+        }
+    }
+    .None
+}
+
+pub fn Value.signature(v: Value) -> str {
+    match v {
+        .Byte(_) => "y"
+        .Bool(_) => "b"
+        .U32(_) => "u"
+        .Str(_) => "s"
+        .Path(_) => "o"
+        .Signature(_) => "g"
+        .Number { kind, .. } => std.text.from_utf8_lossy([kind])
+        .Array { of, .. } => "a$of"
+        .Struct(fields) => "(${signature_of(fields)})"
+        .Entry(pair) => "{${signature_of(pair)}}"
+        .Variant(_) => "v"
+    }
+}
+
+pub fn signature_of(values: [Value]) -> str {
+    let all = ""
+    for value in values { all.push(value.signature()) }
+    all
+}
+
+/// Where a value of the type that begins with `kind` may start.
+priv fn align_of(kind: u8) -> u64 {
+    match kind {
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 4
+    }
+}
+
+fn pad(mut out: std.bytes.Bytes, align: u64) { while out.len() % align != 0 { out.push_byte(0u8) } }
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str) {
+    pad(mut out, 4)
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+    out.push_byte(0u8)
+}
+
+fn Value.put(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Byte(byte) => out.push_byte(byte)
+        .Bool(on) => {
+            pad(mut out, 4)
+            out.push_u32_le(if on { 1 } else { 0 })
+        }
+        .U32(number) => {
+            pad(mut out, 4)
+            out.push_u32_le(number)
+        }
+        .Str(text) | .Path(text) => put_text(mut out, text)
+        .Signature(text) => {
+            out.push_byte(text.len().to_u8())
+            out.push_str(text)
+            out.push_byte(0u8)
+        }
+        .Number { kind, bits } => {
+            let size = align_of(kind)
+            pad(mut out, size)
+            for i in 0..size { out.push_byte(((bits >> (8 * i)) & 0xFF).to_u8()) }
+        }
+        .Array { of, items } => {
+            pad(mut out, 4)
+            let at = out.len()
+            out.push_u32_le(0)
+            pad(mut out, align_of(of.byte(0)))
+            let start = out.len()
+            for item in items { item.put(mut out) }
+            out.put_u32_le(at, (out.len() - start).to_u32())
+        }
+        .Struct(fields) | .Entry(fields) => {
+            pad(mut out, HEADER_ALIGN)
+            for field in fields { field.put(mut out) }
+        }
+        .Variant(held) => {
+            Value.Signature(signature_of(held)).put(mut out)
+            for each in held { each.put(mut out) }
+        }
+    }
+}
+
+/// Reads values from a message. Every place is counted from the start of the message.
+@derive(Copy)
+struct Reader { at: u64 = 0, depth: u64 = 0 }
+
+priv fn short() -> BusError { .Malformed("it ends too early") }
+
+/// The next `count` bytes, from a place that a value of size `align` may have.
+fn Reader.take(mut r: Reader, bytes: [u8], count: u64, align: u64) -> u64 fails { BusError } {
+    let from = (r.at + align - 1) / align * align
+    if from > bytes.len || count > bytes.len - from { fail short() }
+    r.at = from + count
+    from
+}
+
+fn Reader.number(mut r: Reader, bytes: [u8], size: u64) -> u64 fails { BusError } {
+    let from = r.take(bytes, size, size)?
+    let bits: u64 = 0
+    for i in 0..size { bits |= bytes[from + i].to_u64() << (8 * i) }
+    bits
+}
+
+priv fn Reader.text(mut r: Reader, bytes: [u8], length: u64) -> str fails { BusError } {
+    let from = r.take(bytes, length + 1, 1)?
+    if bytes[from + length] != 0u8 { fail BusError.Malformed("a text without an end") }
+    std.text.from_utf8_slice(bytes[from..from + length]) catch {
+        std.Malformed { .. } => fail BusError.Malformed("a text that is not UTF-8")
+    }
+}
+
+/// Whether the letter is a type by itself.
+priv fn is_plain_type(kind: u8) -> bool {
+    match kind {
+        'y' | 'b' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'd' | 's' | 'o' | 'g' | 'h' | 'v' => true
+        _ => false
+    }
+}
+
+/// The end of the type that starts at `at` in `signature`.
+fn type_end(signature: str, at: u64, depth: u64 = 0) -> u64 fails { BusError } {
+    if at >= signature.len() || depth > MOST_DEPTH { fail BusError.Malformed("the signature $signature") }
+    let kind = signature.byte(at)
+    if kind == 'a' { return type_end(signature, at + 1, depth + 1)? }
+    if kind != '(' && kind != '{' {
+        if !is_plain_type(kind) { fail BusError.Malformed("the signature $signature") }
+        return at + 1
+    }
+    let close: u8 = if kind == '(' { ')' } else { '}' }
+    let next = at + 1
+    while next < signature.len() && signature.byte(next) != close { next = type_end(signature, next, depth + 1)? }
+    // One without a field has no size, and a list of them would never end.
+    if next >= signature.len() || next == at + 1 { fail BusError.Malformed("the signature $signature") }
+    next + 1
+}
+
+/// Every value of `signature`.
+fn Reader.values(mut r: Reader, bytes: [u8], signature: str) -> Vec<Value> fails { BusError } {
+    let all: Vec<Value> = []
+    let at: u64 = 0
+    while at < signature.len() {
+        let end = type_end(signature, at)?
+        all.push(r.value(bytes, signature[at..end])?)
+        at = end
+    }
+    all
+}
+
+/// One value. `signature` has exactly one type.
+priv fn Reader.value(mut r: Reader, bytes: [u8], signature: str) -> Value fails { BusError } {
+    r.depth += 1
+    defer r.depth -= 1
+    if r.depth > MOST_DEPTH { fail BusError.Malformed("values too deep in each other") }
+    let kind = signature.byte(0)
+    match kind {
+        'y' => .Byte(r.number(bytes, 1)?.to_u8())
+        'b' => .Bool(r.number(bytes, 4)? != 0)
+        'u' => .U32(r.number(bytes, 4)?.to_u32())
+        's' | 'o' => {
+            let length = r.number(bytes, 4)?
+            let text = r.text(bytes, length)?
+            if kind == 'o' { .Path(text) } else { .Str(text) }
+        }
+        'g' => {
+            let length = r.number(bytes, 1)?
+            .Signature(r.text(bytes, length)?)
+        }
+        'n' | 'q' | 'i' | 'h' | 'x' | 't' | 'd' => .Number { kind, bits: r.number(bytes, align_of(kind))? }
+        'a' => {
+            let length = r.number(bytes, 4)?
+            let of = signature[1..signature.len()].clone()
+            let start = r.take(bytes, 0, align_of(of.byte(0)))?
+            if length > bytes.len - start { fail short() }
+            let end = start + length
+            let items: Vec<Value> = []
+            while r.at < end { items.push(r.value(bytes, of)?) }
+            if r.at != end { fail BusError.Malformed("a list with a wrong length") }
+            .Array { of, items }
+        }
+        '(' | '{' => {
+            let _ = r.take(bytes, 0, HEADER_ALIGN)?
+            let fields = r.values(bytes, signature[1..signature.len() - 1])?
+            if kind == '(' { .Struct(fields) } else { .Entry(fields) }
+        }
+        'v' => {
+            let length = r.number(bytes, 1)?
+            let held = r.text(bytes, length)?
+            .Variant(r.values(bytes, held)?)
+        }
+        _ => fail BusError.Malformed("the type $signature")
+    }
+}

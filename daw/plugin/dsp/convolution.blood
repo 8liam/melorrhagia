@@ -41,11 +41,10 @@ priv fn Spectra.get(spectra: Spectra, at: u64) -> Spectrum from { spectra } {
     Spectrum { re: spectra.re.view_of()[from..from + BINS], im: spectra.im.view_of()[from..from + BINS] }
 }
 
-/// Takes over the newest transform as spectrum `at`.
-priv fn Spectra.set(mut spectra: Spectra, at: u64, transform: ConvolutionFft) {
+/// Transforms `samples` into spectrum `at`.
+priv fn Spectra.set<T: BlockFft>(mut spectra: Spectra, at: u64, samples: [f32], mut transform: T) {
     let from = at * BINS
-    narrow(transform.re, mut spectra.re.slice_mut(from, from + BINS))
-    narrow(transform.im, mut spectra.im.slice_mut(from, from + BINS))
+    transform.forward(samples, mut spectra.re[from..from + BINS], mut spectra.im[from..from + BINS])
 }
 
 /// One spectrum.
@@ -55,26 +54,73 @@ priv struct Spectrum {
     im: [f32]
 }
 
-/// The transform and its buffers, shared by the channels.
-pub struct ConvolutionFft {
+/// What transforms the blocks of a convolution, shared by its channels.
+pub trait BlockFft {
+    /// The spectrum of `SIZE` samples, `BINS` complex values.
+    fn forward(mut t: Self, samples: [f32], mut re: [f32], mut im: [f32])
+    /// The last `PARTITION` samples of a spectrum, before `OUTPUT_SCALE`. The imaginary parts at zero
+    /// and at half the sample rate do not count.
+    fn back(mut t: Self, re: [f32], im: [f32]) -> [f32] from { t }
+}
+
+/// The transform that counts in `f32`, with the bits of the one in Rust.
+pub struct SingleFft {
+    priv fft: RealFft
+    priv time: Vec<f32>
+}
+
+pub fn SingleFft.new() -> SingleFft { SingleFft { fft: .new(SIZE), time: Vec.filled(SIZE, 0.0) } }
+
+impl BlockFft for SingleFft {
+    fn forward(mut t: Self, samples: [f32], mut re: [f32], mut im: [f32]) {
+        t.fft.run(samples)
+        let _ = std.slice.copy_from(mut re, t.fft.real()[..BINS])
+        let _ = std.slice.copy_from(mut im, t.fft.imaginary()[..BINS])
+    }
+
+    fn back(mut t: Self, re: [f32], im: [f32]) -> [f32] {
+        t.fft.back(re, im, mut t.time)
+        t.time.view_of()[PARTITION..]
+    }
+}
+
+/// The transform that counts in `f64`, for a sum of large parts that nearly cancel.
+pub struct DoubleFft {
     priv fft: Fft
     priv time: Vec<f64>
     priv re: Vec<f64>
     priv im: Vec<f64>
+    priv ended: Vec<f32>
 }
 
-pub fn ConvolutionFft.new() -> ConvolutionFft {
-    ConvolutionFft {
+pub fn DoubleFft.new() -> DoubleFft {
+    DoubleFft {
         fft: .new(SIZE),
         time: Vec.filled(SIZE, 0.0),
         re: Vec.filled(BINS, 0.0),
         im: Vec.filled(BINS, 0.0),
+        ended: Vec.filled(PARTITION, 0.0),
     }
 }
 
-priv fn ConvolutionFft.forward(mut t: ConvolutionFft) { t.fft.forward(t.time, mut t.re, mut t.im) }
+impl BlockFft for DoubleFft {
+    fn forward(mut t: Self, samples: [f32], mut re: [f32], mut im: [f32]) {
+        widen(samples, mut t.time)
+        t.fft.forward(t.time, mut t.re, mut t.im)
+        narrow(t.re, mut re)
+        narrow(t.im, mut im)
+    }
 
-priv fn ConvolutionFft.inverse(mut t: ConvolutionFft) { t.fft.inverse(t.re, t.im, mut t.time) }
+    fn back(mut t: Self, re: [f32], im: [f32]) -> [f32] {
+        widen(re, mut t.re)
+        widen(im, mut t.im)
+        t.im[0] = 0.0
+        t.im[BINS - 1] = 0.0
+        t.fft.inverse(t.re, t.im, mut t.time)
+        narrow(t.time.view_of()[PARTITION..], mut t.ended)
+        t.ended
+    }
+}
 
 /// One channel of an impulse, cut into transformed partitions.
 pub struct ConvolutionKernel {
@@ -87,10 +133,17 @@ pub struct ConvolutionKernel {
 pub fn ConvolutionKernel.none() -> ConvolutionKernel { ConvolutionKernel {} }
 
 /// Transforms `impulse`. Allocates.
-pub fn ConvolutionKernel.new(impulse: [f32], mut transform: ConvolutionFft) -> ConvolutionKernel {
+pub fn ConvolutionKernel.new(impulse: [f32], mut transform: SingleFft) -> ConvolutionKernel {
     let kernel = ConvolutionKernel.silent((impulse.len() + PARTITION - 1) / PARTITION)
-    let samples: Vec<f64> = [sample.to_f64() for sample in impulse]
-    kernel.fill(samples, mut transform)
+    for partition in 0..kernel.partitions {
+        let start = partition * PARTITION
+        let count = std.num.min(PARTITION, impulse.len() - start)
+        for i in 0..SIZE { transform.time[i] = if i < count { impulse[start + i] } else { 0.0 } }
+        transform.fft.run(transform.time)
+        let from = partition * BINS
+        kernel.spectra.re.items.copy_from_slice(from, transform.fft.real(), 0, BINS)
+        kernel.spectra.im.items.copy_from_slice(from, transform.fft.imaginary(), 0, BINS)
+    }
     kernel
 }
 
@@ -100,13 +153,15 @@ pub fn ConvolutionKernel.silent(partitions: u64) -> ConvolutionKernel {
 }
 
 /// Transforms `impulse`, which may not be longer than the room of the kernel. Allocates nothing.
-pub fn ConvolutionKernel.fill(mut kernel: ConvolutionKernel, impulse: [f64], mut transform: ConvolutionFft) {
+pub fn ConvolutionKernel.fill(mut kernel: ConvolutionKernel, impulse: [f64], mut transform: DoubleFft) {
     for partition in 0..kernel.partitions {
         let start = std.num.min(partition * PARTITION, impulse.len())
         let count = std.num.min(PARTITION, impulse.len() - start)
         for i in 0..SIZE { transform.time[i] = if i < count { impulse[start + i] } else { 0.0 } }
-        transform.forward()
-        kernel.spectra.set(partition, transform)
+        transform.fft.forward(transform.time, mut transform.re, mut transform.im)
+        let from = partition * BINS
+        narrow(transform.re, mut kernel.spectra.re.slice_mut(from, from + BINS))
+        narrow(transform.im, mut kernel.spectra.im.slice_mut(from, from + BINS))
     }
 }
 
@@ -164,47 +219,44 @@ pub fn Convolution.step(mut c: Convolution, frames: u64) -> bool {
 }
 
 /// Turns a full block into the next block of output.
-pub fn Convolution.play(mut c: Convolution, kernel: ConvolutionKernel, mut transform: ConvolutionFft) {
+pub fn Convolution.play<T: BlockFft>(mut c: Convolution, kernel: ConvolutionKernel, mut transform: T) {
     c.take_in(mut transform)
     if kernel.partitions == 0 {
         // An empty kernel, as of the file choice without a file: silence needs no transform.
         zero(mut c.output)
         return
     }
-    c.filter(kernel, mut transform)
-    let ended = transform.time.view_of()[PARTITION..]
-    for i in 0..PARTITION { c.output[i] = ended[i].to_f32() * OUTPUT_SCALE }
+    c.filter(kernel)
+    let ended = transform.back(c.sum.re, c.sum.im)
+    for i in 0..PARTITION { c.output[i] = ended[i] * OUTPUT_SCALE }
 }
 
 /// `play` with a cross-fade over the block, from what `old` makes of all the input so far to what
 /// `new` does.
-pub fn Convolution.fade(
+pub fn Convolution.fade<T: BlockFft>(
     mut c: Convolution,
     old: ConvolutionKernel,
     new: ConvolutionKernel,
-    mut transform: ConvolutionFft,
+    mut transform: T,
 ) {
     c.play(old, mut transform)
-    c.filter(new, mut transform)
-    let ended = transform.time.view_of()[PARTITION..]
+    c.filter(new)
+    let ended = transform.back(c.sum.re, c.sum.im)
     for i in 0..PARTITION {
         let share = (i + 1).to_f32() / PARTITION.to_f32()
-        c.output[i] += (ended[i].to_f32() * OUTPUT_SCALE - c.output[i]) * share
+        c.output[i] += (ended[i] * OUTPUT_SCALE - c.output[i]) * share
     }
 }
 
 /// Transforms the newest block into the history.
-priv fn Convolution.take_in(mut c: Convolution, mut transform: ConvolutionFft) {
-    widen(c.window, mut transform.time)
-    c.window.copy_within(0, PARTITION, PARTITION)
-    transform.forward()
+priv fn Convolution.take_in<T: BlockFft>(mut c: Convolution, mut transform: T) {
     c.head = if c.head + 1 == c.slots { 0 } else { c.head + 1 }
-    c.history.set(c.head, transform)
+    c.history.set(c.head, c.window, mut transform)
+    c.window.copy_within(0, PARTITION, PARTITION)
 }
 
-/// Leaves the history filtered by `kernel` in `transform.time`: the newest block in its second half,
-/// before `OUTPUT_SCALE`.
-priv fn Convolution.filter(mut c: Convolution, kernel: ConvolutionKernel, mut transform: ConvolutionFft) {
+/// Leaves the spectrum of the history filtered by `kernel` in `sum`.
+priv fn Convolution.filter(mut c: Convolution, kernel: ConvolutionKernel) {
     c.sum.clear()
     let count = std.num.min(kernel.partitions, c.slots)
     let partition: u64 = 0
@@ -217,12 +269,6 @@ priv fn Convolution.filter(mut c: Convolution, kernel: ConvolutionKernel, mut tr
         add_one(mut c.sum, c.history.get(c.slot(partition)), kernel.spectra.get(partition))
         partition += 1
     }
-    widen(c.sum.re, mut transform.re)
-    widen(c.sum.im, mut transform.im)
-    // A real signal has no imaginary part at zero and at half the rate.
-    transform.im[0] = 0.0
-    transform.im[BINS - 1] = 0.0
-    transform.inverse()
 }
 
 /// The history slot of the block `ago` blocks before the newest.

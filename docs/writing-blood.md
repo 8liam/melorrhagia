@@ -103,6 +103,8 @@ daw/editors/audio     the audio editor, and the worker that edits and saves
 daw/editors/automation  the dialog with the envelope of an automation clip
 daw/editors/strip     the small buttons and knobs of the clip editors' toolbars
 daw/editors/bench     pictures of both, and what their frames cost in a long song
+daw/host-system       light or dark, files to open, and on Linux the portal for dialogs and links (package system)
+daw/dbus              a client of the session bus of Linux
 daw/app               the window, the loop, the keys and the commands
 daw/app/live          recording, keyboards, monitoring, and devices that come and go
 daw/app/control_server  the socket through which the MCP server works in the open project
@@ -427,10 +429,12 @@ A plugin that is no built-in becomes a guest, on a channel, in an effect slot or
 - A closure for a function without `needs` cannot touch files. `project.map_file_refs` therefore runs twice in `project.package`: first to list the files, then to put in the new names.
 - `catch` takes a borrowed view of what the error holds. Clone a text before you keep it or fail with it.
 - A struct with an `Fd` is linear. Close it on every path with `defer x.close()`, and use `errdefer` in the function that opens it.
+- Entries of a file that point at others may overlap. Check the sum of the work, not just each entry: 2,000 zones that each play the same 2,000 zones fit in a SoundFont of 50 KB.
+- Blood keeps atomics at an address for its own library, and Windows has no function to link to for them. `native.add` and `native.swap` are two steps there. Count owners with `native.count_up` and `count_down`, and lock with `native.try_lock`.
 - `std.compress` reads gzip but no bare deflate stream. `daw/utils/zip` puts a gzip header before it and a trailer after it.
 - An `assert` cannot run in a callback that is passed to a function with `needs { std.tasks.Tasks }`. Take notes in the callback and assert afterwards.
 - In `f(g()?) catch { .. }` a failure of `g` lands in the `catch` too. Bind the result of `g` first.
-- `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, so eight items for eight workers on 12 cores use four. For a few long jobs call `std.tasks.for_n_bounded(n, workers, f)`.
+- `utils.parallel.map` gives each worker one run of items when it has fewer workers than cores, since the scheduler starts a worker for each run. A few long jobs of unequal length finish sooner with `std.tasks.for_n_bounded(n, workers, f)`, which hands them out one by one.
 - Text takes values as `$name` and `${expression}`. `{name}` stays as it is, without a warning.
 - `"${value}"` of an enum prints the type too: `DrumPart.Kick`.
 - A closure that captures something cannot be kept in a `let`. Pass it straight to the function that calls it.
@@ -452,12 +456,15 @@ A plugin that is no built-in becomes a guest, on a channel, in an effect slot or
 - A parameter that takes a closure with captures is written `f: T -> bool`. `f: fn(T) -> bool` takes only one that captures nothing.
 - A processor with a transform is slow in a debug build. When a test over the whole catalog or a whole song nears the limit of 30 s, split its cases over more tests, which run side by side.
 - Work out a resting point with the function the loop uses. The Drawbar took `tanh(bias)` from the library and the curve from `kit.fast_tanh`, and silence came out as 2.8e-18 in place of 0.
+- A feedback loop with a resonant filter in it gains at the cutoff. The Delay at full resonance reached infinity, so its loop now bends what is above twice full scale.
 - Two poles in a row write `x = state` after each step. Without it both filters run beside each other on the same `x`. The rotary speaker of the Drawbar was off by -24 dBFS over this.
 - A default can hide a processor. The first slots of the Slackline change nothing, so its tests give it curves and keys of their own.
 - A callback cannot be called in code that a `fork` runs. The compiler says `cannot_mutate_immutable_borrow`. Give out the queue, and let each owner write its own loop, as `daw/state/rig/crew.blood` does.
 - A `fork` shares `std.sync.Channel` and `std.sync.Atomic`, and no `linear` type of ours that holds them. Bind them to locals first: `let (jobs, done) = (crew.jobs(), crew.done())`.
 - `?` with a linear value at hand is refused as `linear_not_consumed`, because nobody lets the value go on the way out. Write `defer b.close()` right after you make it. The value stays usable.
 - A list of linear values starts with `Vec.new_linear<T>()` and ends with `Vec.drain_with(move xs, { move x => x.close() })`.
+- `std.hot.try_box_claim` takes the box away from every other thread until `box_put`. The interface thread must not claim a box that the audio thread plays, not even to read a flag: that block is lost. Keep the flag beside the box in a `std.sync.Shared<Atomic<..>>`.
+- The first input of a program on macOS waits until the user has answered about the microphone, and nobody can cancel that call. Open it with `AudioHost.start_input`. A `fork` is no way out, because its `scope` waits for it when the app quits.
 - `std.hot.box_new_shared` wants a type that can be dropped. For a linear value take `try_box_new_shared` and `try_box_into_inner`.
 - A `match` pattern takes a constant only when its value is one literal. `const NAME: i32 = TEXT + 1` is refused there, so write the number out.
 - Every `Dep` on a package with `ffi`, or on one whose tests provide `ui.WindowHost` or a callback, needs `allow_ffi: true`. If one package of the workspace leaves it out, the tests of the package it names are refused with "package does not declare capability `.Ffi`".

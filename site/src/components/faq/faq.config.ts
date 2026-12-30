@@ -11,7 +11,7 @@ export const faq: FaqProps = {
     {
       question: "What is it written in?",
       answer:
-        "Blood, a programming language, all of it: the window, the audio engine, the plugins and the MCP server. Everything you see is painted in blood as well.",
+        "Blood, a programming language: the interface, the audio engine, the built-in plugins and the MCP server. Below that, Blood's own interface library opens the window with some C and Objective-C. Everything you see is painted in blood as well.",
     },
     {
       question: "Is it free?",

@@ -140,6 +140,82 @@ test "MP3 plays from inside a CAF file" {
     assert decode_bytes(file, 0)? == decode_bytes(mp3, 0)?
 }
 
+/// Where each frame of an MP3 stream at 128 kbps and `SOURCE_RATE` starts, and where the last one ends.
+priv fn mp3_frames(stream: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at + 4 <= stream.len() {
+        starts.push(at)
+        // One more byte in the frames with the padding bit.
+        at += 144 * 128_000 / SOURCE_RATE.to_u64() + (stream[at + 2] >> 1 & 1).to_u64()
+    }
+    starts.push(at)
+    starts
+}
+
+/// An atom of an MP4 file.
+priv fn atom(kind: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes = parts.fold(0, { sum, part => sum + part.len() })
+    out.push_u32_be((8 + bytes).to_u32())
+    out.push_bytes(std.bytes.of_str(kind))
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+priv fn words(numbers: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for number in numbers { out.push_u32_be(number) }
+    out
+}
+
+/// An MP4 file with the MP3 frames in `stream`, one packet each. `kind` is that of its sample entry and
+/// `inside` what the entry holds besides the usual fields.
+priv fn mp3_in_mp4(stream: [u8], starts: [u64], kind: str, inside: [u8]) -> Vec<u8> {
+    let head = atom("ftyp", [words([0x6973_6f6d, 0])])
+    let first = (head.len() + 8).to_u32()
+    let count = (starts.len() - 1).to_u32()
+    let sizes = [(starts[i + 1] - starts[i]).to_u32() for i in 0..starts.len() - 1]
+    let entry = atom(kind, [words([0, 1, 0, 0, 2 << 16 | 16, 0, SOURCE_RATE << 16]), inside.to_vec()])
+    let tables = atom("stbl", [
+        atom("stsd", [words([0, 1]), entry])
+        atom("stts", [words([0, 1, count, 1152])])
+        atom("stsc", [words([0, 1, 1, count, 1])])
+        atom("stsz", [words([0, 0, count]), words(sizes)])
+        atom("stco", [words([0, 1, first])])
+    ])
+    let media_head = atom("mdhd", [words([0, 0, 0, SOURCE_RATE, count * 1152, 0])])
+    let handler = atom("hdlr", [words([0, 0]), b"soun".to_vec(), words([0, 0, 0])])
+    let track = atom("trak", [
+        atom("tkhd", [words([0, 0, 0, 1, 0, 0])]), atom("mdia", [media_head, handler, atom("minf", [tables])])
+    ])
+    let movie = atom("moov", [atom("mvhd", [words([0, 0, 0, SOURCE_RATE, count * 1152])]), track])
+    let file = head.clone()
+    file.push_bytes(atom("mdat", [stream.to_vec()]))
+    file.push_bytes(movie)
+    file
+}
+
+test "MP3 plays from inside MP4 and QuickTime files" {
+    let stream = encode_bytes(tone_samples(2, 20_000), 2, SOURCE_RATE, .Mp3 { kbps: 128 })?
+    let starts = mp3_frames(stream)
+    assert starts[starts.len() - 1] == stream.len()
+    // The first frame only says how long the stream is. A program that writes MP4 leaves it out.
+    let audio = stream[starts[1]..].to_vec()
+    let places = mp3_frames(audio)
+    let plain = decode_bytes(audio, 0)?
+    assert plain.frames == 1152 * (places.len() - 1)
+    // The number for MPEG-1 layer III audio in an `esds` atom is 0x6b, and 0x69 is that of MPEG-2.
+    for number in [0x6bu8, 0x69] {
+        let settings: Vec<u8> = [0, 0, 0, 0, 3, 18, 0, 1, 0, 4, 13, number, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        assert decode_bytes(mp3_in_mp4(audio, places, "mp4a", atom("esds", [settings])), 0)? == plain
+    }
+    // QuickTime has a sample entry of its own for it.
+    let file = mp3_in_mp4(audio, places, ".mp3", [])
+    assert decode_bytes(file, 0)? == plain
+    assert probe_bytes(file)?.channels == 2
+}
+
 test "keeps the order of the paths and reports each failure" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("decode-many")?
@@ -157,6 +233,35 @@ test "keeps the order of the paths and reports each failure" {
             assert alone == decoded[i]
             assert (decoded[i] is .Err(_)) == (i == 2)
             if decoded[i] is .Ok(buffer) { assert buffer.frames == [10u64, 20, 0, 30, 40][i] }
+        }
+    }
+}
+
+test "a rate that no recording has is refused before it is converted" {
+    let file = tone_wav(1, 100)?
+    // The rate stands at byte 24 of the header.
+    for rate in [1u32, 50, 768_001, std.u32.MAX] {
+        let odd = file.clone()
+        for i in 0..4u64 { odd[24 + i] = ((rate >> (8 * i.to_u32())) & 0xff).to_u8() }
+        assert (try decode_bytes(odd, TARGET_RATE)) == .Err(.Decode(.Unsupported))
+        // Nothing has to be converted here.
+        assert decode_bytes(odd, 0)?.sample_rate == rate
+    }
+}
+
+test "a damaged file never decodes to samples that are no number" (seed: u64) {
+    let samples = tone_samples(2, 6_000)
+    for format in [EncodeFormat.Mp3 { kbps: 128 }, .Ogg { quality: 6.0 }] {
+        let whole = encode_bytes(samples, 2, SOURCE_RATE, format)?
+        let x = seed | 1
+        for _ in 0..60 {
+            let bent = whole.clone()
+            for _ in 0..6 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                bent[(x >> 32) % bent.len()] = (x >> 24 & 0xff).to_u8()
+            }
+            let .Ok(audio) = try decode_bytes(bent, 0) else { continue }
+            assert audio.data.all { sample => sample.is_finite() }
         }
     }
 }

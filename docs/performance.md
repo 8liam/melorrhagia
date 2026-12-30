@@ -44,6 +44,7 @@ The codecs follow the same rules, and their output kept every bit. These numbers
 | The same, and add each codebook vector as two slices of one length | Vorbis residue | 8.2 | 6.5 |
 | Work on each channel alone, and weave the channels together at the end | AAC file | 13.8 | 12.1 |
 | Put all that the next lookup waits for into the table entry, here the number of sign bits | AAC file | 12.1 | 10.6 |
+| Keep what the lines become in the codebook, not the numbers they are sent as, and make one loop of the window and the overlap | AAC file | 12.1 | 10.5 |
 
 **Chunks.** A smoothed value, an envelope or an all-pass stage waits for the frame before. Sines, decibels and `tanh` do not. Put the steps in loops of their own over 32 frames, with arrays between them. With several pieces of maths in one loop the compiler runs out of registers and builds their 64-bit factors again in every frame, about 40 instructions for one `tanh`. Loops of their own took the phaser from 34 to 21 ns. `dsp` has the usual steps for an array or a block:
 
@@ -96,6 +97,10 @@ A sum that needs the result of the last frame should not share a vector with one
 
 **Lanes.** A transform that must keep its bits can still run in vectors: the same operations in the same order, four at a time. `codec-core/mdct` does so and went from 2.4 to 1.2 µs for 2048 samples. Passes with a stride read their turns from a table that lies in the order of use, and blocks of fixed size run four at once, one in each lane. Compare a hash of the output with the old one for every size.
 
+**Rows.** A step of a transform that indexes one long slice with `from + 2 * part + q` checks the range of every value, 16 times in a radix 4 step. Cut the slice into rows of the length of the loop first and hand them to a function that is always inlined. That took the noise reduction of `media.edit` from 26.6 to 19.9 ms on one thread.
+
+**Transforms.** Take `dsp.RealFft` for `f32` audio: 1.6 µs there and back for 1,024 samples. `dsp.Fft` counts in `f64`. It stays for sums whose parts nearly cancel, such as Tideline in linear phase, which would lose 3 dB of its null test with the other one.
+
 ### What only the compiler can fix
 
 Seen with Blood 0.0.26. `--opt 3` and `BLOOD_CPU=native` changed nothing.
@@ -124,6 +129,8 @@ Seen with Blood 0.0.26. `--opt 3` and `BLOOD_CPU=native` changed nothing.
 
 The interface thread makes processors, so a second one should be almost free. [What instances share](writing-blood.md#what-instances-share) brought the second Wavetable from 25 ms to 0.02 and ten of them from 157 MB to 18.
 
+The first instance was slow for the same reasons each time: a loop over a `Vec` with a check for each value, `f32.max` for a peak, and work done twice. The first Sampler went from 3.4 to 1.5 ms.
+
 ## What it costs today
 
 One processor with its defaults, in nanoseconds for each stereo frame. A frame at 48 kHz lasts 20,833 ns.
@@ -135,7 +142,7 @@ One processor with its defaults, in nanoseconds for each stereo frame. A frame a
 | Bellwood, four struck | 25.4 | Prism, four notes | 62.9 |
 | Chorus | 11.3 | Reelcut | 10.4 |
 | Compressor | 6.0 | Reverb | 20.6 |
-| Convolver | 52.3 | Rotary | 19.6 |
+| Convolver | 50.8 | Rotary | 19.6 |
 | Crusher | 1.8 | Sampler, four struck | 13.2 |
 | De-esser | 10.9 | Shift | 10.0 |
 | Delay | 2.8 | Shimmer | 66.4 |
@@ -186,7 +193,8 @@ An edit takes 48 µs on its way to the engine in a project with 5,000 notes: a n
 |---|---:|
 | Open a project with 5,000 notes in 50 patterns | 0.94 ms |
 | Compile it, as after every edit | 33 µs |
-| Compile 4,000 audio clips, half of them stretched | 335 µs |
+| Compile 4,000 audio clips, half of them stretched | 317 µs |
+| Compile eight envelopes of 1,000 points with 100 clips each | 18 µs |
 | Read the 543 factory presets | 9.4 ms |
 | Import an FL Studio project with 400,000 notes | 29 ms |
-| Decode 33 s of stereo from FLAC, Vorbis, AAC | 13.1, 15.2, 10.7 ms |
+| Decode 33 s of stereo from FLAC, Vorbis, AAC | 13.1, 15.2, 10.5 ms |

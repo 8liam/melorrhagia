@@ -71,6 +71,9 @@ pub enum BounceOrder {
     Resample { ticket: state.Ticket, spec: control.ResampleSpec, dir: str },
 }
 
+/// A bounce that waits for an analysis, and the number of the project it is for.
+struct WaitingBounce { order: BounceOrder, generation: u64 }
+
 fn BounceOrder.ticket(order: BounceOrder) -> state.Ticket {
     match order {
         .Consolidate { ticket, .. } => ticket,
@@ -112,14 +115,14 @@ priv fn Rig.bounce_ended(
 fn Rig.bounce(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: BounceOrder)
     needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     if s.engine.analyzing() {
-        rig.waiting.push(order)
+        rig.waiting.push(WaitingBounce { order, generation: s.samples.generation() })
         return
     }
     let ticket = order.ticket()
-    s.capture_state({ mut model => rig.processors.capture_blobs(mut model) })
+    rig.capture_state(mut s)
     let rate = s.engine.sample_rate
     let ready = try {
-        let (plan, tail) = plan_bounce(s.project(), order, rig.places.packs)?
+        let (plan, tail) = plan_bounce(s.project(), order, library.packs.Refuge { packs: rig.places.packs.clone(), home: rig.places.home.clone() })?
         let song = plan.song()
         let settings = control.render.RenderSettings {
             path: song.path.clone(), options: control.render.consolidate_options(song, rate, tail)
@@ -133,23 +136,25 @@ fn Rig.bounce(mut rig: Rig, mut s: state.Studio, lanes: Lanes, move order: Bounc
     rig.begin_render(lanes, files, options, .Bounce { ticket, plan, generation, rate }, Vec.new_linear())
 }
 
-/// Works out the render and makes its folder.
-priv fn plan_bounce(model: core.Project, order: BounceOrder, packs: Option<str>)
+/// Finds the folder of the render and works the render out.
+priv fn plan_bounce(model: core.Project, order: BounceOrder, refuge: library.packs.Refuge)
     -> (control.render.Bounce, control.TailSpec) needs { std.sys.Clock, std.sys.Fs } fails { control.ControlError } {
-    let (dir, plan, tail): (str, control.render.Bounce, control.TailSpec) = match order {
-        .Consolidate { clips, dir, tail, .. } => {
-            (dir.clone(), .Consolidation(control.render.plan_consolidation(model, clips, dir)?), tail)
+    let wanted = match order { .Consolidate { dir, .. } | .Pattern { dir, .. } | .Resample { dir, .. } => dir.clone() }
+    // The song may lie in the app itself, or in a read-only folder.
+    let dir = refuge.folder(wanted, core.RENDERED_DIR) ?? {
+        fail .Io { path: wanted.clone(), source: std.sys.IoError { kind: .Denied, path: wanted.clone() } }
+    }
+    let (plan, tail): (control.render.Bounce, control.TailSpec) = match order {
+        .Consolidate { clips, tail, .. } => (.Consolidation(control.render.plan_consolidation(model, clips, dir)?), tail)
+        .Pattern { clip, tail, .. } => {
+            let files = control.apply.Files.new(refuge.packs.clone())
+            (.Consolidation(control.render.plan_pattern_bounce(model, clip, dir, files)?), tail)
         }
-        .Pattern { clip, dir, tail, .. } => {
-            let files = control.apply.Files.new(packs.clone())
-            (dir.clone(), .Consolidation(control.render.plan_pattern_bounce(model, clip, dir, files)?), tail)
-        }
-        .Resample { spec, dir, .. } => {
-            let files = control.apply.Files.new(packs.clone())
-            (dir.clone(), .Resample(control.render.plan_resample(model, spec, dir, files)?), spec.tail ?? .Cut)
+        .Resample { spec, .. } => {
+            let files = control.apply.Files.new(refuge.packs.clone())
+            (.Resample(control.render.plan_resample(model, spec, dir, files)?), spec.tail ?? .Cut)
         }
     }
-    std.sys.Fs.make_dir_all(dir) catch { error => fail .Io { path: dir.clone(), source: error } }
     (plan, tail)
 }
 
@@ -157,7 +162,10 @@ priv fn plan_bounce(model: core.Project, order: BounceOrder, packs: Option<str>)
 fn Rig.bounce_waiting(mut rig: Rig, mut s: state.Studio, lanes: Lanes)
     needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     if rig.waiting.is_empty() || s.engine.analyzing() { return }
-    for order in std.mem.replace(mut rig.waiting, []) { rig.bounce(mut s, lanes, order.clone()) }
+    for each in std.mem.replace(mut rig.waiting, []) {
+        if each.generation == s.samples.generation() { rig.bounce(mut s, lanes, each.order.clone()) }
+        else { rig.bounce_ended(mut s, each.order.ticket(), .Err(broken(OTHER_PROJECT))) }
+    }
 }
 
 /// Renders the song to the files that `choice` names.
@@ -166,7 +174,7 @@ fn Rig.export(
     pattern: Option<core.PatternId>,
 ) needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     if s.engine.analyzing() { return s.finished(ticket, .Some(EXPORT_ANALYZING)) }
-    s.capture_state({ mut model => rig.processors.capture_blobs(mut model) })
+    rig.capture_state(mut s)
     let (format, bit_depth) = choice.format.spec()
     let options = control.render.RenderOptions {
         sample_rate: choice.sample_rate ?? s.engine.sample_rate, format, bit_depth, tail: choice.tail

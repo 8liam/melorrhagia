@@ -1,0 +1,76 @@
+/// Audio clips whose sound goes through a hosted plugin: the CLAP plugin of the tests, linked in.
+namespace state.rig
+
+priv const HOSTED_PATH: str = "/built/in.clap"
+priv const HOSTED_ID: str = "net.melorrhagia.clap-tone"
+/// Quiet enough to tell a render with the plugin from one without.
+priv const HOSTED_GAIN: f64 = 0.25
+
+/// Every hosted plugin a scan could have found, and the module that has it. Nothing runs in a helper.
+priv fn hosted_session() -> Option<project.hosted.Session> needs { hosting.Native, clap_tone.Lib, std.sys.Process, std.Unsafe } {
+    let about = host.PluginDescriptor {
+        format: .Clap, format_id: HOSTED_ID, name: "Blood Tone", vendor: "Melorrhagia", version: "0.1.0"
+        kind: .Effect, category: "Synthesizer", path: HOSTED_PATH
+    }
+    let found = hosting.CatalogEntry { format: .Clap, path: HOSTED_PATH, modified: 0, result: .Ok([about]) }
+    let modules = host.Modules.new()
+    let _ = modules.keep(HOSTED_PATH, native.Library.from_raw(0), host.ModuleEntry { factory: clap_tone.factory() })
+    project.hosted.Session.new(hosting.plugins_of(hosting.PluginCatalog { entries: [found] }, .None), move modules)
+}
+
+/// Consolidates `clip` and answers the loudest sample of the file that takes its place.
+priv fn Bench.consolidated_peak(mut b: Bench, clip: core.ClipId) -> f32
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { core.EditError, media.MediaError, std.NotFound } {
+    let ticket = b.s.consolidate([clip]).get()?
+    let _ = b.turn()
+    assert b.lanes.pump_renders() == 1
+    b.settle()
+    assert b.s.take_news().any({ each => each == .Finished { ticket, failure: .None } })
+    let clips = b.s.project().playlist.clips.clone()
+    assert clips.len() == 1 && clips[0].id != clip
+    let (_, path) = core.clip_file(b.s.project(), clips[0].id)?
+    let loudest: f32 = 0.0
+    for x in media.decode_file(path, RATE)?.data { loudest = loudest.max(x.abs()) }
+    loudest
+}
+
+test "clips that play through a hosted plugin become one audio clip" {
+    let devices = audio_io.FakeHost.new()
+    provide { std.Unsafe } {
+        provide {
+            std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty,
+            audio_io.FakeAudio(devices), engine.driver.Callbacks, hosting.Native, clap_tone.Lib, engine.hosted.Calls
+            std.sys.SystemProcess
+        } {
+            let session = hosted_session().get()?
+            defer session.close()
+            provide { project.hosted.HostedPlugins(session), engine.hosted.HostedGuests } {
+                let b = Bench.new()
+                defer b.close()
+                let clip = b.place_take()?
+                let (player, _) = core.clip_file(b.s.project(), clip)?
+                b.s.apply(.SetChannel { id: player.id, field: .MixerTrack(core.MixerTrackIndex { raw: 1 }) })?
+                let _ = b.s.save(.Some("/songs/test.osp"))
+                b.settle()
+                let _ = b.s.take_news()
+                let plain = b.consolidated_peak(clip)?
+                let _ = b.s.undo_toggle()
+
+                let effect = plugin.ProcessorConfig.new("clap:$HOSTED_ID")
+                let _ = effect.state.set_param(plugin.ParamId { raw: tone.PARAM_GAIN }, .Some(HOSTED_GAIN))
+                let slot = b.s.allocate({ mut model => model.allocate_effect_slot_id() })
+                b.s.apply(.AddEffect {
+                    track: core.MixerTrackIndex { raw: 1 }, slot: core.EffectSlot.new(slot, effect), index: 0
+                })?
+                b.settle()
+                let _ = b.s.take_news()
+                let hosted = b.consolidated_peak(clip)?
+                assert plain > 0.05 && (hosted / plain - HOSTED_GAIN.to_f32()).abs() < 0.01
+            }
+            let _ = session.collect()
+            assert session.open_halves() == (0, 0)
+        }
+    }
+    devices.free()
+}

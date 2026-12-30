@@ -6,6 +6,7 @@ Sound in and out for Blood programs, with no C. One API covers CoreAudio on macO
 |---|---|
 | `stream.blood` | `AudioHost`, the service that lists devices and opens streams. `Stream`, `StallCheck`, and `open_output_or_default`. |
 | `device.blood` | `Device`, `StreamConfig`, `StreamInfo`, `BlockInfo` and `AudioError`. |
+| `opening.blood` | `OpeningInput`: an input that opens on a thread nobody waits for. |
 | `capture.blood` | `CaptureQueue` and `Take`: a recording that starts exactly where playback did. |
 | `fake.blood` | `FakeHost` and the layer `FakeAudio`: made-up devices for the tests of other packages. |
 | `macos/`, `linux/`, `windows/` | One host each. |
@@ -129,7 +130,7 @@ So the app ships as a dynamic library with a small launcher, [daw/app/launcher](
 
 Never run on hardware:
 
-- A microphone or line input on any system. macOS asks a person for permission first. A bundled app needs `NSMicrophoneUsageDescription`.
+- A microphone or line input on any system. macOS asks a person for permission first, and `AudioOutputUnitStart` waits for the answer. So a window calls `start_input`, never `open_input`. That the rest of CoreAudio stays usable during the question is not tested. A bundled app needs `NSMicrophoneUsageDescription`.
 - A USB interface, and pulling one out during playback.
 - A Linux sound card. So hot plug, and recovery from an underrun, have not run either.
 - Any Windows sound device: output, input, small periods, and losing a device.

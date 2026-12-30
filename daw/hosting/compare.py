@@ -3,19 +3,18 @@
 
 First everything that must be the same: scanned descriptors, parameters and their texts, saved states,
 the sound of a scripted performance, and the catalog file, which each side also reads from the other.
-Then speed, in turns, each run in a new process. The first table has the lowest mean of all rounds, which
-the rest of the machine disturbs least, and the sandbox table medians over the rounds.
+Then speed, in turns, each run in a new process. Both tables have the lowest number of all rounds, which
+the rest of the machine disturbs least: a run on slow cores takes up to twice as long.
 """
 
 import os
 import pathlib
-import statistics
 import subprocess
 import sys
 import tempfile
 
-PROCESS_ROUNDS = 9
-SANDBOX_ROUNDS = 3
+PROCESS_ROUNDS = 40
+SANDBOX_ROUNDS = 9
 SANDBOX_TARGET = "aufx:lpas:appl"
 
 
@@ -105,8 +104,8 @@ def main():
             for mode, numbers in rows(binary, "sandbox", SANDBOX_TARGET):
                 results[host].setdefault(mode, []).append(numbers)
     for mode in results["rust"]:
-        for column, label in [(1, "median"), (2, "p99"), (3, "longest")]:
-            both = [round(statistics.median(found[column] for found in results[host][mode])) for host in binaries]
+        for column, label in [(0, "mean"), (1, "median"), (2, "p99"), (3, "longest")]:
+            both = [min(found[column] for found in results[host][mode]) for host in binaries]
             print(f"| {mode}, {label} | {both[0]} | {both[1]} | {change(*both)} |")
     sys.exit(1 if failed else 0)
 

@@ -1827,6 +1827,10 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>, timin
     }
 }
 
+/// Gives a control the keyboard in the next build of the view, which may be the first that has it.
+/// `Input.Focus` only knows the controls of the last one.
+pub fn Scene.focus_next<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) { run_effect(mut w, .Focus { key: id }, .BeforeDraw) }
+
 priv fn drain_sink<Msg>(mut sink: ui.Cmds<Msg>, mut dst: Vec<ui.Effect<Msg>>) {
     loop {
         let .Some(eff) = sink.pop() else { break }
@@ -1990,7 +1994,8 @@ priv enum ProbeRole {
     MoveHover { target: InputTarget, x: f32, y: f32 }
     UpCaptured { target: InputTarget, button: ui.Button, started_on_top: bool, x: f32, y: f32 }
     CancelCaptured
-    Wheel { x: f32, y: f32 }
+    /// `idx` is the route that was asked, so that what lies under it is asked next.
+    Wheel { x: f32, y: f32, idx: u64 }
     Key
     Composing { key: u64, empty: bool }
     CommitText { key: u64 }
@@ -2333,7 +2338,7 @@ priv fn make_focus_ev(move kind: ui.InputKind, rect: ui.Rect, mods: ui.Mods, tim
     ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect, mods, time_ns }
 }
 
-priv fn focused_input_target<Msg>(w: ui.Scene<Msg>) -> Option<(InputTarget, ui.Rect)> {
+fn focused_input_target<Msg>(w: ui.Scene<Msg>) -> Option<(InputTarget, ui.Rect)> {
     let id = w.eph.focus
     if id.is_none() || w.routing.displayed.is_occluded(id) { return .None }
     if w.control(id) is .Some(p) {
@@ -2357,6 +2362,20 @@ priv fn start_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, key: u64, rol
     d.phase = .AfterInputProbe
     ui.begin_input_request(mut w, key, move ev)
     .Draw
+}
+
+/// Asks the next node under route `before` that hears the wheel. `ev` is a `Wheel` or a `Pan`. `None` when none is left.
+priv fn probe_wheel<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move ev: ui.Input, before: u64) -> Option<Pump<Msg>> {
+    let (x, y, dx, dy, precise, momentum) = match ev {
+        ui.Input.Wheel { x, y, dx, dy, precise, momentum_phase, .. } => (x, y, dx, dy, precise, momentum_phase)
+        ui.Input.Pan { x, y, dy } => (x, y, 0.0f32, dy, true, ui.ScrollPhase.None)
+        _ => return .None
+    }
+    let (p, rect, idx) = w.pick_input_below(x, y, before, ui.InputMask.of(.Wheel))?
+    if !ui.momentum_allows_input(w, momentum, p.target.owner) { return .None }
+    let meta = d.input_meta
+    w.input_stashed = .Some(move ev)
+    .Some(start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y, idx }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns)))
 }
 
 priv fn try_sync_input_focus<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> from {} {
@@ -3336,26 +3355,8 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
         }
-        ui.Input.Wheel { x, y, dy, dx, precise, momentum_phase, .. } => {
-            let wheel = ui.InputMask.of(.Wheel)
-            if w.pick_input_below(x, y, w.pointer_routes_len(), wheel) is .Some((p, rect, _))
-                && ui.momentum_allows_input(w, momentum_phase, p.target.owner)
-            {
-                w.input_stashed = .Some(clone_input(ev))
-                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns))
-                return (move d, move pr)
-            }
-            let plan = ui.input_begin(mut w, ev, serial)
-            let p = apply_input_plan(mut d, mut w, move plan)
-            return (move d, move p)
-        }
-        ui.Input.Pan { x, y, dy } => {
-            let wheel = ui.InputMask.of(.Wheel)
-            if w.pick_input_below(x, y, w.pointer_routes_len(), wheel) is .Some((p, rect, _)) {
-                w.input_stashed = .Some(clone_input(ev))
-                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx: 0.0, dy, precise: true }, x, y, rect, meta.mods, meta.time_ns))
-                return (move d, move pr)
-            }
+        ui.Input.Wheel { .. } | ui.Input.Pan { .. } => {
+            if probe_wheel(mut d, mut w, clone_input(ev), w.pointer_routes_len()) is .Some(p) { return (move d, move p) }
             let plan = ui.input_begin(mut w, ev, serial)
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
@@ -3665,7 +3666,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                         return .On { msg: move msg }
                     }
                 }
-                .Wheel { x, y } => {
+                .Wheel { x, y, idx } => {
                     if handled {
                         let st = std.mem.replace(mut w.input_stashed, .None)
                         if st is .Some(ui.Input.Wheel {
@@ -3682,8 +3683,14 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                             d.phase = .AfterDraw
                             return .On { msg: move msg }
                         }
-                    } else if replay_stashed_input(mut d, mut w) is .Some(p) {
-                        return p
+                    } else {
+                        let stashed = std.mem.replace(mut w.input_stashed, .None)
+                        if stashed is .Some(ev) {
+                            // It passed. A control inside something that scrolls may use only one of the axes.
+                            if probe_wheel(mut d, mut w, clone_input(ev), idx) is .Some(p) { return p }
+                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            return apply_input_plan(mut d, mut w, move plan)
+                        }
                     }
                 }
                 .Key => {
@@ -4192,6 +4199,23 @@ fn bound_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u3
     if ui.engine.focused_field_claims_key(w, key, mods) { return .None }
     .Some(slot)
 }
+
+/// The key a typed letter stands for when no shortcut has the letter itself: the one the key has on a
+/// Latin layout (`HostEvent.a`), and the small letter while Caps Lock is on. What wants text keeps it.
+fn typed_shortcut<Msg>(w: Scene<Msg>, ev: ui.engine.HostEvent) -> Option<ui.Input> {
+    if ev.kind != ui.engine.EV_TEXT || ev.a <= ui.engine.HOST_KEY_SPACE || ev.a >= ui.engine.HOST_KEY_BACKSPACE { return .None }
+    let mods = ui.engine.mac_mods(ev.mods)
+    let caps = ev.b >= 'A' && ev.b <= 'Z' && ev.b + CAPITAL_TO_SMALL == ev.a && !mods.shift
+    if !caps && ev.b < ASCII_END { return .None }
+    let key = ui.engine.mac_key(ev.a)
+    if bound_key_slot(w, ui.engine.mac_key(ev.b), mods) is .Some || bound_key_slot(w, key, mods) is .None { return .None }
+    if ui.engine.focused_input_target(w) is .Some((target, _))
+        && ui.engine.member_wants_input(w.members, target.owner, ui.InputMask.of(.Text)) { return .None }
+    .Some(.Key { key, mods })
+}
+
+priv const CAPITAL_TO_SMALL: i32 = 32
+priv const ASCII_END: i32 = 128
 
 enum InputAction<Msg> {
     Done

@@ -1895,7 +1895,13 @@ static uint32_t win_query_wheel_units(UINT spi) {
     return (uint32_t)units;
 }
 
+// The app gets F11, unless a program is built to toggle full screen with it, as Blood's own hosts do.
+#ifndef UI_WIN_F11_FULLSCREEN
+#define UI_WIN_F11_FULLSCREEN 0
+#endif
+
 static bool win_shell_allows_f11_fullscreen(const WinShell *s, HWND hwnd) {
+    if (!UI_WIN_F11_FULLSCREEN) return false;
     if (!s || !hwnd || s->is_panel || s->is_overlay || s->no_key) return false;
     if ((s->titlebar_flags & BLOOD_WIN_TITLEBAR_NO_F11) != 0u) return false;
     // Entering fullscreen strips WS_OVERLAPPEDWINDOW (including WS_THICKFRAME), so still allow exit.

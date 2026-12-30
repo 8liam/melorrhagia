@@ -30,6 +30,7 @@ impl std.Show for InputError {
             .Device(e) => match e {
                 .NoDevice => s.push("the audio input is not available"),
                 .WrongDirection => s.push("the device has no input"),
+                .Refused => s.push(INPUT_REFUSED),
                 .System { call, status } => s.push("the system refused the input: $call answered $status"),
             },
             .TooManyChannels(count) =>
@@ -58,20 +59,48 @@ priv fn input_channels(config: InputConfig) -> u32 needs { audio_io.AudioHost } 
     channels
 }
 
-/// Opens the input for a callback that expects `channels`.
-priv fn open_input(
+/// Asks for the input, for a callback that expects `channels`. It opens on a thread of its own.
+priv fn start_input(
     config: InputConfig,
     channels: u32,
     callback: std.ffi.CFn<fn(u64, [f32], audio_io.BlockInfo) -> u32>,
     state: u64,
-) -> audio_io.Stream needs { audio_io.AudioHost } fails { InputError } {
+) -> audio_io.OpeningInput needs { audio_io.AudioHost } {
     let wanted = audio_io.StreamConfig {
         device: config.device.clone(),
         rate: .Some(std.num.max(config.rate, 1).to_f64()),
         channels: .Some(channels),
         buffer_frames: config.buffer_frames,
     }
-    audio_io.AudioHost.open_input(wanted, callback, state) catch { e => fail .Device(e) }
+    audio_io.AudioHost.start_input(wanted, callback, state)
+}
+
+/// An input that nobody wants any more, but that still opens. On a Mac it may wait for the user for ever.
+/// What its callback uses has to stay until then.
+pub linear struct LateInput {
+    priv opening: audio_io.OpeningInput
+    /// The hot box of the callback, and whether that is the one of monitoring.
+    priv state: u64
+    priv monitor: bool
+}
+
+/// Whether [[LateInput.close]] can be called.
+pub fn LateInput.ready(late: LateInput) -> bool { late.opening.ready() }
+
+/// Closes the input. Nothing that it delivered is kept.
+pub fn LateInput.close(move late: LateInput) needs { audio_io.AudioHost } {
+    let LateInput { opening, state, monitor } = move late
+    match try opening.finish() {
+        .Ok(stream) => audio_io.AudioHost.close(move stream),
+        .Err(_) => {}
+    }
+    if monitor { release_ring(state) } else { release_links(state) }
+}
+
+/// For the end of the program, which takes the thread with it.
+pub fn LateInput.forget(move late: LateInput) {
+    let LateInput { opening, .. } = move late
+    opening.forget()
 }
 
 /// Whether `stream` delivers nothing more. Late buffers and a new default device do not end it.
@@ -118,9 +147,18 @@ pub linear struct MonitorStream {
     priv ended: bool = false
 }
 
-/// Opens the input. Give the second half to `EngineHandle.set_monitor_input`. The engine does not
-/// convert rates, so ask for the rate it plays at and compare [[MonitorStream.rate]].
-pub fn open_monitor(config: InputConfig) -> (MonitorStream, engine.MonitorInput)
+/// An input for monitoring that is not open yet. End it with [[OpeningMonitor.finish]] once it is ready, or
+/// with [[OpeningMonitor.give_up]].
+pub linear struct OpeningMonitor {
+    priv opening: audio_io.OpeningInput
+    priv state: u64
+    priv ring: std.sync.Shared<realtime.SampleRing>
+    priv channels: u64
+}
+
+/// Asks for the input and returns at once. The engine does not convert rates, so ask for the rate it plays
+/// at and compare [[MonitorStream.rate]].
+pub fn start_monitor(config: InputConfig) -> OpeningMonitor
     needs { audio_io.AudioHost, Callbacks } fails { InputError } {
     let channels = input_channels(config)?
     if channels == 0 { fail .Device(.WrongDirection) }
@@ -128,16 +166,8 @@ pub fn open_monitor(config: InputConfig) -> (MonitorStream, engine.MonitorInput)
     let samples = config.buffer_frames.to_u64() * channels.to_u64() * MONITOR_BUFFERS
     let ring = std.sync.Shared.new(realtime.SampleRing.new(ring_capacity(samples)))
     match std.hot.try_box_new_shared<std.sync.Shared<realtime.SampleRing>>(ring.share()) {
-        .Ok(state) => match try open_input(config, channels, Callbacks.monitor(), state) {
-            .Ok(stream) => (
-                MonitorStream { stream, state },
-                engine.MonitorInput.new(ring, channels.to_u64()),
-            ),
-            .Err(e) => {
-                release_ring(state)
-                ring.release()
-                fail e
-            }
+        .Ok(state) => OpeningMonitor {
+            opening: start_input(config, channels, Callbacks.monitor(), state), state, ring, channels: channels.to_u64()
         },
         .Err(back) => {
             back.release()
@@ -145,6 +175,28 @@ pub fn open_monitor(config: InputConfig) -> (MonitorStream, engine.MonitorInput)
             fail .Device(no_box())
         }
     }
+}
+
+/// Whether the input is open, or could not be opened. Never waits.
+pub fn OpeningMonitor.ready(o: OpeningMonitor) -> bool { o.opening.ready() }
+
+/// The input that is ready. Give the second half to `EngineHandle.set_monitor_input`.
+pub fn OpeningMonitor.finish(move o: OpeningMonitor) -> (MonitorStream, engine.MonitorInput) fails { InputError } {
+    let OpeningMonitor { opening, state, ring, channels } = move o
+    match try opening.finish() {
+        .Ok(stream) => (MonitorStream { stream, state }, engine.MonitorInput.new(ring, channels)),
+        .Err(e) => {
+            release_ring(state)
+            ring.release()
+            fail .Device(e)
+        }
+    }
+}
+
+pub fn OpeningMonitor.give_up(move o: OpeningMonitor) -> LateInput {
+    let OpeningMonitor { opening, state, ring, .. } = move o
+    ring.release()
+    LateInput { opening, state, monitor: true }
 }
 
 priv fn release_ring(state: u64) {

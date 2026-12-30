@@ -14,9 +14,9 @@ use crate::random::Random;
 pub const SOURCES: [&str; 5] = [
     "assets/demo/night-drive.osp",
     "assets/demo/black-ice.osp",
-    "crates/project/tests/fixtures/alpha1-screens.osp",
-    "crates/project/tests/fixtures/v2-instrument-effect.osp",
-    "crates/project/tests/fixtures/v3-night-drive.osp",
+    "daw/project/fixtures/alpha1-screens.osp",
+    "daw/project/fixtures/v2-instrument-effect.osp",
+    "daw/project/fixtures/v3-night-drive.osp",
 ];
 /// Truncation points per file.
 const CUTS: usize = 32;

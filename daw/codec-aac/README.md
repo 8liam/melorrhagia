@@ -23,6 +23,7 @@ let stream = adts.decode(other_bytes, max_frames)?
 These are the limits of symphonia 0.6.1, which the app uses today.
 
 - **Encoder delay.** AAC encoders put about 2112 sample frames in front of the audio. symphonia keeps them, and so does this package. If the file has an edit list, `Reader.edit` says which part to play.
+- **MP3 in MP4.** The sample entry `.mp3` of QuickTime and `mp4a` with the numbers 0x69 and 0x6b are read, and `media` hands their packets to the MP3 decoder. Two files ffmpeg wrote decode like in the Rust version, to 2e-7. The edit list is not applied in either.
 - **HE-AAC.** A stream that announces spectral band replication in its settings is refused. If the replication is only in fill elements, the plain half of the band plays at the lower sample rate.
 - **Damage.** A damaged packet adds nothing. The rest plays, and `fault` says why.
 - **Limits.** Packets may not overlap, so the memory a file asks for is bounded by its size, and `max_frames` bounds the output.
