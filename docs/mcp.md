@@ -731,6 +731,8 @@ The worker owns the open project in headless mode. After each call that changed 
 - Caches: the scanned library, analyses of reference songs and the connection to the app. The next call that needs one makes it again, which takes as long as the first time.
 - When the app quits in the moment between the crash and the next call, that call says that the connection was lost, as it does without a crash.
 
+The second process costs time once, at the first tool call: about 23 ms, where Rust needs 4. The start up to the answer of `tools/list` does not wait for it. Handing over `black-ice.osp`, the largest demo, takes less than a millisecond for each edit, also with 250 steps in the undo history. Measured on a Mac with other work running.
+
 No worker stays behind. It ends when its input closes, which happens too when the server is killed, and a call that still runs then is cut off after a second.
 
 The log that `MELORRHAGIA_MCP_LOG=debug` turns on words some lines differently on stderr. stdout is the same.
