@@ -2097,6 +2097,7 @@ static uint16_t x11_cursor_glyph(uint32_t kind) {
         case UI_CURSOR_MOVE:        return 52u;  // XC_fleur
         case UI_CURSOR_GRAB:        return 58u;  // XC_hand1
         case UI_CURSOR_RESIZE_NWSE: return 14u;  // XC_bottom_right_corner
+        case UI_CURSOR_RESIZE_NESW: return 136u; // XC_top_right_corner
         case UI_CURSOR_FORBIDDEN:   return 88u;  // XC_pirate
         case UI_CURSOR_PENCIL:      return 86u;  // XC_pencil
         default:                  return 0u;

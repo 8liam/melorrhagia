@@ -127,7 +127,7 @@ v.scope("toolbar", { move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v
 
 [daw/panels/toolbar](../daw/panels/toolbar/toolbar.blood) is the smallest complete panel. [daw/panels/channel_rack](../daw/panels/channel_rack/rack.blood) is one with rows, menus, fields and a dialog.
 
-A panel that floats has three more functions. `header(mut v, s, touch, theme, width)` lays its part of the title bar. `keys(mut v)` declares its keys, and the app calls it before its own table while the panel is the active one, because the first binding of a key wins. `menu_view` and `menu_paint` show its open menu. The app adds a `Frame` to the stack in [floating.blood](../daw/app/floating.blood), which draws the frame, keeps the order and saves a finished drag as one undo step. `Panels.fit` tells the panel its size and the path of its fields.
+A panel that floats has three more functions. `header(mut v, s, touch, theme, width)` lays its part of the title bar. `keys(mut v)` declares its keys, and the app calls it before its own table while the panel is the active one, because the first binding of a key wins. `menu_view` and `menu_paint` show its open menu. The app adds a `Frame` to the stack in [floating.blood](../daw/app/floating.blood), which draws the frame, keeps the order and saves a finished drag as one undo step. [snap.blood](../daw/app/snap.blood) works out where a dragged panel goes, from plain rectangles, and [dragging.blood](../daw/app/dragging.blood) hands it the pointer and shows the guides. `Panels.fit` tells the panel its size and the path of its fields.
 
 [daw/panels/parts](../daw/panels/parts/choices.blood) has what the menus of several panels share: automation, controllers, the lists of instruments and effects, and the badge of a crashed plugin. They are entries as data, because Blood 0.0.26 refuses a generic function that fills the menu of its caller from a block.
 
@@ -438,7 +438,7 @@ This is a window of its own. A panel of the app has the functions from [A panel 
 | a menu | `ui.Menu` with `bloodkit.menu_view`, `menu: true` in the `Control`. A glyph before a label is `m.picture(bloodkit.picture_of(glyph))` |
 | a list to choose from | an `Lcd` with `menu: true`, and `touch.drop_down(e)` |
 | a text field | `v.field` with `theme.field(..)`, and three points of room around it for the glow of the focus |
-| a panel that floats | `bloodkit.Panel` |
+| a panel that floats | `bloodkit.Panel`. `touch.panel_pull(e)` tells what a drag pulls and how far, for a magnet |
 | a long list | one canvas that paints the rows that show, see [Speed](#speed) |
 | to scroll | `v.scroll` for boxes, an offset in the state for a canvas |
 | to skip painting | the `rev` of a canvas |

@@ -35,6 +35,16 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Esc, F12 | Close the focused panel, close all |
 | Tab | Next panel |
 
+## Panels
+
+| Mouse | Action |
+| --- | --- |
+| Drag the title bar | Move. Edges stick to the workspace and to other panels |
+| Drag an edge or a corner | Size, with the same magnet |
+| Drag to the left or right border | Fill that half, or a quarter near a corner |
+| Opt+drag | Without the magnet, halves and quarters |
+| Esc during a drag | Put the panel back |
+
 ## Playlist and piano roll
 
 | Keys | Action |
