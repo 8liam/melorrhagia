@@ -65,7 +65,9 @@ if [[ $platform == linux-x64 ]]; then
     export BLOOD_CC=$stage/cc/clang
 fi
 
-build() { blood build "$1" --release "${@:3}" -o "$built/$2"; }
+# In a program as large as the app, Blood stops inlining small functions between packages. Link-time
+# optimisation does it later. Without it, a few plugins take up to twice as long: see docs/performance.md.
+build() { blood build "$1" --release --lto thin "${@:3}" -o "$built/$2"; }
 # The smallest goes first and alone: it makes the build cache, which two builds cannot do at once. The other
 # programs are built while the app is.
 build app.launcher.main "melorrhagia$exe"
