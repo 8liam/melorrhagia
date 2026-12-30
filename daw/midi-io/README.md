@@ -32,7 +32,7 @@ The system's MIDI thread only parses bytes and pushes to the queue. When the que
 |---|---|---|---|
 | Event time | From CoreMIDI | From the sequencer queue | When the callback ran, because winmm counts milliseconds |
 | Port id | CoreMIDI's unique id | The client's and port's names | The device's interface path, or its name |
-| `ports_changed` | A notice, on the run loop of the thread that opened the input | A notice | Compares the port lists on each call |
+| `ports_changed` | A notice, on the run loop of the thread that opened the input | A notice | Compares the port lists, at most once a second |
 
 Two CoreMIDI facts shaped the code. It joins messages with one timestamp into one packet, so 32 notes came as a single 96-byte packet and need the parser. `MIDIPacketList` is packed to 4 bytes, so its 64-bit time is read as two `u32`s.
 
