@@ -157,6 +157,27 @@ pub fn render_stems(model: core.Project, settings: StemSettings, files: control.
     let range = check_stems(source, settings)?
     let (pool, skipped_samples) = decode_samples(source, options.sample_rate)
     let plans = plan_stems(source, settings)
+    let written = render_plans(plans, move pool, export_options(options, range), files, engine.export.Batch.new())?
+    // The batch is never stopped, so every report comes back.
+    let reports = written ?? []
+    control.StemsReport {
+        sample_rate: options.sample_rate,
+        stems: [stem_report(plans[i], reports[i], options.sample_rate) for i in 0..reports.len()],
+        skipped_samples,
+    }
+}
+
+/// Renders every plan, several at once, with the sounds in `pool`, which it lets go. `.None` comes back when
+/// another thread stopped `batch`.
+fn render_plans(
+    plans: [engine.export.StemPlan],
+    move pool: core.SamplePool,
+    options: engine.export.ExportOptions,
+    files: control.apply.Files,
+    batch: engine.export.Batch,
+) -> Option<Vec<engine.export.ExportReport>>
+    needs { engine.Guests, project.processors.Plugins, std.Log, std.sys.Fs, std.tasks.Tasks }
+    fails { control.ControlError } {
     let songs: Vec<engine.export.RenderFile> = Vec.new_linear()
     let hosts: Vec<project.processors.ProcessorHost> = Vec.new_linear()
     for plan in plans {
@@ -166,8 +187,7 @@ pub fn render_stems(model: core.Project, settings: StemSettings, files: control.
         hosts.push_linear(move host)
     }
     pool.release()
-    let batch = engine.export.Batch.new(plans.len())
-    let outcome = try engine.export.render_files(songs, export_options(options, range), batch)
+    let outcome = try engine.export.render_files(songs, options, batch)
     let crashed: Option<control.ControlError> = .None
     let at: u64 = 0
     for host in move hosts {
@@ -179,15 +199,56 @@ pub fn render_stems(model: core.Project, settings: StemSettings, files: control.
         at += 1
         host.close()
     }
-    // The batch is never stopped, so every report comes back.
-    let reports = match outcome {
-        .Ok(written) => if written is .Some(all) { all.clone() } else { [] },
+    let reports = match move outcome {
+        .Ok(written) => written,
         .Err(error) => fail control.outside.of_export(error),
     }
     if crashed is .Some(error) { fail error.clone() }
-    control.StemsReport {
-        sample_rate: options.sample_rate,
-        stems: [stem_report(plans[i], reports[i], options.sample_rate) for i in 0..reports.len()],
-        skipped_samples,
+    reports
+}
+
+/// Renders for a window that shows how far `batch` is and may stop it: the song into the file
+/// `settings.target`, or one file per mixer track into that folder. `told` hears how many samples cannot be
+/// decoded and so are silent, before the first file starts. Returns the loudness of the full mix, or `.None`
+/// when it was stopped. An export that fails leaves no files.
+pub fn export(
+    model: core.Project,
+    settings: ExportSettings,
+    files: control.apply.Files,
+    batch: engine.export.Batch,
+    told: u64 -> (),
+) -> Option<control.LoudnessReport>
+    needs {
+        engine.Guests,
+        project.processors.Plugins,
+        std.Log,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.tasks.Tasks,
+    } fails { control.ControlError } {
+    let options = settings.options
+    check_options(options)?
+    let source = source_project(model, options, files)?
+    // A song without a loop region, or a single pattern, renders as a whole.
+    let range: Option<engine.export.RenderRange> = .None
+    if settings.loop_only && source.playlist.loop_region is .Some(_) { range = resolve_range(source, .LoopRegion)? }
+    let plans: Vec<engine.export.StemPlan> = if settings.stems {
+        engine.export.plan_stems(source, settings.target, source.meta.name, file_format(options))
+    } else {
+        check_path(settings.target, options.format)?
+        [engine.export.StemPlan {
+            track: core.MixerTrackIndex.MASTER,
+            name: engine.export.MASTER_STEM_NAME,
+            path: settings.target.clone(),
+            project: source,
+        }]
     }
+    let (pool, skipped) = decode_samples(plans[0].project, options.sample_rate)
+    if !skipped.is_empty() { told(skipped.len()) }
+    let written = render_plans(plans, move pool, export_options(options, range), files, batch) catch { error => {
+        for plan in plans { remove_quietly(plan.path) }
+        fail error
+    } }
+    let reports = written ?? return .None
+    .Some(loudness_report(reports[0]))
 }

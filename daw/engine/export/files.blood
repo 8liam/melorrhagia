@@ -22,14 +22,21 @@ priv linear struct Slot { file: std.sync.Mutex<Option<RenderFile>> }
 
 /// How far an export of several files is. Any thread may read it, or stop the export.
 pub struct Batch {
-    /// The finished share of each file, as the bits of a float.
-    priv shares: Vec<std.sync.Atomic<u32>>
+    priv files: std.sync.Atomic<u64>
+    /// The finished shares of all files together, in parts of `SHARE_PARTS`.
+    priv done: std.sync.Atomic<u64>
     priv stop: std.sync.Atomic<bool>
 }
 
-/// For an export of `files` files.
-pub fn Batch.new(files: u64) -> Batch {
-    Batch { shares: Vec.zeroed_atomic_u32(files), stop: std.sync.Atomic.new(false) }
+pub fn Batch.new() -> Batch {
+    Batch { files: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), stop: std.sync.Atomic.new(false) }
+}
+
+/// Makes it ready for the next export, which nobody has stopped yet.
+pub fn Batch.clear(batch: Batch) {
+    batch.files.store(0, .Relaxed)
+    batch.done.store(0, .Relaxed)
+    batch.stop.store(false, .Relaxed)
 }
 
 /// Ends the export. Its partial files are removed.
@@ -37,9 +44,8 @@ pub fn Batch.stop(batch: Batch) { batch.stop.store(true, .Relaxed) }
 
 /// The finished share of all files, from 0 to 1.
 pub fn Batch.progress(batch: Batch) -> f32 {
-    let done: f32 = 0.0
-    for index in 0..batch.shares.len() { done += std.f32.from_bits(batch.shares[index].load(.Relaxed)) }
-    done / std.num.max(batch.shares.len(), 1).to_f32()
+    let all = std.num.max(batch.files.load(.Relaxed), 1).to_f64() * SHARE_PARTS
+    (batch.done.load(.Relaxed).to_f64() / all).to_f32()
 }
 
 /// The settings of every stem after the master: the gain the master got, as a fixed one, so that the
@@ -52,12 +58,13 @@ pub fn stem_options(options: ExportOptions, master: ExportReport) -> ExportOptio
 /// Each file is the same as when it renders alone. With a level setting the mix renders first,
 /// because the stems take its gain.
 ///
-/// `batch` is made for as many files. When another thread stops it, every render ends, the partial
-/// files are removed and `.None` comes back. The first error stops the others too.
+/// `batch` tells how far they are. When another thread stops it, every render ends, the partial files are
+/// removed and `.None` comes back. The first error stops the others too.
 pub fn render_files(move files: Vec<RenderFile>, options: ExportOptions, batch: Batch)
     -> Option<Vec<ExportReport>>
     needs { engine.Guests, std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
     let count = files.len()
+    batch.files.store(count, .Relaxed)
     // Each thread takes the file it renders out of its slot, so the song is freed right after.
     let slots: Vec<Slot> = []
     for file in move files { slots.push(Slot { file: std.sync.Mutex.new(.Some(file)) }) }
@@ -100,8 +107,14 @@ priv fn Batch.render(
     let taken = slots[index].file.with { mut file => std.mem.replace(mut file, .None) }
     let .Some(file) = move taken else { return .None }
     let RenderFile { path, song, setup } = move file
+    let counted = std.sync.Atomic.new(0u64)
     let outcome = try export_song(song, setup, options, path, { share =>
-        if index < batch.shares.len() { batch.shares[index].store(share.to_bits(), .Relaxed) }
+        let parts = (share.to_f64() * SHARE_PARTS).to_u64()
+        let before = counted.load(.Relaxed)
+        if parts > before {
+            let _ = batch.done.fetch_add(parts - before, .Relaxed)
+            counted.store(parts, .Relaxed)
+        }
         !batch.stop.load(.Relaxed)
     })
     if !(outcome is .Ok(.Some(_))) { batch.stop.store(true, .Relaxed) }
