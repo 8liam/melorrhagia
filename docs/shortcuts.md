@@ -29,6 +29,8 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Backspace (Delete on a Mac) | Snap on or off |
 | F5, F6, F7, F9 | Playlist, channel rack, piano roll, mixer |
 | Shift+F5 | Performance mode: launch clips live from a grid |
+| Shift+F6 | History: the undo steps by name |
+| Shift+F7 | Notes: free text saved with the project |
 | Opt+F8 (F8 on Linux) | Browser |
 | F8 (not on Linux) | Plugin picker: click an instrument to add a channel, or an effect to add it to the selected channel's mixer track |
 | Enter | Maximize or restore the playlist |
@@ -44,6 +46,16 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Drag to the left or right border | Fill that half, or a quarter near a corner |
 | Opt+drag | Without the magnet, halves and quarters |
 | Esc during a drag | Put the panel back |
+
+## History and Notes
+
+| Keys | Action |
+| --- | --- |
+| Up, Down | History: undo or redo one step |
+| Page Up, Page Down | History: go a page of steps back or forward |
+| Home, End | History: undo everything, redo everything |
+| Enter | Notes: write in the text |
+| Esc | Notes: leave the text. Press it again to close the panel |
 
 ## Playlist and piano roll
 
