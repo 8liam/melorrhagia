@@ -1,0 +1,202 @@
+/// What a producer wants to know of a sound before trying it: its note or key, its tempo and its kind.
+/// Only what is certain is here. A note or a tempo in the file name goes before a measured one.
+namespace analysis.features
+
+/// The note a sound is built on, and its mode when that is known.
+@derive(Copy, Eq, Hash, Show, serde.Json)
+pub struct SoundKey {
+    /// Tonic, C = 0.
+    pub tonic: PitchClass
+    /// Major or minor. A single note has neither.
+    pub mode: Option<Mode> = .None
+}
+
+/// The traits of one sound.
+@derive(Copy, Eq, Show, serde.Json)
+pub struct Traits {
+    /// Its kind.
+    pub class: SampleClass
+    /// Whether it plays once or repeats.
+    pub playback: Playback
+    /// Root note of a one-shot, 60 = C4.
+    pub root: Option<u8> = .None
+    /// Key of a loop, or the note of a one-shot.
+    pub key: Option<SoundKey> = .None
+    /// Tempo of a loop in beats per minute.
+    pub bpm: Option<f32> = .None
+}
+
+/// The traits of the sound at `path` that measured as `found`.
+pub fn traits_of(path: str, found: Analysis) -> Traits {
+    let named = names_in(path)
+    let bpm = tempo_trait(named, found)
+    let playback: Playback = if bpm.is_some() { .Loop } else { found.playback }
+    let traits = Traits { class: found.class, playback, bpm }
+    if playback == .Loop { traits.key = loop_key(named, found) } else { note_trait(mut traits, named, found) }
+    traits
+}
+
+/// The key of a loop. Drum loops ring at some pitch too, so the bar is high.
+priv fn loop_key(named: Named, found: Analysis) -> Option<SoundKey> {
+    if named.note is .Some(note) { return .Some(SoundKey { tonic: note.tonic, mode: note.mode }) }
+    if found.class.is_hit() { return .None }
+    let key = found.key?
+    for hint in named.note_hints {
+        let agrees = hint.tonic == key.tonic && (hint.mode.is_none() || hint.mode == .Some(key.mode))
+        if agrees { return .Some(SoundKey { tonic: key.tonic, mode: .Some(key.mode) }) }
+    }
+    let certain = key.confidence >= TRAIT_MIN_KEY_CONFIDENCE
+        && found.features.chroma_peakiness >= TRAIT_MIN_KEY_PEAKINESS
+    if certain { .Some(SoundKey { tonic: key.tonic, mode: .Some(key.mode) }) } else { .None }
+}
+
+/// The note of a one-shot.
+priv fn note_trait(mut traits: Traits, named: Named, found: Analysis) {
+    if named.note is .Some(note) {
+        traits.key = .Some(SoundKey { tonic: note.tonic, mode: note.mode })
+        traits.root = note.midi
+        // Names count octaves in two ways, C3 or C4 for the middle C, so a measured octave goes first.
+        if found.root_pitch is .Some(heard) { if heard.midi % WHEEL == note.tonic.raw { traits.root = .Some(heard.midi) } }
+        return
+    }
+    let is_pitched = found.class == .Bass || found.class == .Bass808 || found.class == .Tonal
+    let .Some(heard) = found.root_pitch else { return }
+    if !is_pitched { return }
+    let tonic = PitchClass { raw: heard.midi % WHEEL }
+    // A name that says bass is a second witness, so a rougher pitch will do.
+    let is_named_bass = found.class_source == .Path && found.class != .Tonal
+    let least = if is_named_bass { TRAIT_MIN_BASS_CONFIDENCE } else { TRAIT_MIN_ROOT_CONFIDENCE }
+    let certain = heard.confidence >= least && heard.cents.abs() <= TRAIT_MAX_ROOT_CENTS
+    if !certain && !named.note_hints.any({ hint => hint.tonic == tonic }) { return }
+    traits.root = .Some(heard.midi)
+    traits.key = .Some(SoundKey { tonic })
+}
+
+/// The tempo of a loop.
+priv fn tempo_trait(named: Named, found: Analysis) -> Option<f32> {
+    if named.bpm is .Some(bpm) {
+        let long = bars_of(found, bpm.to_f64()) >= TRAIT_MIN_NAMED_BARS
+        if long || found.playback == .Loop || lasts_whole_bars(found, bpm) { return .Some(bpm) }
+    }
+    if found.playback != .Loop { return .None }
+    let heard = found.tempo
+    for hint in named.bpm_hints {
+        if lasts_whole_bars(found, hint) { return .Some(hint) }
+        if heard is .Some(tempo) {
+            if tempos_agree(tempo.bpm, hint, TRAIT_NAME_TOLERANCE.to_f32()) { return .Some(hint) }
+        }
+    }
+    let tempo = heard?
+    let bpm = tempo.bpm.to_f64()
+    let bars = bars_of(found, bpm).round()
+    if bars >= 1.0 {
+        let whole = bars * TRAIT_BAR_BEATS * SECS_PER_MINUTE.to_f64() / found.duration_secs
+        if (whole / bpm - 1.0).abs() <= TRAIT_BAR_SNAP { return .Some(tidy_bpm(whole)) }
+    }
+    if tempo.confidence >= TRAIT_MIN_TEMPO_CONFIDENCE { .Some(tidy_bpm(bpm)) } else { .None }
+}
+
+/// Bars that the sound lasts at `bpm`.
+priv fn bars_of(found: Analysis, bpm: f64) -> f64 {
+    found.duration_secs * bpm / SECS_PER_MINUTE.to_f64() / TRAIT_BAR_BEATS
+}
+
+priv fn lasts_whole_bars(found: Analysis, bpm: f32) -> bool {
+    let bars = bars_of(found, bpm.to_f64())
+    let whole = bars.round()
+    whole >= 1.0 && (bars - whole).abs() <= TRAIT_BAR_TOLERANCE
+}
+
+/// Whole numbers without the noise of the measurement, the rest with one decimal.
+priv fn tidy_bpm(bpm: f64) -> f32 {
+    let whole = bpm.round()
+    if (bpm - whole).abs() <= TRAIT_WHOLE_BPM { whole.to_f32() } else { ((bpm * 10.0).round() / 10.0).to_f32() }
+}
+
+/// Whether `bpm` is `other`, its half or its double, give or take the fraction `tolerance`.
+pub fn tempos_agree(bpm: f32, other: f32, tolerance: f32) -> bool {
+    let folded = TempoEstimate { bpm, confidence: 1.0 }.folded_toward(other).bpm
+    other > 0.0 && (folded / other - 1.0).abs() <= tolerance
+}
+
+/// Whether the class is a drum hit, which has no key.
+priv fn SampleClass.is_hit(class: SampleClass) -> bool {
+    match class {
+        .Kick | .Snare | .Clap | .Hat | .OpenHat | .Cymbal | .Rim | .Perc => true,
+        _ => false,
+    }
+}
+
+/// Steps on the Camelot wheel to another key. Without a mode the nearer one counts.
+pub fn SoundKey.distance(key: SoundKey, other: SoundKey) -> u8 {
+    let nearest = WHEEL
+    for from in key.places() {
+        for to in other.places() { nearest = std.num.min(nearest, from.distance(to)) }
+    }
+    nearest
+}
+
+priv fn SoundKey.places(key: SoundKey) -> Vec<Camelot> {
+    if key.mode is .Some(mode) { return [Camelot.of(key.tonic, mode)] }
+    [Camelot.of(key.tonic, .Major), Camelot.of(key.tonic, .Minor)]
+}
+
+/// "Am", "Cmaj", or "E" without a mode.
+pub fn SoundKey.name(key: SoundKey) -> str {
+    let ending = match key.mode {
+        .Some(.Minor) => "m",
+        .Some(.Major) => "maj",
+        .None => "",
+    }
+    "${key.tonic.name()}$ending"
+}
+
+/// The short text of a browser row: "E1", "Am 140" or nothing.
+pub fn Traits.label(traits: Traits) -> str {
+    let parts: Vec<str> = []
+    if traits.root is .Some(root) { parts.push(note_name(root)) } else if traits.key is .Some(key) {
+        parts.push(key.name())
+    }
+    if traits.bpm is .Some(bpm) { parts.push("${bpm.round().to_u32()}") }
+    std.text.join(parts, " ")
+}
+
+/// Key and tempo of a song.
+@derive(Copy, Eq, Show, serde.Json)
+pub struct SongFit {
+    /// Key, when the notes of the song tell one.
+    pub key: Option<SoundKey> = .None
+    /// Tempo in beats per minute.
+    pub bpm: f32
+}
+
+/// Whether the sound goes with the song: its key is the same or a neighbour on the Camelot wheel, and its
+/// tempo is close, half or double. What is unknown on either side is skipped, but one of the two has to match.
+pub fn Traits.fits(traits: Traits, song: SongFit) -> bool {
+    let matched = false
+    if traits.key is .Some(key) {
+        if song.key is .Some(wanted) {
+            if key.distance(wanted) > FIT_CAMELOT_STEPS { return false }
+            matched = true
+        }
+    }
+    if traits.bpm is .Some(bpm) {
+        if !tempos_agree(bpm, song.bpm, FIT_TEMPO) { return false }
+        matched = true
+    }
+    matched
+}
+
+/// Whether the sound is of the family `wanted`. A family takes its members too: a hat takes open hats, percussion
+/// rims, bass 808s, a vocal chants, an effect risers, and a loop anything that plays as one.
+pub fn Traits.is_a(traits: Traits, wanted: SampleClass) -> bool {
+    traits.class == wanted || match wanted {
+        .Hat => traits.class == .OpenHat,
+        .Perc => traits.class == .Rim,
+        .Bass => traits.class == .Bass808,
+        .Vocal => traits.class == .Chant,
+        .Fx => traits.class == .Riser,
+        .Loop => traits.playback == .Loop,
+        _ => false,
+    }
+}
