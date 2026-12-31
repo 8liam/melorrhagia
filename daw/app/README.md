@@ -179,7 +179,6 @@ A request of a client goes through `control.apply` and `Studio.apply`, as a clic
 
 ## Limits
 
-- "Wait for input", "Blend recording" and "Step editing" say "Not available yet".
 - On Linux and Windows CI only starts it from its package and lets it draw one picture, without a window.
 - Files cannot be dropped on the window on Linux.
 - A Wayland screen scaled by a fraction, such as 125 %, gets a picture made for the next whole number and shrunk by the compositor.

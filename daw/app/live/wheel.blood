@@ -1,0 +1,103 @@
+/// The pitch wheel in a take. An instrument gets it as the bend of the notes that sound, which is how an MPE
+/// keyboard records too. A sample channel cannot bend single notes, so its wheel becomes the pitch envelope of
+/// the pattern.
+namespace app.live
+
+/// The channel that the wheel left off its center, how far (-1.0 to 1.0), and the port that did it.
+@derive(Copy, Eq)
+struct Bent { channel: LiveChannel, value: f32, port: u64 }
+
+/// What the wheel of a channel is recorded as.
+@derive(Copy, Eq)
+enum WheelBends { Notes, Channel }
+
+/// Where the wheel of a channel stands.
+@derive(Copy)
+struct Wheel { channel: core.ChannelId, semitones: f32, bends: WheelBends }
+
+/// What the wheel did to one channel in one pass, in semitones at ticks of the pattern.
+struct Ride { pass: u64, channel: core.ChannelId, points: Vec<core.CurvePoint> }
+
+/// The wheel of `channel` at `value`, -1.0 to 1.0. `.None` for a channel that is gone.
+fn wheel_at(model: core.Project, channel: core.ChannelId, value: f32) -> Option<Wheel> {
+    let found = model.channel(channel)?
+    let range = plugin.PITCH_BEND_RANGE_SEMITONES
+    if found.kind is .Instrument { processor } && processor.processor.text == plugin.ATLAS_ID {
+        range = processor.state.param(ATLAS_BEND_RANGE) ?? range
+    }
+    .Some(Wheel {
+        channel, semitones: (value.to_f64() * range).to_f32()
+        bends: if found.kind is .Sampler { .. } { .Channel } else { .Notes }
+    })
+}
+
+fn Take.wheel_of(take: Take, channel: core.ChannelId) -> Option<Wheel> {
+    let i = take.wheels.find_index({ wheel => wheel.channel == channel })?
+    .Some(take.wheels[i])
+}
+
+/// The wheel of a channel moved. Before the first recorded frame only its place is kept.
+fn Take.turn(mut take: Take, wheel: Wheel, at: Option<u64>) {
+    if !take.notes_enabled { return }
+    let before: f32 = if take.wheel_of(wheel.channel) is .Some(old) { old.semitones } else { 0.0 }
+    take.wheels.retain({ old => old.channel != wheel.channel })
+    take.wheels.push(wheel)
+    let position = take.position_at(at) ?? return
+    if wheel.bends == .Channel { return take.ride(wheel, before, position) }
+    for i in 0..take.held.len() {
+        if take.held[i].channel != wheel.channel { continue }
+        take.held[i].wheel = wheel.semitones
+        let since = position.elapsed.saturating_sub(take.held[i].elapsed)
+        let value = take.held[i].bend + wheel.semitones
+        take.held[i].expression.push((.Bend, core.CurvePoint { at: since, value }))
+    }
+}
+
+/// Keeps where the wheel stands now, and that it stood at `before` until then.
+fn Take.ride(mut take: Take, wheel: Wheel, before: f32, position: core.RecordingPosition) {
+    let (at, pass) = take.place(position)
+    if take.punch is .Some(punch) {
+        let there = take.anchor(position).saturating_add(at)
+        if there < punch.start || there >= punch.end { return }
+    }
+    let place = take.rides.find_index({ ride => ride.pass == pass && ride.channel == wheel.channel }) ?? {
+        take.rides.push(Ride { pass, channel: wheel.channel, points: [] })
+        take.rides.len() - 1
+    }
+    if at.raw > 0 { take.rides[place].points.push(core.CurvePoint { at: tick_of(at.raw - 1), value: before }) }
+    take.rides[place].points.push(core.CurvePoint { at, value: wheel.semitones })
+}
+
+/// Adds the edits that write what the wheel did into the pitch envelopes of the pattern. Each pass replaces
+/// the time from its first move to its last one.
+fn ride_edits(mut s: state.Studio, pattern: core.PatternId, rides: [Ride], mut edits: Vec<core.Edit>) {
+    let channels: Vec<core.ChannelId> = []
+    for ride in rides { if !channels.contains(ride.channel) { channels.push(ride.channel) } }
+    let index = s.project().automation.len()
+    for channel in channels {
+        if s.project().channel_index(channel) is .None { continue }
+        let target: core.AutomationTarget = .Channel { channel, param: .Pitch }
+        let scale = project.compile.automation_scale(target, .None) ?? continue
+        let there = s.project().automation.find_index({ each => each.target == target && each.pattern == .Some(pattern) })
+        let points: Vec<core.AutomationPoint> = if there is .Some(i) { s.project().automation[i].points.clone() } else { [] }
+        for ride in rides {
+            if ride.channel != channel { continue }
+            let played = [
+                core.RecordedPoint { time: point.at, value: scale.to_normalized(point.value.to_f64()).to_f32() }
+                for point in ride.points
+            ]
+            points = core.overwrite_points(points, core.thin_points(played, core.RECORDED_AUTOMATION_TOLERANCE, tick_of(1)))
+        }
+        if there is .Some(i) {
+            edits.push(.SetAutomation { id: s.project().automation[i].id, field: .Points(points) })
+            continue
+        }
+        let name = if s.project().pattern(pattern) is .Some(found) { found.name.clone() } else { "" }
+        let id = s.allocate({ mut model => model.allocate_automation_id() })
+        let automation = core.Automation {
+            id, name: "$name $PITCH_ENVELOPE", color: core.DEFAULT_AUTOMATION_COLOR, target, points, pattern: .Some(pattern)
+        }
+        edits.push(.AddAutomation { automation, index })
+        index += 1
+    }
+}
