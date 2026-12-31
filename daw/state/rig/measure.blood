@@ -1,0 +1,107 @@
+/// Measures the sounds of the library for the browser, a few at a time and after everything else.
+///
+/// The scan puts the sounds in a queue. Two workers that do nothing else take a small part of it, work for
+/// about `MEASURE_SLICE_NS` and give back what they did not reach, so that a rescan, the end of the app or a
+/// song that starts never waits for long. While something plays or is recorded one worker goes on, with a
+/// rest after each part. Results stay in the cache of `analysis`, by path, size and time.
+namespace state.rig
+
+/// Sounds for one worker. The cache is `.None` where there is no folder for it.
+pub struct MeasureJob { paths: Vec<str>, cache: Option<analysis.AnalysisCache>, generation: u64 }
+
+/// What became of a [[MeasureJob]].
+pub struct Measured {
+    found: Vec<(str, analysis.features.Traits)>
+    /// Those it did not get to.
+    rest: Vec<str>
+    /// How many the job had.
+    given: u64
+    generation: u64
+}
+
+/// The queue, on the thread of the window.
+struct Measuring {
+    /// Sounds to measure. The last one goes first.
+    paths: Vec<str> = []
+    /// Jobs that the workers have.
+    out: u64 = 0
+    /// Sounds in those jobs.
+    held: u64 = 0
+    /// Results the state was not told yet, and when it was told last.
+    found: Vec<(str, analysis.features.Traits)> = []
+    told_ns: u64 = 0
+    /// While a song plays, no job starts before this.
+    rest_until_ns: u64 = 0
+}
+
+/// The loop of a worker that measures.
+pub fn work_measures(jobs: std.sync.Channel<MeasureJob>, done: std.sync.Channel<Measured>, scan: std.sync.Atomic<u64>)
+    needs { std.Log, std.sys.Fs } {
+    while next(jobs) is .Some(job) { let _ = done.send(job.run(scan)) }
+}
+
+fn MeasureJob.run(job: MeasureJob, scan: std.sync.Atomic<u64>) -> Measured needs { std.Log, std.sys.Fs } {
+    let began = std.perf.now_ns()
+    let found: Vec<(str, analysis.features.Traits)> = []
+    for i in 0..job.paths.len() {
+        let is_late = std.perf.now_ns().saturating_sub(began) >= MEASURE_SLICE_NS
+        if is_late || scan.load(.Relaxed) != job.generation {
+            return Measured { found, rest: job.paths[i..].to_vec(), given: job.paths.len(), generation: job.generation }
+        }
+        let path = job.paths[i]
+        let traits = measure(path, job.cache) catch { why => {
+            std.Log.debug("not measured: $path: $why")
+            continue
+        } }
+        if traits is .Some(known) { found.push((path.clone(), known)) }
+    }
+    Measured { found, rest: [], given: job.paths.len(), generation: job.generation }
+}
+
+/// The traits of one sound. `.None` for a whole song, which takes long and is no sound to fit.
+priv fn measure(path: str, cache: Option<analysis.AnalysisCache>) -> Option<analysis.features.Traits>
+    needs { std.Log, std.sys.Fs } fails { analysis.AnalysisError } {
+    if cache is .Some(kept) && kept.get(path)? is .Some(known) { return .Some(analysis.features.traits_of(path, known)) }
+    let info = media.probe_info(path) catch { why => fail .Media(why) }
+    if info.duration_secs > MEASURE_MOST_SECS { return .None }
+    let found = if cache is .Some(kept) { kept.get_or_analyze(path)?.analysis } else { analysis.analyze_file(path)? }
+    .Some(analysis.features.traits_of(path, found))
+}
+
+/// Starts over with a new scan. Jobs of the old one give up by themselves.
+fn Rig.measure_anew(mut rig: Rig) { rig.measuring.paths.clear() }
+
+/// Puts the sounds of a scanned batch into the queue.
+fn Rig.measure_later(mut rig: Rig, batch: library.ScanBatch) {
+    for entry in batch.entries { if entry.kind is .Audio(_) { rig.measuring.paths.push(entry.path.clone()) } }
+}
+
+/// Takes in what was measured, and hands out more once the scan is over.
+fn Rig.measure(mut rig: Rig, mut s: state.Studio, lanes: Lanes, now: u64) {
+    let calm = !s.engine.is_sounding()
+    while lanes.measures.collect() is .Some(done) {
+        rig.measuring.out -= 1
+        if !calm { rig.measuring.rest_until_ns = now + MEASURE_REST_NS }
+        let Measured { found, rest, given, generation } = move done
+        rig.measuring.held -= given
+        for each in move found { rig.measuring.found.push(each) }
+        if generation == rig.scan { for path in move rest { rig.measuring.paths.push(path) } }
+    }
+    let is_scanning = !(s.library.progress is .Idle) || !rig.scanned.is_empty()
+    let most = if calm { MEASURERS } else { 1 }
+    while !is_scanning && rig.measuring.out < most && !rig.measuring.paths.is_empty() {
+        if !calm && now < rig.measuring.rest_until_ns { break }
+        let from = rig.measuring.paths.len().saturating_sub(MEASURE_PATHS_PER_JOB)
+        let paths = rig.measuring.paths[from..].to_vec()
+        rig.measuring.paths.truncate(from)
+        rig.measuring.out += 1
+        rig.measuring.held += paths.len()
+        lanes.measures.give(MeasureJob { paths, cache: rig.places.measured.clone(), generation: rig.scan })
+    }
+    // Every report draws the browser anew, so they come together.
+    let is_over = rig.measuring.out == 0 && rig.measuring.paths.is_empty()
+    if !is_over && now.saturating_sub(rig.measuring.told_ns) < MEASURE_REPORT_NS { return }
+    rig.measuring.told_ns = now
+    let left = rig.measuring.paths.len() + rig.measuring.held
+    s.measured(std.mem.replace(mut rig.measuring.found, []), left)
+}

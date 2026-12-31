@@ -8,7 +8,10 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - WAV, AIFF, FLAC, MP3 and Ogg files show up in a folder tree, scanned in the background. Search by name.
 - Built-in Packs, 30 files: drums, tuned 808s, percussion, effects, bass and synth one-shots, and three 140 BPM drum loops. The pitched sounds have their root note in the filename.
 - Click a file to hear the first 5 seconds and see its waveform. Alt+click (Opt+click on a Mac) plays it to the end, and Shift+Up and Shift+Down step through files.
-- Drag a sample onto the channel rack or the playlist, or press Enter to swap it into the selected channel.
+- A row shows the root note or key and the tempo of a sound, such as "E1" or "Am 140". A note or tempo in the file name goes before a measured one. When the measurement is not certain, the row shows nothing.
+- Sounds are measured in the background after the scan, one at a time while a song plays, and only once per file. Files longer than 90 seconds are left out.
+- "Fits the song" shows only sounds in the key of your notes or a related one, with a tempo within a few percent, half or double. The menu beside it picks a kind, such as kicks, 808s and basses, or loops.
+- Drag a sample onto the channel rack or the playlist, or press Enter to swap it into the selected channel. A sampler gets the root note of the sound when it is known, so it plays in tune. A channel whose notes were written for an untuned sound keeps its root.
 
 ## Panels
 
@@ -40,7 +43,7 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 ## Playlist
 
 - Draw pattern clips, or drag patterns in from the list on the left.
-- Drop a sample on a track to place it as an audio clip with its waveform.
+- Drop a sample on a track to place it as an audio clip with its waveform. When a loop has another tempo than the project, a notice offers to stretch it. Nothing is stretched before you press "Fit to song".
 - Move, slice, mute and duplicate clips. Mute whole tracks.
 - Drag an audio clip's top corners for fades and the bar in the middle of its top edge for gain. Alt+drag slides the audio inside the clip.
 - The menu in the top-left corner of an audio clip has fade curves, reverse, pitch shift, time stretch and consolidate. A clip can detect its tempo and follow the project's.
