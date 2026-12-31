@@ -185,7 +185,6 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 - Pitch bend from a MIDI keyboard plays live on the selected channel but is not recorded.
 - "Wait for input", "Blend recording" and "Step editing" are in the menus and toolbar but do nothing yet.
 - Automation plays in Song mode only. Pattern mode ignores it. Pitch automation only affects sample channels.
-- Moving or resizing a panel counts as an undo step, so Cmd+Z may move a window before it undoes your last note.
 - On Linux you cannot drop files on the window. Use the browser or File > Open.
 - On a Wayland screen scaled by a fraction, such as 125 %, the window is drawn at the next whole number and shrunk, so it can look soft.
 - On Windows an AI client cannot edit the open song. The MCP server works on project files there.
