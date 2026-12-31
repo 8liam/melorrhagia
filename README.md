@@ -22,7 +22,7 @@ Melorrhagia is a free desktop app for making beats and songs from patterns. It i
 - **Four editors, one song.** Program drums in the channel rack, write notes in the piano roll, arrange clips in the playlist, and mix on 32 inserts with 10 effect slots each.
 - **Sounds included.** [23 instruments, 48 effects and 543 presets](#batteries-included) are built in, with 30 samples to start from.
 - **Your plugins too.** It hosts CLAP and VST3, plus Audio Units on macOS. Each CLAP or VST3 file is scanned in a separate process, so a broken one cannot crash the scan.
-- **An AI client can play along.** The MCP server has 178 tools that write notes, arrange, mix and render. On macOS and Linux it edits the song you have open, and you can undo what it did.
+- **An AI client can play along.** The MCP server has 182 tools that write notes, arrange, mix and render. On macOS and Linux it edits the song you have open, and you can undo what it did.
 - **Hard to lose work.** Undo goes back 500 steps. A changed project is backed up every 5 minutes, and the last 10 backups are kept.
 - **Same files as FeatherDAW.** It opens the same `.osp` projects and presets, copies your FeatherDAW settings on first launch and installs beside it. It also imports FL Studio [`.flp` projects](docs/flp-import.md).
 
@@ -184,7 +184,6 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 - Recording and MIDI keyboards were tested with made-up devices, not yet with a real microphone or keyboard. When macOS asks whether the app may use the microphone, the window goes on working and the recording waits for your answer. That was not tried with the real question either.
 - Recorded pitch bend plays back on Wavetable, Synth, FM, Filament, Prism, Xenology, Atlas, and CLAP and VST3 plugins that follow note expression. The other built-in instruments bend while you play, but not from the recording. Sample channels bend in Song mode only.
 - Automation plays in Song mode only. Pattern mode ignores it. Pitch automation only affects sample channels.
-- Moving or resizing a panel counts as an undo step, so Cmd+Z may move a window before it undoes your last note.
 - On Linux you cannot drop files on the window. Use the browser or File > Open.
 - On a Wayland screen scaled by a fraction, such as 125 %, the window is drawn at the next whole number and shrunk, so it can look soft.
 - On Windows an AI client cannot edit the open song. The MCP server works on project files there.

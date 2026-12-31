@@ -22,6 +22,7 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - A part of the title bar always stays in reach, also after the window gets smaller.
 - Editors of the built-in instruments and effects open as panels too, as many as you like. Each keeps its place and size until you close the project. That is not saved in the project and is no undo step.
 - Tab goes through the open panels, also the editors.
+- The project saves which panels are open and where they are. Moving, sizing, opening or closing one is no undo step, and it alone does not make Melorrhagia ask you to save. The new layout goes into the file with your next save.
 
 ## Channel rack
 
@@ -106,5 +107,7 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Projects point to your samples instead of copying them. A moved sample is looked for next to the project and in your browser folders.
 - Open FL Studio `.flp` projects as new projects. FL plugins become the nearest built-in, and a notification lists what did not carry over. See [docs/flp-import.md](flp-import.md).
 - Undo and redo up to 500 steps.
+- The History panel (Shift+F6) lists those steps by name, such as "Add 4 notes in Pattern 2". Click one to go there in one move. Undone steps stay in the list, dimmed, until your next edit. Steps that an AI client made over MCP carry the mark "AI".
+- The Notes panel (Shift+F7) holds free text that is saved in the project: lyrics, ideas, credits. It is the same text as in Settings > Info. Undo takes back a line or a run of typing at a time. A `.flp` project brings its comments along.
 - Export the song, a selection or one file for each mixer track to WAV (16-bit, 24-bit or 32-bit float), FLAC, MP3 or Ogg, in the background with a progress bar. Export notes to a MIDI file, or the project with its samples to a zip package.
 - An edited project is backed up every 5 minutes to the `autosave` folder in the config directory, which keeps the last 10. Your own file is never touched. After a crash, Melorrhagia offers to open the latest backup. It opens as an unsaved copy, so quitting asks whether to save it.
