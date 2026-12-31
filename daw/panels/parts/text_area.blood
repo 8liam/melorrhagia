@@ -1,0 +1,413 @@
+/// A field of several lines. The view knows where each letter lies, so it turns the pointer and the arrow
+/// keys into places in the text.
+namespace panel_parts
+
+@derive(Eq, Show)
+pub enum TextEdit {
+    Focus(bool)
+    /// Put this in place of what is selected.
+    Insert(str)
+    /// Delete the selection, or what lies between the caret and this place.
+    Delete(u64)
+    /// Move the caret. `keep` leaves the other end of the selection where it is.
+    Go { to: u64, keep: bool }
+    /// The pointer went down here, and moves the caret until it lets go.
+    Grab { to: u64, keep: bool }
+    /// The pointer let go.
+    Drop
+    Select { from: u64, to: u64 }
+    All
+    Copy
+    Cut
+    Paste
+    /// The wheel moved the text to this place, in points.
+    Scroll(f32)
+    /// Escape: the panel or the dialog around gets the keyboard.
+    Leave
+}
+
+/// An edit, and how far the text was scrolled when it was made.
+@derive(Eq, Show)
+pub struct TextMsg { pub edit: TextEdit, pub down: f32 = 0.0 }
+
+/// What the field wants of the clipboard. The answer to `Paste` is [[TextArea.paste]].
+@derive(Eq, Show)
+pub enum TextAsk { Copy(str), Paste }
+
+pub struct TextArea {
+    pub text: str = ""
+    caret: u64 = 0
+    /// The other end of the selection.
+    anchor: u64 = 0
+    /// Whether it has the keyboard.
+    pub lit: bool = false
+    /// Whether the pointer selects.
+    held: bool = false
+    /// How far it is scrolled, in points.
+    down: f32 = 0.0
+    /// Whether the line of the caret has to show. The wheel may leave it.
+    follows: bool = true
+}
+
+/// A line on screen: the text from `from` to `to`.
+@derive(Copy)
+struct TextLine { from: u64, to: u64 }
+
+/// How wide the letters of a font are. Those outside of ASCII are measured where they stand.
+struct Letters { font: ui.Font, ascii: Vec<f32> }
+
+/// What the view found out about the lines, for the pointer and the keys.
+struct TextLayout {
+    lines: Vec<TextLine>
+    /// The line of the caret.
+    on: u64
+    first: u64
+    fit: u64
+    down: f32
+    /// The left of each letter and of the end, for the lines from `known` on.
+    known: u64
+    stops: Vec<Vec<(u64, f32)>>
+}
+
+pub fn TextArea.of(text: str) -> TextArea { TextArea { text: text.clone(), caret: text.len(), anchor: text.len() } }
+
+pub fn TextArea.has_selection(a: TextArea) -> bool { a.caret != a.anchor }
+
+/// Takes over a text that was changed elsewhere. A caret at or behind the first change goes to the end of the last one.
+pub fn TextArea.replace_all(mut a: TextArea, text: str) {
+    if a.text == text { return }
+    let least = std.num.min(a.text.len(), text.len())
+    let (same, tail): (u64, u64) = (0, 0)
+    while same < least && a.text.byte(same) == text.byte(same) { same += 1 }
+    while tail < least - same && a.text.byte(a.text.len() - 1 - tail) == text.byte(text.len() - 1 - tail) { tail += 1 }
+    a.text = text.clone()
+    a.caret = letter_start(text, if a.caret >= same { text.len() - tail } else { a.caret })
+    a.follows = true
+    a.anchor = a.caret
+}
+
+/// Text of the clipboard, after [[TextAsk.Paste]].
+pub fn TextArea.paste(mut a: TextArea, text: str) { let _ = a.take(.Insert(text.clone())) }
+
+fn TextArea.span(a: TextArea) -> (u64, u64) { (std.num.min(a.caret, a.anchor), std.num.max(a.caret, a.anchor)) }
+
+priv fn TextArea.replace(mut a: TextArea, from: u64, to: u64, with: str) {
+    a.text = "${a.text[..from]}$with${a.text[to..]}"
+    a.caret = from + with.len()
+    a.anchor = a.caret
+}
+
+pub fn TextArea.edit(mut a: TextArea, msg: TextMsg) -> Option<TextAsk> {
+    a.down = msg.down
+    a.take(msg.edit)
+}
+
+fn TextArea.take(mut a: TextArea, edit: TextEdit) -> Option<TextAsk> {
+    let (from, to) = a.span()
+    if !(edit is .Focus(_) | .Copy | .Scroll(_) | .Drop | .Leave) { a.follows = true }
+    match edit {
+        .Focus(on) => {
+            a.lit = on
+            a.held = a.held && on
+        }
+        .Insert(text) => a.replace(from, to, text.replace("\r\n", "\n"))
+        .Delete(other) => {
+            let far = std.num.min(other, a.text.len())
+            if from != to { a.replace(from, to, "") } else { a.replace(std.num.min(from, far), std.num.max(from, far), "") }
+        }
+        .Go { to, keep } | .Grab { to, keep } => {
+            if edit is .Grab { .. } { a.held = true }
+            a.caret = std.num.min(to, a.text.len())
+            if !keep { a.anchor = a.caret }
+        }
+        .Drop => a.held = false
+        .Select { from, to } => {
+            a.anchor = std.num.min(from, a.text.len())
+            a.caret = std.num.min(to, a.text.len())
+        }
+        .All => {
+            a.anchor = 0
+            a.caret = a.text.len()
+        }
+        .Copy | .Cut => {
+            if from == to { return .None }
+            let part = a.text[from..to].clone()
+            if edit is .Cut { a.replace(from, to, "") }
+            return .Some(.Copy(part))
+        }
+        .Paste => return .Some(.Paste)
+        .Scroll(down) => {
+            a.down = down
+            a.follows = false
+        }
+        .Leave => {}
+    }
+    .None
+}
+
+// Letters, words and lines.
+
+/// Bytes of the letter that starts with this one.
+priv fn letter_size(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 } }
+
+/// The start of the letter that holds the byte at `at`, or the end of the text.
+priv fn letter_start(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let start = at
+    while start > 0 && text.byte(start) & CONTINUES_MASK == CONTINUES { start -= 1 }
+    start
+}
+
+/// The letter before and after a place.
+priv fn beside(text: str, at: u64, right: bool) -> u64 {
+    if right { return if at < text.len() { std.num.min(at + letter_size(text.byte(at)), text.len()) } else { at } }
+    if at == 0 { 0 } else { letter_start(text, at - 1) }
+}
+
+priv fn is_gap(byte: u8) -> bool { byte == SPACE || byte == LINE_END || byte == TAB }
+
+/// The end of the word before or after a place.
+priv fn word_edge(text: str, at: u64, right: bool) -> u64 {
+    let place = at
+    if right {
+        while place < text.len() && is_gap(text.byte(place)) { place += 1 }
+        while place < text.len() && !is_gap(text.byte(place)) { place += 1 }
+    } else {
+        while place > 0 && is_gap(text.byte(place - 1)) { place -= 1 }
+        while place > 0 && !is_gap(text.byte(place - 1)) { place -= 1 }
+    }
+    place
+}
+
+/// The word around a place. Empty between two gaps.
+priv fn word_around(text: str, at: u64) -> (u64, u64) {
+    let (from, to) = (at, at)
+    while from > 0 && !is_gap(text.byte(from - 1)) { from -= 1 }
+    while to < text.len() && !is_gap(text.byte(to)) { to += 1 }
+    (from, to)
+}
+
+priv fn Letters.of<Msg>(mut v: ui.View<Msg>, font: ui.Font) -> Letters {
+    let ascii: Vec<f32> = []
+    for code in 0..ASCII {
+        ascii.push(if code < SPACE.to_u32() || code == ASCII - 1 { 0.0 } else { v.measure_text(std.text.from_scalar(code), font) })
+    }
+    ascii[TAB.to_u64()] = ascii[SPACE.to_u64()]
+    Letters { font, ascii }
+}
+
+priv fn Letters.width<Msg>(l: Letters, mut v: ui.View<Msg>, text: str, from: u64, to: u64) -> f32 {
+    if to == from + 1 && text.byte(from).to_u64() < l.ascii.len() { l.ascii[text.byte(from).to_u64()] } else { v.measure_text(text[from..to], l.font) }
+}
+
+/// Breaks the text into lines of at most `room` points, at spaces where there are some. It adds up the widths of the
+/// letters, so that a long text needs no more measuring than a short one.
+fn Letters.lines<Msg>(l: Letters, mut v: ui.View<Msg>, text: str, room: f32) -> Vec<TextLine> {
+    let lines: Vec<TextLine> = []
+    let (from, at): (u64, u64) = (0, 0)
+    let width: f32 = 0.0
+    // After the last space of the line, and the width up to there.
+    let gap: Option<(u64, f32)> = .None
+    while at < text.len() {
+        if text.byte(at) == LINE_END {
+            lines.push(TextLine { from, to: at })
+            at += 1
+            from = at
+            width = 0.0
+            gap = .None
+            continue
+        }
+        let next = beside(text, at, true)
+        width += l.width(mut v, text, at, next)
+        // A space may hang over the end.
+        if width > room && at > from && text.byte(at) != SPACE {
+            let (cut, before) = gap ?? (at, width - l.width(mut v, text, at, next))
+            lines.push(TextLine { from, to: cut })
+            from = cut
+            width -= before
+            gap = .None
+        }
+        at = next
+        if text.byte(at - 1) == SPACE { gap = .Some((at, width)) }
+    }
+    lines.push(TextLine { from, to: text.len() })
+    lines
+}
+
+/// The left of each letter of a line and of its end, stretched to the width that the whole line has.
+priv fn Letters.stops<Msg>(l: Letters, mut v: ui.View<Msg>, text: str, line: TextLine) -> Vec<(u64, f32)> {
+    let stops: Vec<(u64, f32)> = [(line.from, 0.0)]
+    let (at, x) = (line.from, 0.0f32)
+    while at < line.to {
+        let next = std.num.min(beside(text, at, true), line.to)
+        x += l.width(mut v, text, at, next)
+        at = next
+        stops.push((at, x))
+    }
+    if x > 0.0 {
+        let share = v.measure_text(text[line.from..line.to], l.font) / x
+        for i in 0..stops.len() { stops[i].1 *= share }
+    }
+    stops
+}
+
+/// The line the caret is on.
+priv fn line_of(lines: [TextLine], caret: u64) -> u64 {
+    let (low, high) = (0u64, lines.len)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if lines[middle].from <= caret { low = middle } else { high = middle }
+    }
+    low
+}
+
+priv fn TextArea.layout<Msg>(a: TextArea, mut v: ui.View<Msg>, font: ui.Font, room: f32, height: f32) -> TextLayout {
+    let letters = Letters.of(mut v, font)
+    let lines = letters.lines(mut v, a.text, room)
+    let on = line_of(lines.view_of(), a.caret)
+    let fit = std.num.max<u64>((height / TEXT_LINE).to_u64(), 1)
+    let most = lines.len().saturating_sub(fit).to_f32() * TEXT_LINE
+    let down = std.f32.clamp(if a.follows { bloodkit.reveal(a.down, on.to_f32() * TEXT_LINE, TEXT_LINE, fit.to_f32() * TEXT_LINE) } else { a.down }, 0.0, most)
+    let first = (down / TEXT_LINE + 0.5).to_u64()
+    // The line above and the one below are for a drag that leaves the field, and those around the caret for its keys.
+    let known = std.num.min(first, on).saturating_sub(1)
+    let last = std.num.min(std.num.max(first + fit, on + 1) + 1, lines.len())
+    let stops: Vec<Vec<(u64, f32)>> = []
+    for at in known..last {
+        let near = at + 1 >= first && at <= first + fit || at + 1 >= on && at <= on + 1
+        stops.push(if near { letters.stops(mut v, a.text, lines[at]) } else { [] })
+    }
+    TextLayout { lines, on, first, fit, down, known, stops }
+}
+
+/// The place in a line that lies nearest to `x`.
+priv fn TextLayout.nearest(t: TextLayout, line: u64, x: f32) -> u64 {
+    let best = t.lines[line].from
+    let away = std.f32.INFINITY
+    for (byte, left) in t.stops[line - t.known] {
+        if (left - x).abs() < away {
+            away = (left - x).abs()
+            best = byte
+        }
+    }
+    best
+}
+
+priv fn TextLayout.left_of(t: TextLayout, line: u64, at: u64) -> f32 {
+    let x: f32 = 0.0
+    for (byte, left) in t.stops[line - t.known] { if byte <= at { x = left } }
+    x
+}
+
+/// The place in the text under the pointer. One above or below the field is in the next line that way.
+priv fn TextLayout.under(t: TextLayout, x: f32, y: f32) -> u64 {
+    let row = std.f32.floor((y - TEXT_PAD_Y) / TEXT_LINE)
+    let line = if row < 0.0 { t.first.saturating_sub(1) } else { std.num.min(t.first + std.num.min(row.to_u64(), t.fit), t.lines.len() - 1) }
+    t.nearest(line, x - TEXT_PAD)
+}
+
+/// Where an arrow or a delete key gets to from the caret.
+priv fn TextArea.step(a: TextArea, right: bool, mods: ui.Mods) -> u64 {
+    if mods.opt { word_edge(a.text, a.caret, right) } else { beside(a.text, a.caret, right) }
+}
+
+/// What a key means to the field.
+priv fn TextArea.key(a: TextArea, t: TextLayout, key: ui.KeyIn, mods: ui.Mods) -> Option<TextEdit> {
+    let on = t.on
+    let chord = mods.cmd || mods.ctrl
+    let keep = mods.shift
+    let x = t.left_of(on, a.caret)
+    let line = t.lines[on]
+    let edit: TextEdit = match key {
+        .Escape => .Leave
+        .Enter => .Insert("\n")
+        .Space => .Insert(" ")
+        .Backspace => .Delete(if mods.cmd { line.from } else { a.step(false, mods) })
+        .Delete => .Delete(a.step(true, mods))
+        .Left => .Go { to: if chord { line.from } else { a.step(false, mods) }, keep }
+        .Right => .Go { to: if chord { line.to } else { a.step(true, mods) }, keep }
+        .Home => .Go { to: line.from, keep }
+        .End => .Go { to: line.to, keep }
+        .Up => .Go { to: if on == 0 || chord { 0 } else { t.nearest(on - 1, x) }, keep }
+        .Down => .Go { to: if on + 1 >= t.lines.len() || chord { a.text.len() } else { t.nearest(on + 1, x) }, keep }
+        .Char { ch } => {
+            if !chord { return .None }
+            if ch == 'a' { .All } else if ch == 'c' { .Copy } else if ch == 'x' { .Cut } else if ch == 'v' { .Paste } else { return .None }
+        }
+        _ => return .None
+    }
+    .Some(edit)
+}
+
+/// What an input means to the field.
+priv fn TextArea.heard(a: TextArea, t: TextLayout, e: ui.InputEvent) -> Option<TextEdit> {
+    match e.kind {
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        .Text { text } => .Some(.Insert(text.clone()))
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .None }
+            let at = t.under(e.x, e.y)
+            if clicks < 2 { return .Some(.Grab { to: at, keep: e.mods.shift }) }
+            let (from, to) = if clicks == 2 { word_around(a.text, at) } else { let line = t.lines[line_of(t.lines.view_of(), at)]; (line.from, line.to) }
+            .Some(.Select { from, to })
+        }
+        .Move => {
+            let at = t.under(e.x, e.y)
+            if a.held && at != a.caret { .Some(.Go { to: at, keep: true }) } else { .None }
+        }
+        .Up { .. } | .Cancel => if a.held { .Some(.Drop) } else { .None }
+        .Wheel { dy, .. } => {
+            let most = t.lines.len().saturating_sub(t.fit).to_f32() * TEXT_LINE
+            if most > 0.0 { .Some(.Scroll(std.f32.clamp(t.down + dy, 0.0, most))) } else { .None }
+        }
+        .Key { key, .. } => a.key(t, key, e.mods)
+        _ => .None
+    }
+}
+
+/// The field in a box of this size. `id` is a canvas that only marks its place, and `hint` shows while it is empty.
+pub fn TextArea.view<Msg>(
+    a: TextArea, mut v: ui.View<Msg>, id: ui.CanvasId, label: str, hint: str, size: ui.Size, theme: bloodkit.Theme, send: fn(move TextMsg) -> Msg,
+) {
+    let font = ui.Font { size_pt: bloodkit.FORM_TEXT, face: ui.FACE_REGULAR, explicit_face: true }
+    let t = a.layout(mut v, font, size.w - 2.0 * TEXT_PAD, size.h - 2.0 * TEXT_PAD_Y)
+    let (from, to) = a.span()
+    v.stack("note", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        bloodkit.field_ground(mut v, theme, size.w, size.h, a.lit)
+        let words = bloodkit.form_text(mut v, bloodkit.FORM_TEXT, theme.text)
+        let mark = v.style(ui.Style { bg: .Some(theme.accent.veil(TEXT_MARK, theme.input_face()).color()) })
+        let bar = v.style(ui.Style { bg: .Some(theme.text.color()) })
+        v.col("lines", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(TEXT_PAD, TEXT_PAD_Y) }) { mut v =>
+            for i in t.first..std.num.min(t.first + t.fit, t.lines.len()) {
+                let line = t.lines[i]
+                v.stack("line $i", ui.Box { w: .Fill, h: .Fixed { pt: TEXT_LINE } }) { mut v =>
+                    if a.lit && from < to && from <= line.to && to > line.from {
+                        let left = t.left_of(i, std.num.max(from, line.from))
+                        let right = t.left_of(i, std.num.min(to, line.to))
+                        v.row("marked", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left } }) { mut v =>
+                            v.stack("mark", ui.Box { style: mark, w: .Fixed { pt: std.f32.max(right - left, LEAST_MARK) }, h: .Fill }) { mut _v => }
+                        }
+                    }
+                    v.row("text", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        if a.text.is_empty() { v.text("hint", hint, bloodkit.form_text(mut v, bloodkit.FORM_TEXT, theme.text_muted)) }
+                        else { v.text("words", a.text[line.from..line.to], words) }
+                    }
+                    if a.lit && i == t.on {
+                        v.row("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: t.left_of(i, a.caret) } }) { mut v =>
+                            v.stack("caret", ui.Box { style: bar, w: .Fixed { pt: 1.0 }, h: .Fill }) { mut _v => }
+                        }
+                    }
+                }
+            }
+        }
+        bloodkit.mark_place(mut v, id)
+    }
+    v.on_input_masked(ui.InputMask.pointer().with(.Key).with(.Text).with(.Wheel).union(ui.InputMask.focus_change()), { move e =>
+        match a.heard(t, e) {
+            .Some(edit) => .Send(send(TextMsg { edit, down: t.down }))
+            .None => .Pass
+        }
+    })
+    v.describe_label(label)
+}
