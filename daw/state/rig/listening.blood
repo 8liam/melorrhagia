@@ -1,0 +1,117 @@
+/// Bringing the speaker check and the reference track to the engine. It goes by what was sent last, as the play
+/// mode does, so a new engine gets both again.
+namespace state.rig
+
+/// The file the engine should have.
+@derive(Eq)
+struct WantedReference {
+    /// `.None` while the project has no reference.
+    path: Option<str>
+    rate: u32
+    /// The project, as `state` counts them.
+    project: u64
+}
+
+/// A reference the engine holds.
+@derive(Copy)
+struct HeldReference { sample: core.SampleSlot, rate: u32, loudness: f32, peak: f32 }
+
+struct SentListening {
+    /// An engine starts with these.
+    speaker: core.Speaker = core.Speaker.Off
+    heard: bool = false
+    wanted: Option<WantedReference> = .None
+    held: Option<HeldReference> = .None
+    /// The start that was sent with `held`.
+    start: Option<f64> = .None
+    /// Files asked for so far. An answer to an earlier one is of no use.
+    asked: u64 = 0
+    /// Buffers the engine still has to give back.
+    spent: Vec<core.SampleSlot> = []
+}
+
+/// Another engine is there, and it has nothing of ours.
+fn SentListening.forget_engine(mut sent: SentListening) { sent = SentListening { asked: sent.asked + 1 } }
+
+/// Sends what changed since the last turn. What a full queue refuses is tried again in the next one.
+fn Rig.sync_listening(mut rig: Rig, mut s: state.Studio, lanes: Lanes, now: u64) needs { std.Log } {
+    if rig.handle.is_empty() { return }
+    let speaker = s.workspace.listening.speaker
+    if speaker != rig.listening.speaker {
+        if !rig.send(mut s, .SetSpeaker(speaker), now) { return }
+        rig.listening.speaker = speaker
+    }
+    let wanted = WantedReference {
+        path: if s.project().reference is .Some(own) { .Some(own.path.clone()) } else { .None }
+        rate: s.engine.sample_rate
+        project: s.samples.generation()
+    }
+    if rig.listening.wanted != .Some(wanted.clone()) {
+        // This also makes the engine forget how loud the song was, which may be another one now.
+        if !rig.send(mut s, .SetReference(.None), now) { return }
+        if rig.listening.held is .Some(old) { rig.listening.spent.push(old.sample) }
+        rig.listening.held = .None
+        rig.listening.start = .None
+        rig.listening.asked += 1
+        s.reference_file(if wanted.path is .Some(_) { .Reading } else { .Absent })
+        if wanted.path is .Some(path) {
+            lanes.pool.give(.ReadReference { path: path.clone(), rate: wanted.rate, request: rig.listening.asked })
+        }
+        rig.listening.wanted = .Some(wanted)
+    }
+    if rig.listening.held is .Some(held) && s.project().reference is .Some(own) {
+        let start = own.start_secs
+        if rig.listening.start != .Some(start) {
+            let song = engine.ReferenceSong {
+                sample: held.sample, start: (start * held.rate.to_f64()).round().to_u64(), loudness: held.loudness, peak: held.peak
+            }
+            if !rig.send(mut s, .SetReference(.Some(song)), now) { return }
+            rig.listening.start = .Some(start)
+        }
+    }
+    let heard = s.workspace.listening.reference
+    if heard != rig.listening.heard {
+        if !rig.send(mut s, .HearReference(heard), now) { return }
+        rig.listening.heard = heard
+    }
+}
+
+/// Gives the audio of a reference to the engine. The next [[Rig.sync_listening]] lets it play.
+fn Rig.take_reference(mut rig: Rig, mut s: state.Studio, request: u64, move audio: std.sync.Shared<core.SampleBuffer>, loudness: f32, peak: f32)
+    needs { engine.Guests } {
+    if rig.handle.is_empty() || request != rig.listening.asked {
+        audio.release()
+        return
+    }
+    let (rate, frames) = audio.with { buffer => (buffer.sample_rate, buffer.frames) }
+    match rig.handle[0].load_sample(audio) {
+        .Some(sample) => {
+            rig.listening.held = .Some(HeldReference { sample, rate, loudness, peak })
+            s.reference_file(.Ready { seconds: frames.to_f64() / rate.to_f64(), loudness })
+        }
+        .None => s.reference_file(.Broken(NO_ROOM_FOR_REFERENCE))
+    }
+}
+
+fn Rig.lose_reference(rig: Rig, mut s: state.Studio, request: u64, reason: str) {
+    if request == rig.listening.asked { s.reference_file(.Broken(reason.clone())) }
+}
+
+/// Takes back the buffers of references that do not play any more.
+fn Rig.drop_spent_references(mut rig: Rig) needs { engine.Guests } {
+    let left: Vec<core.SampleSlot> = []
+    for slot in rig.listening.spent { if !rig.handle[0].drop_sample(slot) { left.push(slot) } }
+    rig.listening.spent = left
+}
+
+/// Decodes a reference and measures it.
+fn read_reference(path: str, rate: u32, request: u64) -> Done needs { std.sys.Fs } {
+    let buffer = media.decode_file(path, rate) catch { e => return .NoReference { request, reason: "$e" } }
+    if buffer.frames == 0 { return .NoReference { request, reason: EMPTY_REFERENCE } }
+    let peak: f32 = 0.0
+    for x in buffer.data { peak = std.f32.max(peak, x.abs()) }
+    // One channel is heard on both sides.
+    let planes = [buffer.data[..buffer.frames], buffer.data[buffer.data.len() - buffer.frames..]]
+    let loudness = media.signal.integrated_loudness_channels(planes, buffer.sample_rate) ?? engine.LOUDNESS_ABSOLUTE_GATE_LUFS.to_f32()
+    .ReferenceRead { request, buffer, loudness, peak }
+}

@@ -31,6 +31,7 @@ let ticket = s.load_sample("/kit/kick.wav")         // slow, the answer is in th
 | `samples` | waveforms, previews |
 | `library` | folders and entries of the browser |
 | `controllers` | links to knobs of MIDI controllers, feedback to them, notes played lately |
+| `listening` | the speaker check and the reference track, which only the listener hears |
 | `menu` | `Command`, everything a user can ask for by name, and the main menu as data |
 | `settings` | the settings of the app and the recent projects |
 
