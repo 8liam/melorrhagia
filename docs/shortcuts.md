@@ -13,6 +13,8 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Cmd+M | Metronome |
 | R | Arm recording (when typing keyboard to piano is off) |
 | Cmd+P | Toggle recording count-in |
+| Cmd+I | Wait for input: recording starts with the first note |
+| Cmd+E | Step editing |
 | F10 | Audio and MIDI settings |
 | Cmd+H (Ctrl+Shift+H on Windows and Linux) | Stop all sound |
 | Cmd+T | Typing keyboard to piano (editor tools then need Shift) |
@@ -28,7 +30,10 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Cmd+Shift+C, F2 | Clone, rename pattern (in the mixer, F2 renames the track) |
 | Backspace (Delete on a Mac) | Snap on or off |
 | F5, F6, F7, F9 | Playlist, channel rack, piano roll, mixer |
+| Shift+F9 | Switch between the song and the reference track. Without one, choose its file |
 | Shift+F5 | Performance mode: launch clips live from a grid |
+| Shift+F6 | History: the undo steps by name |
+| Shift+F7 | Notes: free text saved with the project |
 | Opt+F8 (F8 on Linux) | Browser |
 | F8 (not on Linux) | Plugin picker: click an instrument to add a channel, or an effect to add it to the selected channel's mixer track |
 | Enter | Maximize or restore the playlist |
@@ -44,6 +49,16 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Drag to the left or right border | Fill that half, or a quarter near a corner |
 | Opt+drag | Without the magnet, halves and quarters |
 | Esc during a drag | Put the panel back |
+
+## History and Notes
+
+| Keys | Action |
+| --- | --- |
+| Up, Down | History: undo or redo one step |
+| Page Up, Page Down | History: go a page of steps back or forward |
+| Home, End | History: undo everything, redo everything |
+| Enter | Notes: write in the text |
+| Esc | Notes: leave the text. Press it again to close the panel |
 
 ## Playlist and piano roll
 
@@ -102,6 +117,16 @@ While typing keyboard to piano is on, single letters need Shift, because the let
 | Opt+V | Ghost notes on or off |
 | Shift+Enter, Shift+F | Show or hide the event lane, change what it shows |
 | Shift+6 | Show all notes |
+
+While step editing is on and the song is stopped:
+
+| Keys | Action |
+| --- | --- |
+| A note or chord on a MIDI or typing keyboard | Write it at the step cursor and move on |
+| Right, . | Move on without a note |
+| Left | Move back and keep the notes |
+| Backspace (Delete on a Mac) | Delete the last step |
+| Click the ruler, Home | Put the cursor there, or at the start |
 
 ## Channel rack, mixer and browser
 

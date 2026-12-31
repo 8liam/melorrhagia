@@ -1,0 +1,159 @@
+/// The reference: another song that plays in place of this one, as loud as it.
+namespace engine
+
+/// The loudness of the song over the last stretch it played, as BS.1770 gates it.
+struct SongLoudness {
+    /// Power of the momentary loudness after each tenth of a second.
+    priv steps: Vec<f64>
+    priv next: u64 = 0
+    priv filled: u64 = 0
+}
+
+fn SongLoudness.new() -> SongLoudness { SongLoudness { steps: Vec.filled(MATCH_STEPS, 0.0f64) } }
+
+fn SongLoudness.add(mut song: SongLoudness, lufs: f32) {
+    song.steps[song.next] = std.f64.pow(10.0, lufs.to_f64() / 10.0)
+    song.next = (song.next + 1) % MATCH_STEPS
+    song.filled = std.num.min(song.filled + 1, MATCH_STEPS)
+}
+
+fn SongLoudness.clear(mut song: SongLoudness) {
+    song.next = 0
+    song.filled = 0
+}
+
+/// In LUFS, or `.None` before enough has played.
+fn SongLoudness.integrated(song: SongLoudness) -> Option<f32> {
+    if song.filled < MATCH_LEAST_STEPS { return .None }
+    let gate = song.mean_over(0.0) * std.f64.pow(10.0, -MATCH_RELATIVE_GATE_LU / 10.0)
+    .Some((10.0 * song.mean_over(gate).log10()).to_f32())
+}
+
+/// Mean power of the steps above `gate`.
+priv fn SongLoudness.mean_over(song: SongLoudness, gate: f64) -> f64 {
+    let (sum, count) = (0.0f64, 0u64)
+    for i in 0..song.filled {
+        if song.steps[i] <= gate { continue }
+        sum += song.steps[i]
+        count += 1
+    }
+    sum / std.num.max(count, 1).to_f64()
+}
+
+/// A reference and the rate of its sample.
+@derive(Copy)
+priv struct Source { song: ReferenceSong, rate: u32 }
+
+struct Reference {
+    priv rate: u32
+    /// Frames of the fades.
+    priv fade: u32
+    priv source: Option<Source> = .None
+    /// What takes the place of `source` once that is silent. The inner one is empty to end with none.
+    priv next: Option<Option<Source>> = .None
+    /// In frames of the sample.
+    priv position: f64 = 0.0
+    /// How much of the reference is heard: 0 is the song alone.
+    priv mix: Smoothed = Smoothed {}
+    /// Level of the match.
+    priv level: Smoothed = Smoothed {}
+    /// The match in dB, once the song was measured, and what it lacks.
+    priv gain_db: Option<f32> = .None
+    priv short_db: f32 = 0.0
+}
+
+fn Reference.new(sample_rate: u32) -> Reference {
+    let fade = std.num.max((sample_rate.to_f64() * REFERENCE_FADE_SECONDS).round().to_u32(), 1)
+    Reference { rate: sample_rate, fade }
+}
+
+fn Reference.set(mut reference: Reference, song: Option<ReferenceSong>, rate: u32) {
+    let source: Option<Source> = if song is .Some(it) { .Some(Source { song: it, rate }) } else { .None }
+    if reference.mix.is_silent() { reference.adopt(source) } else { reference.next = .Some(source) }
+}
+
+priv fn Reference.adopt(mut reference: Reference, source: Option<Source>) {
+    reference.source = source
+    reference.next = .None
+    reference.gain_db = .None
+    reference.short_db = 0.0
+    reference.position = if source is .Some(it) { it.song.start.to_f64() } else { 0.0 }
+}
+
+/// Back to where it starts. A reference that still sounds goes there when it is silent.
+fn Reference.rewind(mut reference: Reference) {
+    if reference.next is .None { reference.set(if reference.source is .Some(it) { .Some(it.song) } else { .None }, reference.source_rate()) }
+}
+
+priv fn Reference.source_rate(reference: Reference) -> u32 { if reference.source is .Some(it) { it.rate } else { 0 } }
+
+/// Sets the level for a song of `song` LUFS. It stays until the next time, so the reference keeps its own
+/// dynamics.
+priv fn Reference.match_to(mut reference: Reference, song: Option<f32>) {
+    let .Some(source) = reference.source else { return }
+    let asked = (song ?? UNMATCHED_LUFS) - source.song.loudness
+    // Its peaks may reach full scale and no further.
+    let room = -20.0 * std.f32.max(source.song.peak, METER_FLOOR).log10()
+    let given = std.f32.min(asked, room)
+    reference.gain_db = if song is .Some(_) { .Some(given) } else { .None }
+    reference.short_db = asked - given
+    let level = std.f32.pow(10.0, given / 20.0)
+    if reference.mix.is_silent() { reference.level.snap(level) } else { reference.level.set_target(level, reference.fade) }
+}
+
+/// Whether it holds the buffer in a slot.
+fn Reference.plays_buffer(reference: Reference, buffer: u32) -> bool {
+    if reference.source is .Some(it) { if it.song.sample.raw == buffer { return true } }
+    if reference.next is .Some(.Some(it)) { return it.song.sample.raw == buffer }
+    false
+}
+
+/// Puts the reference in place of the song in `out`, as far as it is heard. `on` says whether it should be.
+fn Reference.process(mut reference: Reference, mut out: [f32], bank: SampleBank, song: SongLoudness, on: bool) {
+    if reference.next is .Some(source) { if reference.mix.is_silent() { reference.adopt(source) } }
+    let sounds = on && reference.source is .Some(_) && reference.next is .None
+    if sounds && (reference.mix.is_silent() || reference.gain_db is .None) {
+        let measured = song.integrated()
+        if reference.mix.is_silent() || measured is .Some(_) { reference.match_to(measured) }
+    }
+    reference.mix.set_target(if sounds { 1.0 } else { 0.0 }, reference.fade)
+    if reference.mix.is_silent() { return }
+    let .Some(source) = reference.source else { return }
+    let slot = source.song.sample.raw.to_u64()
+    if slot >= bank.slots.len() { return }
+    if bank.slots[slot] is .Some(shared) { shared.with { sample => reference.play(source, sample, mut out) } }
+}
+
+priv fn Reference.play(mut reference: Reference, source: Source, sample: core.SampleBuffer, mut out: [f32]) {
+    let .Some(planes) = planes_of(sample) else { return }
+    let length = planes.first.len().to_f64()
+    if length < 1.0 { return }
+    let first = if source.song.start.to_f64() < length { source.song.start.to_f64() } else { 0.0 }
+    let step = source.rate.to_f64() / reference.rate.to_f64()
+    let edge = reference.fade.to_f64() * step
+    for frame in 0..out.len() / OUTPUT_CHANNELS {
+        if reference.position >= length || reference.position < 0.0 { reference.position = first }
+        let at = reference.position
+        // It fades out at its end and comes in again at its start.
+        let ends = std.f64.min((length - at) / edge, (at - first) / edge + 1.0 / reference.fade.to_f64())
+        let level = reference.level.tick() * std.f64.clamp(ends, 0.0, 1.0).to_f32()
+        let mix = reference.mix.tick()
+        let index = at.to_u64()
+        let blend = (at - index.to_f64()).to_f32()
+        let left = read_between(planes.first, index, blend) * level
+        let right = read_between(planes.second, index, blend) * level
+        out[frame * 2] = out[frame * 2] * (1.0 - mix) + left * mix
+        out[frame * 2 + 1] = out[frame * 2 + 1] * (1.0 - mix) + right * mix
+        reference.position = at + step
+    }
+}
+
+fn Reference.state(reference: Reference) -> core.ReferenceState {
+    let rate = reference.source_rate()
+    core.ReferenceState {
+        heard: !reference.mix.is_silent(),
+        seconds: if rate == 0 { 0.0 } else { reference.position / rate.to_f64() },
+        gain_db: reference.gain_db,
+        short_db: reference.short_db,
+    }
+}

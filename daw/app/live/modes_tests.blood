@@ -1,0 +1,166 @@
+/// "Wait for input" and step editing, with made-up devices and with keys alone.
+namespace app.live
+
+/// The key and start of each note of the first channel.
+priv fn written(s: state.Studio) -> Vec<(u8, u64)> { [(note.key, note.start.raw) for note in notes_in(s, first_channel(s))] }
+
+test "Play waits for a note, and that note is the start of the take" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        ports.plug("1", "Keys")
+        let b = Booth.new()
+        defer b.close()
+        // The count-in is for a start without a note.
+        b.s.set_mode({ mut w => w.count_in = true })
+        b.command(.WaitForInput)
+        assert b.s.workspace.wait_for_input && b.s.workspace.hint == WAIT_ON
+        b.command(.Record)
+        b.command(.PlayStop)
+        b.run(host)
+        assert b.s.workspace.waiting_for_note && b.s.workspace.hint == WAITING_FOR_NOTE
+        assert !b.live.is_recording() && !b.s.engine.state.playing
+
+        assert ports.play("1", [0x90, 64, 127], std.perf.now_ns())
+        b.run(host)
+        assert !b.s.workspace.waiting_for_note && b.live.is_recording() && b.s.engine.state.playing
+        let heard = b.heard_at()
+        assert heard > 0 && ports.play("1", [0x80, 64, 0], heard + NS / 10)
+        b.run(host)
+        let steps = b.s.history_len()
+        b.command(.PlayStop)
+        assert b.s.workspace.hint == TAKE_RECORDED && b.s.history_len() == steps + 1
+        assert written(b.s) == [(64, 0)]
+    } }
+    host.free()
+    ports.free()
+}
+
+test "a typed key starts the take too, and Stop, Play and Record call the wait off" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.s.set_mode({ mut w => w.typing_piano = true })
+        b.command(.WaitForInput)
+        b.command(.Record)
+        let enders: [state.Command; 4] = [.Stop, .PlayStop, .WaitForInput, .Record]
+        for command in enders {
+            b.command(.PlayStop)
+            assert b.s.workspace.waiting_for_note
+            b.command(command)
+            assert !b.s.workspace.waiting_for_note
+            b.live.type_down(mut b.s, 60)
+            b.run(host)
+            b.live.type_up(mut b.s, 60)
+            assert !b.live.is_recording() && !b.s.engine.state.playing
+            // The last two turned something off.
+            if command == .WaitForInput { b.command(.WaitForInput) }
+        }
+        b.command(.Record)
+        b.command(.PlayStop)
+        b.live.type_down(mut b.s, 60)
+        b.live.type_up(mut b.s, 60)
+        b.live.type_down(mut b.s, 62)
+        b.run(host)
+        assert b.live.is_recording()
+        b.command(.PlayStop)
+        assert written(b.s) == [(60, 0), (62, 0)]
+
+        // Another project does not wait.
+        b.command(.PlayStop)
+        b.s.open_untitled(core.Project.new_default())
+        b.run(host)
+        assert !b.s.workspace.waiting_for_note && !b.live.is_recording()
+    } }
+    host.free()
+    ports.free()
+}
+
+test "with blending off the record button replaces, and by default it adds" {
+    let (host, ports) = (studio_room(), midi_io.FakePorts.new())
+    provide { std.Unsafe } { provide {
+        std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Live, std.sys.MemFs, TestHome, audio_io.FakeAudio(host), audio_io.AppCallback
+        midi_io.FakeMidi(ports), engine.driver.Callbacks, engine.NoGuests, project.processors.NoPlugins
+    } {
+        let b = Booth.new()
+        defer b.close()
+        b.s.set_mode({ mut w => w.typing_piano = true })
+        b.command(.WaitForInput)
+        b.command(.Record)
+        let cases: [(u8, u64); 3] = [(60, 1), (62, 2), (64, 1)]
+        for (key, count) in cases {
+            if key == 64 { b.command(.BlendRecording) }
+            b.command(.PlayStop)
+            b.live.type_down(mut b.s, key)
+            b.run(host)
+            b.command(.PlayStop)
+            b.run(host)
+            b.live.type_up(mut b.s, key)
+            assert written(b.s).len() == count
+        }
+        assert written(b.s) == [(64, 0)] && b.s.workspace.hint == TAKE_RECORDED
+    } }
+    host.free()
+    ports.free()
+}
+
+/// A studio with the piano roll open on the first channel, that takes steps.
+priv fn stepping_studio() -> state.Studio {
+    let s = studio_with_engine()
+    s.show_panel(.PianoRoll)
+    s.set_mode({ mut w => w.step_editing = true })
+    s
+}
+
+test "keys write steps and chords from MIDI and the typing keyboard" {
+    let s = stepping_studio()
+    let p = Player {}
+    let step = core.ticks_per_step().raw
+    p.send(mut s, [0x90, 60, 100])
+    p.send(mut s, [0x80, 60, 0])
+    p.down(mut s, typed(62), 0.8)
+    p.send(mut s, [0x90, 65, 100])
+    p.up(mut s, typed(62))
+    // The chord is held by one more key.
+    assert s.workspace.step_cursor.raw == step
+    p.send(mut s, [0x80, 65, 0])
+    s.step_on()
+    p.down(mut s, typed(67), 0.8)
+    p.up(mut s, typed(67))
+    assert written(s) == [(60, 0), (62, step), (65, step), (67, 3 * step)] && s.workspace.step_cursor.raw == 4 * step
+    // They are heard too.
+    assert heard(mut s).starts_with("on 60, off 60, on 62, on 65")
+}
+
+test "the pedal does not hold a step, and a playing song takes none" {
+    let s = stepping_studio()
+    let p = Player {}
+    p.send(mut s, [0xb0, 64, 127])
+    p.send(mut s, [0x90, 60, 100])
+    p.send(mut s, [0x80, 60, 0])
+    assert s.workspace.step_cursor == core.ticks_per_step() && !p.is_idle()
+    s.engine.state.playing = true
+    p.send(mut s, [0x90, 62, 100])
+    p.send(mut s, [0x80, 62, 0])
+    assert written(s) == [(60, 0)] && s.workspace.step_cursor == core.ticks_per_step()
+}
+
+test "a take that starts with the wheel up begins bent" {
+    let s = studio_with_engine()
+    let p = Player {}
+    p.send(mut s, [0xe0, 0x7f, 0x7f])
+    p.begin(s, new_take(s, .None, .Pattern))
+    let wheel = p.take[0].wheel_of(first_channel(s)).get()?
+    assert wheel.semitones == 2.0
+    // Another selection centers it.
+    s.select_channels([s.project().channels[1].id])
+    p.send(mut s, [0xe0, 0x00, 0x00])
+    assert p.take[0].wheel_of(first_channel(s)).get()?.semitones == 0.0
+    assert p.take[0].wheel_of(s.project().channels[1].id).get()?.semitones == -2.0
+}

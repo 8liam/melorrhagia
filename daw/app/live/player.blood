@@ -23,12 +23,19 @@ struct Player {
     /// Launch slots that MIDI keys hold. They play no notes, and the pedal does not hold them.
     launched: Vec<(NoteSource, core.LaunchTarget)> = []
     pedals: Vec<Pedal> = []
-    /// The channel the wheel left off its center, and the port that did it.
-    bent: Option<(LiveChannel, u64)> = .None
+    /// The wheel that is off its center.
+    bent: Option<Bent> = .None
     mpe: midi_io.Mpe = midi_io.Mpe.new()
     heard: Vec<HeardControl> = []
     /// The take that runs, or nothing. A list, because a value in an `Option` cannot be changed where it is.
     take: Vec<Take> = []
+    /// A note was played while the transport waited for one, so a take has to start.
+    led: bool = false
+    /// The notes since then, until that take takes them over.
+    early: Vec<EarlyNote> = []
+    /// The keys that are down for the step that is being written, and the pattern it is in.
+    stepping: Vec<NoteSource> = []
+    step_pattern: Option<core.PatternId> = .None
     /// Transport buttons that a controller pressed.
     pressed: Vec<core.TransportControl> = []
 }
@@ -63,23 +70,62 @@ priv fn Player.sounds(p: Player, channel: LiveChannel, key: u8) -> bool {
 /// when it was struck, `.None` for now.
 fn Player.down(mut p: Player, mut s: state.Studio, source: NoteSource, velocity: f32, at: Option<u64> = .None) {
     if p.find(source) is .Some(_) { return }
+    if s.workspace.waiting_for_note {
+        // Any key starts the song, also one with no channel to play.
+        s.set_mode({ mut w => w.waiting_for_note = false })
+        p.led = true
+    }
     let channel = live_target(s) ?? return
     let key = source.key()
     let sounding = p.sounds(channel, key)
     p.held.push(HeldNote { source, channel })
     p.sync(s)
     if !p.take.is_empty() { p.take[0].down(source, channel.id, velocity, at) }
+    else if p.led { p.early.push(EarlyNote { source, channel: channel.id, velocity, struck: at ?? std.perf.now_ns() }) }
+    else if s.is_step_editing() && s.write_step(channel.id, key, velocity) {
+        p.stepping.push(source)
+        p.step_pattern = .Some(s.workspace.current_pattern)
+    }
     if !sounding { s.send(.NoteOn { channel: channel.index, key, velocity }) }
 }
 
 /// Ends a note, unless another source holds its key on the same channel.
 fn Player.up(mut p: Player, mut s: state.Studio, source: NoteSource, at: Option<u64> = .None) {
+    p.end_step(mut s, source)
     let i = p.find(source) ?? return
     let channel = p.held[i].channel
     p.held.remove(i) ?? return
     p.sync(s)
     if !p.take.is_empty() { p.take[0].up(source, at) }
+    else if p.early_note(source) is .Some(early) { p.early[early].lifted = .Some(at ?? std.perf.now_ns()) }
     if !p.sounds(channel, source.key()) { s.send(.NoteOff { channel: channel.index, key: source.key() }) }
+}
+
+/// The last key of a step or a chord went up, so the cursor goes on. The pedal does not keep it.
+priv fn Player.end_step(mut p: Player, mut s: state.Studio, source: NoteSource) {
+    if !p.stepping.contains(source) { return }
+    p.stepping.retain({ other => other != source })
+    if p.stepping.is_empty() && p.step_pattern == .Some(s.workspace.current_pattern) { s.step_on() }
+}
+
+/// The note from before the take whose key is still down.
+priv fn Player.early_note(p: Player, source: NoteSource) -> Option<u64> {
+    p.early.find_index({ note => note.source == source && note.lifted is .None })
+}
+
+/// Calls off the start of a take that a note asked for. Whether there was one.
+fn Player.leave_lead(mut p: Player) -> bool {
+    p.early.clear()
+    std.mem.replace(mut p.led, false)
+}
+
+/// Gives `take` the notes that started it and the wheel that is off its center, and runs it.
+fn Player.begin(mut p: Player, s: state.Studio, move take: Take) {
+    take.led = p.led
+    take.early = std.mem.replace(mut p.early, [])
+    p.led = false
+    if p.bent is .Some(bent) && wheel_at(s.project(), bent.channel.id, bent.value) is .Some(wheel) { take.turn(wheel, .None) }
+    p.take.push(take)
 }
 
 /// Plays and records one value of expression of a held note.
@@ -88,6 +134,7 @@ priv fn Player.express(
 ) {
     p.sync(s)
     if !p.take.is_empty() { p.take[0].express(note.source, kind, value, at) }
+    else if p.early_note(note.source) is .Some(early) { p.early[early].expression.push((kind, value)) }
     s.send(.NoteExpression { channel: note.channel.index, key: note.source.key(), kind, value })
 }
 
@@ -115,6 +162,7 @@ fn Player.release_moved(mut p: Player, mut s: state.Studio) {
     for note in p.held.clone() {
         if s.project().channel_index(note.channel.id) == .Some(note.channel.index.to_u64()) { continue }
         let i = p.find(note.source) ?? continue
+        p.end_step(mut s, note.source)
         p.held.remove(i) ?? continue
         p.sync(s)
         if !p.take.is_empty() { p.take[0].up(note.source, .None) }
@@ -123,22 +171,31 @@ fn Player.release_moved(mut p: Player, mut s: state.Studio) {
     }
 }
 
+/// Records where the wheel of a channel went.
+priv fn Player.turn(mut p: Player, s: state.Studio, channel: core.ChannelId, value: f32, at: Option<u64>) {
+    p.sync(s)
+    if p.take.is_empty() { return }
+    if wheel_at(s.project(), channel, value) is .Some(wheel) { p.take[0].turn(wheel, at) }
+}
+
 /// Centers the channel that the wheel left bent.
-priv fn Player.center(mut p: Player, mut s: state.Studio) {
-    let (channel, _) = p.bent ?? return
+priv fn Player.center(mut p: Player, mut s: state.Studio, at: Option<u64> = .None) {
+    let Bent { channel, .. } = p.bent ?? return
     p.bent = .None
+    p.turn(s, channel.id, 0.0, at)
     if s.project().channel_index(channel.id) is .Some(index) {
         s.send(.PitchBend { channel: index.to_u32(), value: 0.0 })
     }
 }
 
 /// Bends the selected channel. One that an earlier selection left bent goes back to its center first.
-priv fn Player.bend(mut p: Player, mut s: state.Studio, value: f32, port: u64) {
+priv fn Player.bend(mut p: Player, mut s: state.Studio, value: f32, port: u64, at: u64) {
     let target = live_target(s)
-    if p.bent is .Some((channel, _)) && target != .Some(channel) { p.center(mut s) }
+    if p.bent is .Some(bent) && target != .Some(bent.channel) { p.center(mut s, .Some(at)) }
     let channel = target ?? return
+    p.turn(s, channel.id, value, .Some(at))
     s.send(.PitchBend { channel: channel.index, value })
-    p.bent = if value == 0.0 { .None } else { .Some((channel, port)) }
+    p.bent = if value == 0.0 { .None } else { .Some(Bent { channel, value, port }) }
 }
 
 /// Lets go of everything the ports held. They were unplugged, so nobody can lift those keys any more.
@@ -148,7 +205,7 @@ fn Player.forget_ports(mut p: Player, mut s: state.Studio, ports: Vec<u64>) {
     p.heard.retain({ control => !ports.contains(control.port) })
     p.release(mut s, { source => if source.pedal() is .Some(pedal) { ports.contains(pedal.port) } else { false } })
     p.pedals.retain({ pedal => !ports.contains(pedal.port) })
-    if p.bent is .Some((_, port)) && ports.contains(port) { p.center(mut s) }
+    if p.bent is .Some(bent) && ports.contains(bent.port) { p.center(mut s) }
 }
 
 /// Lets go of every MIDI note: messages were lost, and the ends of these may be among them.
@@ -182,6 +239,7 @@ fn Player.hear(mut p: Player, mut s: state.Studio, event: midi_io.MidiEvent, at:
             let i = p.find(source) ?? return
             if p.pedals.contains(pedal) || p.pedals.contains(p.master(pedal, zones)) {
                 p.held[i].sustained = true
+                p.end_step(mut s, source)
             } else { p.up(mut s, source, .Some(at)) }
         }
         .Sustain { down: true } => if !p.pedals.contains(pedal) { p.pedals.push(pedal) }
@@ -190,7 +248,7 @@ fn Player.hear(mut p: Player, mut s: state.Studio, event: midi_io.MidiEvent, at:
             p.release_launched(mut s, { source => source.pedal() == .Some(pedal) })
             p.let_go(mut s, pedal, zones, true, at)
         }
-        .PitchBend { value, .. } => p.bend(mut s, value, pedal.port)
+        .PitchBend { value, .. } => p.bend(mut s, value, pedal.port, at)
         // Links had their chance at the controller, and pressure outside of an MPE zone plays nothing.
         .Pressure { .. } | .Controller { .. } => {}
     }

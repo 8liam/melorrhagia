@@ -8,7 +8,10 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - WAV, AIFF, FLAC, MP3 and Ogg files show up in a folder tree, scanned in the background. Search by name.
 - Built-in Packs, 30 files: drums, tuned 808s, percussion, effects, bass and synth one-shots, and three 140 BPM drum loops. The pitched sounds have their root note in the filename.
 - Click a file to hear the first 5 seconds and see its waveform. Alt+click (Opt+click on a Mac) plays it to the end, and Shift+Up and Shift+Down step through files.
-- Drag a sample onto the channel rack or the playlist, or press Enter to swap it into the selected channel.
+- A row shows the root note or key and the tempo of a sound, such as "E1" or "Am 140". A note or tempo in the file name goes before a measured one. When the measurement is not certain, the row shows nothing.
+- Sounds are measured in the background after the scan, one at a time while a song plays, and only once per file. Files longer than 90 seconds are left out.
+- "Fits the song" shows only sounds in the key of your notes or a related one, with a tempo within a few percent, half or double. The menu beside it picks a kind, such as kicks, 808s and basses, or loops.
+- Drag a sample onto the channel rack or the playlist, or press Enter to swap it into the selected channel. A sampler gets the root note of the sound when it is known, so it plays in tune. A channel whose notes were written for an untuned sound keeps its root.
 
 ## Panels
 
@@ -19,25 +22,29 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - A part of the title bar always stays in reach, also after the window gets smaller.
 - Editors of the built-in instruments and effects open as panels too, as many as you like. Each keeps its place and size until you close the project. That is not saved in the project and is no undo step.
 - Tab goes through the open panels, also the editors.
+- The project saves which panels are open and where they are. Moving, sizing, opening or closing one is no undo step, and it alone does not make Melorrhagia ask you to save. The new layout goes into the file with your next save.
 
 ## Channel rack
 
 - A new project starts with Kick, Clap, Hat and Snare from Packs. Turn on some steps and press Space.
 - Click or drag across steps to turn them on, right-click to erase. Patterns start at 16 steps; drag the "Steps" number to change the length.
 - Each channel has mute, pan, volume and a mixer track. Solo, clone, delete, rename and reorder channels, and copy, paste or shift their steps.
+- Give a step a chance to sound: pick Chance in the graph editor (Cmd+K) and drag its bar. A pad under 100 % is faded and filled up to its chance.
 
 ## Piano roll
 
 - Draw, paint, delete, select, slice, mute and zoom tools.
 - Drag either end of a note to change its length. Selected notes change together. Hold Opt (Alt) to ignore the grid.
 - Velocity lane, quantize, legato, octave shifts, copy and paste.
+- Pick Chance in the lane below the notes to set how often a note sounds, from 0 to 100 %. Dragging one selected note sets all of them. Notes under 100 % are thin, with a line along the bottom as long as their chance.
+- Each repeat of a pattern rolls the dice anew, but the same way on every play, so an export matches what you heard. Moving a clip rolls it differently, splitting it does not. Pieces of a chopped note roll one by one, and a MIDI export holds only the notes that sounded.
 - A sample plays at its own pitch on C4 and is repitched on other keys.
 - Click the on-screen keys to audition, or turn on the typing keyboard (Cmd+T) and play from your computer keys. They also play while the editor of a plugin is in front, and on macOS in the windows of third-party plugins. The editor of an instrument plays that instrument.
 
 ## Playlist
 
 - Draw pattern clips, or drag patterns in from the list on the left.
-- Drop a sample on a track to place it as an audio clip with its waveform.
+- Drop a sample on a track to place it as an audio clip with its waveform. When a loop has another tempo than the project, a notice offers to stretch it. Nothing is stretched before you press "Fit to song".
 - Move, slice, mute and duplicate clips. Mute whole tracks.
 - Drag an audio clip's top corners for fades and the bar in the middle of its top edge for gain. Alt+drag slides the audio inside the clip.
 - The menu in the top-left corner of an audio clip has fade curves, reverse, pitch shift, time stretch and consolidate. A clip can detect its tempo and follow the project's.
@@ -49,6 +56,9 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - 10 effect slots per insert, with bypass and a dry/wet mix.
 - Built-in effects: 7-band EQ, compressor, limiter, gate, filter, distortion, reverb, delay with tempo sync and ping-pong, chorus, flanger, phaser and a stereo tool.
 - Mastering and character effects: multiband dynamics, Tri-Squash, loudness maximizer, soft clipper, transient shaper, Tape, Ducker, Grit, Rotary, Tremolo, Dust Deck, Undertow, Grain Haze, and Plate, Spring and Shimmer reverbs.
+- Speaker check: hear the mix as on a phone, a laptop, loose earbuds or in mono. Click the output meter in the toolbar, or Spk on the master strip.
+- Reference track: load a finished song and switch between it and yours with Shift+F9 or Ref on the master strip. It plays as loud as your song, from a start you choose, and is saved with the project.
+- While either changes what you hear, the output meter says so in a wet band. Exports, stems, bounces and the loudness meter never have it.
 - Vocal effects: pitch corrector, pitch shifter, formant shifter, vocoder, de-esser, doubler and vocal rider, with a Vocal Chain preset group.
 
 ## Instruments and presets
@@ -82,6 +92,10 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Play the selected channel from a MIDI controller, with velocity and sustain pedal.
 - Right-click a control and choose "Link to controller..." to drive it from a MIDI knob, fader, note or pitch bend.
 - Arm recording to capture MIDI and typing-keyboard notes into the current pattern, with an optional one-bar count-in and note quantization.
+- Turn on "Wait for input" and Play waits for your first note, which becomes the start of the recording. Stop calls the wait off. A recording that starts with a note has no count-in. When audio is recorded too, the input opens on that note, so the song may begin a moment later.
+- "Blend recording" is on at first: a new pass adds its notes to the pattern. Turn it off and each pass replaces the notes of the channel you play, in the time the pass runs over. A pass in which you play nothing removes nothing. Either way one undo takes the whole recording back.
+- Turn on "Step editing", open the piano roll and stop the song: each note or chord you play is written at the step cursor, as long as the snap, and the cursor moves on. Right or `.` leaves a rest, Left goes back, Backspace deletes the last step, and a click on the ruler puts the cursor there.
+- The pitch wheel is recorded. Instruments get it as the bend of each note that sounds. A sample channel gets it as the "Channel pitch" envelope of the pattern, which plays in Song mode.
 - Record audio input as a WAV take on the playlist.
 - Choose the output, input, sample rate, buffer size and MIDI ports in Options > Audio and MIDI settings.
 
@@ -96,5 +110,7 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Projects point to your samples instead of copying them. A moved sample is looked for next to the project and in your browser folders.
 - Open FL Studio `.flp` projects as new projects. FL plugins become the nearest built-in, and a notification lists what did not carry over. See [docs/flp-import.md](flp-import.md).
 - Undo and redo up to 500 steps.
+- The History panel (Shift+F6) lists those steps by name, such as "Add 4 notes in Pattern 2". Click one to go there in one move. Undone steps stay in the list, dimmed, until your next edit. Steps that an AI client made over MCP carry the mark "AI".
+- The Notes panel (Shift+F7) holds free text that is saved in the project: lyrics, ideas, credits. It is the same text as in Settings > Info. Undo takes back a line or a run of typing at a time. A `.flp` project brings its comments along.
 - Export the song, a selection or one file for each mixer track to WAV (16-bit, 24-bit or 32-bit float), FLAC, MP3 or Ogg, in the background with a progress bar. Export notes to a MIDI file, or the project with its samples to a zip package.
 - An edited project is backed up every 5 minutes to the `autosave` folder in the config directory, which keeps the last 10. Your own file is never touched. After a crash, Melorrhagia offers to open the latest backup. It opens as an unsaved copy, so quitting asks whether to save it.

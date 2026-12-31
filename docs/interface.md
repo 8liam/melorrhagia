@@ -127,9 +127,9 @@ v.scope("toolbar", { move m => Msg.Toolbar(m) }) { mut v => p.toolbar.view(mut v
 
 [daw/panels/toolbar](../daw/panels/toolbar/toolbar.blood) is the smallest complete panel. [daw/panels/channel_rack](../daw/panels/channel_rack/rack.blood) is one with rows, menus, fields and a dialog.
 
-A panel that floats has three more functions. `header(mut v, s, touch, theme, width)` lays its part of the title bar. `keys(mut v)` declares its keys, and the app calls it before its own table while the panel is the active one, because the first binding of a key wins. `menu_view` and `menu_paint` show its open menu. The app adds a `Frame` to the stack in [floating.blood](../daw/app/floating.blood), which draws the frame, keeps the order and saves a finished drag as one undo step. [snap.blood](../daw/app/snap.blood) works out where a dragged panel goes, from plain rectangles, and [dragging.blood](../daw/app/dragging.blood) hands it the pointer and shows the guides. `Panels.fit` tells the panel its size and the path of its fields.
+A panel that floats has three more functions. `header(mut v, s, touch, theme, width)` lays its part of the title bar. `keys(mut v)` declares its keys, and the app calls it before its own table while the panel is the active one, because the first binding of a key wins. `menu_view` and `menu_paint` show its open menu. The app adds a `Frame` to the stack in [floating.blood](../daw/app/floating.blood), which draws the frame, keeps the order and writes a finished drag to the project with `s.place_panel`. That is no undo step and does not mark the project as changed. [snap.blood](../daw/app/snap.blood) works out where a dragged panel goes, from plain rectangles, and [dragging.blood](../daw/app/dragging.blood) hands it the pointer and shows the guides. `Panels.fit` tells the panel its size and the path of its fields.
 
-[daw/panels/parts](../daw/panels/parts/choices.blood) has what the menus of several panels share: automation, controllers, the lists of instruments and effects, and the badge of a crashed plugin. They are entries as data, because Blood 0.0.26 refuses a generic function that fills the menu of its caller from a block.
+[daw/panels/parts](../daw/panels/parts/choices.blood) has what the menus of several panels share: automation, controllers, the lists of instruments and effects, and the badge of a crashed plugin. [text_area.blood](../daw/panels/parts/text_area.blood) is the field for text of many lines, in the Notes panel and in the settings. They are entries as data, because Blood 0.0.26 refuses a generic function that fills the menu of its caller from a block.
 
 Canvas families are numbers of the whole window, so each panel gets a hundred of them. `spot.id.family / 100` finds the panel. In `config.blood` of the panel each is written out, `const FADER: u32 = 203`, because a `match` pattern takes only a constant that is one literal. Take the next free hundred and add it to this table in the same change:
 
@@ -138,12 +138,13 @@ Canvas families are numbers of the whole window, so each panel gets a hundred of
 | 10 | pitch editor | 20 | audio editor |
 | 30 | automation editor | | |
 | 100 | toolbar | 600 | mixer |
-| 200 | free | 700 | browser |
+| 200 | history | 700 | browser |
+| 250 | notes | | |
 | 300 | channel rack | 800 | performance |
 | 400 | playlist | 900 | dialogs |
 | 500 | piano roll | 1000 and up | the kit |
 
-The editors of a clip share the hundred from 0, ten families each. The browser takes 701 for its menu. In the hundred of the dialogs, 900 to 908 are the controls of the forms (907 a list, 908 its rows; the right column of the plugin picker counts from `PICKER_COLUMN`), 910 to 912 belong to "Convert to MIDI", 920 to 923 to the pictures of a controller, 930 to 933 to notices and the request for a star, 950 to the edge of the browser, 951 to the glass over the window. Of the kit, 1004 is `ICONS` and 1005 `DIALOGS`.
+The editors of a clip share the hundred from 0, ten families each. History and Notes share the hundred from 200, fifty each. The browser takes 701 for its menu. In the hundred of the dialogs, 900 to 908 are the controls of the forms (907 a list, 908 its rows; the right column of the plugin picker counts from `PICKER_COLUMN`), 910 to 912 belong to "Convert to MIDI", 920 to 923 to the pictures of a controller, 930 to 933 to notices and the request for a star, 950 to the edge of the browser, 951 to the glass over the window. Of the kit, 1004 is `ICONS` and 1005 `DIALOGS`.
 
 The editor of a plugin counts on its own, from 1, and several can be open. So each has a space: `ui.CanvasId.space` is 0 for the panels and the number of the editor for its canvases. The editor knows nothing of it. The app reads `v.canvas_count()`, lets the editor lay its view, and marks what came since with `v.space_canvases(first, number)`. Events of a space go to that editor as `Msg.Plugin(number, ..)`. The one `Touch` of the window keeps the full ids, `touch.inside(number)` is what a view or a painter of that space gets to see, and `touch.swap_space(number)` stands before and after its `on`. Numbers of editors only go up, or a new one would show what an old one painted.
 
