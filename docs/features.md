@@ -82,6 +82,10 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - Play the selected channel from a MIDI controller, with velocity and sustain pedal.
 - Right-click a control and choose "Link to controller..." to drive it from a MIDI knob, fader, note or pitch bend.
 - Arm recording to capture MIDI and typing-keyboard notes into the current pattern, with an optional one-bar count-in and note quantization.
+- Turn on "Wait for input" and Play waits for your first note, which becomes the start of the recording. Stop calls the wait off. A recording that starts with a note has no count-in. When audio is recorded too, the input opens on that note, so the song may begin a moment later.
+- "Blend recording" is on at first: a new pass adds its notes to the pattern. Turn it off and each pass replaces the notes of the channel you play, in the time the pass runs over. A pass in which you play nothing removes nothing. Either way one undo takes the whole recording back.
+- Turn on "Step editing", open the piano roll and stop the song: each note or chord you play is written at the step cursor, as long as the snap, and the cursor moves on. Right or `.` leaves a rest, Left goes back, Backspace deletes the last step, and a click on the ruler puts the cursor there.
+- The pitch wheel is recorded. Instruments get it as the bend of each note that sounds. A sample channel gets it as the "Channel pitch" envelope of the pattern, which plays in Song mode.
 - Record audio input as a WAV take on the playlist.
 - Choose the output, input, sample rate, buffer size and MIDI ports in Options > Audio and MIDI settings.
 

@@ -13,6 +13,8 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Cmd+M | Metronome |
 | R | Arm recording (when typing keyboard to piano is off) |
 | Cmd+P | Toggle recording count-in |
+| Cmd+I | Wait for input: recording starts with the first note |
+| Cmd+E | Step editing |
 | F10 | Audio and MIDI settings |
 | Cmd+H (Ctrl+Shift+H on Windows and Linux) | Stop all sound |
 | Cmd+T | Typing keyboard to piano (editor tools then need Shift) |
@@ -102,6 +104,16 @@ While typing keyboard to piano is on, single letters need Shift, because the let
 | Opt+V | Ghost notes on or off |
 | Shift+Enter, Shift+F | Show or hide the event lane, change what it shows |
 | Shift+6 | Show all notes |
+
+While step editing is on and the song is stopped:
+
+| Keys | Action |
+| --- | --- |
+| A note or chord on a MIDI or typing keyboard | Write it at the step cursor and move on |
+| Right, . | Move on without a note |
+| Left | Move back and keep the notes |
+| Backspace (Delete on a Mac) | Delete the last step |
+| Click the ruler, Home | Put the cursor there, or at the start |
 
 ## Channel rack, mixer and browser
 
