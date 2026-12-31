@@ -1,0 +1,275 @@
+/// What the listener hears after the song: every speaker, the reference, and that nobody else hears them.
+namespace engine
+
+/// Enough for every filter to settle twice over.
+const HALF_SECOND: u64 = SECOND / 2
+
+/// A sine of `level` on both sides, or turned over on the right.
+priv fn sides(hz: f64, level: f32, opposite: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(SECOND * 2)
+    for frame in 0..SECOND {
+        let value = (std.f64.TAU * hz * frame.to_f64() / RATE.to_f64()).sin().to_f32() * level
+        out.push(value)
+        out.push(if opposite { -value } else { value })
+    }
+    out
+}
+
+/// A second of `signal` through `speaker`, which was chosen before.
+priv fn through(speaker: core.Speaker, move signal: Vec<f32>) -> Vec<f32> {
+    let speakers = Speakers.new(RATE, MAX_BLOCK_FRAMES)
+    speakers.choose(speaker)
+    play_blocks(mut speakers, mut signal)
+    signal
+}
+
+priv fn play_blocks(mut speakers: Speakers, mut signal: [f32]) {
+    let at: u64 = 0
+    while at < signal.len() {
+        let end = std.num.min(at + MAX_BLOCK_FRAMES * 2, signal.len())
+        let before = std.perf.heap_allocs()
+        speakers.process(mut signal[at..end])
+        assert std.perf.heap_allocs() == before
+        at = end
+    }
+}
+
+/// Gain of a speaker at `hz` in dB, once settled.
+priv fn gain_at(speaker: core.Speaker, hz: f64, opposite: bool) -> f64 {
+    let heard = through(speaker, sides(hz, 0.5, opposite))
+    let sum = 0.0f64
+    for i in HALF_SECOND * 2..heard.len() { sum += heard[i].to_f64() * heard[i].to_f64() }
+    let power = sum / (heard.len() - HALF_SECOND * 2).to_f64()
+    10.0 * (power.max(1e-20) / 0.125).log10()
+}
+
+priv fn close_to(actual: f64, expected: f64, tolerance: f64) -> bool { (actual - expected).abs() < tolerance }
+
+test "every speaker does what its config says" {
+    for speaker in core.Speaker.ALL {
+        let sound = sound_of(speaker) ?? SpeakerSound {}
+        // The middle passes with the trim alone.
+        assert close_to(gain_at(speaker, 1_500.0, false), sound.trim_db, 0.2)
+        if sound.low_hz > 0.0 {
+            // Three dB down at the edge, and an octave under it by the slope.
+            assert close_to(gain_at(speaker, sound.low_hz, false), sound.trim_db - 3.0, 0.2)
+            let octave = if sound.steep { 24.1 } else { 12.3 }
+            assert close_to(gain_at(speaker, sound.low_hz / 2.0, false), sound.trim_db - octave, 0.3)
+        } else {
+            assert close_to(gain_at(speaker, 30.0, false), sound.trim_db, 0.01)
+        }
+        if sound.high_hz > 0.0 { assert close_to(gain_at(speaker, sound.high_hz, false), sound.trim_db - 3.0, 0.3) }
+        // What differs between the sides is gone in mono and stays in stereo.
+        let apart = gain_at(speaker, 1_500.0, true)
+        assert if sound.mono { apart < -100.0 } else { close_to(apart, sound.trim_db, 0.2) }
+    }
+}
+
+test "a phone loses the 808 that only a subwoofer plays" {
+    assert gain_at(.Phone, 35.0, false) < -60.0
+    assert gain_at(.Laptop, 35.0, false) < -45.0
+    assert gain_at(.Earbuds, 35.0, false) < -15.0
+}
+
+test "without a speaker every bit stays" {
+    let signal = sides(700.0, 0.9, false)
+    assert through(.Off, signal.clone()) == signal
+}
+
+test "no switch between speakers clicks" {
+    for from in core.Speaker.ALL {
+        for to in core.Speaker.ALL {
+            let speakers = Speakers.new(RATE, MAX_BLOCK_FRAMES)
+            speakers.choose(from)
+            let first = sides(110.0, 0.5, false)
+            play_blocks(mut speakers, mut first)
+            speakers.choose(to)
+            let second = sides(110.0, 0.5, false)
+            play_blocks(mut speakers, mut second)
+            let whole = first[HALF_SECOND * 2..].to_vec()
+            whole.append_cloned(second)
+            let left: Vec<f32> = [whole[i * 2] for i in 0..whole.len() / 2]
+            // The steepest step of the plain tone is 0.0072.
+            assert largest_jump(left) < 0.008
+        }
+    }
+}
+
+test "a switch during a fade waits for its end" {
+    let speakers = Speakers.new(RATE, MAX_BLOCK_FRAMES)
+    let quick = sides(110.0, 0.5, false)
+    let at: u64 = 0
+    for step in 0..100u64 {
+        speakers.choose(core.Speaker.ALL[step % 5])
+        speakers.process(mut quick[at..at + 200])
+        at += 200
+    }
+    let left: Vec<f32> = [quick[i * 2] for i in 0..at / 2]
+    assert largest_jump(left) < 0.008
+}
+
+/// A tone of `hz` for `frames`, mono.
+priv fn sine(hz: f64, level: f32, frames: u64) -> core.SampleBuffer {
+    mono([(std.f64.TAU * hz * i.to_f64() / RATE.to_f64()).sin().to_f32() * level for i in 0..frames])
+}
+
+/// A rig whose song holds a tone of 0.25 at 1 kHz for eight bars.
+priv fn toned() -> Rig {
+    let tone = song([note(0, BAR * 8, 0)])
+    tone.channels[0].sample = .Some(EXTRA)
+    tone.patterns[0].length = ticks(BAR * 8)
+    let rig = Rig.empty()
+    let _ = rig.load(dc(8))
+    let _ = rig.load(sine(1_000.0, 0.5, SECOND * 16))
+    rig.swap(tone)
+    rig
+}
+
+/// Loads a reference that counts up, so each value tells its place.
+priv fn ramp(frames: u64) -> core.SampleBuffer { mono([i.to_f32() / frames.to_f32() for i in 0..frames]) }
+
+priv fn rms(samples: [f32]) -> f32 {
+    let sum = 0.0f32
+    for sample in samples { sum += sample * sample }
+    (sum / samples.len().to_f32()).sqrt()
+}
+
+test "the reference plays as loud as the song" {
+    let rig = toned()
+    defer rig.close()
+    let sample = rig.load(sine(1_000.0, 0.1, SECOND * 30))
+    // A sine of 0.1 on both sides: 10 log(0.01) dB of power, less the offset of the formula at 1 kHz.
+    rig.send(.SetReference(.Some(ReferenceSong { sample, start: 0, loudness: -20.0, peak: 0.1 })))
+    rig.send(.Play)
+    let own = rig.left(SECOND * 4)
+    let level = rms(own[SECOND * 3..])
+    let measured = rig.state().loudness ?? 0.0
+    rig.send(.HearReference(true))
+    let other = rig.left(SECOND)
+    let state = rig.state()
+    assert state.reference.heard
+    assert near(state.reference.gain_db ?? 99.0, measured + 20.0, 0.1)
+    assert near(20.0 * (rms(other[HALF_SECOND..]) / level).log10(), 0.0, 0.3)
+    // The meters go on with the song.
+    assert near(state.loudness ?? 0.0, measured, 0.1)
+}
+
+test "peaks limit how far the reference is raised" {
+    let rig = toned()
+    defer rig.close()
+    let sample = rig.load(sine(1_000.0, 0.9, SECOND))
+    rig.send(.SetReference(.Some(ReferenceSong { sample, start: 0, loudness: -40.0, peak: 0.9 })))
+    rig.send(.Play)
+    let _ = rig.left(SECOND * 4)
+    rig.send(.HearReference(true))
+    let heard = rig.left(SECOND / 2)
+    assert testkit.peak(heard[SECOND / 4..]) <= 1.0001
+    let state = rig.state().reference
+    assert near(state.gain_db ?? 0.0, 0.915, 0.01)
+    assert state.short_db > 20.0
+}
+
+test "the reference has a position of its own" {
+    let rig = toned()
+    defer rig.close()
+    let sample = rig.load(ramp(SECOND * 10))
+    rig.send(.SetReference(.Some(ReferenceSong { sample, start: SECOND * 2, loudness: UNMATCHED_LUFS, peak: 1.0 })))
+    rig.send(.HearReference(true))
+    // A stopped song is heard, so keys and auditions still work.
+    assert silent(rig.left(BAR))
+    assert !rig.state().reference.heard
+    rig.send(.Play)
+    let first = rig.left(SECOND)
+    assert near(first[SECOND - 1], 0.3, 1e-3)
+    // It waits while the song is heard, and through a pause.
+    rig.send(.HearReference(false))
+    let _ = rig.left(SECOND / 2)
+    rig.send(.Pause)
+    let _ = rig.left(SECOND / 2)
+    let held = rig.state().reference
+    assert !held.heard && close_to(held.seconds, 3.01, 0.011)
+    rig.send(.HearReference(true))
+    rig.send(.Play)
+    let _ = rig.left(SECOND)
+    assert close_to(rig.state().reference.seconds, 4.01, 0.02)
+    // Stop goes back to where it starts.
+    rig.send(.Stop)
+    let _ = rig.left(SECOND / 10)
+    assert rig.state().reference.seconds == 2.0
+}
+
+test "the reference comes around at its end" {
+    let rig = toned()
+    defer rig.close()
+    let sample = rig.load(dc(SECOND / 2))
+    rig.send(.SetReference(.Some(ReferenceSong { sample, start: SECOND / 4, loudness: UNMATCHED_LUFS, peak: LEVEL })))
+    rig.send(.HearReference(true))
+    rig.send(.Play)
+    let heard = rig.left(SECOND)
+    // It dips to nothing between two rounds and comes back, without a step.
+    assert near(heard[SECOND / 8], LEVEL, 1e-3) && near(heard[SECOND / 4 + SECOND / 8], LEVEL, 1e-3)
+    assert largest_jump(heard[SECOND / 10..]) < 0.002
+}
+
+test "switching to the reference and to another one does not click" {
+    let rig = toned()
+    defer rig.close()
+    let first = rig.load(sine(200.0, 0.2, SECOND * 4))
+    let second = rig.load(sine(300.0, 0.2, SECOND * 4))
+    rig.send(.SetReference(.Some(ReferenceSong { sample: first, start: 0, loudness: UNMATCHED_LUFS, peak: 0.2 })))
+    rig.send(.Play)
+    let steady = largest_jump(rig.left(SECOND)[SECOND / 2..])
+    for step in 0..12u64 {
+        let sample = if step % 3 == 0 { second } else { first }
+        if step % 2 == 0 { rig.send(.HearReference(step % 4 == 0)) }
+        else { rig.send(.SetReference(.Some(ReferenceSong { sample, start: step * 100, loudness: UNMATCHED_LUFS, peak: 0.2 }))) }
+        assert largest_jump(rig.left(SECOND / 7)) < steady * 1.1
+    }
+}
+
+test "a reference taken away gives its buffer back" {
+    let rig = toned()
+    defer rig.close()
+    let sample = rig.load(dc(SECOND))
+    rig.send(.SetReference(.Some(ReferenceSong { sample, start: 0, loudness: -10.0, peak: LEVEL })))
+    rig.send(.HearReference(true))
+    rig.send(.Play)
+    let _ = rig.left(SECOND / 10)
+    let _ = rig.collect()
+    rig.send(.SetReference(.None))
+    provide { Mocks } { assert rig.handle.drop_sample(sample) }
+    let _ = rig.left(64)
+    // It still fades out.
+    assert rig.collect() == 0
+    let _ = rig.left(SECOND / 10)
+    assert rig.collect() == 1
+    assert !rig.state().reference.heard
+}
+
+test "only the listener hears the speakers and the reference" {
+    let (plain, checked) = (toned(), toned())
+    defer plain.close()
+    defer checked.close()
+    let sample = checked.load(sine(200.0, 0.4, SECOND * 4))
+    checked.send(.SetSpeaker(.Phone))
+    checked.send(.SetReference(.Some(ReferenceSong { sample, start: 0, loudness: -10.0, peak: 0.4 })))
+    checked.send(.HearReference(true))
+    plain.send(.Play)
+    checked.send(.Play)
+    let (a, b) = (Vec.filled(MAX_BLOCK_FRAMES * 2, 0.0f32), Vec.filled(MAX_BLOCK_FRAMES * 2, 0.0f32))
+    for _ in 0..100u64 {
+        provide { Mocks } {
+            let _ = plain.renderer.render_export_block(mut a)
+            let _ = checked.renderer.render_export_block(mut b)
+        }
+        assert a == b
+    }
+    assert !silent(a)
+    // A block for the device differs, and the meters and the loudness of the song do not.
+    plain.render(mut a)
+    checked.render(mut b)
+    assert a != b
+    let (own, other) = (plain.state(), checked.state())
+    assert own.meters == other.meters && own.rms == other.rms && own.loudness == other.loudness
+    assert own.loudness is .Some(_)
+}
