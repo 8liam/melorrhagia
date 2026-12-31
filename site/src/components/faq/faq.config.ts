@@ -41,7 +41,7 @@ export const faq: FaqProps = {
     {
       question: "Can I record into it?",
       answer:
-        "Yes. Record notes from a MIDI controller or your computer keyboard into a pattern, or record audio input as a WAV take on the playlist. Pitch bend plays live but is not recorded.",
+        "Yes. Record notes from a MIDI controller or your computer keyboard into a pattern, or record audio input as a WAV take on the playlist. Pitch bend is recorded too, but only some instruments play it back so far.",
     },
   ],
 };
