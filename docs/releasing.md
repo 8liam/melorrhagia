@@ -6,13 +6,17 @@ CI runs on pushes to `main` and on pull requests.
 
 | Job | Does |
 | --- | --- |
-| Blood | On Ubuntu 24.04 for a pull request, and on macOS 15 and Windows Server 2025 too for `main`: compares sounds, files and answers with [the frozen ones](parity.md), then checks, lints and tests every package |
+| Blood | On Ubuntu 24.04 for a pull request, and on macOS 15 and Windows Server 2025 too for `main`: compares sounds, files and answers with [the frozen ones](parity.md), then checks, lints and tests every package. Two machines for each system share the work: `ui` tests the app and the interface folders, `rest` does everything else |
 | Check dependencies | Fails when a package takes something new from outside the repository |
 | Lint installers | Checks `install.sh` and `install.ps1` |
 | Build site | Type check and build of the website, when `site/` changed |
 | CI passed | Fails if any other job does. The ruleset on `main` requires this one |
 
 A pull request that only touches docs or the site skips the Blood job. On `main` the Blood workflow also builds the packages for users on all three systems, starts each from its archive, and keeps the archives for five days. To try a branch, run that workflow by hand with "only_installers" on.
+
+The log prints the name of each folder of `daw/` before its tests, so the last one in the log of a run that was stopped is the one to look at. On Windows, a folder that takes many times longer than before may have a link error: Blood then builds and links each test alone, and prints the error when the folder ends.
+
+GitHub sometimes has no macOS machine and cancels a job after 15 minutes with "The job was not acquired by Runner". The workflow "Retry refused runners" starts such jobs of a push to `main` again, up to four tries in all. It leaves a run alone when any job failed for another reason.
 
 ## Make a release
 

@@ -98,7 +98,7 @@ blood test plugin.delay     # one package. blood test alone runs them all
 daw/parity.sh audio         # one part of the frozen answers
 ```
 
-`daw/check.sh` runs the check, the linter and all tests, as CI does. It takes a while, so test the packages you changed and leave the rest to CI. There is no formatter.
+`daw/check.sh` runs the check, the linter and all tests, as CI does. `daw/check.sh ui` and `daw/check.sh rest` are the two halves CI runs. It takes a while, so test the packages you changed and leave the rest to CI. There is no formatter.
 
 [parity.md](parity.md) explains the frozen answers: sounds, project files, edits and server replies that must come out the same bit for bit.
 
