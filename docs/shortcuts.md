@@ -30,6 +30,7 @@ Keys are written for macOS. On Windows and Linux, use Ctrl for Cmd and Alt for O
 | Cmd+Shift+C, F2 | Clone, rename pattern (in the mixer, F2 renames the track) |
 | Backspace (Delete on a Mac) | Snap on or off |
 | F5, F6, F7, F9 | Playlist, channel rack, piano roll, mixer |
+| Shift+F9 | Switch between the song and the reference track. Without one, choose its file |
 | Shift+F5 | Performance mode: launch clips live from a grid |
 | Shift+F6 | History: the undo steps by name |
 | Shift+F7 | Notes: free text saved with the project |

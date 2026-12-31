@@ -56,6 +56,9 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - 10 effect slots per insert, with bypass and a dry/wet mix.
 - Built-in effects: 7-band EQ, compressor, limiter, gate, filter, distortion, reverb, delay with tempo sync and ping-pong, chorus, flanger, phaser and a stereo tool.
 - Mastering and character effects: multiband dynamics, Tri-Squash, loudness maximizer, soft clipper, transient shaper, Tape, Ducker, Grit, Rotary, Tremolo, Dust Deck, Undertow, Grain Haze, and Plate, Spring and Shimmer reverbs.
+- Speaker check: hear the mix as on a phone, a laptop, loose earbuds or in mono. Click the output meter in the toolbar, or Spk on the master strip.
+- Reference track: load a finished song and switch between it and yours with Shift+F9 or Ref on the master strip. It plays as loud as your song, from a start you choose, and is saved with the project.
+- While either changes what you hear, the output meter says so in a wet band. Exports, stems, bounces and the loudness meter never have it.
 - Vocal effects: pitch corrector, pitch shifter, formant shifter, vocoder, de-esser, doubler and vocal rider, with a Vocal Chain preset group.
 
 ## Instruments and presets

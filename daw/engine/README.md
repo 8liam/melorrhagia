@@ -13,6 +13,7 @@ Plays a compiled song (`core.RenderSong`) on the audio thread. The package opens
 | `renderer` | Transport, scheduler, clips, launching, automation, controllers, recording, monitoring |
 | `voice` | Sampler voices, note rules, arpeggiators, preview |
 | `mixer` | Strips, sends, sidechains, delay compensation, meters, metronome |
+| `listening` | The speaker check and the reference track, which only the device gets and no export |
 | `processors` | The rack of built-in processors and the seam for hosted plugins |
 | `link` | Queues, snapshots and boxes between the two threads |
 | `handle` | What the interface thread calls |
