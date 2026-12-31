@@ -25,12 +25,15 @@ What each part of Melorrhagia does. For the short version, read the [README](../
 - A new project starts with Kick, Clap, Hat and Snare from Packs. Turn on some steps and press Space.
 - Click or drag across steps to turn them on, right-click to erase. Patterns start at 16 steps; drag the "Steps" number to change the length.
 - Each channel has mute, pan, volume and a mixer track. Solo, clone, delete, rename and reorder channels, and copy, paste or shift their steps.
+- Give a step a chance to sound: pick Chance in the graph editor (Cmd+K) and drag its bar. A pad under 100 % is faded and filled up to its chance.
 
 ## Piano roll
 
 - Draw, paint, delete, select, slice, mute and zoom tools.
 - Drag either end of a note to change its length. Selected notes change together. Hold Opt (Alt) to ignore the grid.
 - Velocity lane, quantize, legato, octave shifts, copy and paste.
+- Pick Chance in the lane below the notes to set how often a note sounds, from 0 to 100 %. Dragging one selected note sets all of them. Notes under 100 % are thin, with a line along the bottom as long as their chance.
+- Each repeat of a pattern rolls the dice anew, but the same way on every play, so an export matches what you heard. Moving a clip rolls it differently, splitting it does not. Pieces of a chopped note roll one by one, and a MIDI export holds only the notes that sounded.
 - A sample plays at its own pitch on C4 and is repitched on other keys.
 - Click the on-screen keys to audition, or turn on the typing keyboard (Cmd+T) and play from your computer keys. They also play while the editor of a plugin is in front, and on macOS in the windows of third-party plugins. The editor of an instrument plays that instrument.
 
