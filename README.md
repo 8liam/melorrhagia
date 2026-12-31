@@ -182,8 +182,7 @@ Agent skills written for FeatherDAW work here too. They are in [featherdaw-skill
 - A plugin that crashes while playing takes Melorrhagia down with it, unless you turn on "Run sandboxed" for it (macOS and Linux, off by default). Scanning runs in a separate process, so a crash there is safe.
 - Plugin latency compensation stops at 16,384 frames, about 340 ms at 48 kHz. Longer latencies are only partly compensated.
 - Recording and MIDI keyboards were tested with made-up devices, not yet with a real microphone or keyboard. When macOS asks whether the app may use the microphone, the window goes on working and the recording waits for your answer. That was not tried with the real question either.
-- Pitch bend from a MIDI keyboard plays live on the selected channel but is not recorded.
-- "Wait for input", "Blend recording" and "Step editing" are in the menus and toolbar but do nothing yet.
+- Recorded pitch bend plays back on Wavetable, Synth, FM, Filament, Prism, Xenology, Atlas, and CLAP and VST3 plugins that follow note expression. The other built-in instruments bend while you play, but not from the recording. Sample channels bend in Song mode only.
 - Automation plays in Song mode only. Pattern mode ignores it. Pitch automation only affects sample channels.
 - Moving or resizing a panel counts as an undo step, so Cmd+Z may move a window before it undoes your last note.
 - On Linux you cannot drop files on the window. Use the browser or File > Open.

@@ -31,6 +31,26 @@ struct Take {
     printed_to: Option<core.MixerTrackIndex> = .None
     /// Moves of controls become automation.
     automation: bool = false
+    /// A pass takes the place of what the pattern had there, instead of adding to it.
+    replace: bool = false
+    /// The first note started the transport, so it was played before the first recorded frame.
+    led: bool = false
+    /// The notes from before that frame, in the order they were played. They belong to the start.
+    early: Vec<EarlyNote> = []
+    /// The wheels that were moved, one for each channel.
+    wheels: Vec<Wheel> = []
+    /// What the wheel did to channels that cannot bend single notes, by pass and channel as it came.
+    rides: Vec<Ride> = []
+}
+
+/// A note played while the transport had yet to start.
+struct EarlyNote {
+    source: NoteSource
+    channel: core.ChannelId
+    velocity: f32
+    struck: u64
+    lifted: Option<u64> = .None
+    expression: Vec<(plugin.ExpressionKind, f32)> = []
 }
 
 /// The notes of one channel in one pass.
@@ -49,6 +69,11 @@ struct PendingNote {
     elapsed: core.Tick
     key: u8
     velocity: f32
+    /// When it was struck, for a note from before the start.
+    struck: Option<u64> = .None
+    /// The bend of the note itself, and that of the wheel, in semitones.
+    bend: f32 = 0.0
+    wheel: f32 = 0.0
     /// What was played on it so far, in order, timed from `elapsed`.
     expression: Vec<(plugin.ExpressionKind, core.CurvePoint)> = []
 }
@@ -71,11 +96,34 @@ priv fn PendingNote.curves(pending: PendingNote, length: core.Tick) -> Option<Bo
     core.NoteCurves.some(move curves)
 }
 
-/// Takes over where the engine is.
-fn Take.sync(mut take: Take, position: core.RecordingPosition) { take.position = .Some(position) }
+/// Takes over where the engine is. Once it runs, the notes from before go to its start.
+fn Take.sync(mut take: Take, position: core.RecordingPosition) {
+    take.position = .Some(position)
+    let started_at = position.started_at ?? return
+    for note in std.mem.replace(mut take.early, []) {
+        take.down(note.source, note.channel, note.velocity, .Some(started_at))
+        let i = take.held.find_index({ held => held.source == note.source }) ?? continue
+        take.held[i].struck = .Some(note.struck)
+        for (kind, value) in note.expression { take.express(note.source, kind, value, .Some(started_at)) }
+        if note.lifted is .Some(_) { take.up(note.source, note.lifted) }
+    }
+}
+
+/// Whether `at` lies before the first recorded frame of a take that a note started.
+priv fn Take.is_early(take: Take, at: Option<u64>) -> bool {
+    if !take.led { return false }
+    let position = take.position ?? return true
+    let started_at = position.started_at ?? return true
+    if at is .Some(heard) { heard < started_at } else { false }
+}
+
+/// The note from before the start whose key is still down.
+priv fn Take.early_note(take: Take, source: NoteSource) -> Option<u64> {
+    take.early.find_index({ note => note.source == source && note.lifted is .None })
+}
 
 /// Where the transport was at `at`, or is now without a time. `.None` before the first recorded frame.
-priv fn Take.position_at(mut take: Take, at: Option<u64>) -> Option<core.RecordingPosition> {
+fn Take.position_at(mut take: Take, at: Option<u64>) -> Option<core.RecordingPosition> {
     let position = take.position?
     let started_at = position.started_at?
     let .Some(heard) = at else { return .Some(position) }
@@ -93,14 +141,10 @@ priv fn Take.position_at(mut take: Take, at: Option<u64>) -> Option<core.Recordi
     .Some(position)
 }
 
-/// A key went down.
-fn Take.down(
-    mut take: Take, source: NoteSource, channel: core.ChannelId, velocity: f32, at: Option<u64>,
-) {
-    if !take.notes_enabled { return }
-    let position = take.position_at(at) ?? return
+/// Where in the pattern a position is, and in which pass.
+fn Take.place(take: Take, position: core.RecordingPosition) -> (core.Tick, u64) {
     let since = position.origin.saturating_add(position.elapsed)
-    let (raw, pass) = match take.mode {
+    match take.mode {
         .Pattern => (tick_of(since.raw % take.pattern_length.raw), since.raw / take.pattern_length.raw),
         .Song => match take.song_loop {
             .Some(around) => {
@@ -110,14 +154,39 @@ fn Take.down(
             .None => (position.elapsed, 0u64),
         }
     }
+}
+
+/// A key went down.
+fn Take.down(
+    mut take: Take, source: NoteSource, channel: core.ChannelId, velocity: f32, at: Option<u64>,
+) {
+    if !take.notes_enabled { return }
+    if take.is_early(at) {
+        take.early.push(EarlyNote { source, channel, velocity, struck: at ?? std.perf.now_ns() })
+        return
+    }
+    let position = take.position_at(at) ?? return
+    let (raw, pass) = take.place(position)
     let start = core.snap_tick(raw, take.snap, take.signature, .Nearest)
-    if take.mode == .Pattern { start.raw %= take.pattern_length.raw }
+    if take.mode == .Pattern && start >= take.pattern_length {
+        start.raw %= take.pattern_length.raw
+        // It is the first of the next pass, which must not replace it.
+        if take.replace { pass += 1 }
+    }
+    let wheel: f32 = 0.0
+    if take.wheel_of(channel) is .Some(turned) {
+        match turned.bends {
+            .Notes => wheel = turned.semitones
+            .Channel => if turned.semitones != 0.0 { take.ride(turned, turned.semitones, position) }
+        }
+    }
     let pending = PendingNote {
-        source, channel, start, velocity,
-        pass: if take.loop_takes { pass } else { 0 },
+        source, channel, start, velocity, wheel,
+        pass: if take.loop_takes || take.replace { pass } else { 0 },
         elapsed: position.elapsed,
         key: source.key(),
     }
+    if wheel != 0.0 { pending.expression.push((.Bend, core.CurvePoint { at: core.Tick.ZERO, value: wheel })) }
     take.held.retain { held => held.source != source }
     take.held.push(pending)
 }
@@ -126,17 +195,30 @@ fn Take.down(
 fn Take.express(
     mut take: Take, source: NoteSource, kind: plugin.ExpressionKind, value: f32, at: Option<u64>,
 ) {
-    let position = take.position_at(at) ?? return
+    if take.early_note(source) is .Some(i) {
+        take.early[i].expression.push((kind, value))
+        return
+    }
     let .Some(i) = take.held.find_index({ held => held.source == source }) else { return }
+    let sum = value
+    if kind == .Bend {
+        take.held[i].bend = value
+        sum += take.held[i].wheel
+    }
+    let position = take.position_at(at) ?? return
     let since = position.elapsed.saturating_sub(take.held[i].elapsed)
-    take.held[i].expression.push((kind, core.CurvePoint { at: since, value }))
+    take.held[i].expression.push((kind, core.CurvePoint { at: since, value: sum }))
 }
 
 /// A key went up, and its note is done.
 fn Take.up(mut take: Take, source: NoteSource, at: Option<u64>) {
+    if take.early_note(source) is .Some(i) {
+        take.early[i].lifted = .Some(at ?? std.perf.now_ns())
+        return
+    }
     let .Some(i) = take.held.find_index({ held => held.source == source }) else { return }
     let pending = take.held.remove(i) ?? return
-    let now = if take.position_at(at) is .Some(position) { position.elapsed } else { pending.elapsed }
+    let now = if take.position_at(take.lifted_at(pending, at)) is .Some(position) { position.elapsed } else { pending.elapsed }
     let length = std.num.max(now.saturating_sub(pending.elapsed).raw, 1)
     if take.mode == .Pattern { length = std.num.min(length, take.pattern_length.raw - pending.start.raw) }
     let anchor = if take.position is .Some(position) { take.anchor(position) } else { core.Tick.ZERO }
@@ -158,6 +240,16 @@ fn Take.up(mut take: Take, source: NoteSource, at: Option<u64>) {
         muted: false,
         expr: core.NoteExpression { curves: pending.curves(tick_of(length)) },
     })
+}
+
+/// When the key of a note went up. One from before the start that was let go before it too keeps the time it
+/// was down.
+priv fn Take.lifted_at(take: Take, pending: PendingNote, at: Option<u64>) -> Option<u64> {
+    let struck = pending.struck ?? return at
+    let lifted = at ?? return at
+    let position = take.position ?? return at
+    let started_at = position.started_at ?? return at
+    if lifted >= started_at { at } else { .Some(started_at + lifted.saturating_sub(struck)) }
 }
 
 priv fn Take.keep(mut take: Take, pass: u64, channel: core.ChannelId, move note: core.Note) {

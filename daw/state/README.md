@@ -26,7 +26,7 @@ let ticket = s.load_sample("/kit/kick.wav")         // slow, the answer is in th
 | Folder of `state` | Holds |
 | --- | --- |
 | `project` | edits, undo, automation, audio clips, saving and opening |
-| `workspace` | selection, modes, panels, the step grid |
+| `workspace` | selection, modes, panels, the step grid, step editing |
 | `engine` | what the engine reports, commands, launches, analysis of files |
 | `samples` | waveforms, previews |
 | `library` | folders and entries of the browser |
