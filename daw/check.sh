@@ -8,8 +8,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# About half of the time of all tests. Every other folder belongs to `rest`, new ones too.
-ui_folders=" blood-kit editors panels ui-fork "
+# With the check, the linter and the proof in `rest`, both take about as long on macOS and Windows. Every other folder belongs to `rest`, new ones too.
+ui_folders=" app blood-kit editors panels ui-fork "
 part=${1:-all}
 case $part in all | ui | rest) ;; *) echo "unknown part $part" >&2; exit 2 ;; esac
 

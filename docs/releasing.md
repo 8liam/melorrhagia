@@ -6,7 +6,7 @@ CI runs on pushes to `main` and on pull requests.
 
 | Job | Does |
 | --- | --- |
-| Blood | On Ubuntu 24.04 for a pull request, and on macOS 15 and Windows Server 2025 too for `main`: compares sounds, files and answers with [the frozen ones](parity.md), then checks, lints and tests every package. Two machines for each system share the work: `ui` tests the interface folders, `rest` does everything else |
+| Blood | On Ubuntu 24.04 for a pull request, and on macOS 15 and Windows Server 2025 too for `main`: compares sounds, files and answers with [the frozen ones](parity.md), then checks, lints and tests every package. Two machines for each system share the work: `ui` tests the app and the interface folders, `rest` does everything else |
 | Check dependencies | Fails when a package takes something new from outside the repository |
 | Lint installers | Checks `install.sh` and `install.ps1` |
 | Build site | Type check and build of the website, when `site/` changed |
