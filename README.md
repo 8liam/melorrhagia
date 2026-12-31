@@ -22,7 +22,7 @@ Melorrhagia is a free desktop app for making beats and songs from patterns. It i
 - **Four editors, one song.** Program drums in the channel rack, write notes in the piano roll, arrange clips in the playlist, and mix on 32 inserts with 10 effect slots each.
 - **Sounds included.** [23 instruments, 48 effects and 543 presets](#batteries-included) are built in, with 30 samples to start from.
 - **Your plugins too.** It hosts CLAP and VST3, plus Audio Units on macOS. Each CLAP or VST3 file is scanned in a separate process, so a broken one cannot crash the scan.
-- **An AI client can play along.** The MCP server has 178 tools that write notes, arrange, mix and render. On macOS and Linux it edits the song you have open, and you can undo what it did.
+- **An AI client can play along.** The MCP server has 182 tools that write notes, arrange, mix and render. On macOS and Linux it edits the song you have open, and you can undo what it did.
 - **Hard to lose work.** Undo goes back 500 steps. A changed project is backed up every 5 minutes, and the last 10 backups are kept.
 - **Same files as FeatherDAW.** It opens the same `.osp` projects and presets, copies your FeatherDAW settings on first launch and installs beside it. It also imports FL Studio [`.flp` projects](docs/flp-import.md).
 
