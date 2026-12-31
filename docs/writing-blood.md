@@ -94,7 +94,7 @@ daw/mcp/client        starts the program and talks to it
 daw/mcp/bench         the tests of the tools, and a fake app for them
 daw/mcp/bench/hosted  the tests with the Audio Units of macOS
 daw/state             everything the interface reads, and every way to change it
-daw/state/rig         the engine, device, files and workers behind `state`
+daw/state/rig         the engine, device, files and workers behind `state`, and measuring sounds
 daw/panels/*          one package for each panel: `browser`, `toolbar`, `performance`, `channel_rack`, `mixer`, `dialogs`, and `parts` for what they share
 daw/panels/param_editor  the window of a plugin: controls, pictures, presets
 daw/editors           the playlist and the piano roll, and the timeline they share
