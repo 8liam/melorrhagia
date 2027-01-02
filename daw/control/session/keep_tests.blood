@@ -56,3 +56,118 @@ test "text that is no session is refused" {
     let read: Result<Session, serde.Error> = try Session.resume("{}", .None, [])
     assert read is .Err(_)
 }
+
+/// Brings a session that knows of `session` up to its last keep to the state of now. Returns whether the steps
+/// were enough.
+priv fn follow(mut other: Session, mut session: Session) -> bool fails { control.ControlError } {
+    if session.keep_steps() is .Some(steps) {
+        other.catch_up(steps)?
+        return true
+    }
+    other = Session.resume(session.keep(), .None, []) catch { error => fail .Json(error) }
+    false
+}
+
+priv fn equal(a: Session, b: Session) -> bool {
+    a.model == b.model && a.history == b.history && a.file == b.file && a.dirty == b.dirty
+}
+
+test "the steps of a session do to another what each request did, whatever it was" {
+    let script = provide { std.sys.Host } { std.sys.Fs.read_text(SCRIPT)? }
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        std.sys.Fs.make_dir_all("/work/out")?
+        write_tone("/work/loop.wav", 1.0, 220.0)?
+        write_tone("/work/vox.wav", 1.0, 330.0)?
+        let session = new_session()
+        let other = new_session()
+        assert !follow(mut other, mut session)?
+        let (stepped, edits, moves) = (0u64, 0u64, 0u64)
+        for line in std.text.lines(script.replace("@@", "/work")) {
+            let request: Option<control.Request> = try control.decode_request(line)
+            let .Some(asked) = request else { continue }
+            let steps = session.history.undo_len()
+            let answer = try session.handle(asked.payload)
+            if follow(mut other, mut session)? { stepped += 1 }
+            assert equal(other, session)
+            if answer is .Err(_) { continue }
+            if asked.payload is .Session(_) && session.history.undo_len() > steps { edits += 1 }
+            if asked.payload is .Session(.Undo) | .Session(.Redo) | .Session(.GoToStep { .. }) { moves += 1 }
+        }
+        // Renders, chops and edits of audio files become steps too, and so does undo.
+        assert stepped > 300 && edits > 3 && moves > 3
+    }
+}
+
+test "steps hold a walk through the history and a save" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        let (session, other) = (new_session(), new_session())
+        assert !follow(mut other, mut session)?
+        for request in [
+            "{'command':{'op':'set_tempo','bpm':100}}", "{'command':{'op':'set_swing','amount':0.5}}"
+            "{'batch':{'label':'Two','commands':[{'op':'create_pattern','name':'A'},{'op':'set_tempo','bpm':90}]}}"
+            "{'session':{'op':'save','path':'/work/song.osp'}}", "{'session':{'op':'undo'}}"
+            "{'session':{'op':'go_to_step','step':0}}", "{'session':{'op':'undo'}}"
+            "{'session':{'op':'go_to_step','step':3}}", "{'session':{'op':'undo'}}"
+            "{'command':{'op':'set_tempo','bpm':101}}"
+        ] {
+            let _ = ask(mut session, request)?
+            assert follow(mut other, mut session)? && equal(other, session)
+        }
+        // Another project needs all of it.
+        let _ = ask(mut session, "{'session':{'op':'new','discard_unsaved':true}}")?
+        assert !follow(mut other, mut session)? && equal(other, session)
+    }
+}
+
+test "the whole session is asked for again before its steps grow past it" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        let size = session.keep().len()
+        let (bytes, wholes) = (0u64, 0u64)
+        for i in 0..2 * KEEP_STEPS_MAX {
+            let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':${100 + i % 50}}}")?
+            if session.keep_steps() is .Some(steps) { bytes += steps.len() } else {
+                assert bytes <= size
+                size = session.keep().len()
+                bytes = 0
+                wholes += 1
+            }
+        }
+        assert wholes > 0
+        // Nobody asks, and still there is an end to what is held.
+        for i in 0..KEEP_STEPS_MAX + 1 {
+            let _ = ask(mut session, "{'command':{'op':'set_tempo','bpm':${100 + i % 50}}}")?
+        }
+        assert session.keep_steps() is .None
+    }
+}
+
+test "steps that do not fit are refused" {
+    provide {
+        std.sys.MemFs, TestHome, std.sys.Clock.Fixed, std.Log.Null, std.tasks.PoolTasks, engine.NoGuests,
+        project.processors.NoPlugins,
+    } {
+        let session = new_session()
+        let _ = session.keep()
+        let _ = ask(mut session, "{'command':{'op':'create_pattern','name':'A'}}")?
+        let _ = session.keep_steps()
+        let made = session.model.patterns[session.model.patterns.len() - 1].id.raw
+        let _ = ask(mut session, "{'command':{'op':'delete_pattern','pattern':$made}}")?
+        let steps = session.keep_steps().get()?
+        let other = new_session()
+        let caught: Result<(), control.ControlError> = try other.catch_up(steps)
+        assert caught is .Err(_)
+        let read: Result<(), control.ControlError> = try other.catch_up("{}")
+        assert read is .Err(.Json(_))
+    }
+}

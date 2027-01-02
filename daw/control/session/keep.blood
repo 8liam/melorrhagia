@@ -1,4 +1,7 @@
 /// The open project as text, so that another process can go on with it.
+///
+/// A large project with a long history makes megabytes of text. Hence `keep` writes the whole session once,
+/// and `keep_steps` what each call did to it after that.
 namespace control.session
 
 /// What `Session.keep` writes, apart from what a session reads from the disk again.
@@ -10,13 +13,74 @@ priv struct Kept {
     dirty: bool
 }
 
+/// What `Session.keep_steps` writes.
+@derive(Eq, serde.Json)
+priv struct KeptSteps {
+    steps: Vec<KeptStep>
+    /// The values after the steps. A refused command can also move the id counter.
+    ids: u64
+    file: Option<str>
+    dirty: bool
+}
+
+/// A change to the project or its history that gives the same result on an equal session.
+@derive(Eq, serde.Json)
+enum KeptStep {
+    /// An edit that became a step of the history.
+    Did { label: core.EditLabel, edit: core.Edit },
+    /// Undone or redone until this many steps are done.
+    WentTo(u64),
+    /// The file has the state of now.
+    Saved,
+}
+
+/// What changed since the last keep.
+struct News {
+    priv steps: Vec<KeptStep> = []
+    /// Whether the steps are not enough, because nothing was kept yet or the project is another one.
+    priv whole: bool = true
+    /// How many steps were written after the whole session, and how long their text was.
+    priv count: u64 = 0
+    priv bytes: u64 = 0
+    /// How long the text of the whole session was.
+    priv size: u64 = 0
+}
+
+fn News.add(mut news: News, move step: KeptStep) {
+    if news.whole { return }
+    news.count += 1
+    // Nobody may ever ask for the steps, so they do not pile up.
+    if news.count > KEEP_STEPS_MAX { news.start_over() } else { news.steps.push(step) }
+}
+
+/// Asks for the whole session.
+fn News.start_over(mut news: News) { news = News {} }
+
 /// The project, its file, the unsaved changes and the whole undo history as one line of JSON.
-pub fn Session.keep(session: Session) -> str {
+pub fn Session.keep(mut session: Session) -> str {
     let parts = [
         "\"model\":${serde.json_text(session.model)}", "\"file\":${serde.json_text(session.file)}",
         "\"history\":${serde.json_text(session.history)}", "\"dirty\":${session.dirty}",
     ]
-    "{${std.text.join(parts[..].to_vec(), ",")}}"
+    let text = "{${std.text.join(parts[..].to_vec(), ",")}}"
+    session.news = News { whole: false, size: text.len() }
+    text
+}
+
+/// What happened since the last `keep` or `keep_steps`, as one line of JSON for `Session.catch_up`. `.None`
+/// when it takes a `keep`, which is also so once the steps together are longer than the whole session.
+pub fn Session.keep_steps(mut session: Session) -> Option<str> {
+    if session.news.whole { return .None }
+    let text = serde.json_text(KeptSteps {
+        steps: std.mem.replace(mut session.news.steps, [])
+        ids: session.model.id_counter(), file: session.file.clone(), dirty: session.dirty
+    })
+    session.news.bytes += text.len()
+    if session.news.bytes > session.news.size {
+        session.news.start_over()
+        return .None
+    }
+    .Some(text)
 }
 
 /// Goes on with what `Session.keep` wrote. `packs` and `known` are those of `Session.new`.
@@ -29,4 +93,26 @@ pub fn Session.resume(kept: str, packs: Option<str>, move known: Vec<plugin.Proc
     session.history = history
     session.dirty = dirty
     session
+}
+
+/// Repeats what `Session.keep_steps` wrote. The session is the one from before these steps.
+pub fn Session.catch_up(mut session: Session, steps: str) fails { control.ControlError } {
+    let KeptSteps { steps: made, ids, file, dirty } = serde.decode<KeptSteps>(std.bytes.of_str(steps).view_of()) catch {
+        error => fail .Json(error)
+    }
+    for step in move made {
+        match move step {
+            .Did { label, edit } => {
+                let inverse = core.apply(mut session.model, move edit) catch { error => fail broken_step(error) }
+                session.history.record(session.model, label, inverse, .Client)
+            },
+            .WentTo(done) => {
+                session.history.go_to(mut session.model, done) catch { error => fail broken_step(error) }
+            },
+            .Saved => session.history.mark_clean(),
+        }
+    }
+    session.model.restore_id_counter(ids)
+    session.file = file
+    session.dirty = dirty
 }
