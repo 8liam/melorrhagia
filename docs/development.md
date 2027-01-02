@@ -95,6 +95,7 @@ From the root of the repository:
 blood check --all-errors
 blood lint
 blood test plugin.delay     # one package. blood test alone runs them all
+blood test engine --release # faster for engine and the packages in daw/plugin
 daw/parity.sh audio         # one part of the frozen answers
 ```
 
@@ -110,7 +111,10 @@ Blood's build cache lies in your home folder, is shared by all checkouts, and gr
 
 ```sh
 export BLOOD_CACHE_DIR=/path/on/a/big/disk BLOOD_CACHE_MAX_GB=60
+export BLOOD_LTO=off
 ```
+
+On macOS a release build uses ThinLTO unless you turn it off, and then optimises nearly the whole app again after every edit. Without it, building the app after a change of one line took 4 seconds instead of 25 on an Apple M6, and 9 seconds of processor time instead of 250. The app runs a little slower, and a few plugins can take up to twice as long. Set the variable for this repository only, not in your shell profile. `--lto thin` on the command line overrides it, and `scripts/package-blood.sh` passes that itself.
 
 Build and test in one checkout at a time.
 
@@ -122,7 +126,7 @@ target/blood/melorrhagia --bench assets/demo/black-ice.osp   # frames of the win
 daw/parity.sh engine                                   # whole songs, against the frozen answers
 ```
 
-[performance.md](performance.md) has the rules and the numbers of today. Measure before and after a change in the same way, with `--release`.
+[performance.md](performance.md) has the rules and the numbers of today. Measure before and after a change in the same way, with `--release --lto thin`. For `daw/parity.sh engine`, set `BLOOD_LTO=thin`.
 
 ## Pictures of the window
 
